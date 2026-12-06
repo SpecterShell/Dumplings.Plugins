@@ -9,7 +9,17 @@ $partial = New-WinGetPartialInstallerService -Registry $registry -OpenStream { p
 $evidence = & $partial.InspectPartial -Installer $installer
 ```
 
-The service owns each stream returned by the factory. An optional Path uses an already acquired local file instead and leaves it in place. Direct identity fields are projected only if the reported range covers that entire file and the same open stream matches `InstallerSha256`. Remote reads and subranges keep their evidence but produce no update fields. Source failures do not trigger complete downloads. The service envelope keeps `WholeFileVerified` false even when its direct-field hash gate qualifies a local projection; this is not a full inspection or signature-trust result. Reports retain the family evidence and response-byte/range counters without storing the source URL.
+The service owns each stream returned by the factory. An optional Path uses an already acquired local file instead and leaves it in place. Direct identity fields are projected only if the reported range covers that entire file and the same open stream matches `InstallerSha256`. Remote reads and subranges keep their evidence but produce no update fields. Source failures do not trigger complete downloads. The service envelope keeps `WholeFileVerified` false even when its direct-field hash gate qualifies a local projection; this is not a full inspection or signature-trust result. Reports retain the family evidence, non-leaking source and member identities, and response-byte/range counters without storing the source URL.
+
+## Verified artifact binding
+
+Use `Resolve-WinGetPartialArtifactBinding` (or `$partial.BindArtifact`) to bind a prior remote partial observation to a complete local file acquired later:
+
+```powershell
+$binding = & $partial.BindArtifact -Observation $evidence -Installer $installer -Path $acquiredPath -ExpectedSha256 $verifiedSha256 -PreviousBinding $priorAttempt
+```
+
+HTTP partial observations stay evidence-only (`WholeFileVerified = $false`) until bound to a complete acquired file whose computed whole-file SHA-256 matches the submitted artifact. Declared hashes and HTTP validators (`ETag`, `Last-Modified`) never authenticate unread bytes. Binding preserves `SourceIdentity`, `MemberIdentity`, `Transport` counters, and prior retry failure lineage across acquisition retries, and rejects hash mismatches, incomplete ranges, incomplete transfer evidence, source/member identity mismatches, or local re-verification drift. Wrapper observations remain `EvidenceOnly = $true` with empty `Metadata` and `AvailableFields` even after whole-file binding; nested wrapper MSI codes never promote to outer wrapper identity.
 
 ## Selected MSI in a wrapper
 

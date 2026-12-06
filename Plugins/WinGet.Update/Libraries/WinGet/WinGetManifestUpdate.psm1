@@ -51,9 +51,11 @@ function New-WinGetManifestUpdateContext {
     Hashes            = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
     FileEvidence      = @{}
     AcquisitionPolicy = 'Legacy'
-    AnalysisMode      = 'Full'
-    PartialReader     = $null
-    AnalysisEvidence  = [Collections.Generic.List[object]]::new()
+    AnalysisMode        = 'Full'
+    PartialReader       = $null
+    PartialBinder       = $null
+    PartialObservations = $null
+    AnalysisEvidence    = [Collections.Generic.List[object]]::new()
     DeferredHashes    = [Collections.Generic.Dictionary[string, Collections.Generic.List[string]]]::new([StringComparer]::Ordinal)
     Downloader        = $null
     HeaderReader      = $null
@@ -1062,10 +1064,62 @@ function Set-WinGetInstallerManifestMetadata {
   }
 }
 
+function Get-WinGetUpdatePartialSourceIdentity {
+  param ([AllowNull()][string]$Url)
+  if ([string]::IsNullOrWhiteSpace($Url)) { return $null }
+  $Normalized = $Url.Trim().Replace(' ', '%20')
+  [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($Normalized)))
+}
+
+function Get-WinGetUpdatePartialPriorObservation {
+  param (
+    [Parameter(Mandatory)]$Operation,
+    [Parameter(Mandatory)][Collections.IDictionary]$Installer,
+    [AllowNull()][string]$OriginalInstallerUrl,
+    [int]$InstallerIndex = 0
+  )
+  $Pool = $Operation.PartialObservations
+  if ($null -eq $Pool) { return $null }
+  if ($Pool -is [Collections.IDictionary]) {
+    foreach ($Key in @($OriginalInstallerUrl, $Installer['InstallerUrl'], $InstallerIndex, [string]$InstallerIndex)) {
+      if ($null -ne $Key -and $Pool.Contains($Key)) { return $Pool[$Key] }
+    }
+    return $null
+  }
+  $Items = @($Pool)
+  if ($Items.Count -eq 0) { return $null }
+  if ($InstallerIndex -gt 0) {
+    foreach ($Item in $Items) {
+      if ($null -eq $Item) { continue }
+      $ItemIndex = Get-WinGetArtifactObservationValue $Item 'InstallerIndex'
+      if ($null -ne $ItemIndex -and [int]$ItemIndex -eq $InstallerIndex) { return $Item }
+    }
+  }
+  $TargetDigest = Get-WinGetUpdatePartialSourceIdentity -Url ($Installer['InstallerUrl'] ?? $OriginalInstallerUrl)
+  if ($TargetDigest) {
+    foreach ($Item in $Items) {
+      if ($null -eq $Item) { continue }
+      $ItemSource = Get-WinGetArtifactObservationValue $Item 'SourceIdentity'
+      if (!$ItemSource) {
+        $Inner = Get-WinGetArtifactObservationValue $Item 'Result'
+        if ($Inner) { $ItemSource = Get-WinGetArtifactObservationValue $Inner 'SourceIdentity' }
+      }
+      if ($ItemSource -is [string] -and $ItemSource -ceq $TargetDigest) { return $Item }
+    }
+  }
+  if ($InstallerIndex -ge 1 -and $InstallerIndex -le $Items.Count) {
+    $Candidate = $Items[$InstallerIndex - 1]
+    if ($null -ne $Candidate -and $null -eq (Get-WinGetArtifactObservationValue $Candidate 'InstallerIndex')) {
+      return $Candidate
+    }
+  }
+  return $null
+}
+
 function Update-WinGetInstallerPartialMetadata {
   <#
   .SYNOPSIS
-    Apply only qualified existing fields from a metadata-only service.
+    Apply only qualified existing fields from a metadata-only service or verified binding.
   .PARAMETER Installer
     Effective installer dictionary being updated.
   .PARAMETER OldInstaller
@@ -1083,6 +1137,12 @@ function Update-WinGetInstallerPartialMetadata {
   .PARAMETER ArtifactVerified
     Complete source bytes were checked against any declared SHA-256 before this call.
     Unbound remote metadata is retained as evidence and cannot change authored fields.
+  .PARAMETER ObservedHash
+    Whole-file SHA-256 computed for the verified acquired artifact, when available.
+  .PARAMETER TransferEvidence
+    Optional transfer/download observation for the acquired artifact.
+  .PARAMETER OriginalInstallerUrl
+    Unescaped original installer URL used as a cache lookup key.
   #>
   param (
     [Parameter(Mandatory)][Collections.IDictionary]$Installer,
@@ -1092,60 +1152,138 @@ function Update-WinGetInstallerPartialMetadata {
     [Parameter(Mandatory)]$Operation,
     [Parameter(Mandatory)][AllowEmptyCollection()][Collections.Generic.List[object]]$DiagnosticCollection,
     [int]$InstallerIndex = 0,
-    [switch]$ArtifactVerified
+    [switch]$ArtifactVerified,
+    [string]$ObservedHash,
+    $TransferEvidence,
+    [string]$OriginalInstallerUrl
   )
-  $Observed = @(& $Operation.PartialReader -Installer $Installer -Path $Path)
-  if ($Observed.Count -ne 1 -or $Observed[0].Status -cnotin 'Complete', 'Incomplete' -or
-    $Observed[0].EvidenceOnly -isnot [bool] -or $Observed[0].EvidenceOnly -cne $true -or
-    $Observed[0].WholeFileVerified -isnot [bool] -or $Observed[0].WholeFileVerified -cne $false) {
-    throw 'The partial service returned an invalid metadata-only result.'
-  }
-  $Read = $Observed[0]
   $Allowed = switch -CaseSensitive ($Installer['InstallerType']) {
     { $_ -cin 'msi', 'wix' } { 'ProductCode'; 'UpgradeCode' }
     { $_ -cin 'msix', 'appx' } { 'SignatureSha256' }
   }
-  if ($Read.AvailableFields -isnot [array] -or ($Read.Status -ceq 'Complete' -and $Read.Metadata -isnot [Collections.IDictionary]) -or
-    ($Read.Status -ceq 'Incomplete' -and ($null -ne $Read.Metadata -or $Read.AvailableFields.Count))) {
+  $PriorObservation = Get-WinGetUpdatePartialPriorObservation -Operation $Operation -Installer $Installer -OriginalInstallerUrl $OriginalInstallerUrl -InstallerIndex $InstallerIndex
+  $Binding = $null
+  $Read = $null
+  $ProjectedSource = $null
+  $EffectiveVerified = $ArtifactVerified.IsPresent
+  $WholeFileVerified = $false
+
+  if ($null -ne $PriorObservation) {
+    $BindArgs = @{
+      Observation = $PriorObservation
+      Installer   = $Installer
+    }
+    if ($Path) { $BindArgs.Path = $Path }
+    $ExpectedForBind = if ($ObservedHash) { $ObservedHash } elseif ($Installer.Contains('InstallerSha256')) { [string]$Installer['InstallerSha256'] } else { $null }
+    if ($ExpectedForBind) { $BindArgs.ExpectedSha256 = $ExpectedForBind }
+    if ($null -ne $TransferEvidence) { $BindArgs.TransferEvidence = $TransferEvidence }
+    $BoundObserved = if ($Operation.PartialBinder) {
+      @(& $Operation.PartialBinder @BindArgs)
+    } elseif (Get-Command Resolve-WinGetPartialArtifactBinding -ErrorAction Ignore) {
+      @(Resolve-WinGetPartialArtifactBinding @BindArgs)
+    } else {
+      throw 'Binding prior partial observations requires a WinGet.Update.Partial service exposing BindArtifact or WinGet.Analysis.Partial.'
+    }
+    if ($BoundObserved.Count -ne 1 -or
+      $BoundObserved[0].Status -cnotin 'Bound', 'Rejected' -or
+      $BoundObserved[0].Bound -isnot [bool] -or
+      $BoundObserved[0].EvidenceOnly -isnot [bool] -or
+      $BoundObserved[0].WholeFileVerified -isnot [bool]) {
+      throw 'The partial service returned an invalid artifact binding result.'
+    }
+    $Binding = $BoundObserved[0]
+    $Read = Get-WinGetArtifactObservationValue $Binding 'Observation'
+    $IsWrapperBound = [bool](Get-WinGetArtifactObservationValue $Binding 'IsWrapper')
+    if ($Binding.Bound) {
+      if ($Binding.Status -cne 'Bound' -or !$Binding.WholeFileVerified -or !$ArtifactVerified -or
+        !$ObservedHash -or $Binding.ArtifactSha256 -ine $ObservedHash) {
+        throw 'The partial service returned an inconsistent verified artifact binding.'
+      }
+      if ($IsWrapperBound -and (!$Binding.EvidenceOnly -or @($Binding.AvailableFields).Count -gt 0)) {
+        throw 'Wrapper partial binding must never promote nested wrapper codes to outer wrapper identity.'
+      }
+    } elseif ($Binding.WholeFileVerified) {
+      throw 'A rejected partial artifact binding cannot claim whole-file verification.'
+    }
+    $ProjectedSource = $Binding
+    $EffectiveVerified = $ArtifactVerified.IsPresent -and $Binding.Bound -and $Binding.WholeFileVerified
+    $WholeFileVerified = $Binding.WholeFileVerified
+  } else {
+    $Observed = @(& $Operation.PartialReader -Installer $Installer -Path $Path)
+    if ($Observed.Count -ne 1 -or $Observed[0].Status -cnotin 'Complete', 'Incomplete' -or
+      $Observed[0].EvidenceOnly -isnot [bool] -or $Observed[0].EvidenceOnly -cne $true -or
+      $Observed[0].WholeFileVerified -isnot [bool] -or $Observed[0].WholeFileVerified -cne $false) {
+      throw 'The partial service returned an invalid metadata-only result.'
+    }
+    $Read = $Observed[0]
+    $ProjectedSource = $Read
+  }
+
+  $FieldsList = $ProjectedSource.AvailableFields
+  $SourceMeta = $ProjectedSource.Metadata
+  $SourceComplete = ($null -ne $Binding -and $Binding.Bound) -or ($null -eq $Binding -and $Read.Status -ceq 'Complete')
+  if ($FieldsList -isnot [array] -or ($SourceComplete -and $SourceMeta -isnot [Collections.IDictionary]) -or
+    (!$SourceComplete -and $null -eq $Binding -and ($null -ne $SourceMeta -or $FieldsList.Count))) {
     throw 'The partial service returned inconsistent field evidence.'
   }
   $Metadata = [ordered]@{}
-  foreach ($Field in $Read.AvailableFields) {
-    if ($Field -cnotin $Allowed -or $Read.Metadata.get_Keys() -cnotcontains $Field -or ($null -ne $Read.Metadata[$Field] -and $Read.Metadata[$Field] -isnot [string]) -or $Metadata.Contains($Field)) {
-      throw 'The partial service returned an unqualified identity field.'
+  if ($SourceComplete) {
+    foreach ($Field in $FieldsList) {
+      if ($Field -cnotin $Allowed -or $SourceMeta.get_Keys() -cnotcontains $Field -or ($null -ne $SourceMeta[$Field] -and $SourceMeta[$Field] -isnot [string]) -or $Metadata.Contains($Field)) {
+        throw 'The partial service returned an unqualified identity field.'
+      }
+      if ($Field -ceq 'SignatureSha256' -and $SourceMeta[$Field] -and $SourceMeta[$Field] -cnotmatch '^[0-9A-Fa-f]{64}$') { throw 'The partial service returned an invalid signature-part hash.' }
+      $Metadata[$Field] = $SourceMeta[$Field]
     }
-    if ($Field -ceq 'SignatureSha256' -and $Read.Metadata[$Field] -and $Read.Metadata[$Field] -cnotmatch '^[0-9A-Fa-f]{64}$') { throw 'The partial service returned an invalid signature-part hash.' }
-    $Metadata[$Field] = $Read.Metadata[$Field]
   }
   # Keep detached evidence in an explicit caller-owned sink, never in the
   # authored model, signature history or complete-artifact cache.
-  $Observation = [pscustomobject]@{ InstallerIndex = $InstallerIndex; Result = $Read; ArtifactVerified = $ArtifactVerified.IsPresent; QualifiedFields = [string[]]@() }
+  $ObsSourceIdentity = $(if ($null -ne $Binding) { Get-WinGetArtifactObservationValue $Binding 'SourceIdentity' } else { Get-WinGetArtifactObservationValue $Read 'SourceIdentity' })
+  $ObsMemberIdentity = $(if ($null -ne $Binding) { Get-WinGetArtifactObservationValue $Binding 'MemberIdentity' } else { Get-WinGetArtifactObservationValue $Read 'MemberIdentity' })
+  $ObsTransport = $(if ($null -ne $Binding) { Get-WinGetArtifactObservationValue $Binding 'Transport' } else { Get-WinGetArtifactObservationValue $Read 'Transport' })
+  $Observation = [pscustomobject]@{
+    InstallerIndex    = $InstallerIndex
+    Result            = $Read
+    Binding           = $Binding
+    SourceIdentity    = $ObsSourceIdentity
+    MemberIdentity    = $ObsMemberIdentity
+    Transport         = $ObsTransport
+    ArtifactVerified  = $EffectiveVerified
+    WholeFileVerified = $WholeFileVerified
+    QualifiedFields   = [string[]]@()
+  }
   $Operation.AnalysisEvidence.Add($Observation)
-  if ($Read.Status -cne 'Complete') {
+  if ($null -ne $Binding -and !$Binding.Bound) {
+    $ReasonLabel = if ($Binding.Reason) { [string]$Binding.Reason } else { 'Rejected' }
+    $Diagnostic = New-InstallerDiagnostic -Id 'WinGetManifestUpdate.Partial.BindingRejected' -Source 'Partial installer analysis' -Message "Partial artifact binding was rejected ($ReasonLabel): $($Binding.Diagnostic) Existing installer fields are retained." -Kind Risk -Areas Metadata, Security -AffectedFields ProductCode, AppsAndFeaturesEntries, SignatureSha256 -Evidence $Binding
+    Add-WinGetManifestUpdateDiagnostic -Collection $DiagnosticCollection -Diagnostic @($Diagnostic) -Installer $Installer -InstallerEntry $InstallerEntry
+    return
+  }
+  if ($null -eq $Binding -and $Read.Status -cne 'Complete') {
     $Diagnostic = New-InstallerDiagnostic -Id 'WinGetManifestUpdate.Partial.Incomplete' -Source 'Partial installer analysis' -Message "Partial identity inspection was $($Read.Reason); existing installer fields are retained." -Kind Incomplete -Areas Metadata -AffectedFields ProductCode, AppsAndFeaturesEntries, SignatureSha256 -Evidence $Read
     Add-WinGetManifestUpdateDiagnostic -Collection $DiagnosticCollection -Diagnostic @($Diagnostic) -Installer $Installer -InstallerEntry $InstallerEntry
     return
   }
-  if (!$ArtifactVerified) {
+  if (!$EffectiveVerified) {
     $Diagnostic = New-InstallerDiagnostic -Id 'WinGetManifestUpdate.Partial.ArtifactUnbound' -Source 'Partial installer analysis' -Message 'Partial metadata is not bound to complete installer bytes or the declared hash; it is retained as evidence without changing identity fields.' -Kind Risk -Areas Metadata, Security -AffectedFields ProductCode, AppsAndFeaturesEntries, SignatureSha256 -Evidence $Read
     Add-WinGetManifestUpdateDiagnostic -Collection $DiagnosticCollection -Diagnostic @($Diagnostic) -Installer $Installer -InstallerEntry $InstallerEntry
     return
   }
 
   $Qualified = [Collections.Generic.List[string]]::new()
-  if ($Read.AvailableFields -ccontains 'SignatureSha256') { $Qualified.Add('SignatureSha256') }
+  if ($FieldsList -ccontains 'SignatureSha256') { $Qualified.Add('SignatureSha256') }
   # An MSI property is not evidence of a custom ARP registration. Refresh only
   # an unambiguous MSI-owned entry, preserving display and publisher overrides.
   $Arp = $Installer['AppsAndFeaturesEntries']
   $SoleMsiArp = $null -ne $Arp -and $Arp.Count -eq 1 -and (!$Arp[0].Contains('InstallerType') -or $Arp[0]['InstallerType'] -cin 'msi', 'wix')
   $OwnsArpIdentity = $SoleMsiArp -and (!$Arp[0]['ProductCode'] -or ($OldInstaller['ProductCode'] -and $Arp[0]['ProductCode'] -ieq $OldInstaller['ProductCode']))
   $NativeProductReference = $OldInstaller['ProductCode'] -match '^\{[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}\}$'
-  if ($Installer['InstallerType'] -cin 'msi', 'wix' -and $NativeProductReference -and (!$Arp -or $OwnsArpIdentity) -and $Read.AvailableFields -ccontains 'ProductCode') {
+  if ($Installer['InstallerType'] -cin 'msi', 'wix' -and $NativeProductReference -and (!$Arp -or $OwnsArpIdentity) -and $FieldsList -ccontains 'ProductCode') {
     $Qualified.Add('ProductCode')
   }
   if ($Installer['InstallerType'] -cin 'msi', 'wix' -and $OwnsArpIdentity) {
-    if ($Read.AvailableFields -ccontains 'UpgradeCode') { $Qualified.Add('AppsAndFeaturesEntries.UpgradeCode') }
-    if ($Read.AvailableFields -ccontains 'ProductCode' -and $OldInstaller['ProductCode'] -and $Arp[0]['ProductCode'] -ieq $OldInstaller['ProductCode']) {
+    if ($FieldsList -ccontains 'UpgradeCode') { $Qualified.Add('AppsAndFeaturesEntries.UpgradeCode') }
+    if ($FieldsList -ccontains 'ProductCode' -and $OldInstaller['ProductCode'] -and $Arp[0]['ProductCode'] -ieq $OldInstaller['ProductCode']) {
       $Qualified.Add('AppsAndFeaturesEntries.ProductCode')
     }
   }
@@ -1153,7 +1291,7 @@ function Update-WinGetInstallerPartialMetadata {
   @($Installer.InstallerSwitches.Values | Where-Object { $_ -is [string] -and $_ -match '(?<![A-Za-z0-9_])TRANSFORMS\s*=' }).Count
   if ($Installer['InstallerType'] -cin 'msi', 'wix' -and $HasTransforms) {
     $Qualified.Clear()
-    $Diagnostic = New-InstallerDiagnostic -Id 'WinGetManifestUpdate.Partial.TransformsNotApplied' -Source 'Partial installer analysis' -Message 'Base MSI identity does not qualify manifest transforms; existing identity fields are retained.' -Kind Unsupported -Areas Metadata -AffectedFields ProductCode, AppsAndFeaturesEntries -Evidence $Read
+    $Diagnostic = New-InstallerDiagnostic -Id 'WinGetManifestUpdate.Partial.TransformsNotApplied' -Source 'Partial installer analysis' -Message 'Base MSI identity does not qualify manifest transforms; existing identity fields are retained.' -Kind Unsupported -Areas Metadata -AffectedFields ProductCode, AppsAndFeaturesEntries -Evidence $ProjectedSource
     Add-WinGetManifestUpdateDiagnostic -Collection $DiagnosticCollection -Diagnostic @($Diagnostic) -Installer $Installer -InstallerEntry $InstallerEntry
   }
   $Observation.QualifiedFields = $Qualified.ToArray()
@@ -1456,8 +1594,11 @@ function Update-WinGetInstallerManifestInstallerMetadata {
       $Operation.DeferredHashes[$OriginalInstallerUrl].Add($DeclaredHash)
     }
 
+    $ObservedHash = $null
+    $TransferEvidence = $null
     if ($Artifact) {
       $Logger.Invoke('Processing installer data...', 'Verbose')
+      $TransferEvidence = $DownloadResult ?? $Operation.FileEvidence[$Artifact.FullName]
 
       # Get installer SHA256
       $InstallerPath = $Artifact.FullName
@@ -1641,8 +1782,13 @@ function Update-WinGetInstallerManifestInstallerMetadata {
     }
 
     if (!$SkipInstallerAnalysis -and $Operation.AnalysisMode -ceq 'Partial') {
-      $PartialArguments = @{ Installer = $Installer; OldInstaller = $OldInstaller; InstallerEntry = $InstallerEntry; Operation = $Operation; DiagnosticCollection = $DiagnosticCollection; InstallerIndex = $InstallerIndex }
-      if ($Artifact) { $PartialArguments.Path = $Artifact.FullName; $PartialArguments.ArtifactVerified = $true }
+      $PartialArguments = @{ Installer = $Installer; OldInstaller = $OldInstaller; InstallerEntry = $InstallerEntry; Operation = $Operation; DiagnosticCollection = $DiagnosticCollection; InstallerIndex = $InstallerIndex; OriginalInstallerUrl = $OriginalInstallerUrl }
+      if ($Artifact) {
+        $PartialArguments.Path = $Artifact.FullName
+        $PartialArguments.ArtifactVerified = $true
+        if ($ObservedHash) { $PartialArguments.ObservedHash = $ObservedHash }
+        if ($null -ne $TransferEvidence) { $PartialArguments.TransferEvidence = $TransferEvidence }
+      }
       Update-WinGetInstallerPartialMetadata @PartialArguments
     }
 
@@ -2137,6 +2283,11 @@ function Update-WinGetManifest {
   .PARAMETER InstallerAnalysisEvidence
     Optional caller-owned list receiving detached partial evidence by installer index.
     These observations are not persisted in manifests or the complete-file cache.
+  .PARAMETER PartialObservations
+    Optional prior remote partial observations (from InstallerAnalysisEvidence or
+    Read-WinGetPartialInstallerMetadata) to bind explicitly against acquired complete,
+    SHA-256 verified artifacts. Unbound observations remain evidence-only; mismatched
+    source, member, range, or hash observations are rejected without changing identity fields.
   .PARAMETER SignatureTask
     Optional PackageTask owning signer history and state persistence. Standalone
     calls report verification warnings without a historical baseline.
@@ -2210,7 +2361,8 @@ function Update-WinGetManifest {
         }
       })]
     [string]$InstallerAnalysisMode = 'Full',
-    [AllowEmptyCollection()][Collections.Generic.List[object]]$InstallerAnalysisEvidence
+    [AllowEmptyCollection()][Collections.Generic.List[object]]$InstallerAnalysisEvidence,
+    [AllowNull()]$PartialObservations
   )
 
 
@@ -2220,6 +2372,10 @@ function Update-WinGetManifest {
   $Headers = Get-WinGetUpdateServiceCommand $Services 'Network.Web' 'Get-WebResponseHeader'
   $Parser = Get-WinGetUpdateServiceCommand $Services 'WinGet.Update.Parser' @('ParseKnown', 'ParseGeneric', 'Analyze')
   $Partial = Get-WinGetUpdateServiceCommand $Services 'WinGet.Update.Partial' 'InspectPartial'
+  $PartialBinder = $null
+  if ($Partial -and $Services['WinGet.Update.Partial'].get_Keys() -ccontains 'BindArtifact') {
+    $PartialBinder = (Get-WinGetUpdateServiceCommand $Services 'WinGet.Update.Partial' 'BindArtifact').BindArtifact
+  }
   if ($InstallerAnalysisMode -ceq 'Partial' -and !$SkipInstallerAnalysis -and !$Partial) { throw 'Partial analysis requires an explicitly bound WinGet.Update.Partial service.' }
   $Operation = New-WinGetManifestUpdateContext -ManifestVersion $ManifestVersion
   if ($Download) { $Operation.Downloader = $Download['Invoke-WinGetInstallerDownload'] }
@@ -2229,6 +2385,8 @@ function Update-WinGetManifest {
   $Operation.AcquisitionPolicy = switch ($InstallerAcquisitionPolicy) { 'Full' { 'Full' }; 'CachedOnly' { 'CachedOnly' }; default { 'Legacy' } }
   $Operation.AnalysisMode = $InstallerAnalysisMode
   if ($Partial) { $Operation.PartialReader = $Partial.InspectPartial }
+  if ($PartialBinder) { $Operation.PartialBinder = $PartialBinder }
+  if ($null -ne $PartialObservations) { $Operation.PartialObservations = $PartialObservations }
   if ($null -ne $InstallerAnalysisEvidence) { $Operation.AnalysisEvidence = $InstallerAnalysisEvidence }
   $Operation.SignatureTask = $SignatureTask
   $StartedAt = [Diagnostics.Stopwatch]::GetTimestamp()

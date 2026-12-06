@@ -16,7 +16,7 @@ Supplied `InstallerFiles` remain caller-owned. The operation reuses downloads an
 
 `-SkipInstallerAnalysis` skips parsing and nested extraction while still allowing acquisition, hashing, date handling, and caller validation. Full analysis blocks a definitive incompatible declared type. Incomplete or indeterminate metadata preserves affected fields with diagnostics. It refreshes qualified existing fields without filling in every absent optional field.
 
-`-InstallerAnalysisMode Partial` needs an explicitly supplied `WinGet.Update.Partial` service. It never silently falls back to a full parser. See [WinGet.Analysis.Partial](../WinGet.Analysis.Partial/README.md) for integrity and projection limits.
+`-InstallerAnalysisMode Partial` needs an explicitly supplied `WinGet.Update.Partial` service. It never silently falls back to a full parser. Pass prior remote observations via `-PartialObservations` to bind them explicitly against acquired complete, SHA-256 verified artifacts while preserving source/member identity and transport counters across retries. See [WinGet.Analysis.Partial](../WinGet.Analysis.Partial/README.md) for integrity and projection limits.
 
 This owner returns a model. It does not save or publish it. Use [WinGet.Authoring](../WinGet.Authoring/README.md) for local saves or the configured task submission path.
 

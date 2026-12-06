@@ -128,8 +128,11 @@ namespace Dumplings.WindowsInstaller.Partial
             return text;
         }
 
+        private const int MaxCensusCells = 1048576;
+
         // Plan all reference changes together. IDs never move and holes are not reused.
-        // Only IDs whose final count reaches zero need a persistent-table census.
+        // Normal last-use removals verify their exact count; zero-ref, saturated (0xFFFF),
+        // and newly saturating IDs trigger a bounded full census across persistent tables.
         private static PoolChanges EncodeStringReferences(MsiCompoundMember member, MsiCatalogTable[] catalog,
             Dictionary<string, MemberStream> streams, MsiStringPool pool, string[] added, int[] removed)
         {
@@ -152,12 +155,19 @@ namespace Dumplings.WindowsInstaller.Partial
             }
 
             var changes = new Dictionary<int, int>();
+            var removedCounts = new Dictionary<int, int>();
             void Change(int id, int delta)
             {
                 if (id == 0) return;
                 changes[id] = changes.GetValueOrDefault(id) + delta;
             }
-            foreach (int id in removed) Change(id, -1);
+            foreach (int id in removed)
+            {
+                if (id == 0) continue;
+                if (id < 0 || id >= records.Count) throw Malformed("An MSI table references a missing string.");
+                Change(id, -1);
+                removedCounts[id] = removedCounts.GetValueOrDefault(id) + 1;
+            }
             var appended = new List<byte[]>();
             var resolved = new Dictionary<string, int>(StringComparer.Ordinal);
             bool matchDecoded = codePage != 0 && !encoding.IsSingleByte && codePage != 65001;
@@ -239,33 +249,72 @@ namespace Dumplings.WindowsInstaller.Partial
                 Change(id, 1);
             }
 
-            var census = new Dictionary<int, int>();
+            var verifyZero = new Dictionary<int, int>();
+            var recompute = new HashSet<int>();
+            var removedIds = new HashSet<int>();
+            var finalRefs = new Dictionary<int, ushort>();
             bool poolChanged = appended.Count != 0;
             foreach (var pair in changes)
             {
-                if (pair.Key >= records.Count) continue;
-                var entry = records[pair.Key];
+                int id = pair.Key;
+                if (id >= records.Count) continue;
+                var entry = records[id];
+                if (entry.Size == 0) throw Malformed("An MSI table references a missing string.");
                 // An unchanged count needs no rewrite, even for extended or saturated
-                // records. A nonempty record with a zero count is still invalid evidence.
+                // records. A nonempty record with a zero count still needs a census repair.
                 if (pair.Value == 0 && entry.References != 0) continue;
-                poolChanged = true;
-                if (pair.Value > 0 && entry.References == 0) throw Malformed("The destination MSI string reference count is zero.");
-                if (pair.Value > 0 && entry.References == ushort.MaxValue) throw Limit("The destination MSI string reference count is saturated.");
                 if (entry.References == 0 || entry.References == ushort.MaxValue)
-                    throw new System.IO.InvalidDataException("An affected MSI string has a zero or saturated reference count.");
-                int count = entry.References + pair.Value;
+                {
+                    recompute.Add(id);
+                    continue;
+                }
+                long count = (long)entry.References + pair.Value;
                 if (count < 0) throw Malformed("The MSI string reference count understates its use by the edited row.");
-                if (count > ushort.MaxValue) throw Limit("The destination MSI string reference count is saturated.");
-                if (count == 0) census.Add(pair.Key, entry.References);
+                if (count >= ushort.MaxValue)
+                {
+                    recompute.Add(id);
+                    continue;
+                }
+                poolChanged = true;
+                if (count == 0)
+                {
+                    verifyZero.Add(id, entry.References);
+                    removedIds.Add(id);
+                }
+                else finalRefs[id] = (ushort)count;
+            }
+            if (verifyZero.Count != 0 || recompute.Count != 0)
+            {
+                var found = CountStringReferences(member, catalog, streams, pool, verifyZero, recompute);
+                foreach (int id in recompute)
+                {
+                    int sourceCount = found.GetValueOrDefault(id);
+                    int removedCount = removedCounts.GetValueOrDefault(id);
+                    if (sourceCount < removedCount)
+                        throw Malformed("The MSI string reference count understates its use by the edited row.");
+                    long nextCount = (long)sourceCount + changes[id];
+                    if (nextCount < 0)
+                        throw Malformed("The MSI string reference count understates its use by the edited row.");
+                    if (nextCount == 0)
+                    {
+                        removedIds.Add(id);
+                        poolChanged = true;
+                    }
+                    else
+                    {
+                        ushort stored = (ushort)Math.Min(nextCount, ushort.MaxValue);
+                        finalRefs[id] = stored;
+                        if (stored != records[id].References) poolChanged = true;
+                    }
+                }
             }
             if (!poolChanged) return new PoolChanges(ids, Array.Empty<CellPatch>());
-            if (census.Count != 0) VerifyStringReferences(member, catalog, streams, pool, census);
 
             // Rebuild physical records while retaining logical IDs. Removing an extended
             // string leaves one four-byte hole, not two holes that would shift later IDs.
             int indexBytes = 4;
             for (int id = 1; id < records.Count; id++)
-                indexBytes += records[id].Extended && !census.ContainsKey(id) ? 8 : 4;
+                indexBytes += records[id].Extended && !removedIds.Contains(id) ? 8 : 4;
             foreach (var bytes in appended) indexBytes += bytes.Length > ushort.MaxValue ? 8 : 4;
             if (indexBytes > MsiStringPool.MaxTableBytes) throw Limit("The edited MSI string pool exceeds the write limit.");
             var rewritten = new byte[indexBytes];
@@ -277,33 +326,34 @@ namespace Dumplings.WindowsInstaller.Partial
             for (int id = 1; id < records.Count; id++)
             {
                 var entry = records[id];
-                if (census.ContainsKey(id)) { outputSize -= entry.Size; nextIndex += 4; continue; }
+                if (removedIds.Contains(id)) { outputSize -= entry.Size; nextIndex += 4; continue; }
                 int size = entry.Extended ? 8 : 4;
                 index.AsSpan(entry.PoolOffset, size).CopyTo(rewritten.AsSpan(nextIndex));
-                BinaryPrimitives.WriteUInt16LittleEndian(rewritten.AsSpan(nextIndex + 2), (ushort)(entry.References + changes.GetValueOrDefault(id)));
+                ushort storedRefs = finalRefs.TryGetValue(id, out ushort updated) ? updated : (ushort)entry.References;
+                BinaryPrimitives.WriteUInt16LittleEndian(rewritten.AsSpan(nextIndex + 2), storedRefs);
                 nextIndex += size;
             }
             for (int i = 0; i < appended.Count; i++)
             {
                 var bytes = appended[i];
                 int count = changes[records.Count + i];
-                if (count > ushort.MaxValue) throw Limit("The destination MSI string reference count is saturated.");
+                ushort storedRefs = (ushort)Math.Min(count, ushort.MaxValue);
                 bool extended = bytes.Length > ushort.MaxValue;
                 BinaryPrimitives.WriteUInt16LittleEndian(rewritten.AsSpan(nextIndex), extended ? (ushort)0 : (ushort)bytes.Length);
-                BinaryPrimitives.WriteUInt16LittleEndian(rewritten.AsSpan(nextIndex + 2), (ushort)count);
+                BinaryPrimitives.WriteUInt16LittleEndian(rewritten.AsSpan(nextIndex + 2), storedRefs);
                 if (extended) BinaryPrimitives.WriteUInt32LittleEndian(rewritten.AsSpan(nextIndex + 4), (uint)bytes.Length);
                 nextIndex += extended ? 8 : 4;
                 outputSize = checked(outputSize + bytes.Length);
             }
             if (outputSize > MsiStringPool.MaxTableBytes) throw Limit("The edited MSI string data exceeds the write limit.");
-            if (census.Count == 0 && appended.Count == 0)
+            if (removedIds.Count == 0 && appended.Count == 0)
                 return new PoolChanges(ids, new[] { new CellPatch(StringPool, 0, rewritten, true) }, widen ? 3 : pool.Width);
             byte[] output = new byte[outputSize];
             int next = 0;
             for (int i = 1; i < records.Count; i++)
             {
                 var entry = records[i];
-                if (census.ContainsKey(i)) continue;
+                if (removedIds.Contains(i)) continue;
                 data.AsSpan(entry.DataOffset, entry.Size).CopyTo(output.AsSpan(next));
                 next += entry.Size;
             }
@@ -359,26 +409,44 @@ namespace Dumplings.WindowsInstaller.Partial
             return patches.ToArray();
         }
 
-        private static void VerifyStringReferences(MsiCompoundMember member, MsiCatalogTable[] catalog,
-            Dictionary<string, MemberStream> streams, MsiStringPool pool, Dictionary<int, int> expected)
+        private static Dictionary<int, int> CountStringReferences(MsiCompoundMember member, MsiCatalogTable[] catalog,
+            Dictionary<string, MemberStream> streams, MsiStringPool pool, Dictionary<int, int> verifyZero, HashSet<int> recompute)
         {
             var found = new Dictionary<int, int>();
             int width = pool.Width;
-            void Count(byte[] raw, int start, int rows)
+            int cellBudget = MaxCensusCells;
+            void ConsumeCells(long rows, int columns)
+            {
+                long cells = checked(rows * columns);
+                if (cells > cellBudget) throw Limit("The MSI string-reference census exceeds the database cell limit.");
+                cellBudget -= (int)cells;
+            }
+            void Count(ReadOnlySpan<byte> raw, int start, int rows)
             {
                 for (int r = 0; r < rows; r++)
                 {
                     int id = pool.Reference(raw, start + r * width);
-                    if (!expected.TryGetValue(id, out int limit)) continue;
-                    int count = found.GetValueOrDefault(id) + 1;
-                    if (count > limit) throw Malformed("The MSI string reference count understates its use by persistent tables.");
-                    found[id] = count;
+                    if (id == 0) continue;
+                    if (!pool.IsDefined(id)) throw Malformed("An MSI table references a missing string.");
+                    if (verifyZero.TryGetValue(id, out int limit))
+                    {
+                        int count = found.GetValueOrDefault(id) + 1;
+                        if (count > limit) throw Malformed("The MSI string reference count understates its use by persistent tables.");
+                        found[id] = count;
+                    }
+                    else if (recompute.Contains(id))
+                    {
+                        found[id] = checked(found.GetValueOrDefault(id) + 1);
+                    }
                 }
             }
             byte[] tables = ReadRows(streams[Tables], "_Tables", width, MaxTables);
-            Count(tables, 0, tables.Length / width);
+            int tableRows = tables.Length / width;
+            ConsumeCells(tableRows, 1);
+            Count(tables, 0, tableRows);
             byte[] columns = ReadRows(streams[Columns], "_Columns", 2 * width + 4, MaxColumns);
             int columnRows = columns.Length / (2 * width + 4);
+            ConsumeCells(columnRows, 4);
             Count(columns, 0, columnRows);
             Count(columns, columnRows * (width + 2), columnRows);
             var names = Array.ConvertAll(catalog, table => MsiStringPool.TableName(table.Name));
@@ -386,20 +454,42 @@ namespace Dumplings.WindowsInstaller.Partial
             for (int i = 0; i < catalog.Length; i++)
             {
                 if (names[i] == Tables || names[i] == Columns || !sources.TryGetValue(names[i], out var stream) || stream.Length == 0) continue;
+                var schema = catalog[i];
                 int rowWidth = 0;
-                foreach (var column in catalog[i].Columns) rowWidth += EditWidth(column, width);
-                if (rowWidth == 0) throw Malformed("A nonempty MSI table has no columns.");
-                byte[] raw = ReadRows(stream, catalog[i].Name, rowWidth, 65536);
-                int rows = raw.Length / rowWidth;
-                for (int c = 0, at = 0; c < catalog[i].Columns.Length; c++)
+                bool hasString = false;
+                for (int c = 0; c < schema.Columns.Length; c++)
                 {
-                    var column = catalog[i].Columns[c];
-                    if (column.StorageType == "String") Count(raw, at, rows);
-                    at += EditWidth(column, width) * rows;
+                    var column = schema.Columns[c];
+                    if (column.Ordinal != c + 1) throw Malformed("MSI column ordinals are not contiguous.");
+                    if (column.StorageType == "String") hasString = true;
+                    rowWidth = checked(rowWidth + EditWidth(column, width));
                 }
+                if (rowWidth == 0) throw Malformed("A nonempty MSI table has no columns.");
+                if (stream.Length % rowWidth != 0) throw Malformed($"The MSI {schema.Name} table has an invalid row width.");
+                long rowCount = stream.Length / rowWidth;
+                if (rowCount > 65536) throw Limit($"The MSI {schema.Name} table exceeds the row limit.");
+                if (stream.Length > MsiStringPool.MaxTableBytes) throw Limit($"The MSI {schema.Name} table exceeds the size limit.");
+                ConsumeCells(rowCount, schema.Columns.Length);
+                if (!hasString) { stream.CheckLastLink(); continue; }
+                int length = (int)stream.Length;
+                int rows = (int)rowCount;
+                byte[] rented = ArrayPool<byte>.Shared.Rent(length);
+                try
+                {
+                    ReadOnlySpan<byte> raw = rented.AsSpan(0, length);
+                    stream.ReadAllInto(rented.AsSpan(0, length));
+                    for (int c = 0, at = 0; c < schema.Columns.Length; c++)
+                    {
+                        var column = schema.Columns[c];
+                        if (column.StorageType == "String") Count(raw, at, rows);
+                        at += EditWidth(column, width) * rows;
+                    }
+                }
+                finally { ArrayPool<byte>.Shared.Return(rented); }
             }
-            foreach (var pair in expected)
+            foreach (var pair in verifyZero)
                 if (found.GetValueOrDefault(pair.Key) != pair.Value) throw Malformed("The MSI string reference could not be verified.");
+            return found;
         }
     }
 }

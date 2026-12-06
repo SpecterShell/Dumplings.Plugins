@@ -160,9 +160,6 @@ Describe 'Portable MSI string-cell writes' {
     @{ Case = 'unencodable CP1252 characters'; Column = 'Label'; Id = 1; Value = [string][char]0x65E5; Why = '*cannot be encoded*' }
     @{ Case = 'non-ASCII for neutral code page'; Column = 'Label'; Id = 1; Value = [string][char]233; CodePage = 0; Why = '*cannot be encoded*' }
     @{ Case = 'understated reference count'; Column = 'Label'; Id = 1; Value = 'new'; RefCount = 1; Why = '*understates its use*' }
-    @{ Case = 'a zero incoming count'; Column = 'Label'; Id = 2; Value = 'shared'; RefCount = 0; Why = '*count is zero*' }
-    @{ Case = 'a saturated outgoing count'; Column = 'Label'; Id = 1; Value = 'new'; RefCount = 65535; Why = '*saturated reference count*' }
-    @{ Case = 'a saturated incoming count'; Column = 'Label'; Id = 2; Value = 'shared'; RefCount = 65535; Why = '*count is saturated*' }
     @{ Case = 'an encoded string longer than 2 MiB'; Column = 'Label'; Id = 3; Length = 1048577; CodePage = 932; Why = '*encoded value exceeds*' }
   ) {
     if ($WithNul) { $Value = "bad`0value" }
@@ -174,6 +171,26 @@ Describe 'Portable MSI string-cell writes' {
       Should -Throw -ExpectedMessage $Why
     $Destination | Should -Not -Exist
     @(Get-ChildItem -LiteralPath $TestDrive -Force -Filter '.dumplings-msi-*.tmp').Count | Should -Be 0
+    (Get-FileHash -LiteralPath $Source).Hash | Should -BeExactly $Hash
+  }
+
+  It 'recomputes exact references via full census for <Case>' -ForEach @(
+    @{ Case = 'a zero incoming count'; Id = 2; Value = 'shared'; RefCount = 0; ExpectedSharedRefs = 3; ExpectedSoloRefs = 0 }
+    @{ Case = 'a saturated outgoing count'; Id = 1; Value = 'new'; RefCount = 65535; ExpectedSharedRefs = 1; ExpectedSoloRefs = 1 }
+    @{ Case = 'a saturated incoming count'; Id = 2; Value = 'shared'; RefCount = 65535; ExpectedSharedRefs = 3; ExpectedSoloRefs = 0 }
+  ) {
+    $Fixture = New-TestWritableStringDatabase -Width 2 -RefCount $RefCount
+    [IO.File]::WriteAllBytes($Source, $Fixture.Bytes)
+    $Hash = (Get-FileHash -LiteralPath $Source).Hash
+    $null = [Dumplings.WindowsInstaller.Partial.MsiSafeWriter]::SetStringCell($Source, $Destination, 'Sample', @{ Id = $Id }, 'Label', $Value)
+    $Read = Read-TestWritableStringDatabase $Destination
+    $Read.Status | Should -BeExactly 'Complete' -Because $Read.Diagnostic
+    $Read.Tables[0].GetValue($Id - 1, 'Label') | Should -BeExactly $Value
+    $Read.Tables[1].GetValue(0, 'Caption') | Should -BeExactly 'shared'
+    $Bytes = [IO.File]::ReadAllBytes($Destination)
+    $Pool = 3072
+    [BitConverter]::ToUInt16($Bytes, $Pool + 7 * 4 + 2) | Should -Be $ExpectedSharedRefs
+    [BitConverter]::ToUInt16($Bytes, $Pool + 8 * 4 + 2) | Should -Be $ExpectedSoloRefs
     (Get-FileHash -LiteralPath $Source).Hash | Should -BeExactly $Hash
   }
 }

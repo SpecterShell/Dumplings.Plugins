@@ -35,10 +35,12 @@ function Test-InstallerTrackingCompleteArtifact {
 
   if ($null -eq $File -or $File.Length -eq 0) { return $false }
   if ($null -eq $Observation) { return $true }
-  foreach ($Name in 'Success', 'Completed', 'IsComplete') {
+  foreach ($Name in 'Success', 'Completed', 'IsComplete', 'WholeFileVerified', 'Bound') {
     if ((Get-InstallerTrackingValue $Observation $Name) -eq $false) { return $false }
   }
   if (Get-InstallerTrackingValue $Observation 'IsPartial') { return $false }
+  if ((Get-InstallerTrackingValue $Observation 'EvidenceOnly') -eq $true -and
+    (Get-InstallerTrackingValue $Observation 'WholeFileVerified') -ne $true) { return $false }
   foreach ($Name in 'ContentLength', 'BytesDownloaded') {
     $Length = Get-InstallerTrackingValue $Observation $Name
     if ($null -ne $Length -and $Length -ne $File.Length) { return $false }

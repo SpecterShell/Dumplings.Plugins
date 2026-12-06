@@ -68,11 +68,17 @@ Keep external cabinets and loose source files beside the MSI in their authored s
 
 ## Edit an existing cell
 
-The managed `Copy-MsiWith*` writers edit a new copy of an existing MSI database, independently of the native inspector. They leave the source unchanged, require a new `-DestinationPath`, and support `-WhatIf`. Treat every written copy as unsigned. The writers do not enforce foreign keys or `_Validation` rules. See [managed database internals](https://github.com/SpecterShell/Dumplings/blob/HEAD/.agents/skills/analyze-winget-installer/references/internals/msi-wix/cfb-database.md#limits-and-gaps) for allocation and transaction details.
+The managed `Copy-MsiWith*` writers edit a new copy of an existing MSI database, independently of the native inspector. They leave the source unchanged, require a new `-DestinationPath`, and support `-WhatIf`. Treat every written copy as unsigned. The writers do not enforce foreign keys or `_Validation` rules during writes; use `Test-MsiDatabaseValidation` for bounded advisory validation. See [managed database internals](https://github.com/SpecterShell/Dumplings/blob/HEAD/.agents/skills/analyze-winget-installer/references/internals/msi-wix/cfb-database.md#limits-and-gaps) for allocation and transaction details.
 
 `Copy-MsiWithIntegerCellEdit` and `Copy-MsiWithStringCellEdit` require the complete typed primary key and an exact non-key column name.
 
-The row must already exist. String edits accept a nonempty string or explicit null when the column allows it. They validate the code page and column length. New encoded values and the pool/data streams are each capped at 2 MiB. Extended strings and atomic string-ID widening across all persistent tables are supported.
+The row must already exist. String edits accept a nonempty string or explicit null when the column allows it. They validate the code page and column length. New encoded values and the pool/data streams are each capped at 2 MiB. Extended strings, atomic string-ID widening across all persistent tables, and bounded full-census reference recomputation for saturated (`0xFFFF`) or zero-ref string entries are supported.
+
+## Validate `_Validation` rules and foreign keys
+
+`Test-MsiDatabaseValidation` runs a bounded, read-only advisory check of persistent table rows against the database's `_Validation` table metadata. Pass `-Path` for a literal MSI file or `-Stream` (with optional `-Offset` and `-Length`) for a borrowed member. Optional `-Table` limits checks to named persistent tables while still loading referenced foreign-key target tables as needed.
+
+The validator checks nullability (`Nullable = 'N'`), inclusive integer `MinValue`/`MaxValue` ranges, semicolon-delimited `Set` enumerations, and `KeyTable`/`KeyColumn` foreign-key references (including multi-table semicolon lists and `Version`-category companion-file fallback). It respects the 8 MiB default / 32 MiB maximum logical read budget, the 1,048,576 decoded-cell cap, and `-MaximumDiagnostics` (default 1,024). Databases without a `_Validation` table return `Status: Complete`, `HasValidationTable: false`, `IsValid: false`, and a `MissingValidationTable` warning. Malformed or over-budget databases return `Status: Incomplete` with no partial diagnostics.
 
 ## Edit a binary cell
 

@@ -58,7 +58,7 @@ function Initialize-MsiManagedReader {
     'MsiStringPoolWriter.cs', 'MsiRowWriter.cs', 'MsiBatchWriter.cs', 'MsiTransformWriter.cs', 'MsiDirectoryWriter.cs',
     'MsiFluentQuery.cs', 'MsiSummaryWriter.cs', 'MsiCfbCaseMapping.cs', 'MsiBinaryWriter.cs', 'MsiTransformSchema.cs', 'MsiSchemaWriter.cs',
     'MsiTransformChainWriter.cs', 'MsiCompoundWriter.cs', 'MsiTransformGenerator.cs', 'MsiTransformView.cs', 'MsiPatchSequencer.cs', 'MsiPatchUpgradeSequencer.cs',
-    'MsiSnapshotProjector.cs'
+    'MsiSnapshotProjector.cs', 'MsiDatabaseValidator.cs'
   ) | ForEach-Object { Join-Path $SourceRoot $_ }
   $null = Import-InstallerManagedSource -Path $Sources -TypeName 'Dumplings.WindowsInstaller.Partial.MsiPartialReader'
 }
@@ -1910,6 +1910,69 @@ function Get-MsiPatchCatalog {
   [Dumplings.WindowsInstaller.Partial.MsiPatchCatalogReader]::Read($Stream, $Offset, $MemberLength, $MaximumReadBytes)
 }
 
+function Test-MsiDatabaseValidation {
+  <#
+  .SYNOPSIS
+    Validate persistent MSI table rows against the database's _Validation metadata without modifying the database.
+  .PARAMETER Path
+    Literal filesystem path to a base MSI database. Opened read-only without executing installer logic.
+  .PARAMETER Stream
+    Caller-owned readable, seekable stream. Left open at its original position.
+  .PARAMETER Offset
+    Zero-based byte offset of the MSI member in Stream.
+  .PARAMETER Length
+    Byte length of the MSI member, defaulting to the remaining stream after Offset.
+  .PARAMETER Table
+    Optional list of exact case-sensitive persistent table names to validate. When omitted, all present
+    tables with _Validation rules are checked. Referenced foreign-key tables are loaded as needed.
+  .PARAMETER MaximumReadBytes
+    Cumulative logical read budget in bytes, up to 32 MiB.
+  .PARAMETER MaximumDiagnostics
+    Maximum number of diagnostics returned before stopping and setting Truncated, up to 65,536.
+  .OUTPUTS
+    MsiDatabaseValidationResult with Status (Complete or Incomplete), HasValidationTable, IsValid,
+    counts, Truncated flag and structured Diagnostics for nullability, MinValue/MaxValue ranges,
+    Set enumerations and KeyTable/KeyColumn foreign-key references. Advisory evidence only.
+  #>
+  [CmdletBinding(DefaultParameterSetName = 'Path')]
+  [OutputType('Dumplings.WindowsInstaller.Partial.MsiDatabaseValidationResult')]
+  param (
+    [Parameter(Mandatory, Position = 0, ParameterSetName = 'Path')]
+    [ValidateNotNullOrEmpty()]
+    [string]$Path,
+    [Parameter(Mandatory, Position = 0, ParameterSetName = 'Stream')]
+    [IO.Stream]$Stream,
+    [Parameter(ParameterSetName = 'Stream')]
+    [ValidateRange(0, [long]::MaxValue)]
+    [long]$Offset = 0,
+    [Parameter(ParameterSetName = 'Stream')]
+    [ValidateRange(0, [long]::MaxValue)]
+    [long]$Length,
+    [ArgumentCompleter({
+        param($commandName, $parameterName, $wordToComplete, $commandAst, $fakeBoundParameters)
+        $Mod = Get-Module -Name 'MSIPartial' | Select-Object -First 1
+        if ($Mod) { & $Mod { param($w, $f) Complete-MsiTableName -WordToComplete $w -FakeBoundParameters $f } $wordToComplete $fakeBoundParameters }
+      })]
+    [string[]]$Table,
+    [ValidateRange(1, 33554432)]
+    [int]$MaximumReadBytes = [int](Get-MsiReaderDefaults).MaximumReadBytes,
+    [ValidateRange(1, 65536)]
+    [int]$MaximumDiagnostics = 1024
+  )
+
+  Initialize-MsiManagedReader
+  $SelectedTables = if ($PSBoundParameters.ContainsKey('Table')) { $Table } else { $null }
+  if ($PSCmdlet.ParameterSetName -ceq 'Path') {
+    $ResolvedPath = Resolve-MsiWriteFileSystemPath $Path
+    try { [Dumplings.WindowsInstaller.Partial.MsiDatabaseValidator]::ValidateFile($ResolvedPath, $MaximumReadBytes, $SelectedTables, $MaximumDiagnostics) }
+    catch { $PSCmdlet.ThrowTerminatingError($_) }
+    return
+  }
+  $MemberLength = if ($PSBoundParameters.ContainsKey('Length')) { $Length } else { $null }
+  try { [Dumplings.WindowsInstaller.Partial.MsiDatabaseValidator]::Validate($Stream, $Offset, $MemberLength, $MaximumReadBytes, $SelectedTables, $MaximumDiagnostics) }
+  catch { $PSCmdlet.ThrowTerminatingError($_) }
+}
+
 Export-ModuleMember -Function @(
   'Get-MsiPartialInfo', 'Get-MsiPartialInspection', 'Get-MsiZipPartialInfo', 'Get-MsiTableCatalog',
   'Get-MsiTableData', 'Get-MsiStaticSnapshot', 'Get-MsiStreamCatalog', 'Export-MsiStream',
@@ -1919,5 +1982,6 @@ Export-ModuleMember -Function @(
   'Copy-MsiWithCreatedStream', 'Copy-MsiWithDeletedStream', 'Copy-MsiWithSummaryProperties', 'Copy-MsiWithCodePage',
   'New-MsiDatabase', 'New-MsiTransform', 'Get-MsiTransformView', 'Get-MsiPatchSequence', 'Copy-MsiWithCompaction',
   'New-MsiTableQuery', 'Add-MsiRowFilter', 'Add-MsiRowSort', 'Select-MsiColumn',
+  'Test-MsiDatabaseValidation',
   'Get-MsiReaderDefaults', 'Set-MsiReaderDefaults'
 ) -Alias @('Where-MsiRow', 'Sort-MsiRow')
