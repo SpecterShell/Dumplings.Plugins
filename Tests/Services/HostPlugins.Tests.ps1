@@ -137,6 +137,86 @@ Describe 'Cordis Host.* plugins and Lazy pipeline activation' {
     $HostCtx['Storage'].ContainsKey('__DumplingsPerformance') | Should -BeFalse
   }
 
+  It 'Host.MemoryProfiler stays idle when disabled and exports bounded profile and samples when enabled' {
+    $Dir = Join-Path $TestDrive 'host-mem-profiler'
+    $null = New-Item -ItemType Directory -Path $Dir -Force
+
+    # Disabled by default when MeasurePerformance is false
+    $IdleCtx = [ordered]@{
+      RootPath           = $Dir
+      OutputPath         = $Dir
+      MeasurePerformance = $false
+      Storage            = [hashtable]::Synchronized(@{})
+    }
+    $CoreIdle = @{ Id = 'Core.Host'; Provides = @('core.host'); Apply = { param($Ctx) $Ctx.Provide('core.host', $IdleCtx) }.GetNewClosure() }
+    $IdleDef = New-TestHostPluginDef -PluginId 'Host.MemoryProfiler' -Config @{}
+    $RtIdle = Start-DumplingsPluginRuntime -Plugin @($CoreIdle, $IdleDef) -Confirm:$false
+    try {
+      $Svc = $RtIdle.Registry.Resolve('host.memory-profiler', '')
+      $Svc.Enabled | Should -BeFalse
+      $Svc.Sampler | Should -BeNullOrEmpty
+      $IdleCtx['Storage'].ContainsKey('__DumplingsMemoryProfiler') | Should -BeFalse
+      Invoke-DumplingsPluginHook -Runtime $RtIdle -Name 'host:bootstrap' -Context $IdleCtx
+      Invoke-DumplingsPluginHook -Runtime $RtIdle -Name 'host:stopping' -Context $IdleCtx -Reverse
+      Test-Path -LiteralPath (Join-Path $Dir 'memory-profile.json') | Should -BeFalse
+    } finally {
+      $RtIdle.Dispose()
+    }
+
+    # Enabled via config with fast interval and tight MaxSamples cap
+    $ActiveCtx = [ordered]@{
+      RootPath           = $Dir
+      OutputPath         = $Dir
+      MeasurePerformance = $false
+      Storage            = [hashtable]::Synchronized(@{})
+    }
+    $CoreActive = @{ Id = 'Core.Host'; Provides = @('core.host'); Apply = { param($Ctx) $Ctx.Provide('core.host', $ActiveCtx) }.GetNewClosure() }
+    $ActiveDef = New-TestHostPluginDef -PluginId 'Host.MemoryProfiler' -Config @{
+      Enabled          = $true
+      SampleIntervalMs = 100
+      MaxSamples       = 10
+      WriteSamples     = $true
+      OutputFileName   = 'mem-summary.json'
+      SamplesFileName  = 'mem-samples.jsonl'
+    }
+    $RtActive = Start-DumplingsPluginRuntime -Plugin @($CoreActive, $ActiveDef) -Confirm:$false
+    try {
+      $Svc = $RtActive.Registry.Resolve('host.memory-profiler', '')
+      $Svc.Enabled | Should -BeTrue
+      $Svc.Sampler | Should -Not -BeNullOrEmpty
+      $ActiveCtx['Storage']['__DumplingsMemoryProfiler'] | Should -Be $Svc
+
+      Invoke-DumplingsPluginHook -Runtime $RtActive -Name 'host:bootstrap' -Context $ActiveCtx
+      for ($i = 0; $i -lt 11; $i++) {
+        $null = & $Svc.SampleNow 'manual'
+      }
+      Start-Sleep -Milliseconds 150
+      Invoke-DumplingsPluginHook -Runtime $RtActive -Name 'host:stopping' -Context $ActiveCtx -Reverse
+
+      $SummaryPath = Join-Path $Dir 'mem-summary.json'
+      $SamplesPath = Join-Path $Dir 'mem-samples.jsonl'
+      Test-Path -LiteralPath $SummaryPath | Should -BeTrue
+      Test-Path -LiteralPath $SamplesPath | Should -BeTrue
+
+      $Summary = Get-Content -LiteralPath $SummaryPath -Raw | ConvertFrom-Json -AsHashtable
+      $Summary.SchemaVersion | Should -Be 1
+      $Summary.RetainedSamples | Should -Be 10
+      $Summary.TotalSamples | Should -BeGreaterThan 10
+      $Summary.Truncated | Should -BeTrue
+      $Summary.Baseline.Phase | Should -BeExactly 'bootstrap'
+      $Summary.Final.Phase | Should -BeExactly 'stopping'
+      $Summary.Peaks.WorkingSetBytes | Should -BeGreaterThan 0
+      $Summary.Peaks.ManagedHeapBytes | Should -BeGreaterThan 0
+
+      $SampleLines = @(Get-Content -LiteralPath $SamplesPath | Where-Object { $_ })
+      $SampleLines.Count | Should -Be 10
+      ($SampleLines[0] | ConvertFrom-Json -AsHashtable).Phase | Should -BeExactly 'bootstrap'
+    } finally {
+      $RtActive.Dispose()
+    }
+    $ActiveCtx['Storage'].ContainsKey('__DumplingsMemoryProfiler') | Should -BeFalse
+  }
+
   It 'New-InstallerPipelinePluginDefinition defers LoadModules until first Analyze call' {
     $Pipeline = New-InstallerPipeline
     $LoadCalls = @{ Count = 0 }
