@@ -24,8 +24,8 @@ $Defaults = Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot 'Def
     $WriteFn = {
       param(
         [Parameter(Mandatory)]$Object,
-        [string[]]$Id = $Identifier,
-        [string]$Level = $DefaultLevel
+        [string]$Level = $DefaultLevel,
+        [string[]]$Id = $Identifier
       )
       $Color = switch ($Level) {
         'Verbose' { "`e[32m" }
@@ -42,7 +42,7 @@ $Defaults = Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot 'Def
     $SetSinkCmd = Get-Command -Name Set-DumplingsLogSink -ErrorAction Ignore
     $PreviousSink = $null
     if ($SetSinkCmd) {
-      $PreviousSink = & $SetSinkCmd -Sink $WriteFn -PassThru
+      $PreviousSink = & $SetSinkCmd -Sink $WriteFn
     }
 
     $UndoLog = {

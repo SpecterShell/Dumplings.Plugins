@@ -90,6 +90,12 @@ function Invoke-DumplingsTaskLoopEntrypoint {
     PassThru           = $PassThru
     MeasurePerformance = $MeasurePerformance
   }
+  if ($ArgsMap.Contains('WorkerIsolation') -and -not [string]::IsNullOrWhiteSpace([string]$ArgsMap['WorkerIsolation'])) {
+    $LoopParameters['WorkerIsolation'] = [string]$ArgsMap['WorkerIsolation']
+  }
+  if ($HostContext.Contains('Runtime') -and $null -ne $HostContext['Runtime']) {
+    $LoopParameters['Runtime'] = $HostContext['Runtime']
+  }
   if ($ArgsMap.Contains('Name') -and $null -ne $ArgsMap['Name'] -and @($ArgsMap['Name']).Count -gt 0) {
     $LoopParameters['Name'] = [string[]]@($ArgsMap['Name'])
   }
