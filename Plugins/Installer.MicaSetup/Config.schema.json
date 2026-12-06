@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "MaximumResources": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "MaximumMethods": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "MaximumInstructions": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "MaximumPayloadEntries": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "MaximumAnalysisFiles": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "MaximumAnalysisBytes": {
+      "type": "integer",
+      "minimum": 1024
+    },
+    "MaximumExpandedBytes": {
+      "type": "integer",
+      "minimum": 1
+    }
+  }
+}

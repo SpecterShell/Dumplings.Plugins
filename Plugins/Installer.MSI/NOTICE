@@ -1,0 +1,6 @@
+Installer.MSI
+Copyright 2025 SpecterShell
+
+See LICENSE and the source headers for Dumplings code.
+THIRD-PARTY-NOTICES.md covers this owner's WiX DTF Windows Installer libraries.
+The WiX source archive ships under Installer.Toolkit/Source/ThirdParty.

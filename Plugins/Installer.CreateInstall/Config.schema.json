@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "MaximumAnalysisBytes": {
+      "type": "integer",
+      "minimum": 1024
+    },
+    "MaximumHeaderBytes": {
+      "type": "integer",
+      "minimum": 1024
+    },
+    "MaximumInfoBytes": {
+      "type": "integer",
+      "minimum": 1024
+    },
+    "MaximumEntries": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "MaximumVolumes": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "MaximumBlockBytes": {
+      "type": "integer",
+      "minimum": 1024
+    },
+    "MaximumGenteeBytes": {
+      "type": "integer",
+      "minimum": 1024
+    },
+    "MaximumExpandedBytes": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "MaximumStringBytes": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "MaximumLookback": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1024
+    },
+    "MaximumExpressionCommands": {
+      "type": "integer",
+      "minimum": 1
+    }
+  }
+}

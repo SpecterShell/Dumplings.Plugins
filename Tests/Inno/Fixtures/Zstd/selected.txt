@@ -1,0 +1,4 @@
+The selected file follows the prefix in the solid Zstandard chunk.
+Its extraction must read past the first file without writing it.
+The selected file follows the prefix in the solid Zstandard chunk.
+Its extraction must read past the first file without writing it.

@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "ConnectionTimeoutSeconds",
+    "OperationTimeoutSeconds",
+    "UserAgent"
+  ],
+  "properties": {
+    "ConnectionTimeoutSeconds": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 2147483647
+    },
+    "OperationTimeoutSeconds": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 2147483647
+    },
+    "UserAgent": {
+      "type": "string",
+      "minLength": 1
+    }
+  }
+}

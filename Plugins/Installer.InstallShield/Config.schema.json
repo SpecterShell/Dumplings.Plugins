@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "PreferredBlockSize": {
+      "type": "integer",
+      "minimum": 4096
+    },
+    "PackageForTheWebScanBytes": {
+      "type": "integer",
+      "minimum": 1024
+    },
+    "PackageForTheWebMaximumEntries": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "PackageForTheWebMaximumExpandedBytes": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "CabinetSupportMaximumExpandedBytes": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "CabinetMaximumExpandedBytes": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "OverlayMaximumExpandedBytes": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "InstallScriptMaximumBytes": {
+      "type": "integer",
+      "minimum": 1024
+    },
+    "InstallScriptMaximumStrings": {
+      "type": "integer",
+      "minimum": 1
+    }
+  }
+}

@@ -1,0 +1,83 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "OriginRepoOwner": {
+      "type": "string",
+      "description": "GitHub owner of the fork that receives submission branches. Empty falls back to GITHUB_REPOSITORY_OWNER."
+    },
+    "BlockingPullRequestUsers": {
+      "type": [
+        "array",
+        "null"
+      ],
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "GitHub users whose matching PRs block a submission. Null blocks on every author except the token owner; an empty list blocks nobody."
+    },
+    "PendingPackageFallback": {
+      "type": "boolean",
+      "description": "Use a trusted open PR as the reference for packages missing from the reference repository."
+    },
+    "PendingPackageAction": {
+      "type": "string",
+      "enum": [
+        "UpdatePullRequest",
+        "NewPullRequest"
+      ],
+      "description": "Update the pending PR in place or open a new PR when the package exists only in a pending PR."
+    },
+    "PendingPackageTrustedUsers": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "GitHub authors trusted as pending-package PR sources."
+    },
+    "PendingPackageSearchLimit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100,
+      "description": "Recent PRs examined per trusted account for pending packages."
+    },
+    "ExistingPackageAction": {
+      "type": "string",
+      "enum": [
+        "UpdatePullRequest",
+        "NewPullRequest"
+      ],
+      "description": "Update a trusted open PR in place or open a new PR for packages already published."
+    },
+    "ExistingPackageTrustedUsers": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "GitHub authors trusted as existing-package PR sources."
+    },
+    "ExistingPackageSearchLimit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100,
+      "description": "Recent PRs examined per trusted account for existing packages."
+    },
+    "UseExactPublishedVersionAsReference": {
+      "type": "boolean",
+      "description": "When updating an already-published version in place, read that exact version as reference and preserve authored ReleaseNotes (always authoring with the configured ManifestVersion)."
+    },
+    "AllowLowerVersionPendingPullRequestUpdate": {
+      "type": "boolean",
+      "description": "Allow updating an open trusted pending PR in place when it adds the exact target version even if that version sorts at or below the latest published version."
+    },
+    "MaxRollbackRemovalPullRequests": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Maximum number of standalone 'Remove version' pull requests permitted during a rollback or multi-version removal."
+    }
+  }
+}

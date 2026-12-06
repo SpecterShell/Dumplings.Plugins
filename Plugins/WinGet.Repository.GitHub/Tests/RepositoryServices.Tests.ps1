@@ -1,0 +1,609 @@
+#Requires -Version 7.4
+# SPDX-License-Identifier: Apache-2.0
+
+Describe 'WinGet repository services' {
+  BeforeAll {
+    $Store = (Resolve-Path (Join-Path $PSScriptRoot '../../..')).ProviderPath
+    $Core = & (Join-Path $Store 'Utilities/Resolve-CoreCheckout.ps1')
+    Import-Module powershell-yaml -RequiredVersion 0.4.12 -Global
+    Import-Module (Join-Path $Core 'Libraries/PluginStore.psm1') -Global
+    Import-Module (Join-Path $Core 'Libraries/Synchronization.psm1') -Global
+    $Preset = Join-Path $TestDrive 'Preset.yaml'
+    $StorePath = [IO.Path]::GetRelativePath($TestDrive, $Store)
+    @"
+- id: builtin
+  name: core:plugin-store
+  config:
+    path: '$($StorePath.Replace("'", "''"))'
+- id: credential
+  name: Credentials.Token
+  config:
+    Backend: Environment
+    EnvironmentVariable: DUMPLINGS_TEST_BACKEND_TOKEN
+- id: remote
+  name: WinGet.Repository.GitHub
+  config:
+    Owner: catalog-owner
+    Repository: catalog
+    Ref: main
+    ManifestPath: fonts
+  bind:
+    credential.token: credential
+- id: local
+  name: WinGet.Repository.Local
+  config:
+    Path: local
+    ManifestPath: ''
+- id: missing
+  name: WinGet.Repository.Local
+  config:
+    Path: missing
+    ManifestPath: fonts
+- id: chain
+  name: WinGet.Repository.ReadChain
+  bind:
+    sources: [missing, local, remote]
+"@ | Set-Content -LiteralPath $Preset
+    $Script:BackendPlan = Get-DumplingsPluginLoadPlan -Path $Preset
+    # Import modules so that Pester can replace the transport before activation.
+    foreach ($Plugin in $Script:BackendPlan.Entries) {
+      foreach ($Module in $Plugin.Modules) { Import-Module $Module -Global -ErrorAction Stop }
+      if ($Plugin.Initialize) { $null = . $Plugin.Initialize }
+    }
+    function New-BackendManifest([string]$Version, [string]$PackageName = 'Offline') {
+      @"
+PackageIdentifier: ABC.ABC
+PackageVersion: '$Version'
+PackageLocale: en-US
+PackageName: $PackageName
+Publisher: Example
+License: Freeware
+ShortDescription: Offline fixture
+InstallerType: exe
+Installers:
+- Architecture: x64
+  InstallerUrl: https://example.com/install.exe
+  InstallerSha256: $('0' * 64)
+ManifestType: singleton
+ManifestVersion: 1.12.0
+"@
+    }
+    function New-BackendTreeEntry([string]$Path, [string]$Type, [string]$Sha) {
+      @{ path = $Path; type = $Type; sha = $Sha; mode = $Type -eq 'tree' ? '040000' : '100644' }
+    }
+    function New-BackendHttpException([int]$Status, [string]$Text) {
+      [Net.Http.HttpRequestException]::new($Text, $null, [Net.HttpStatusCode]$Status)
+    }
+  }
+
+  BeforeEach {
+    $env:DUMPLINGS_TEST_BACKEND_TOKEN = 'offline-bound-token'
+    $Script:SharedBackendStorage = Get-Variable DumplingsStorage -Scope Global -ErrorAction Ignore
+    $Global:DumplingsStorage = [hashtable]::Synchronized(@{})
+    $Script:Server = @{
+      RemoteDocuments = New-BackendManifest '2.0'; LocalDocuments = New-BackendManifest '2.0' 'Local draft'
+      Truncated = $false; MissingPackage = $false; LongerOnly = $false; MissingManifestRoot = $false
+      BadRef = $false; BadPackageTree = $false; PatchStatus = 0; PatchError = ''; Posts = 0
+      BranchExists = $false; UnexpectedChange = $false; RefMoved = $false
+      RefPostStatus = 0; RefPostError = ''; RefReadError = $false
+      WriterMetadata = @{
+        id = 7; full_name = 'catalog-owner/catalog'; fork = $true; default_branch = 'master'
+        parent = @{ id = 19; full_name = 'upstream-owner/catalog' }
+        source = @{ id = 20; full_name = 'network-root/catalog' }
+      }
+      PullState = 'open'; PullVisible = $false; PullMismatch = $false; PullHeadSameRepo = $false
+      PostStatus = 422; PostError = 'A pull request already exists'; VisibleAfterPost = $true
+    }
+    $Script:Token = 'offline-bound-token'
+    $LocalVersion = Join-Path $TestDrive 'local/a/ABC/ABC/2.0'
+    $null = New-Item -ItemType Directory -Path $LocalVersion -Force
+    $Script:LocalManifest = Join-Path $LocalVersion 'ABC.ABC.yaml'
+    Set-Content -LiteralPath $Script:LocalManifest -Value $Script:Server.LocalDocuments -NoNewline
+    # No test should reach the real proxy, even if class invocation changes
+    # which session state PowerShell resolves a mock from.
+    Mock -ModuleName Network.GitHub Initialize-GitHubApiRequest { throw 'Real GitHub transport is disabled in repository tests.' }
+    Mock -ModuleName WinGetGitHubRepo Start-Sleep {}
+    $Reply = {
+      if ($Token -isnot [securestring] -or $Token.Length -ne $Script:Token.Length) { throw 'Unexpected credential.' }
+      $S = $Script:Server
+      $Root = 'a' * 40; $Letter = 'b' * 40; $Publisher = 'c' * 40; $Package = 'd' * 40
+      $Version = 'e' * 40; $Blob = 'f' * 40; $Head = '1' * 40; $FontRoot = '2' * 40
+      $NewHead = '3' * 40; $NewRoot = '4' * 40; $NewFonts = '5' * 40
+      $Prefix = 'https://api.github.com/repos/catalog-owner/catalog'
+      if ($Uri -ceq $Prefix) { return $S.WriterMetadata }
+      if ($Uri -ceq "$Prefix/commits/main" -and $S.RefMoved) { return @{ sha = $NewHead; commit = @{ tree = @{ sha = $NewRoot } } } }
+      if ($Uri -cin "$Prefix/commits/main", "$Prefix/commits/$Head") {
+        if ($S.BadRef) { throw (New-BackendHttpException 404 'Not Found') }
+        return @{ sha = $Head; commit = @{ tree = @{ sha = $Root } } }
+      }
+      if ($Uri -like "$Prefix/git/ref/heads/*") {
+        if ($S.RefReadError) { throw (New-BackendHttpException 422 'Object does not exist') }
+        return @{ ref = "refs/heads/$(([uri]$Uri).AbsolutePath.Split('/')[-1])"; object = @{ sha = $Head; type = 'commit' } }
+      }
+      if ($Method -eq 'Patch' -and $Uri -like "$Prefix/git/refs/heads/*") {
+        if ($S.PatchStatus) { throw (New-BackendHttpException $S.PatchStatus $S.PatchError) }
+        return @{ object = @{ sha = $Body.sha } }
+      }
+      if ($Uri -ceq "$Prefix/git/refs" -and $Method -eq 'Post') {
+        if ($S.BranchExists) { throw (New-BackendHttpException 422 'Reference already exists') }
+        if ($S.RefPostStatus -eq -1) { throw [TimeoutException]::new('POST did not complete') }
+        if ($S.RefPostStatus) {
+          $ErrorResponse = New-BackendHttpException $S.RefPostStatus 'HTTP response failure'
+          throw [InvalidOperationException]::new("GitHub API request POST $Uri failed: HTTP $($S.RefPostStatus) | $($S.RefPostError) | documentation: https://docs.github.com/rest/git/refs", $ErrorResponse)
+        }
+        return @{ ref = $Body.ref }
+      }
+      if ($Uri -like "$Prefix/compare/*") {
+        $File = $S.UnexpectedChange ? 'unapproved.yaml' : 'fonts/a/ABC/ABC/2.0/ABC.ABC.yaml'
+        return @{ status = 'ahead'; ahead_by = 1; behind_by = 0; files = @(@{ filename = $File; status = 'added' }) }
+      }
+      if ($Uri -ceq 'https://api.github.com/graphql') { return @{ data = @{ createCommitOnBranch = @{ commit = @{ oid = ('3' * 40) } } } } }
+      if ($Uri -ceq "$Prefix/git/blobs/$Blob") {
+        return @{ encoding = 'base64'; content = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($S.RemoteDocuments)) }
+      }
+      if ($Uri -like "$Prefix/pulls?state=all*") {
+        if ($S.PullVisible) { return @{ number = 42 } }
+        return
+      }
+      if ($Uri -ceq "$Prefix/pulls/42") {
+        $Writer = $S.PullHeadSameRepo ? 'catalog-owner/catalog' : 'fork-owner/catalog'
+        return @{
+          number = 42; html_url = 'https://github.com/catalog-owner/catalog/pull/42'; state = $S.PullState
+          merged = ($S.PullState -ceq 'closed')
+          head   = @{ repo = @{ full_name = $Writer }; ref = 'topic'; sha = ($S.PullMismatch ? ('9' * 40) : $Head) }
+          base   = @{ repo = @{ id = 7; full_name = 'catalog-owner/catalog' }; ref = 'main' }
+        }
+      }
+      if ($Uri -ceq "$Prefix/pulls" -and $Method -eq 'Post') {
+        $S.Posts++
+        $S.PullVisible = $S.VisibleAfterPost
+        throw (New-BackendHttpException $S.PostStatus $S.PostError)
+      }
+      if ($Uri -ceq "$Prefix/git/trees/$Package`?recursive=1") {
+        $Entries = $S.LongerOnly ? @((New-BackendTreeEntry 'ABC/3.0/ABC.ABC.ABC.yaml' blob $Blob)) :
+        @((New-BackendTreeEntry '2.0/ABC.ABC.yaml' blob $Blob), (New-BackendTreeEntry 'ABC/3.0/ABC.ABC.ABC.yaml' blob $Blob))
+        return @{ truncated = $S.Truncated; tree = $Entries }
+      }
+      $Entries = @(switch -CaseSensitive ($Uri) {
+          "$Prefix/git/trees/$Root" { if (!$S.MissingManifestRoot) { New-BackendTreeEntry 'fonts' tree $FontRoot } }
+          "$Prefix/git/trees/$NewRoot" { New-BackendTreeEntry 'fonts' tree $NewFonts }
+          "$Prefix/git/trees/$NewFonts" {}
+          "$Prefix/git/trees/$FontRoot" { New-BackendTreeEntry 'a' tree $Letter }
+          "$Prefix/git/trees/$Letter" { New-BackendTreeEntry 'ABC' tree $Publisher }
+          "$Prefix/git/trees/$Publisher" { if (!$S.MissingPackage) { New-BackendTreeEntry 'ABC' tree $Package } }
+          "$Prefix/git/trees/$Package" {
+            if ($S.BadPackageTree) { throw (New-BackendHttpException 403 'Forbidden') }
+            if (!$S.LongerOnly) { New-BackendTreeEntry '2.0' tree $Version }
+          }
+          "$Prefix/git/trees/$Version" { New-BackendTreeEntry 'ABC.ABC.yaml' blob $Blob }
+          default { throw "Unexpected offline request: $Method $Uri" }
+        })
+      @{ truncated = $false; tree = $Entries }
+    }
+    Mock Invoke-GitHubApi $Reply
+    Mock -ModuleName WinGetGitHubRepo Invoke-GitHubApi $Reply
+    $Script:BackendRun = . (Join-Path $Core 'Libraries/Import-DumplingsPluginLoadPlan.ps1') -Plan $Script:BackendPlan -PassThru
+    $Script:Reader = $Script:BackendRun.Runtime.Registry.Resolve('winget.repository.read', 'remote')
+    $Script:Writer = $Script:BackendRun.Runtime.Registry.Resolve('winget.repository.write', 'remote')
+    $Script:Pulls = $Script:BackendRun.Runtime.Registry.Resolve('winget.repository.pull-request', 'remote')
+    $Script:Chain = $Script:BackendRun.Runtime.Registry.Resolve('winget.repository.read', 'chain')
+    $Script:PullPlan = @{
+      Title = 'Test'; Body = 'Offline'; HeadOwner = 'fork-owner'; HeadRepository = 'catalog'
+      HeadBranch = 'topic'; HeadSha = ('1' * 40); BaseRef = 'main'
+    }
+    $Script:Upstream = @{ Kind = 'GitHub'; Owner = 'upstream-owner'; Repository = 'catalog'; RepositoryId = 19; Ref = 'main'; ManifestPath = 'fonts' }
+  }
+
+  AfterEach {
+    if ($Script:BackendRun.Runtime) { $Script:BackendRun.Runtime.Dispose() }
+    $Script:BackendRun = $null
+    Remove-Item Env:/DUMPLINGS_TEST_BACKEND_TOKEN -ErrorAction Ignore
+    if ($Script:SharedBackendStorage) { $Global:DumplingsStorage = $Script:SharedBackendStorage.Value }
+    else { Remove-Variable DumplingsStorage -Scope Global -ErrorAction Ignore }
+    Should -Invoke -ModuleName Network.GitHub Initialize-GitHubApiRequest -Times 0 -Exactly
+  }
+
+  It 'activates the named providers without API requests and injects narrow facades' {
+    $Script:Reader.PSObject.Methods.Name | Should -Not -Contain 'Commit'
+    $Script:Writer.PSObject.Methods.Name | Should -Not -Contain 'OpenPullRequest'
+    $Script:Pulls.PSObject.Methods.Name | Should -Not -Contain 'Commit'
+    Should -Invoke Invoke-GitHubApi -Times 0 -Exactly
+    $Script:Writer.GetIdentity().RepositoryId | Should -Be 7
+    $Script:Reader.GetIdentity().ManifestPath | Should -Be 'fonts'
+    Should -Invoke Invoke-GitHubApi -Times 1 -Exactly
+  }
+
+  It 'defines every new repository service class without runspace affinity' {
+    $LocalReader = $Script:BackendRun.Runtime.Registry.Resolve('winget.repository.read', 'local')
+    $ClientType = & (Get-Module WinGet.Repository.GitHub) { [WinGetGitHubRepositoryClient] }
+    $Types = @($ClientType, $Script:Reader.GetType(), $Script:Writer.GetType(), $Script:Pulls.GetType(), $LocalReader.GetType(), $Script:Chain.GetType())
+    foreach ($Type in $Types) {
+      $Type.GetCustomAttributesData().AttributeType.Name | Should -Contain 'NoRunspaceAffinityAttribute' -Because $Type.Name
+    }
+  }
+
+  It 'uses a coordinator-created local reader from two bounded thread workers' {
+    $CoordinatorReader = $Script:BackendRun.Runtime.Registry.Resolve('winget.repository.read', 'local')
+    $Plan = $Script:BackendPlan
+    $WorkerPlan = @{
+      Entries   = $Plan.Entries.Where({ $_.Id -notin 'WinGet.Repository.GitHub', 'WinGet.Repository.ReadChain', 'Credentials.Token' })
+      Instances = [ordered]@{ local = $Plan.Instances['local'] }
+    }
+    $Coordinator = [runspace]::DefaultRunspace.InstanceId
+    $ExpectedHash = (Get-FileHash -LiteralPath $Script:LocalManifest).Hash
+    $Jobs = @(foreach ($Worker in 1..2) {
+        Start-ThreadJob -ScriptBlock {
+          $ErrorActionPreference = 'Stop'
+          $Run = . (Join-Path $using:Core 'Libraries/Import-DumplingsPluginLoadPlan.ps1') -Plan $using:WorkerPlan -PassThru
+          try {
+            & (Get-Module Network.GitHub) {
+              function script:Initialize-GitHubApiRequest { throw 'Real GitHub transport is disabled in repository tests.' }
+            }
+            $SharedReader = $using:CoordinatorReader
+            $WorkerReader = $Run.Runtime.Registry.Resolve('winget.repository.read', 'local')
+            foreach ($Reader in $SharedReader, $WorkerReader) {
+              $Listing = $Reader.GetVersions('ABC.ABC')
+              $Result = $Reader.ReadManifests('ABC.ABC', '2.0', $Listing.Snapshot)
+              @{
+                Runspace = [runspace]::DefaultRunspace.InstanceId
+                Status   = $Result.Status
+                Hash     = $Result.Provenance.FileHashes['ABC.ABC.yaml']
+              }
+            }
+          } finally { $Run.Runtime.Dispose() }
+        }
+      })
+    try {
+      $null = $Jobs | Wait-Job -Timeout 30
+      $Jobs.State | Should -Be @('Completed', 'Completed')
+      $Results = @($Jobs | Receive-Job -ErrorAction Stop)
+      $Results.Count | Should -Be 4
+      @($Results.Runspace | Sort-Object -Unique).Count | Should -Be 2
+      $Results.Runspace | Should -Not -Contain $Coordinator
+      foreach ($Result in $Results) {
+        $Result.Status | Should -Be 'Found'
+        $Result.Hash | Should -Be $ExpectedHash
+      }
+    } finally { $Jobs | Remove-Job -Force }
+  }
+
+  It 'uses exact package paths and immutable provenance' {
+    $Versions = $Script:Reader.GetVersions('ABC.ABC')
+    $Versions.Status | Should -Be 'Found'
+    $Versions.Versions | Should -Be @('2.0')
+    $Read = $Script:Reader.ReadManifests('ABC.ABC', '2.0')
+    $Read.Documents.Version | Should -Be $Script:Server.RemoteDocuments
+    $Read.Provenance.Revision | Should -Be ('1' * 40)
+    $Script:Reader.ReadManifests('ABC.ABC', '4.0').Status | Should -Be 'VersionNotFound'
+  }
+
+  It 'reads the listed GitHub revision after the configured branch moves' {
+    $Listing = $Script:Reader.GetVersions('ABC.ABC')
+    $Script:Server.RefMoved = $true
+    $Read = $Script:Reader.ReadManifests('ABC.ABC', '2.0', $Listing.Snapshot)
+    $Read.Status | Should -Be 'Found'
+    $Read.Provenance.Revision | Should -Be $Listing.Provenance.Revision
+    $Read.Documents.Version | Should -Be $Script:Server.RemoteDocuments
+    Should -Invoke Invoke-GitHubApi -Times 1 -Exactly -ParameterFilter { $Uri.AbsolutePath -like '*/commits/main' }
+    $Script:Reader.ReadManifests('ABC.ABC', '2.0').Status | Should -Be 'PackageNotFound'
+  }
+
+  It 'rejects missing snapshots, another package, or snapshots from another reader' {
+    $Listing = $Script:Reader.GetVersions('ABC.ABC')
+    $ChainListing = $Script:Chain.GetVersions('ABC.ABC')
+    { $Script:Reader.ReadManifests('ABC.ABC', '2.0', $null) } | Should -Throw '*version listing snapshot*'
+    { $Script:Reader.ReadManifests('ABC.Other', '2.0', $Listing.Snapshot) } | Should -Throw '*same package*'
+    { $Script:Reader.ReadManifests('ABC.ABC', '2.0', $ChainListing.Snapshot) } | Should -Throw '*this repository reader*'
+    { $Script:Chain.ReadManifests('ABC.ABC', '2.0', $Listing.Snapshot) } | Should -Throw '*this repository read chain*'
+  }
+
+  It 'reports absence when only a longer identifier or no package is present' {
+    $Script:Server.LongerOnly = $true
+    $Script:Reader.GetVersions('ABC.ABC').Status | Should -Be 'PackageNotFound'
+    $Script:Server.MissingPackage = $true
+    $Script:Reader.ReadManifests('ABC.ABC', '2.0').Status | Should -Be 'PackageNotFound'
+  }
+
+  It 'walks nonrecursive version trees after a truncated listing' {
+    $Script:Server.Truncated = $true
+    $Script:Reader.GetVersions('ABC.ABC').Versions | Should -Be @('2.0')
+  }
+
+  It 'does not convert missing refs, missing manifest roots, or denied tree reads into absence' {
+    $Script:Server.BadRef = $true
+    { $Script:Reader.GetVersions('ABC.ABC') } | Should -Throw '*Not Found*'
+    $Script:Server.BadRef = $false
+    $Script:Server.MissingManifestRoot = $true
+    { $Script:Reader.GetVersions('ABC.ABC') } | Should -Throw '*manifest root*'
+    $Script:Server.MissingManifestRoot = $false
+    $Script:Server.BadPackageTree = $true
+    { $Script:Reader.ReadManifests('ABC.ABC', '2.0') } | Should -Throw '*Forbidden*'
+  }
+
+  It 'keeps the exact local draft intact and unions versions across all sources' {
+    $Older = Join-Path $TestDrive 'local/a/ABC/ABC/1.0'
+    $null = New-Item -ItemType Directory -Path $Older -Force
+    New-BackendManifest '1.0' | Set-Content -LiteralPath (Join-Path $Older 'ABC.ABC.yaml') -NoNewline
+    $Read = $Script:Chain.ReadManifests('ABC.ABC', '2.0')
+    $Read.Documents.Version | Should -Be $Script:Server.LocalDocuments
+    $Read.Provenance.Identity.Kind | Should -Be 'Local'
+    $Read.Provenance.FileHashes['ABC.ABC.yaml'] | Should -Be (Get-FileHash -LiteralPath $Script:LocalManifest).Hash
+    Should -Invoke Invoke-GitHubApi -Times 0 -Exactly
+    $Script:Chain.GetVersions('ABC.ABC').Versions | Should -Be @('1.0', '2.0')
+  }
+
+  It 'uses the chain listing source and revision when a local draft appears after listing' {
+    $Path = Join-Path $TestDrive 'local/a/ABC/ABC'
+    $Parked = Join-Path $TestDrive 'parked-for-listing'
+    Move-Item -LiteralPath $Path -Destination $Parked
+    try { $Listing = $Script:Chain.GetVersions('ABC.ABC') }
+    finally { Move-Item -LiteralPath $Parked -Destination $Path }
+    $Script:Server.RefMoved = $true
+    $Read = $Script:Chain.ReadManifests('ABC.ABC', '2.0', $Listing.Snapshot)
+    $Read.Provenance.Identity.Kind | Should -Be 'GitHub'
+    $Read.Provenance.Revision | Should -Be ('1' * 40)
+    $Script:Chain.ReadManifests('ABC.ABC', '2.0').Provenance.Identity.Kind | Should -Be 'Local'
+    $Script:Chain.ReadManifests('ABC.ABC', '9.0', $Listing.Snapshot).Status | Should -Be 'VersionNotFound'
+  }
+
+  It 'does not fail over when the locally listed version disappears before the pinned read' {
+    $Listing = $Script:Chain.GetVersions('ABC.ABC')
+    $Path = Join-Path $TestDrive 'local/a/ABC/ABC'
+    $Parked = Join-Path $TestDrive 'parked-after-listing'
+    Move-Item -LiteralPath $Path -Destination $Parked
+    try {
+      { $Script:Chain.ReadManifests('ABC.ABC', '2.0', $Listing.Snapshot) } | Should -Throw '*disappeared after listing*'
+    } finally { Move-Item -LiteralPath $Parked -Destination $Path }
+    Should -Invoke Invoke-GitHubApi -Times 0 -Exactly -ParameterFilter { $Uri.AbsolutePath -like '*/git/blobs/*' }
+  }
+
+  It 'uses remote fallback if no local package exists, but throws for an incomplete draft' {
+    $PackagePath = Join-Path $TestDrive 'local/a/ABC/ABC'
+    $Parked = Join-Path $TestDrive 'parked-draft'
+    Move-Item -LiteralPath $PackagePath -Destination $Parked
+    $Result = $Script:Chain.ReadManifests('ABC.ABC', '2.0')
+    $Result.Provenance.Identity.Kind | Should -Be 'GitHub'
+    Move-Item -LiteralPath $Parked -Destination $PackagePath
+    "PackageIdentifier: ABC.ABC`nPackageVersion: 2.0`nManifestType: version`nManifestVersion: 1.12.0" |
+      Set-Content -LiteralPath $Script:LocalManifest
+    { $Script:Chain.ReadManifests('ABC.ABC', '2.0') } | Should -Throw '*must contain exactly one*'
+  }
+
+  It 'rejects configured or planned paths outside the manifest root' {
+    $Config = @{ Path = $TestDrive; ManifestPath = '../escape' }
+    $Definition = New-WinGetLocalRepositoryDefinition
+    $Definition.Config = $Config
+    { Start-DumplingsPluginRuntime -Plugin $Definition -Confirm:$false } | Should -Throw '*traversal*'
+    $Changes = @{ Message = 'Test'; Additions = @{ 'elsewhere/a.yaml' = 'a' } }
+    { $Script:Writer.Commit('main', ('1' * 40), $Changes) } | Should -Throw '*inside the configured manifest root*'
+  }
+
+  It 'uses an expected head and skips already applied paths without committing' {
+    $Path = 'fonts/a/ABC/ABC/2.0/ABC.ABC.yaml'
+    $Changes = @{ Message = 'Test'; Additions = @{ $Path = $Script:Server.RemoteDocuments }; Deletions = @('fonts/a/ABC/ABC/2.0/missing.yaml') }
+    $Script:Writer.Commit('main', ('1' * 40), $Changes) | Should -Be ('1' * 40)
+    { $Script:Writer.Commit('main', ('2' * 40), $Changes) } | Should -Throw '*expected commit*'
+    Should -Invoke Invoke-GitHubApi -Times 0 -Exactly -ParameterFilter { $Method -eq 'Post' }
+    $Changes.Additions[$Path] = 'Updated'
+    $Script:Writer.Commit('main', ('1' * 40), $Changes) | Should -Be ('3' * 40)
+    Should -Invoke Invoke-GitHubApi -Times 1 -Exactly -ParameterFilter {
+      $Uri -eq 'https://api.github.com/graphql' -and $MaximumRetryCount -eq 0 -and
+      $Body.variables.input.expectedHeadOid -eq ('1' * 40) -and !$Body.variables.input.fileChanges.deletions
+    }
+  }
+
+  It 'creates a branch from the supplied SHA without changing the default branch' {
+    $Script:Writer.CreateBranch('topic', ('1' * 40))
+    Should -Invoke Invoke-GitHubApi -Times 1 -Exactly -ParameterFilter {
+      $Method -eq 'Post' -and $Body.ref -eq 'refs/heads/topic' -and $Body.sha -eq ('1' * 40) -and $MaximumRetryCount -eq 0
+    }
+  }
+
+  It 'reuses an existing branch only at the requested start SHA' {
+    $Script:Server.BranchExists = $true
+    { $Script:Writer.CreateBranch('topic', ('1' * 40)) } | Should -Not -Throw
+    { $Script:Writer.CreateBranch('topic', ('8' * 40)) } | Should -Throw '*different commit*'
+  }
+
+  Context 'Fork topic branch transport selection' {
+    BeforeEach {
+      Mock Invoke-WinGetGitHubBranchTransport { $BaseCommit }
+      Mock Invoke-WinGetGitHubGitProcess -ModuleName WinGet.GitHubBranchTransport { throw 'Native Git is disabled in repository service tests.' }
+    }
+
+    AfterEach {
+      Should -Invoke Invoke-WinGetGitHubGitProcess -ModuleName WinGet.GitHubBranchTransport -Exactly 0
+    }
+
+    It 'uses the native create-ref operation without probing fork metadata or launching Git on success' {
+      $Script:Writer.PSObject.Methods.Name | Should -Contain 'CreateBranchFromTarget'
+      $Script:Reader.PSObject.Methods.Name | Should -Not -Contain 'CreateBranchFromTarget'
+      $Script:Writer.CreateBranchFromTarget('topic', ('1' * 40), $Script:Upstream, 'main') | Should -BeNullOrEmpty
+      Should -Invoke Invoke-GitHubApi -Exactly 1 -ParameterFilter { $Method -eq 'Post' -and $Body.ref -eq 'refs/heads/topic' }
+      Should -Invoke Invoke-GitHubApi -Exactly 0 -ParameterFilter { $Method -eq 'Get' }
+      Should -Invoke Invoke-WinGetGitHubBranchTransport -Exactly 0
+    }
+
+    It 'uses the bound credential and confirmed target on a create-ref 422: <Message>' -TestCases @(
+      @{ Message = 'Object does not exist'; Relation = 'parent' }
+      @{ Message = 'not a valid sha1'; Relation = 'source' }
+      @{ Message = 'The provided sha is not a valid sha1.'; Relation = 'parent' }
+    ) {
+      param ($Message, $Relation)
+      $Script:Server.RefPostStatus = 422
+      $Script:Server.RefPostError = $Message
+      $Related = $Script:Server.WriterMetadata[$Relation]
+      $Target = @{ Owner = $Related.full_name.Split('/')[0]; Repository = 'catalog'; RepositoryId = $Related.id }
+      $Script:Writer.CreateBranchFromTarget('topic', ('1' * 40), $Target, 'main') | Should -BeNullOrEmpty
+      Should -Invoke Invoke-GitHubApi -Exactly 1 -ParameterFilter { $Method -eq 'Post' -and $MaximumRetryCount -eq 0 }
+      Should -Invoke Invoke-GitHubApi -Exactly 1 -ParameterFilter { $Method -eq 'Get' -and $Uri -eq 'https://api.github.com/repos/catalog-owner/catalog' }
+      Should -Invoke Invoke-WinGetGitHubBranchTransport -Exactly 1 -ParameterFilter {
+        $WriterIdentity.RepositoryId -eq 7 -and $WriterIdentity.Owner -ceq 'catalog-owner' -and
+        $TargetIdentity.RepositoryId -eq $Target.RepositoryId -and $TargetIdentity.Owner -ceq $Target.Owner -and
+        $BaseRef -ceq 'main' -and $Branch -ceq 'topic' -and $BaseCommit -ceq ('1' * 40) -and
+        $Credential.PSObject.Methods['GetToken']
+      }
+    }
+
+    It 'does not fall back for an unrelated HTTP error (<Status>: <Message>)' -TestCases @(
+      @{ Status = 401; Message = 'Object does not exist' }
+      @{ Status = 403; Message = 'Object does not exist' }
+      @{ Status = 404; Message = 'Object does not exist' }
+      @{ Status = 409; Message = 'Object does not exist' }
+      @{ Status = 422; Message = 'Validation Failed | errors: field=ref, message=not a valid sha1' }
+      @{ Status = 422; Message = 'Reference not found' }
+      @{ Status = 429; Message = 'Object does not exist' }
+    ) {
+      param ($Status, $Message)
+      $Script:Server.RefPostStatus = $Status
+      $Script:Server.RefPostError = $Message
+      { $Script:Writer.CreateBranchFromTarget('topic', ('1' * 40), $Script:Upstream, 'main') } | Should -Throw "*HTTP $Status*"
+      Should -Invoke Invoke-GitHubApi -Exactly 0 -ParameterFilter { $Method -eq 'Get' }
+      Should -Invoke Invoke-WinGetGitHubBranchTransport -Exactly 0
+    }
+
+    It 'does not fall back when a reconciliation GET reports a missing object after <Failure>' -TestCases @(
+      @{ Failure = 'a timeout'; Status = -1; Message = '' }
+      @{ Failure = 'a server error'; Status = 503; Message = 'Object does not exist' }
+      @{ Failure = 'an existing branch'; Status = 422; Message = 'Reference already exists' }
+    ) {
+      param ($Failure, $Status, $Message)
+      $Script:Server.RefPostStatus = $Status
+      $Script:Server.RefPostError = $Message
+      $Script:Server.RefReadError = $true
+      { $Script:Writer.CreateBranchFromTarget('topic', ('1' * 40), $Script:Upstream, 'main') } | Should -Throw '*Object does not exist*' -Because "the reconciliation failure after $Failure must remain visible"
+      Should -Invoke Invoke-WinGetGitHubBranchTransport -Exactly 0
+    }
+
+    It 'fails closed for an unverified fork: <Reason>' -TestCases @(
+      @{ Reason = 'writer is not a fork'; Changes = @{ fork = $false } }
+      @{ Reason = 'target has a different repository ID'; Changes = @{ parent = @{ id = 99; full_name = 'upstream-owner/catalog' } } }
+      @{ Reason = 'target has a different repository name'; Changes = @{ parent = @{ id = 19; full_name = 'elsewhere/catalog' } } }
+      @{ Reason = 'writer default branch is the topic'; Changes = @{ default_branch = 'topic' } }
+      @{ Reason = 'writer default branch is unknown'; Changes = @{ default_branch = $null } }
+    ) {
+      param ($Reason, $Changes)
+      $Script:Server.RefPostStatus = 422
+      $Script:Server.RefPostError = 'Object does not exist'
+      foreach ($Entry in $Changes.GetEnumerator()) { $Script:Server.WriterMetadata[$Entry.Key] = $Entry.Value }
+      { $Script:Writer.CreateBranchFromTarget('topic', ('1' * 40), $Script:Upstream, 'main') } | Should -Throw -Because $Reason
+      Should -Invoke Invoke-WinGetGitHubBranchTransport -Exactly 0
+    }
+
+    It 'keeps ordinary CreateBranch API-only even for an inaccessible SHA' {
+      $Script:Server.RefPostStatus = 422
+      $Script:Server.RefPostError = 'Object does not exist'
+      { $Script:Writer.CreateBranch('topic', ('1' * 40)) } | Should -Throw '*Object does not exist*'
+      Should -Invoke Invoke-WinGetGitHubBranchTransport -Exactly 0
+    }
+  }
+
+  It 'recovers an applied plan only if the branch has no unrelated changes' {
+    $Path = 'fonts/a/ABC/ABC/2.0/ABC.ABC.yaml'
+    $Changes = @{ BaseSha = ('8' * 40); Additions = @{ $Path = $Script:Server.RemoteDocuments } }
+    $Script:Writer.GetPlanCommit('topic', $Changes) | Should -Be ('1' * 40)
+    $Script:Server.UnexpectedChange = $true
+    { $Script:Writer.GetPlanCommit('topic', $Changes) } | Should -Throw '*outside the plan*'
+    $Changes.Additions[$Path] = 'Different content'
+    { $Script:Writer.GetPlanCommit('topic', $Changes) } | Should -Throw '*does not contain the planned*'
+    Should -Invoke Invoke-GitHubApi -Times 0 -Exactly -ParameterFilter { $Method -eq 'Post' }
+  }
+
+  It 'skips only a ref-specific synchronization failure and shares the attempt across clients' {
+    $Script:Server.PatchStatus = 404
+    $Script:Server.PatchError = 'Reference not found'
+    $Script:Writer.FastForward('main', $Script:Upstream, ('1' * 40)) | Should -Be 'Skipped'
+    $Other = . (Join-Path $Core 'Libraries/Import-DumplingsPluginLoadPlan.ps1') -Plan $Script:BackendPlan -PassThru
+    try {
+      $Other.Runtime.Registry.Resolve('winget.repository.write', 'remote').FastForward('main', $Script:Upstream, ('3' * 40)) | Should -Be 'Skipped'
+    } finally { $Other.Runtime.Dispose() }
+    Should -Invoke Invoke-GitHubApi -Times 1 -Exactly -ParameterFilter {
+      $Method -eq 'Patch' -and $Body.force -eq $false -and $MaximumRetryCount -eq 0
+    }
+  }
+
+  It 'does not suppress a generic synchronization 404 or attempt the update again' {
+    $Script:Server.PatchStatus = 404
+    $Script:Server.PatchError = 'Not Found'
+    { $Script:Writer.FastForward('main', $Script:Upstream, ('1' * 40)) } | Should -Throw '*Not Found*'
+    { $Script:Writer.FastForward('main', $Script:Upstream, ('1' * 40)) } | Should -Throw '*Not Found*'
+    Should -Invoke Invoke-GitHubApi -Times 1 -Exactly -ParameterFilter { $Method -eq 'Patch' }
+  }
+
+  It 'makes one non-forced synchronization request across two concurrent worker runspaces' {
+    $Calls = [Collections.Concurrent.ConcurrentQueue[bool]]::new()
+    $Plan = $Script:BackendPlan
+    $Storage = $Global:DumplingsStorage
+    $Upstream = $Script:Upstream
+    $Jobs = @(foreach ($Worker in 1..2) {
+        Start-ThreadJob -ScriptBlock {
+          $ErrorActionPreference = 'Stop'
+          $Global:DumplingsStorage = $using:Storage
+          $Global:DumplingsRepositoryTestRequests = $using:Calls
+          Import-Module (Join-Path $using:Core 'Libraries/Synchronization.psm1') -Global
+          $Run = . (Join-Path $using:Core 'Libraries/Import-DumplingsPluginLoadPlan.ps1') -Plan $using:Plan -PassThru
+          try {
+            & (Get-Module Network.GitHub) {
+              function script:Initialize-GitHubApiRequest { throw 'Real GitHub transport is disabled in repository tests.' }
+            }
+            function global:Invoke-GitHubApi {
+              [CmdletBinding()]
+              [OutputType([hashtable])]
+              param ($Uri, $Method, $Token, $Body, $MaximumRetryCount)
+              if ($Uri -ceq 'https://api.github.com/repos/catalog-owner/catalog') { return @{ id = 7; full_name = 'catalog-owner/catalog' } }
+              if ($Method -ceq 'Patch' -and $Uri -ceq 'https://api.github.com/repos/catalog-owner/catalog/git/refs/heads/main') {
+                $Global:DumplingsRepositoryTestRequests.Enqueue(($Token -is [securestring] -and $MaximumRetryCount -eq 0 -and $Body.force -eq $false))
+                Start-Sleep -Milliseconds 200
+                return @{ object = @{ sha = $Body.sha } }
+              }
+              throw "Unexpected offline request: $Method $Uri"
+            }
+            $Run.Runtime.Registry.Resolve('winget.repository.write', 'remote').FastForward('main', $using:Upstream, ('1' * 40))
+          } finally { $Run.Runtime.Dispose() }
+        }
+      })
+    try {
+      $null = $Jobs | Wait-Job -Timeout 30
+      $Jobs.State | Should -Be @('Completed', 'Completed')
+      @($Jobs | Receive-Job -ErrorAction Stop) | Should -Be @('Updated', 'Updated')
+      $Calls.ToArray() | Should -Be @($true)
+    } finally { $Jobs | Remove-Job -Force }
+  }
+
+  It 'recovers a duplicate PR response for the planned fork, base and exact SHA' {
+    $Pull = $Script:Pulls.OpenPullRequest($Script:PullPlan)
+    $Pull.number | Should -Be 42
+    $Script:Server.Posts | Should -Be 1
+    Should -Invoke -ModuleName WinGetGitHubRepo Invoke-GitHubApi -Times 1 -Exactly -ParameterFilter {
+      $Method -eq 'Post' -and $Body.head -eq 'fork-owner:topic' -and $Body.base -eq 'main' -and $null -eq $MaximumRetryCount
+    }
+  }
+
+  It 'uses an unqualified head for a same-repository pull request' {
+    $Script:PullPlan.HeadOwner = 'catalog-owner'
+    $Script:Server.PullHeadSameRepo = $true
+    $Script:Pulls.OpenPullRequest($Script:PullPlan).number | Should -Be 42
+    Should -Invoke -ModuleName WinGetGitHubRepo Invoke-GitHubApi -Times 1 -Exactly -ParameterFilter {
+      $Method -eq 'Post' -and $Body.head -ceq 'topic' -and !$Body.ContainsKey('head_repo')
+    }
+  }
+
+  It 'reuses a matching merged PR and rejects a mismatched PR head' {
+    $Script:Server.PullVisible = $true
+    $Script:Server.PullState = 'closed'
+    $Script:Pulls.OpenPullRequest($Script:PullPlan).merged | Should -BeTrue
+    $Script:Server.PullMismatch = $true
+    { $Script:Pulls.OpenPullRequest($Script:PullPlan) } | Should -Throw '*does not match*'
+    $Script:Server.Posts | Should -Be 0
+  }
+
+  It 'preserves unrelated HTTP 422 failures and leaves ambiguous unreconciled attempts unresolved' {
+    $Script:Server.PostError = 'Validation Failed'
+    { $Script:Pulls.OpenPullRequest($Script:PullPlan) } | Should -Throw '*Validation Failed*'
+    $Script:Server.PullVisible = $Script:Server.VisibleAfterPost = $false
+    $Script:Server.PostStatus = 503
+    $Script:Server.PostError = 'Service Unavailable'
+    { $Script:Pulls.OpenPullRequest($Script:PullPlan) } | Should -Throw '*Retain the branch*'
+    $Script:Server.Posts | Should -Be 2
+  }
+}

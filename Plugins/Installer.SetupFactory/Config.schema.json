@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "MaximumEntries": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Maximum number of catalog or installed-file entries accepted."
+    },
+    "MaximumFileBytes": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Maximum decoded bytes accepted for a single Setup Factory entry."
+    },
+    "MaximumExpandedBytes": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Maximum aggregate bytes written during extraction."
+    },
+    "MaximumScriptStringBytes": {
+      "type": "integer",
+      "minimum": 256,
+      "maximum": 1048576,
+      "description": "Maximum byte length accepted for a single project string."
+    },
+    "Maximum31LauncherBytes": {
+      "type": "integer",
+      "minimum": 1024,
+      "description": "Maximum bytes read from a Setup Factory 3.1 launcher executable."
+    }
+  }
+}

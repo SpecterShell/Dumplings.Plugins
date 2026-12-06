@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "PreferencePath": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Path to Preference.yaml, resolved relative to the host root when not absolute."
+    },
+    "ApplyDefaultParameterValues": {
+      "type": "boolean",
+      "description": "Populate DumplingsDefaultParameterValues from Preference.DefaultParameterValues."
+    },
+    "InstallMissingModules": {
+      "type": "boolean",
+      "description": "Install PowerShell modules listed in Preference.PowerShellModules when missing."
+    }
+  }
+}

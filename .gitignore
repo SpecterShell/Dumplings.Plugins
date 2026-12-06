@@ -1,0 +1,29 @@
+# .NET build output
+**/bin/
+**/obj/
+*.user
+*.suo
+*.nupkg
+*.snupkg
+TestResults/
+
+# Pester and coverage
+testResults*.xml
+coverage.xml
+
+# Temporary and backup files
+*.tmp
+*.bak
+*.orig
+*.swp
+*.swo
+*.log
+*.trx
+*.dmp
+
+# Operating system and editor files
+Thumbs.db
+desktop.ini
+.DS_Store
+.vs/
+.idea/

@@ -1,0 +1,57 @@
+name: Plugin checkout
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: windows-2025
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Test standalone parsers without task dependencies
+      shell: pwsh
+      run: ./Utilities/Test-PluginCheckout.ps1 -ParsersOnly
+    - name: Check out the Core descriptor tools
+      uses: actions/checkout@v4
+      with:
+        repository: SpecterShell/Dumplings.Core
+        path: .core-checkout
+        persist-credentials: false
+    - name: Build the standalone Advanced Installer archive
+      shell: pwsh
+      run: ./Utilities/Export-InstallerPluginArchive.ps1 -Plugin Installer.AdvancedInstaller -Destination (Join-Path $env:RUNNER_TEMP 'AdvancedInstaller.zip') -CorePath (Join-Path $PWD '.core-checkout')
+    - uses: actions/upload-artifact@v4
+      with:
+        name: AdvancedInstaller
+        path: ${{ runner.temp }}/AdvancedInstaller.zip
+        if-no-files-found: error
+    - id: modules
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: ${{ runner.temp }}/PluginHostModules
+        key: plugin-host-windows-PowerHTML-0.2.0-yaml-0.4.12
+    - name: Restore dependencies for the full checkout host
+      if: steps.modules.outputs.cache-hit != 'true'
+      shell: pwsh
+      run: |
+        $path = New-Item -ItemType Directory -Force (Join-Path $env:RUNNER_TEMP 'PluginHostModules')
+        Save-PSResource -Name PowerHTML -Version 0.2.0 -Repository PSGallery -Path $path -TrustRepository -ErrorAction Stop
+        Save-PSResource -Name powershell-yaml -Version 0.4.12 -Repository PSGallery -Path $path -TrustRepository -ErrorAction Stop
+    - name: Test the full checkout host
+      shell: pwsh
+      run: |
+        $env:PSModulePath = (Join-Path $env:RUNNER_TEMP 'PluginHostModules') + [IO.Path]::PathSeparator + $env:PSModulePath
+        $preset = Join-Path $PWD '.checkout-smoke.yaml'
+        $rows = @(
+          "- { id: store, name: 'core:plugin-store', config: { path: . } }"
+          '- { name: WinGet.Authoring }'
+          '- { name: Installer.Toolkit }'
+          '- { name: Credentials.Token }'
+        )
+        try {
+          [IO.File]::WriteAllLines($preset, $rows)
+          ./Utilities/Test-PluginCheckout.ps1 -CorePath (Join-Path $PWD '.core-checkout') -PresetPath $preset
+        } finally {
+          Remove-Item -LiteralPath $preset -Force -ErrorAction SilentlyContinue
+        }

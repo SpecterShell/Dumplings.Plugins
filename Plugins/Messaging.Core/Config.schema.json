@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "IntervalSeconds",
+    "MaximumRetryDelaySeconds",
+    "MaximumTotalRetryDelaySeconds",
+    "DrainTimeoutSeconds"
+  ],
+  "properties": {
+    "IntervalSeconds": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 2147483647
+    },
+    "MaximumRetryDelaySeconds": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 2147483647
+    },
+    "MaximumTotalRetryDelaySeconds": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 2147483647
+    },
+    "DrainTimeoutSeconds": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 2147483647
+    },
+    "TaskStatusLogLimit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 10000
+    },
+    "TaskStatusTextLimit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65536
+    },
+    "TaskStatusErrorLimit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65536
+    }
+  }
+}

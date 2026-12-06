@@ -1,0 +1,4 @@
+This is the first file in the solid Zstandard chunk.
+It must precede the selected file and remain independently extractable.
+The installer and both files are fixtures for static parser tests.
+The installer and both files are fixtures for static parser tests.

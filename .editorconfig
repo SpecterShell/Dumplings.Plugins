@@ -1,0 +1,45 @@
+# EditorConfig
+# https://EditorConfig.org
+
+# top-most EditorConfig file
+root = true
+
+[*]
+# Windows-style newlines
+end_of_line = crlf
+# Unix-style newline ending
+insert_final_newline = true
+# Remove any whitespace characters preceding newline characters
+trim_trailing_whitespace = true
+# UTF-8, not UTF-8 with BOM
+charset = utf-8
+
+# YAML sequences under a mapping key are written without extra indentation:
+#   key:
+#   - item
+[*.{ps1,psm1,psd1,json,yml,yaml}]
+indent_style = space
+indent_size = 2
+
+[*.cs]
+indent_style = space
+indent_size = 4
+csharp_new_line_before_open_brace = all
+csharp_new_line_before_else = true
+csharp_new_line_before_catch = true
+csharp_new_line_before_finally = true
+csharp_indent_case_contents = true
+csharp_indent_switch_labels = true
+csharp_space_after_cast = false
+csharp_prefer_braces = true:silent
+dotnet_sort_system_directives_first = true
+dotnet_separate_import_directive_groups = false
+
+[*.{csproj,props,targets,xml}]
+indent_style = space
+indent_size = 2
+
+[*.sh]
+end_of_line = lf
+indent_style = space
+indent_size = 2

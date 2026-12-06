@@ -1,0 +1,8 @@
+LIBRARY AdvancedInstaller7z
+EXPORTS
+    Dump7zOpen
+    Dump7zClose
+    Dump7zCount
+    Dump7zEntry
+    Dump7zName
+    Dump7zDecode

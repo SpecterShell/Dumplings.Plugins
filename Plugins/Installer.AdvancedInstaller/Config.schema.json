@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "MaximumConfigurationSize": {
+      "type": "integer",
+      "minimum": 4096,
+      "description": "Maximum accepted Advanced Installer INI configuration size in bytes."
+    },
+    "MaximumReadBytes": {
+      "type": "integer",
+      "minimum": 4096,
+      "description": "Default maximum outer stream bytes read during partial embedded MSI inspection."
+    },
+    "MaximumMsiReadBytes": {
+      "type": "integer",
+      "minimum": 4096,
+      "maximum": 33554432,
+      "description": "Default maximum MSI stream bytes read during partial embedded MSI inspection."
+    }
+  }
+}

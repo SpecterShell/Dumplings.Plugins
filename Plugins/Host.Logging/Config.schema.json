@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "DefaultLevel": {
+      "type": "string",
+      "enum": [
+        "Verbose",
+        "Log",
+        "Info",
+        "Warning",
+        "Error"
+      ],
+      "description": "Default log severity used when callers omit -Level."
+    },
+    "Identifier": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Default prefix segments prepended to host log messages."
+    }
+  }
+}

@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "Reader": {
+      "type": "string",
+      "enum": [
+        "Native",
+        "Managed"
+      ],
+      "description": "Full MSI inspection backend: Native (Windows Installer DTF) or Managed (portable CFB reader)."
+    },
+    "MaximumReadBytes": {
+      "type": "integer",
+      "minimum": 4096
+    },
+    "StreamExportMaximumBytes": {
+      "type": "integer",
+      "minimum": 1024
+    },
+    "StreamExportMaximumReadBytes": {
+      "type": "integer",
+      "minimum": 1024
+    },
+    "ExtractionMaximumExpandedBytes": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "ExtractionMaximumDecodedBytes": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "ExtractionCatalogMaximumReadBytes": {
+      "type": "integer",
+      "minimum": 1024
+    },
+    "ExtractionMaximumCabinetEntries": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "ConditionMaximumTokenCount": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "ConditionMaximumDepth": {
+      "type": "integer",
+      "minimum": 1
+    }
+  }
+}

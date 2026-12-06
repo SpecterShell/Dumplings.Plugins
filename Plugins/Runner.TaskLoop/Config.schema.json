@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "TasksPath": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Default directory containing task folders, resolved relative to the host root when not absolute."
+    },
+    "TaskDirectory": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Alias for TasksPath retained for backward compatibility."
+    },
+    "ThrottleLimit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65535,
+      "description": "Maximum number of concurrent task workers."
+    },
+    "LazyPluginImport": {
+      "type": "boolean",
+      "description": "Allow worker runspaces to defer importing Activation='Lazy' plugin modules until first use."
+    },
+    "MeasurePerformance": {
+      "type": "boolean",
+      "description": "Write sanitized aggregate performance measurements to Outputs/performance.json."
+    },
+    "PassThru": {
+      "type": "boolean",
+      "description": "Return detached task results from the host entrypoint."
+    }
+  }
+}

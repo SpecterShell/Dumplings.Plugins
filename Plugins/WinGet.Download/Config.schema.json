@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "ConnectionTimeoutSeconds",
+    "OperationTimeoutSeconds",
+    "MaximumRetryCount",
+    "RetryIntervalSec",
+    "MaximumRetryDelaySeconds",
+    "MaximumTotalRetryDelaySeconds"
+  ],
+  "properties": {
+    "ConnectionTimeoutSeconds": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 2147483647
+    },
+    "OperationTimeoutSeconds": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 2147483647
+    },
+    "MaximumRetryCount": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 2147483647
+    },
+    "RetryIntervalSec": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 2147483647
+    },
+    "MaximumRetryDelaySeconds": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 2147483647
+    },
+    "MaximumTotalRetryDelaySeconds": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 2147483647
+    }
+  }
+}

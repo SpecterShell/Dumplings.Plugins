@@ -1,0 +1,83 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "MaxBackwardPeScan": {
+      "type": "integer",
+      "minimum": 1024
+    },
+    "MaxCustomSignatureScan": {
+      "type": "integer",
+      "minimum": 1024
+    },
+    "MaxFileSize": {
+      "type": "integer",
+      "minimum": 1024
+    },
+    "MaxHeaderSize": {
+      "type": "integer",
+      "minimum": 1024
+    },
+    "MaxEntryCount": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "MaxExtensionRecordSamples": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "MaxFullSimulationEntries": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "MaxExtractionFileCount": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "DefaultMaximumExpandedBytes": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "MaxVirtualFileBytes": {
+      "type": "integer",
+      "minimum": 1024
+    },
+    "DefaultLanguage": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "MaxWatchdogMultiplier": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "MaxBranchPaths": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "MaxBranchDepth": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "TargetWindowsMajor": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "TargetWindowsMinor": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "TargetWindowsBuild": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "TargetWindowsProduct": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "TargetWindowsServicePack": {
+      "type": "integer",
+      "minimum": 0
+    }
+  }
+}

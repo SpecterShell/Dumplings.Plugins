@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "Enabled": {
+      "type": "boolean",
+      "description": "Always enable sanitized aggregate performance recording even when -MeasurePerformance is not passed."
+    },
+    "OutputFileName": {
+      "type": "string",
+      "minLength": 1,
+      "description": "JSON file name written under the host OutputPath when the host stops."
+    }
+  }
+}

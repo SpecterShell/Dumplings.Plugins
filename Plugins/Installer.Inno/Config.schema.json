@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "MaximumDisassemblyCharacters": {
+      "type": "integer",
+      "minimum": 1024,
+      "maximum": 16777216,
+      "description": "Default maximum characters retained from optional Pascal Script disassembly."
+    },
+    "MaximumExpandedBytes": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Default maximum aggregate bytes written during Inno Setup extraction."
+    },
+    "MaximumDecompressedBlockSize": {
+      "type": "integer",
+      "minimum": 1048576,
+      "description": "Maximum accepted decompressed Inno Setup metadata block size in bytes."
+    },
+    "MaximumEntryStringSize": {
+      "type": "integer",
+      "minimum": 1024,
+      "description": "Maximum serialized byte length accepted for one Inno entry string."
+    },
+    "MaximumFileEntryPathScan": {
+      "type": "integer",
+      "minimum": 256,
+      "description": "Maximum candidate bytes scanned when locating file-entry paths."
+    },
+    "MaximumCompiledCodeSize": {
+      "type": "integer",
+      "minimum": 65536,
+      "description": "Maximum accepted compiled Pascal Script bytecode size in bytes."
+    }
+  }
+}

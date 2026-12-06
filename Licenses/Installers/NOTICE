@@ -1,0 +1,5 @@
+Dumplings installer parsers
+
+License terms vary by file. Keep source headers, the applicable licenses and
+THIRD-PARTY-NOTICES.md with redistributed parser code. The Inno export also
+includes the IFPSLib and dependency notices under Assets/Licenses.

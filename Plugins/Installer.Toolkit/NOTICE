@@ -1,0 +1,7 @@
+Installer.Toolkit
+Copyright 2025 SpecterShell
+
+See LICENSE and the source headers for Toolkit code.
+THIRD-PARTY-NOTICES.md covers the bundled WiX DTF cabinet libraries,
+SharpCompress and ZstdSharp, with their license texts under Assets/Licenses.
+The WiX source archive is Source/ThirdParty/WiX-3.14.1-source.zip.

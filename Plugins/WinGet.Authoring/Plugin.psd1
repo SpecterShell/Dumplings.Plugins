@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: Apache-2.0
+@{
+  Id                = 'WinGet.Authoring'
+  Version           = '0.1.0'
+  Description       = 'Create and edit WinGet manifest models and document sets.'
+  License           = 'Apache-2.0'
+  PowerShellVersion = '7.4'
+  Dependencies      = @(
+    'WinGet.Analysis', 'WinGet.Download', 'WinGet.Manifest'
+    'WinGet.Repository'
+  )
+  Modules           = @('Libraries/WinGet/WinGetManifestAuthoring.psm1')
+}

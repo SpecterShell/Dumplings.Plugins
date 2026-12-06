@@ -1,0 +1,4 @@
+Installer.CreateInstall
+Copyright 2025 SpecterShell
+
+The bundled Gentee decoder is MIT licensed. The SharpCompress companion retains the LGPL-2.1-or-later and MIT terms in `Assets/Providers/SharpCompress.Gentee`.

@@ -1,0 +1,27 @@
+# WinGet.Repository.GitHub
+
+Publish `winget.repository.read`, `winget.repository.write`, and `winget.repository.pull-request` over one configured GitHub client. Use PowerShell 7.4 or later. Activation creates the client without making requests.
+
+Load this owner through Core or run `. ./Import-Plugins.ps1 -Plugin WinGet.Repository.GitHub` from a standalone export. `Plugin.psd1` loads the Git transport and repository dependencies. Importing `WinGet.Repository.GitHub.psm1` directly only exposes the definition factory after its dependencies are loaded. It does not load the transport.
+
+## Configuration
+
+Select an instance through the [plugin store](../../README.md#loading). Configure `Owner`, `Repository`, and `ManifestPath`, with an empty path for the repository root. `Ref` selects the baseline ref. Bind `credential.token` to a [credential instance](../Credentials.Token/README.md), whose account can differ from the repository owner. This explicit service binding is distinct from the ordinary API wrapper's environment token.
+
+## Reads and writes
+
+Read results report `Found` or typed absence. API, permission, and document errors throw. `Provenance.Revision` identifies the resolved commit. Pass `GetVersions`' `Snapshot` to the three-argument `ReadManifests` overload to retain that Git tree. The two-argument form resolves the ref again.
+
+Writes require an explicit branch and expected head. `Commit` returns the expected SHA without writing when content already matches. For an existing topic branch, `GetPlanCommit(ref, changes)` rejects changes outside the approved set. Keep the original base SHA in `changes.BaseSha`. `IsPlanApplied(ref, changes)` checks the complete plan against the current target without writing.
+
+`FastForward` attempts one non-forced update per fork/upstream branch pair in a Core run. Reads do not synchronize forks. `OpenPullRequest` reconciles duplicates and ambiguous responses against planned repositories, refs, and head SHA. A supplied `TestChanges` callback can also qualify the PR diff.
+
+`CreateBranchFromTarget(topic, sha, target, baseRef)` first uses the reference API. A specific missing-object response can select Git transport after the fork relationship is verified. It fetches the pinned upstream commit and creates only an absent topic branch. Existing refs and the fork's base branch are never overwritten. The temporary workspace is removed on success, failure or cancellation. Authentication is scoped to the Git child process.
+
+Policy consumers can read the bound account, inspect complete PR file lists, read manifests at a pinned PR head and obtain exact version-removal paths. Search results are hints and do not serve as package evidence. PR reads verify the configured base repository, and fork reads reuse the explicitly bound credential.
+
+Use [WinGet.Publication](../WinGet.Publication/README.md) for coordinated manifest publication. The repository client alone does not apply task submission policy or port every safeguard from [WinGet.Submission](../WinGet.Submission/README.md). Direct Core hosts use `New-WinGetGitHubRepositoryDefinition` to define the same services.
+
+## License
+
+[Apache-2.0](LICENSE).

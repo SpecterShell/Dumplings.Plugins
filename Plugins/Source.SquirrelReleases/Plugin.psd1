@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0
+@{
+  Id                = 'Source.SquirrelReleases'
+  Version           = '0.1.0'
+  Description       = 'Reads public Squirrel.Windows RELEASES feeds.'
+  License           = 'Apache-2.0'
+  PowerShellVersion = '7.4'
+  Dependencies      = @()
+  Modules           = @('Source.SquirrelReleases.psm1')
+  Runtime           = 'Runtime.ps1'
+}

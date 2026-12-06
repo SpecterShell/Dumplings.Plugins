@@ -1,0 +1,15 @@
+* text=auto eol=crlf
+*.sh text eol=lf
+*.cs diff=csharp
+
+# Keep the SDK author's notice byte-for-byte, including its original line endings.
+Plugins/Installer.AdvancedInstaller/Assets/Licenses/LZMA-SDK.txt -text -whitespace
+
+*.dll binary
+*.exe binary
+*.zip binary
+*.cab binary
+*.msi binary
+*.png binary
+*.bin binary
+*.pdb binary

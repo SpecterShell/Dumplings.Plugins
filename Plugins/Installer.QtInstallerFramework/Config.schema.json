@@ -1,0 +1,75 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "MaxCookieSearchBytes": {
+      "type": "integer",
+      "minimum": 1024
+    },
+    "MaxMetaResourceCount": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "MaxResourceCollectionCount": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "MaxResourceCount": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "MaxComponentCount": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "MaxOperationCount": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "MaxOperationBytes": {
+      "type": "integer",
+      "minimum": 1024
+    },
+    "MaxByteArrayLength": {
+      "type": "integer",
+      "minimum": 1024
+    },
+    "MaxXmlScanBytes": {
+      "type": "integer",
+      "minimum": 1024
+    },
+    "MaxTextEvidenceBytes": {
+      "type": "integer",
+      "minimum": 1024
+    },
+    "MaxJavaScriptResourceCount": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "MaxJavaScriptTotalCharacters": {
+      "type": "integer",
+      "minimum": 1024
+    },
+    "MaxJavaScriptAssignmentCount": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "MaxPackageMetadataCount": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "MaxExecutableScanBytes": {
+      "type": "integer",
+      "minimum": 1024
+    },
+    "MaxExpandedBytes": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "MaxExpandedFiles": {
+      "type": "integer",
+      "minimum": 1
+    }
+  }
+}

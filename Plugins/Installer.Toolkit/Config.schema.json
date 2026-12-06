@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "EnabledFamilies": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Optional allowlist of installer family IDs or aliases enabled in this pipeline realm."
+    },
+    "DisabledFamilies": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Installer family IDs or aliases excluded from this pipeline realm."
+    },
+    "DisabledTiers": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "Container",
+          "Structured",
+          "Wrapper",
+          "Known"
+        ]
+      },
+      "description": "Priority tiers excluded from this pipeline realm."
+    },
+    "CopyBufferBytes": {
+      "type": "integer",
+      "minimum": 4096
+    },
+    "PatternSearchChunkBytes": {
+      "type": "integer",
+      "minimum": 4096
+    },
+    "SeekableMemoryThresholdBytes": {
+      "type": "integer",
+      "minimum": 4096
+    },
+    "PeMaximumResources": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "PeMaximumResourceBytes": {
+      "type": "integer",
+      "minimum": 1024
+    },
+    "PePartialMaximumReadBytes": {
+      "type": "integer",
+      "minimum": 1024
+    },
+    "CabinetMaximumEntries": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "CabinetMaximumExpandedBytes": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "CabinetMaximumDecodedBytes": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "CabinetPartialMaximumReadBytes": {
+      "type": "integer",
+      "minimum": 1024
+    },
+    "ZipMemberMaximumReadBytes": {
+      "type": "integer",
+      "minimum": 1024
+    },
+    "ArchiveMaximumExpandedBytes": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "ArchiveMaximumEntries": {
+      "type": "integer",
+      "minimum": 1
+    }
+  }
+}

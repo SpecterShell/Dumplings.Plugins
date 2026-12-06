@@ -1,0 +1,6 @@
+Dumplings installer plugins
+Copyright 2025 SpecterShell
+
+See the source headers and accompanying license texts for the applicable terms.
+Standalone parser modules ship dependency notices in Assets/THIRD-PARTY-NOTICES.md.
+Facade modules do not include the optional parser implementation.

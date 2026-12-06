@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "DotEnvPath": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Path to the .env file, resolved relative to the host root when not absolute."
+    },
+    "ForceUtf8Console": {
+      "type": "boolean",
+      "description": "Set Console.InputEncoding and Console.OutputEncoding to UTF-8 during the host run."
+    },
+    "OverrideExisting": {
+      "type": "boolean",
+      "description": "Overwrite existing process environment variables with values from DotEnvPath."
+    }
+  }
+}

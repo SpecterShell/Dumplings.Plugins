@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: Apache-2.0
+@{
+  Id                = 'Source.GiteeRelease'
+  Version           = '0.1.0'
+  Description       = 'Reads the latest Gitee release with a bound token.'
+  License           = 'Apache-2.0'
+  PowerShellVersion = '7.4'
+  Activation        = 'Lazy'
+  Dependencies      = @('Credentials.Token')
+  Modules           = @()
+  Runtime           = 'Runtime.ps1'
+}

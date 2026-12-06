@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "DotNetAppHostMaximumBindingLength": {
+      "type": "integer",
+      "minimum": 64,
+      "maximum": 65536,
+      "description": "Maximum UTF-8 byte length for a candidate .NET apphost bound assembly path."
+    },
+    "DotNetAppHostMaxFileBytes": {
+      "type": "integer",
+      "minimum": 65536,
+      "description": "Maximum native executable file size scanned for .NET apphost and bundle headers."
+    },
+    "DotNetAppHostStringEvidenceMaxFileBytes": {
+      "type": "integer",
+      "minimum": 65536,
+      "description": "Maximum native executable file size scanned for hostfxr/runtimeconfig apphost string markers."
+    },
+    "DotNetAppHostMaxDllMatches": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65536,
+      "description": "Maximum .dll marker occurrences inspected per native executable during apphost binding discovery."
+    },
+    "DotNetBundleMaximumEntries": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000000,
+      "description": "Maximum embedded file entries accepted from a .NET single-file bundle manifest."
+    },
+    "DotNetBundleMaximumRuntimeConfigBytes": {
+      "type": "integer",
+      "minimum": 1024,
+      "maximum": 134217728,
+      "description": "Maximum byte size accepted for an embedded .NET single-file bundle runtimeconfig.json."
+    }
+  }
+}

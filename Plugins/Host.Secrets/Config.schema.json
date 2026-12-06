@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "EnvVariable": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Environment variable containing YAML-encoded host secrets."
+    },
+    "SecretPath": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Path to Secret.yaml, resolved relative to the host root when not absolute."
+    }
+  }
+}

@@ -1,0 +1,339 @@
+# SPDX-License-Identifier: Apache-2.0
+#Requires -Version 7.4
+
+Import-Module (Join-Path $PSScriptRoot 'TaskArtifactOwner.psm1') -Scope Local -ErrorAction Stop
+
+function Compare-PackageTaskState {
+  <#
+  .SYNOPSIS
+    Stream the ordered log messages and status additions for one ordinary comparison.
+  .DESCRIPTION
+    First observation is an input: legacy tasks already have New in their status list.
+    Each event logs before appending its flags. Neither snapshot is changed.
+  .PARAMETER CurrentState
+    Candidate version and installer entries.
+  .PARAMETER LastState
+    Persisted snapshot, unused for the first observation.
+  .PARAMETER New
+    The task has no prior observation.
+  .PARAMETER Force
+    Emit the legacy forced-update flags after validating the candidate.
+  .PARAMETER CheckVersionOnly
+    Omit installer URL checks and source-identity diagnostics.
+  .OUTPUTS
+    Zero or more dictionaries with optional Message, Level and Flags, in legacy execution order.
+  #>
+  param ($CurrentState, $LastState, [bool]$New, [bool]$Force, [bool]$CheckVersionOnly)
+
+  if (-not $CurrentState.Contains('Version')) { throw 'The current state does not contain Version' }
+  if ([string]::IsNullOrWhiteSpace($CurrentState.Version)) { throw 'The current state has an empty Version' }
+  if (-not $CheckVersionOnly) {
+    foreach ($Entry in $CurrentState.Installer) {
+      if (-not $Entry.Contains('InstallerUrl')) { throw 'One of the installer entries in the current state does not contain InstallerUrl' }
+      if ([string]::IsNullOrWhiteSpace($Entry.InstallerUrl)) { throw 'One of the installer entries in the current state has an empty InstallerUrl' }
+    }
+  }
+
+  if ($Force) {
+    return @{ Message = 'Skip checking states'; Level = 'Info'; Flags = [string[]]@('Changed', 'Updated') }
+  }
+  if ($New) {
+    return @{ Message = 'New task'; Level = 'Info' }
+  }
+
+  $Comparison = ([ChunkVersion]$CurrentState.Version).CompareTo([ChunkVersion]$LastState.Version)
+  if ($Comparison -lt 0) {
+    @{ Message = "Rollbacked: $($LastState.Version) `u{2192} $($CurrentState.Version)"; Level = 'Warning'; Flags = [string[]]@('Rollbacked') }
+  }
+  if ($Comparison -gt 0) {
+    @{ Message = "Updated: $($LastState.Version) `u{2192} $($CurrentState.Version)"; Level = 'Info'; Flags = [string[]]@('Updated') }
+  }
+  if (-not $CheckVersionOnly) {
+    if ($Comparison -ge 0 -and (Compare-Object $LastState $CurrentState -Property { $_.Installer.InstallerUrl })) {
+      @{ Message = $Comparison -eq 0 ? 'Installer URLs changed' : $null; Level = 'Info'; Flags = [string[]]@('Changed') }
+    }
+    $Identities = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($Entry in $LastState.Installer) {
+      if ([string]::IsNullOrWhiteSpace($Entry.InstallerUrl)) { continue }
+      $Identity = Get-InstallerSourceIdentity -Uri $Entry.InstallerUrl
+      if ($Identity) { $null = $Identities.Add($Identity) }
+    }
+    if ($Identities.Count) {
+      $Label = $Identities.Count -eq 1 ? 'identity' : 'identities'
+      $Index = 0
+      foreach ($Entry in $CurrentState.Installer) {
+        $Index++
+        $Identity = Get-InstallerSourceIdentity -Uri $Entry.InstallerUrl
+        if ($Identity -and -not $Identities.Contains($Identity)) {
+          @{ Message = "[Installer #${Index}/$($CurrentState.Installer.Count)] The installer source $Label '$($Identities -join "', '")' changed to '$Identity'"; Level = 'Warning' }
+        }
+      }
+    }
+  }
+}
+
+function Get-DumplingsTaskStatus {
+  <#
+  .SYNOPSIS
+    Compare the task's current state and append its legacy status flags and logs.
+  .PARAMETER Context
+    Task whose current and last states are compared. No pending decision is issued.
+  #>
+  [CmdletBinding()]
+  [OutputType([string])]
+  param ([Parameter(Mandatory)]$Context)
+
+  $Arguments = @{
+    CurrentState = $Context.CurrentState; LastState = $Context.LastState
+    New = $Context.Status.Contains('New'); Force = [bool]$Global:DumplingsPreference.Force
+    CheckVersionOnly = [bool]$Context.Config.CheckVersionOnly
+  }
+  Compare-PackageTaskState @Arguments | ForEach-Object {
+    if ($_.Message) { Write-DumplingsTaskLog -Context $Context -Message $_.Message -Level $_.Level }
+    if ($_.Flags) { $Context.Status.AddRange($_.Flags) }
+  }
+  return ($Context.Status -join '|')
+}
+
+function Get-TaskUpdateArtifactOwner {
+  param ($Context, [switch]$Required)
+
+  $OwnerType = ([Management.Automation.PSTypeName]'Dumplings.Tasks.TaskArtifactOwner').Type
+  if ($OwnerType -and $Context.ArtifactOwner -is $OwnerType) {
+    if ($Context.ArtifactOwner.IsDisposed) { throw 'The task artifact owner has been disposed.' }
+    return $Context.ArtifactOwner
+  }
+  if (-not $Required) { return }
+  throw 'Tracked decisions require a task context with an ArtifactOwner for tracking file cleanup.'
+}
+
+function Get-DumplingsTaskUpdate {
+  <#
+  .SYNOPSIS
+    Compare a candidate release without applying it or invoking publishing effects.
+  .PARAMETER Context
+    Task context whose ArtifactOwner manages the lifetime of accepted tracking downloads.
+    PendingTaskUpdate identifies the latest decision by reference, separately from legacy checks.
+  .PARAMETER CurrentState
+    Candidate to check. Defaults to the context's current state. The returned candidate is detached.
+  .PARAMETER LastState
+    Prior snapshot. Omit to use the context's prior state; pass null for a first observation.
+  .PARAMETER InstallerTracking
+    Get-PackageTaskInstallerUpdate options. Only this parameter set probes or downloads installers.
+    Custom callback paths are borrowed unless the callback transfers ownership.
+  .PARAMETER Force
+    Ignore prior evidence. Defaults to the runner's Force preference.
+  .PARAMETER CheckVersionOnly
+    Skip ordinary URL validation, comparison and source warnings. Defaults to task configuration.
+  .PARAMETER RecordCheck
+    For an ordinary task, record its status and comparison log immediately so they survive an error during enrichment.
+    Does not adopt the candidate, write state, queue a notification or submit. Omit for a detached comparison.
+  .OUTPUTS
+    A decision with ordered StatusFlags, action flags before permission gates, and diagnostic warnings.
+    Tracked decisions also expose the artifact records, URL-to-file map and hash evidence.
+  #>
+  [CmdletBinding(DefaultParameterSetName = 'Ordinary')]
+  param (
+    [Parameter(Mandatory)]$Context,
+    [ValidateNotNull()][Collections.IDictionary]$CurrentState = $Context.CurrentState,
+    [AllowNull()][Collections.IDictionary]$LastState = $Context.LastState,
+    [Parameter(Mandatory, ParameterSetName = 'Tracked')][Collections.IDictionary]$InstallerTracking,
+    [Parameter(ParameterSetName = 'Ordinary')][switch]$RecordCheck,
+    [switch]$Force = [bool]$Global:DumplingsPreference.Force,
+    [switch]$CheckVersionOnly = [bool]$Context.Config.CheckVersionOnly
+  )
+
+  # PackageTask initializes a placeholder LastState when State.yaml is absent.
+  if (-not $PSBoundParameters.ContainsKey('LastState') -and 'New' -in $Context.Status -and [string]::IsNullOrWhiteSpace($LastState.Version)) { $LastState = $null }
+  $LastState = Copy-Object $LastState
+  $Result = $null
+  $Flags = [Collections.Generic.List[string]]::new()
+  $Warnings = [Collections.Generic.List[string]]::new()
+  $LogEntries = [Collections.Generic.List[object]]::new()
+  $Tracked = $PSCmdlet.ParameterSetName -eq 'Tracked'
+  $Owner = Get-TaskUpdateArtifactOwner -Context $Context -Required:$Tracked
+  $PreviousUpdate = $Context.PendingTaskUpdate
+  $Registered = $false
+  if ($Tracked) {
+    # The tracker copies discovery data and needs no live task, signature cache or logger.
+    $View = @{ CurrentState = $CurrentState; LastState = $LastState ?? @{}; Status = @() }
+    $Result = Get-PackageTaskInstallerUpdate -Task $View -Options $InstallerTracking -Force:$Force
+  }
+
+  try {
+    if ($Tracked) {
+      # Rejected downloads and unused callback destinations have already been released.
+      $Result.OwnedFiles = [string[]]@($Result.OwnedFiles | Where-Object { $Result.Accepted -and $_ -in $Result.Files.Values })
+      $Warnings.AddRange([string[]]$Result.Warnings)
+      foreach ($Warning in $Result.Warnings) { $LogEntries.Add(@{ Message = $Warning; Level = 'Warning' }) }
+      $Candidate = $Result.CandidateState
+    } else {
+      $Candidate = Copy-Object $CurrentState
+    }
+    if ($null -eq $Result -or $Result.NeedsMetadata) {
+      if ($null -eq $LastState) { $Flags.Add('New') }
+      foreach ($Change in Compare-PackageTaskState -CurrentState $Candidate -LastState $LastState -New ($null -eq $LastState) -Force $Force -CheckVersionOnly $CheckVersionOnly) {
+        if ($Change.Flags) { $Flags.AddRange($Change.Flags) }
+        if ($Change.Message) { $LogEntries.Add($Change) }
+        if ($Change.Level -eq 'Warning') { $Warnings.Add($Change.Message) }
+      }
+    }
+    if ($Tracked) {
+      if ($Result.Outcome -eq 'Rebuilt') { $Flags.Add('Rebuilt') }
+      $LogEntries.Add(@{ Message = "Installer tracking: $($Result.Outcome)"; Level = 'Info' })
+    } else {
+      $Outcome = if ($Force) { 'Forced' } elseif ($Flags.Count) { $Flags[0] } else { 'Unchanged' }
+      $Enrich = $Outcome -in 'Forced', 'Updated', 'Changed', 'New'
+      $Result = [pscustomobject]@{
+        Outcome = $Outcome; Accepted = $Outcome -ne 'Rollbacked'; CandidateState = $Candidate
+        NeedsMetadata = $Enrich; ShouldWrite = $Enrich; ShouldMessage = 'Changed' -in $Flags -or 'Updated' -in $Flags
+        ShouldSubmit = 'Updated' -in $Flags; Completed = $false
+      }
+    }
+    if ($RecordCheck) {
+      $Messaging = $Context.MessageEnabled
+      $Context.MessageEnabled = $false
+      try {
+        $Context.Status.Clear()
+        $Context.Status.AddRange($Flags)
+        foreach ($Entry in $LogEntries) { Write-DumplingsTaskLog -Context $Context -Message $Entry.Message -Level $Entry.Level }
+        $LogEntries.Clear()
+      } finally { $Context.MessageEnabled = $Messaging }
+    }
+    # Enrichment can edit CandidateState in place, so it cannot serve as the evidence baseline.
+    $CheckedTracking = if ($Tracked -and $Result.Accepted) {
+      @{
+        Record = Copy-Object $Candidate.InstallerTracking
+        Hashes = [string[]]@(foreach ($Entry in $Candidate.Installer) { [string]$Entry.InstallerSha256 })
+      }
+    }
+    $Result | Add-Member -NotePropertyMembers @{
+      LastState = $LastState; StatusFlags = $Flags.ToArray(); Diagnostics = $Warnings.ToArray(); Warnings = $Warnings.ToArray()
+      LogEntries = $LogEntries.ToArray(); LogOffset = $Context.Logs.Count
+      CheckedVersion  = [string]$Candidate.Version
+      CheckedUrls     = [string[]]@(foreach ($Entry in $Candidate.Installer) { [string]$Entry.InstallerUrl })
+      CheckedTracking = $CheckedTracking
+      TrackingOwner   = $Tracked ? $Owner : $null
+    } -Force -ErrorAction Stop
+    if ($Context -is [Collections.IDictionary]) {
+      $Context['PendingTaskUpdate'] = $Result
+    } else {
+      $Context | Add-Member -NotePropertyName PendingTaskUpdate -NotePropertyValue $Result -Force -ErrorAction Stop
+    }
+    $Registered = $true
+    if ($Tracked -and $Result.Accepted) {
+      $Owner.Track($Result.Files, [string[]]$Result.OwnedFiles)
+    } elseif ($Owner) {
+      $Owner.Supersede()
+    }
+    return $Result
+  } catch {
+    if ($Registered) {
+      if ($Context -is [Collections.IDictionary]) { $Context['PendingTaskUpdate'] = $PreviousUpdate }
+      else { $Context.PendingTaskUpdate = $PreviousUpdate }
+    }
+    if ($Tracked -and $Result.OwnedFiles.Count) { $Owner.Rollback([string[]]$Result.OwnedFiles) }
+    throw
+  }
+}
+
+function Complete-DumplingsTaskUpdate {
+  <#
+  .SYNOPSIS
+    Apply the task's latest decision and run its scheduled effects once.
+  .PARAMETER Context
+    Package task that issued the decision. An accepted snapshot becomes this task's state for hooks and subsequent operations.
+  .PARAMETER Update
+    Result of Get-DumplingsTaskUpdate on this context. Repeating completion is a no-op, including after a partially failed submission.
+  .PARAMETER CurrentState
+    Enriched snapshot. Defaults to the decision's candidate. If the version or installer URLs change, check the new candidate first.
+    A tracked snapshot must retain its checked tracking record and installer hashes, even when enriched in place.
+  .PARAMETER RecoverableSubmission
+    Record the original submission intent in the accepted snapshot for an opted-in version bump.
+  .OUTPUTS
+    None. Writing, messaging and submission retain the runner's permission gates.
+  #>
+  [CmdletBinding()]
+  param (
+    [Parameter(Mandatory)]$Context,
+    [Parameter(Mandatory)]$Update,
+    [ValidateNotNull()][Collections.IDictionary]$CurrentState = $Update.CandidateState,
+    [switch]$RecoverableSubmission
+  )
+  if (-not [object]::ReferenceEquals($Context.PendingTaskUpdate, $Update)) { throw 'Task update belongs to another task or has been superseded by a newer check.' }
+  if ($Update.Completed) { return }
+  if ($Update.TrackingOwner -and (-not [object]::ReferenceEquals($Context.ArtifactOwner, $Update.TrackingOwner) -or $Update.TrackingOwner.IsDisposed)) {
+    throw 'The artifact owner for this task update has changed or has been disposed.'
+  }
+  if ($Update.Accepted) {
+    $Urls = [string[]]@(foreach ($Entry in $CurrentState.Installer) { [string]$Entry.InstallerUrl })
+    if ([string]$CurrentState.Version -cne $Update.CheckedVersion -or -not (Test-ObjectValueEqual $Urls $Update.CheckedUrls)) {
+      throw 'The version or installer URLs changed after the check. Get a new task update before completing it.'
+    }
+    if ($Update.CheckedTracking) {
+      if (-not (Test-ObjectValueEqual $CurrentState.InstallerTracking $Update.CheckedTracking.Record)) {
+        throw 'The state must retain the checked installer tracking record.'
+      }
+      for ($Index = 0; $Index -lt $Update.CheckedTracking.Hashes.Count; $Index++) {
+        if ($Update.CheckedTracking.Hashes[$Index] -ine $CurrentState.Installer[$Index].InstallerSha256) {
+          throw 'The state must retain the checked installer hashes.'
+        }
+      }
+    }
+    $Snapshot = Copy-Object $CurrentState
+    if ($RecoverableSubmission -and $Context.Config.StateFormat -eq 2 -and $Update.ShouldWrite -and $Update.ShouldSubmit -and
+      $Global:DumplingsPreference['EnableWrite'] -and $Global:DumplingsPreference['EnableSubmit'] -and !$Global:DumplingsPreference['Dry'] -and
+      $Update.LastState.Version -and [ChunkVersion]$Snapshot.Version -gt [ChunkVersion]$Update.LastState.Version) {
+      $Snapshot.FullSubmissionIntent = [ordered]@{
+        Repository          = Get-WinGetSubmissionRepository -Config $Context.Config -IceBinding
+        ReferenceIdentifier = $Context.Config['WinGetPackageIdentifier'] ?? $Context.Config['WinGetIdentifier']
+        PackageIdentifier   = Get-PackageTaskIdentifier -Config $Context.Config
+        PackageVersion      = [string]($Snapshot.RealVersion ?? $Snapshot.Version)
+      }
+    }
+  }
+
+  # Consume the ticket before logging, disk writes or transport calls. A failure must not replay earlier effects.
+  $Update.Completed = $true
+  $Context.Status.Clear()
+  $Context.Status.AddRange([string[]]$Update.StatusFlags)
+  $Messaging = $Context.MessageEnabled
+  $Context.MessageEnabled = $false
+  try {
+    $Start = $Context.Logs.Count
+    if ($Update.Accepted) {
+      $Context.CurrentState = $Snapshot
+      $Context.LastState = (Copy-Object $Update.LastState) ?? [ordered]@{ Version = $null; Installer = @(); Locale = @() }
+      # An observation about this release may update its own log after Write, never a previously written log.
+      if ($Context.InstallerSignatureRecords -is [Collections.IDictionary]) {
+        $Context.WrittenStatePath = $null
+        $Context.InstallerSignatureRecords.Clear()
+        $Context.InstallerSignatureFiles.Clear()
+        $Context.InstallerSignatureSources.Clear()
+      }
+      if ($Update.TrackingOwner) {
+        $Update.TrackingOwner.Adopt($Update.Files)
+        foreach ($Path in $Update.FileEvidence.Keys) { $Context.InstallerFileEvidence[$Path] = $Update.FileEvidence[$Path] }
+        # Signer observations belong to the accepted state. Never redownload a file just to inspect its signature.
+        if ($Update.Files.Count -and $Context.InstallerSignatureRecords -is [Collections.IDictionary]) { Register-PackageTaskCachedInstallerSignature -Task $Context }
+      }
+    }
+    foreach ($Entry in $Update.LogEntries) { Write-DumplingsTaskLog -Context $Context -Message $Entry.Message -Level $Entry.Level }
+    # Keep check diagnostics ahead of warnings logged by the task during candidate enrichment.
+    if ($Start -gt $Update.LogOffset -and $Context.Logs.Count -gt $Start) {
+      $CheckLogs = $Context.Logs.GetRange($Start, $Context.Logs.Count - $Start)
+      $Context.Logs.RemoveRange($Start, $CheckLogs.Count)
+      $Context.Logs.InsertRange($Update.LogOffset, $CheckLogs)
+    }
+  } finally { $Context.MessageEnabled = $Messaging }
+  if (-not $Update.Accepted) { return }
+  if ($Update.NeedsMetadata) { Show-DumplingsTaskState -Context $Context }
+  if ($Update.ShouldWrite) { Write-DumplingsTaskState -Context $Context }
+  if ($Update.ShouldMessage) {
+    # Submission logs update the state notification in the same queue session.
+    Send-DumplingsTaskMessage -Context $Context -FollowLog
+  }
+  if ($Update.ShouldSubmit) { Submit-DumplingsTaskManifest -Context $Context }
+}
+
+Export-ModuleMember -Function New-DumplingsTaskArtifactOwner, Get-DumplingsTaskStatus, Get-DumplingsTaskUpdate, Complete-DumplingsTaskUpdate, Compare-PackageTaskState

@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "Backend": {
+          "const": "Anonymous"
+        }
+      },
+      "required": [
+        "Backend"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "Backend": {
+          "const": "Environment"
+        },
+        "EnvironmentVariable": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+        }
+      },
+      "required": [
+        "Backend",
+        "EnvironmentVariable"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "Backend": {
+          "const": "LocalYaml"
+        },
+        "Path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "Key": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "Backend",
+        "Path",
+        "Key"
+      ],
+      "additionalProperties": false
+    }
+  ]
+}
