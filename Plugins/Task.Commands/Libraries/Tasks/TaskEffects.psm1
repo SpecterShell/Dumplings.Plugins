@@ -54,7 +54,7 @@ function Write-DumplingsTaskLog {
   .PARAMETER Level
     Task log severity. Error does not throw. Verbose uses the task's existing verbose log behavior.
   .PARAMETER ErrorRecord
-    Caught error to log at the selected level. Use -Verbose for its source location and stack.
+    Caught error to log at the selected level. Writes the formatted ErrorRecord (with script location) to the host; use -Verbose for the script stack trace.
   .PARAMETER NoNotify
     Record the log without refreshing the adopted state's notification.
   .OUTPUTS
@@ -93,6 +93,7 @@ function Write-DumplingsTaskLog {
     $Message = if ($Message) { "${Message}: $Detail" } else { $Detail }
   }
   Write-TaskEffectConsole $Message $Level
+  if ($PSCmdlet.ParameterSetName -eq 'Caught') { $ErrorRecord | Out-Host }
   if ($Level -ne 'Verbose') {
     $Logs = Get-TaskEffectField $Context Logs
     if ($null -ne $Logs) {
@@ -112,7 +113,7 @@ function Write-DumplingsTaskLog {
 function Write-DumplingsTaskWarning {
   <#
   .SYNOPSIS
-    Log a caught task error once and send its script location and stack to the verbose stream.
+    Log a caught task error once, write the formatted ErrorRecord (with location) to the host, and send its script location and stack to the verbose stream.
   .PARAMETER Context
     Task that owns the log and its notification settings.
   .PARAMETER ErrorRecord

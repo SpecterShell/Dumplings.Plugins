@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+﻿# SPDX-License-Identifier: Apache-2.0
 #Requires -Version 7.4
 
 Describe 'Explicit task effects without class methods' -Tag Unit, Offline {
@@ -57,23 +57,32 @@ Describe 'Explicit task effects without class methods' -Tag Unit, Offline {
   }
 
   It 'preserves a nonterminating caught error at Error severity' {
+    Mock Out-Host -ModuleName TaskEffects {}
     try { throw 'reader failed' } catch {
+      $Original = $_
       $output = @(Write-DumplingsTaskLog -Context $Task -Level Error -ErrorRecord $_ -ErrorAction Stop)
     }
     $output.Count | Should -Be 0
     $Task.Logs[-1] | Should -BeExactly '❌ reader failed'
+    Should -Invoke Out-Host -ModuleName TaskEffects -Times 1 -Exactly -ParameterFilter { $InputObject -eq $Original }
   }
 
-  It 'logs a caught error once without emitting diagnostics by default' {
+  It 'logs a caught error once and writes the ErrorRecord to Out-Host without emitting verbose diagnostics by default' {
+    $HostRecords = [Collections.Generic.List[object]]::new()
+    Mock Out-Host -ModuleName TaskEffects { param($InputObject) $HostRecords.Add($InputObject) }
     try { throw 'fixture failure' } catch {
+      $Original = $_
       $Output = @(Write-DumplingsTaskWarning -Context $Task -ErrorRecord $_ -Verbose:$false 4>&1)
     }
     $Output.Count | Should -Be 0
     $Task.Logs.Count | Should -Be 2
     $Task.Logs[-1] | Should -BeExactly '⚠️ fixture failure'
+    $HostRecords.Count | Should -Be 1
+    $HostRecords[0] | Should -Be $Original
   }
 
   It 'keeps the source location and stack on the verbose stream and multiline details out of the warning' {
+    Mock Out-Host -ModuleName TaskEffects {}
     try { throw "fixture failure`nextra details" } catch {
       $Original = $_
       $Trace = @(Write-DumplingsTaskWarning -Context $Task -Message 'Could not read the release notes' -ErrorRecord $_ -Verbose 4>&1)
@@ -84,6 +93,7 @@ Describe 'Explicit task effects without class methods' -Tag Unit, Offline {
     $Trace[0] | Should -BeOfType ([System.Management.Automation.VerboseRecord])
     $Trace[0].Message | Should -BeExactly "$($Original.InvocationInfo.ScriptName):$($Original.InvocationInfo.ScriptLineNumber):$($Original.InvocationInfo.OffsetInLine)"
     $Trace[1].Message | Should -BeExactly $Original.ScriptStackTrace
+    Should -Invoke Out-Host -ModuleName TaskEffects -Times 1 -Exactly -ParameterFilter { $InputObject -eq $Original }
   }
 
   It 'applies all permission gates even with explicit inputs' {
