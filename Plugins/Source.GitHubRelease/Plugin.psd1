@@ -5,7 +5,7 @@
   Description       = 'Reads the latest GitHub release and supplies standalone release services.'
   License           = 'Apache-2.0'
   PowerShellVersion = '7.4'
-  Dependencies      = @('Credentials.Token', 'Network.GitHub')
+  Dependencies      = @('Source.Core', 'Credentials.Token', 'Network.GitHub')
   Modules           = @('Source.GitHubRelease.psm1')
   Runtime           = 'Runtime.ps1'
   Defaults          = 'Defaults.psd1'

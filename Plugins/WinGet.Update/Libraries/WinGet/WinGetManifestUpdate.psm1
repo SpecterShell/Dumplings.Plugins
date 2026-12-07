@@ -46,6 +46,10 @@ function New-WinGetManifestUpdateContext {
   param ([ValidateNotNullOrWhiteSpace()][string]$ManifestVersion = (Get-WinGetAuthoringManifestVersion))
   $ManifestVersion = Get-WinGetAuthoringManifestVersion -ManifestVersion $ManifestVersion
   $Storage = Get-Variable DumplingsStorage -Scope Global -ValueOnly -ErrorAction SilentlyContinue
+  $Performance = if ($Storage) { $Storage['__DumplingsPerformance'] } else { $null }
+  if ($Performance -and $Performance.PSObject.Methods['RegisterStages']) {
+    $Performance.RegisterStages([string[]]@('Download', 'Hash', 'Parsing', 'Manifest'))
+  }
   return @{
     Files             = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
     Hashes            = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
@@ -65,7 +69,7 @@ function New-WinGetManifestUpdateContext {
     ParserResults     = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
     OwnedFiles        = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     OwnedDirectories  = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    Performance       = $(if ($Storage) { $Storage['__DumplingsPerformance'] } else { $null })
+    Performance       = $Performance
     ParserBreakdown   = $null
     ManifestVersion   = $ManifestVersion
     InstallerSchema   = Get-WinGetManifestSchema -ManifestType installer -ManifestVersion $ManifestVersion
@@ -161,6 +165,9 @@ function Invoke-WinGetUpdateParser {
   if ($Context.ParserResults.ContainsKey($CacheKey)) { return $Context.ParserResults[$CacheKey] }
   $Performance = $Context.Performance
   if ($Performance) {
+    if ($Performance.PSObject.Methods['RegisterStage']) {
+      $Performance.RegisterStage('Parsing')
+    }
     $Breakdown = $null
     if ($Performance.PSObject.Methods['RegisterBreakdown']) {
       $Telemetry = Get-WinGetUpdateParserTelemetry

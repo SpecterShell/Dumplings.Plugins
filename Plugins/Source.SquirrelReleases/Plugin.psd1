@@ -5,7 +5,7 @@
   Description       = 'Reads public Squirrel.Windows RELEASES feeds.'
   License           = 'Apache-2.0'
   PowerShellVersion = '7.4'
-  Dependencies      = @()
+  Dependencies      = @('Source.Core')
   Modules           = @('Source.SquirrelReleases.psm1')
   Runtime           = 'Runtime.ps1'
 }
