@@ -252,4 +252,33 @@ Describe 'Task status report export' -Tag Unit {
     $Json.telemetry.topSlowTasks[0].task | Should -BeExactly 'Acme.Slow'
     $Json.telemetry.topSlowTasks[0].elapsedSeconds | Should -Be 30.2
   }
+
+  It 'records RealVersion and effective PackageVersion in status.json' {
+    $Script:TaskStates['Acme.Tagged'] = 'Succeeded'
+    $Script:TaskStates['Acme.Plain'] = 'Succeeded'
+
+    $TaggedTask = [pscustomobject]@{
+      Config       = [ordered]@{ WinGetIdentifier = 'Acme.Tagged' }
+      CurrentState = [ordered]@{ Version = 'gui-v192'; RealVersion = '192.0.0' }
+    }
+    $PlainTask = [pscustomobject]@{
+      Config       = [ordered]@{ WinGetIdentifier = 'Acme.Plain' }
+      CurrentState = [ordered]@{ Version = '3.4.5' }
+    }
+    Register-DumplingsTaskStatus -Storage $Script:Storage -TaskName 'Acme.Tagged' -Task $TaggedTask
+    Register-DumplingsTaskStatus -Storage $Script:Storage -TaskName 'Acme.Plain' -Task $PlainTask
+
+    $ReportPath = Export-DumplingsTaskStatusReport -TaskStates $Script:TaskStates -Storage $Script:Storage -OutputPath $Script:OutputPath -StopReason 'Completed'
+    $Json = Get-Content -LiteralPath (Join-Path $ReportPath 'status.json') -Raw | ConvertFrom-Json
+
+    $Tagged = $Json.tasks | Where-Object name -EQ 'Acme.Tagged'
+    $Tagged.version | Should -BeExactly 'gui-v192'
+    $Tagged.realVersion | Should -BeExactly '192.0.0'
+    $Tagged.packageVersion | Should -BeExactly '192.0.0'
+
+    $Plain = $Json.tasks | Where-Object name -EQ 'Acme.Plain'
+    $Plain.version | Should -BeExactly '3.4.5'
+    $Plain.realVersion | Should -BeNullOrEmpty
+    $Plain.packageVersion | Should -BeExactly '3.4.5'
+  }
 }

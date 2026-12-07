@@ -1633,6 +1633,8 @@ function Invoke-InstallerExeParser {
     Also extract embedded MSI metadata for Advanced Installer when available
   .PARAMETER CommandLine
     Virtual command line for NSIS simulation and Dell vendor argument routing.
+  .PARAMETER Scope
+    Optional installation scope ('user' or 'machine') forwarded to scope-aware parsers such as NSIS.
   .PARAMETER ParserContexts
     Optional validated contexts owned by the enclosing analysis operation.
   #>
@@ -1648,6 +1650,7 @@ function Invoke-InstallerExeParser {
     [object[]]$FamilyCandidates = @(),
 
     [AllowEmptyString()][string]$CommandLine = '',
+    [ValidateSet('user', 'machine')][string]$Scope,
     [Collections.IDictionary]$ParserContexts
   )
 
@@ -1725,6 +1728,7 @@ function Invoke-InstallerExeParser {
     InstallerPath            = $AnalyzerInstallerPath
     ExtractEmbeddedMsi       = $ShouldExtractEmbeddedMsi
     CommandLine              = $CommandLine
+    Scope                    = $Scope
     ParserContexts           = $ParserContexts
     ConvertToGenericEvidence = $ConvertGenericCommand
   }
@@ -2191,7 +2195,9 @@ function Invoke-InstallerExeParser {
       # unknown existing-file predicates into upgrade and maintenance paths;
       # installed-state analysis remains available through Get-NSISInfo's
       # explicit virtual filesystem parameters.
-      $Info = Invoke-AnalyzerFamilyCommand -Name 'Get-NSISInfo' -Arguments @{ Path = $AnalyzerInstallerPath; FileSystemComplete = $true; CommandLine = $CommandLine }
+      $NsisArguments = @{ Path = $AnalyzerInstallerPath; FileSystemComplete = $true; CommandLine = $CommandLine }
+      if (-not [string]::IsNullOrWhiteSpace($Scope)) { $NsisArguments.Scope = $Scope }
+      $Info = Invoke-AnalyzerFamilyCommand -Name 'Get-NSISInfo' -Arguments $NsisArguments
       [pscustomobject]@{
         Family                             = 'NSIS/Nullsoft'
         Confidence                         = 'high'
@@ -2334,6 +2340,8 @@ function Invoke-InstallerAnalysisCore {
     For Advanced Installer, also try static extraction of embedded MSI metadata
   .PARAMETER CommandLine
     Virtual command line for NSIS simulation and Dell vendor argument routing.
+  .PARAMETER Scope
+    Optional installation scope ('user' or 'machine') forwarded to scope-aware parsers such as NSIS.
   #>
   [OutputType([pscustomobject])]
   param (
@@ -2347,7 +2355,9 @@ function Invoke-InstallerAnalysisCore {
     [Parameter(HelpMessage = 'For Advanced Installer, also try static extraction of embedded MSI metadata')]
     [switch]$ExtractEmbeddedMsi,
 
-    [AllowEmptyString()][string]$CommandLine = ''
+    [AllowEmptyString()][string]$CommandLine = '',
+
+    [ValidateSet('user', 'machine')][string]$Scope
   )
 
   process {
@@ -2443,7 +2453,15 @@ function Invoke-InstallerAnalysisCore {
             $HeuristicCandidates
           )
           $FamilyCandidates = @($AllCandidates | Group-Object Family | ForEach-Object { $_.Group | Sort-Object { if ($_.Confidence -eq 'high') { 0 } elseif ($_.Confidence -eq 'medium') { 1 } else { 2 } } | Select-Object -First 1 })
-          $ParserRuns = @(Invoke-InstallerExeParser -InstallerPath $Installer.FullName -ExtractEmbeddedMsi:$ExtractEmbeddedMsi.IsPresent -FamilyCandidates $FamilyCandidates -CommandLine $CommandLine -ParserContexts $ParserContexts)
+          $ExeParserArguments = @{
+            InstallerPath      = $Installer.FullName
+            ExtractEmbeddedMsi = $ExtractEmbeddedMsi.IsPresent
+            FamilyCandidates   = $FamilyCandidates
+            CommandLine        = $CommandLine
+            ParserContexts     = $ParserContexts
+          }
+          if (-not [string]::IsNullOrWhiteSpace($Scope)) { $ExeParserArguments.Scope = $Scope }
+          $ParserRuns = @(Invoke-InstallerExeParser @ExeParserArguments)
           $Analysis.ParserResults += $ParserRuns
           $ResolvedFamilies = Resolve-InstallerFamilyEvidence -Candidates $FamilyCandidates -ParserResults $ParserRuns
           $Analysis.DetectedFamilies += @($ResolvedFamilies.DetectedFamilies)
@@ -2545,16 +2563,21 @@ function Get-InstallerAnalysis {
     Also extract embedded MSI metadata from supported wrappers.
   .PARAMETER CommandLine
     Virtual command line for NSIS simulation and Dell vendor argument routing.
+  .PARAMETER Scope
+    Optional installation scope ('user' or 'machine') forwarded to scope-aware parsers such as NSIS.
   #>
   [OutputType([pscustomobject])]
   param (
     [Parameter(Mandatory, Position = 0, ValueFromPipeline, ValueFromPipelineByPropertyName)][string]$Path,
     [ValidateRange(4096, 268435456)][int64]$ScanBytes = ([int64]$script:AnalysisConfiguration['ScanBytes']),
     [switch]$ExtractEmbeddedMsi,
-    [AllowEmptyString()][string]$CommandLine = ''
+    [AllowEmptyString()][string]$CommandLine = '',
+    [ValidateSet('user', 'machine')][string]$Scope
   )
   process {
-    Invoke-InstallerAnalysisCore -Path $Path -ScanBytes $ScanBytes -ExtractEmbeddedMsi:$ExtractEmbeddedMsi -CommandLine $CommandLine
+    $CoreArguments = @{ Path = $Path; ScanBytes = $ScanBytes; ExtractEmbeddedMsi = $ExtractEmbeddedMsi.IsPresent; CommandLine = $CommandLine }
+    if (-not [string]::IsNullOrWhiteSpace($Scope)) { $CoreArguments.Scope = $Scope }
+    Invoke-InstallerAnalysisCore @CoreArguments
   }
 }
 

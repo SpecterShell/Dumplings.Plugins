@@ -7,7 +7,16 @@ New-InstallerPipelinePluginDefinition -ManifestPath (Join-Path $PSScriptRoot 'In
   CandidateNames = @('NSIS/Nullsoft', 'nullsoft', 'nsis')
   Analyze        = {
     param($AnalysisContext)
-    $Info = Get-NSISInfo -Path $AnalysisContext.InstallerPath -FileSystemComplete -CommandLine $AnalysisContext.CommandLine
+    $NsisArguments = @{
+      Path               = $AnalysisContext.InstallerPath
+      FileSystemComplete = $true
+      CommandLine        = $AnalysisContext.CommandLine
+    }
+    $ScopeProperty = $AnalysisContext.PSObject.Properties['Scope']
+    if ($null -ne $ScopeProperty -and -not [string]::IsNullOrWhiteSpace([string]$ScopeProperty.Value)) {
+      $NsisArguments.Scope = [string]$ScopeProperty.Value
+    }
+    $Info = Get-NSISInfo @NsisArguments
     [pscustomobject]@{
       Family                             = 'NSIS/Nullsoft'
       Confidence                         = 'high'

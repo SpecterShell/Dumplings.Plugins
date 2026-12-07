@@ -1,6 +1,11 @@
 # Source.Core
 
-`Source.Core` provides the task source-provider contract (`Register-DumplingsSourceProvider`, `Resolve-DumplingsTaskSource`, and `Invoke-DumplingsTaskSource`) and Cordis lifecycle hooks (`task-loop:planned`, `task:before`, `task:after`, `task:completed`, `runner:stopping`) that resolve `Config.yaml` `Source:` blocks and bind `SourceBinding` into each task's execution context without coupling `Dumplings.Core` to package-source semantics.
+`Source.Core` provides the task source-provider contract (`Register-DumplingsSourceProvider`, `Resolve-DumplingsTaskSource`, and `Invoke-DumplingsTaskSource`), shared task source helpers (`Select-DumplingsAsset` and `Test-HasMeaningfulReleaseBody`), and Cordis lifecycle hooks (`task-loop:planned`, `task:before`, `task:after`, `task:completed`, `runner:stopping`) that resolve `Config.yaml` `Source:` blocks and bind `SourceBinding` into each task's execution context without coupling `Dumplings.Core` to package-source semantics.
+
+## Helpers
+
+- `Select-DumplingsAsset`: selects the first matching release asset by `-NamePattern`, `-ExcludePattern`, and/or `-Predicate`, throwing a diagnostic error listing available asset names when none matches.
+- `Test-HasMeaningfulReleaseBody`: returns `$true` only when a release body contains substantive notes beyond blank lines, boilerplate changelog headings, horizontal rules, or a bare `Full Changelog: https://...` link.
 
 ## License
 

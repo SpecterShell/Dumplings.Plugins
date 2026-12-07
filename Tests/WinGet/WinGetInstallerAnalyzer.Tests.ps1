@@ -1001,6 +1001,37 @@ Describe 'WinGet installer analyzer content detection' {
 
     $Suggestion.ManifestFields.Architecture | Should -Be 'x64'
   }
+
+  It 'Should forward -Scope to NSIS inspection and advise -Scope user/machine on dual-scope NSIS' {
+    $CapturedScope = $null
+    InModuleScope InstallerAnalyzer -Parameters @{ Capture = ([ref]$CapturedScope) } {
+      Mock Get-ActiveAnalysisPipeline { $null }
+      Mock Get-NSISInfo {
+        param($Path, [switch]$FileSystemComplete, $CommandLine, $Scope)
+        $Capture.Value = $Scope
+        [pscustomobject]@{
+          DisplayName = 'Dual Scope App'; DisplayVersion = '1.0.0'; Publisher = 'Contoso'
+          ProductCode = 'DualScopeApp'; Scope = $Scope; SupportsDualScope = $true
+          AppsAndFeaturesEntries = @(); AppsAndFeaturesEntryEvidence = @(); HasLocalizedAppsAndFeaturesEntries = $false
+          Diagnostics = @(); Protocols = @(); FileExtensions = @(); RegistryAssociationInfo = $null
+        }
+      }
+
+      $Candidate = [pscustomobject]@{ Family = 'NSIS/Nullsoft'; Confidence = 'high' }
+      $Results = @(Invoke-InstallerExeParser -InstallerPath 'synthetic-nsis.exe' -FamilyCandidates @($Candidate) -ExtractEmbeddedMsi:$false -Scope 'machine')
+      $Nsis = $Results | Where-Object { $_.Name -eq 'NSIS' -and $_.Success } | Select-Object -First 1
+      $Nsis.Result.Scope | Should -BeExactly 'machine'
+    }
+    $CapturedScope | Should -BeExactly 'machine'
+
+    $DualSuggestion = & (Get-Module WinGetAnalysis) {
+      Get-WinGetParserResultSuggestion -Result ([pscustomobject]@{
+          Family   = 'NSIS/Nullsoft'
+          Metadata = [pscustomobject]@{ SupportsDualScope = $true; Scope = $null }
+        })
+    }
+    ($DualSuggestion.SuggestedNextSteps -join ' ') | Should -BeLike '*-Scope user*-Scope machine*'
+  }
 }
 
 AfterAll {

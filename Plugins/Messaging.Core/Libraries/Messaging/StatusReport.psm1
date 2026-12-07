@@ -129,11 +129,13 @@ function Register-DumplingsTaskStatus {
   )
 
   $Record = [ordered]@{
-    Identifier = $null
-    Version    = $null
-    Statuses   = [string[]]@()
-    Logs       = [string[]]@()
-    Error      = $null
+    Identifier     = $null
+    Version        = $null
+    RealVersion    = $null
+    PackageVersion = $null
+    Statuses       = [string[]]@()
+    Logs           = [string[]]@()
+    Error          = $null
   }
 
   if ($null -ne $Task) {
@@ -150,9 +152,13 @@ function Register-DumplingsTaskStatus {
       $State = Get-TaskPropertyValue -Task $Task -Name $StateName
       if ($State -is [System.Collections.IDictionary] -and $State.Contains('Version') -and -not [string]::IsNullOrWhiteSpace([string]$State['Version'])) {
         $Record.Version = [string]$State['Version']
+        if ($State.Contains('RealVersion') -and -not [string]::IsNullOrWhiteSpace([string]$State['RealVersion'])) {
+          $Record.RealVersion = [string]$State['RealVersion']
+        }
         break
       }
     }
+    $Record.PackageVersion = $Record.RealVersion ?? $Record.Version
 
     $Statuses = Get-TaskPropertyValue -Task $Task -Name 'Status'
     if ($null -ne $Statuses) {
@@ -508,14 +514,16 @@ function Export-DumplingsTaskStatusReport {
       $null
     }
     $Tasks.Add([ordered]@{
-        name          = [string]$TaskState.Key
-        state         = $State
-        identifier    = $null -ne $Record ? $Record['Identifier'] : $null
-        version       = $null -ne $Record ? $Record['Version'] : $null
-        statuses      = $null -ne $Record ? [string[]]$Record['Statuses'] : [string[]]@()
-        logs          = $null -ne $Record ? [string[]]$Record['Logs'] : [string[]]@()
-        error         = $ErrorText
-        errorCategory = $ErrorCategory
+        name           = [string]$TaskState.Key
+        state          = $State
+        identifier     = $null -ne $Record ? $Record['Identifier'] : $null
+        version        = $null -ne $Record ? $Record['Version'] : $null
+        realVersion    = ($null -ne $Record -and $Record.Contains('RealVersion')) ? $Record['RealVersion'] : $null
+        packageVersion = ($null -ne $Record -and $Record.Contains('PackageVersion')) ? $Record['PackageVersion'] : ($null -ne $Record ? $Record['Version'] : $null)
+        statuses       = $null -ne $Record ? [string[]]$Record['Statuses'] : [string[]]@()
+        logs           = $null -ne $Record ? [string[]]$Record['Logs'] : [string[]]@()
+        error          = $ErrorText
+        errorCategory  = $ErrorCategory
       })
 
     $Summary.total++

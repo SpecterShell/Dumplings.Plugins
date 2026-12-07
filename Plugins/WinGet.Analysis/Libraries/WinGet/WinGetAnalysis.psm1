@@ -1031,6 +1031,16 @@ function Get-WinGetParserResultSuggestion {
     }
   }
 
+  if ($Family -ceq 'NSIS/Nullsoft' -and $Metadata) {
+    $NsisScope = [string](Get-WinGetSuggestionPropertyValue -InputObject $Metadata -Name Scope)
+    $NsisDualScope = [bool](Get-WinGetSuggestionPropertyValue -InputObject $Metadata -Name SupportsDualScope)
+    $NsisDiagnostics = @(Get-WinGetSuggestionPropertyValue -InputObject $Result -Name Diagnostics) + @(Get-WinGetSuggestionPropertyValue -InputObject $Metadata -Name Diagnostics)
+    $NsisScopeAmbiguous = @($NsisDiagnostics | Where-Object { $null -ne $_ -and $_.Kind -eq 'Ambiguous' -and @($_.AffectedFields) -contains 'Scope' }).Count -gt 0
+    if ($NsisDualScope -or ([string]::IsNullOrWhiteSpace($NsisScope) -and $NsisScopeAmbiguous)) {
+      $NextSteps.Add('This NSIS installer has dual or ambiguous scope behavior; re-run Get-WinGetInstallerAnalysis with -Scope user and -Scope machine to inspect each scope branch statically.')
+    }
+  }
+
   $ScopeSwitches = if ($Metadata) { Get-WinGetSuggestionPropertyValue -InputObject $Metadata -Name ScopeSwitches } else { $null }
   if (-not $ScopeSwitches -and $Metadata -and [bool](Get-WinGetSuggestionPropertyValue -InputObject $Metadata -Name SupportsDualScope)) {
     $ScopeSwitches = [pscustomobject]@{
@@ -1233,6 +1243,8 @@ function Get-WinGetInstallerAnalysis {
     Extract embedded MSI metadata when a supported wrapper exposes it.
   .PARAMETER CommandLine
     Virtual command line for NSIS simulation and Dell vendor argument routing.
+  .PARAMETER Scope
+    Optional installation scope ('user' or 'machine') forwarded to scope-aware parsers such as NSIS.
   .OUTPUTS
     Analyzer evidence with SuggestedManifestFields, SuggestedManifestVariants,
     and SuggestedNextSteps. Variants contain Name, ManifestFields and Evidence.
@@ -1244,10 +1256,13 @@ function Get-WinGetInstallerAnalysis {
     [Parameter(Mandatory, Position = 0, ValueFromPipeline, ValueFromPipelineByPropertyName)][string]$Path,
     [ValidateRange(4096, 268435456)][int64]$ScanBytes = 16777216,
     [switch]$ExtractEmbeddedMsi,
-    [AllowEmptyString()][string]$CommandLine = ''
+    [AllowEmptyString()][string]$CommandLine = '',
+    [ValidateSet('user', 'machine')][string]$Scope
   )
   process {
-    $Result = Get-InstallerAnalysis -Path $Path -ScanBytes $ScanBytes -ExtractEmbeddedMsi:$ExtractEmbeddedMsi -CommandLine $CommandLine
+    $AnalysisArguments = @{ Path = $Path; ScanBytes = $ScanBytes; ExtractEmbeddedMsi = $ExtractEmbeddedMsi.IsPresent; CommandLine = $CommandLine }
+    if (-not [string]::IsNullOrWhiteSpace($Scope)) { $AnalysisArguments.Scope = $Scope }
+    $Result = Get-InstallerAnalysis @AnalysisArguments
     Add-WinGetInstallerProjection -InputObject $Result
   }
 }
