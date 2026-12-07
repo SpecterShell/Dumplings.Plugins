@@ -9,4 +9,5 @@
   ConsoleHeartbeat           = $false
   ConsoleHeartbeatIntervalMs = 60000
   MemoryWarningPercent       = 80
+  TopSlowTasksCount          = 20
 }

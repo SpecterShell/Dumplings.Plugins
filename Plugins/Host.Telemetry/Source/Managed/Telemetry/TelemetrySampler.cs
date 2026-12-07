@@ -4,12 +4,20 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
 
 namespace Dumplings.Host
 {
+    public sealed class TelemetryTaskTiming
+    {
+        public string Task { get; set; } = string.Empty;
+        public double ElapsedMs { get; set; }
+        public string Outcome { get; set; } = string.Empty;
+    }
+
     public sealed class TelemetrySample
     {
         public string TimestampUtc { get; set; } = string.Empty;
@@ -37,6 +45,14 @@ namespace Dumplings.Host
         public long ThreadPoolPendingWorkItems { get; set; }
         public long ThreadPoolCompletedWorkItems { get; set; }
         public int HandleCount { get; set; }
+        public int ChildProcessCount { get; set; }
+        public long ChildWorkingSetBytes { get; set; }
+        public long ChildPrivateMemoryBytes { get; set; }
+        public string TopChildProcessName { get; set; } = string.Empty;
+        public long TopChildWorkingSetBytes { get; set; }
+        public long DiskAvailableFreeBytes { get; set; } = -1;
+        public long DiskTotalBytes { get; set; }
+        public int ActiveTaskCount { get; set; }
     }
 
     public sealed class TelemetrySnapshot
@@ -58,19 +74,28 @@ namespace Dumplings.Host
         public Dictionary<string, double> PeakRates { get; set; }
         public Dictionary<string, int> GcDelta { get; set; }
         public Dictionary<string, double> CpuSummary { get; set; }
+        public Dictionary<string, object> DiskSummary { get; set; }
+        public TelemetryTaskTiming[] TopSlowTasks { get; set; }
+        public TelemetryTaskTiming[] ActiveTasks { get; set; }
         public TelemetrySample[] Samples { get; set; }
     }
 
     public sealed class TelemetrySampler : IDisposable
     {
         private static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false);
+        private static readonly double TickToMs = 1000.0 / Stopwatch.Frequency;
         private readonly object _sync = new object();
         private readonly int _sampleIntervalMs;
         private readonly int _maxSamples;
         private readonly bool _consoleHeartbeat;
         private readonly int _consoleHeartbeatIntervalMs;
         private readonly int _memoryWarningPercent;
+        private readonly int _topSlowTasksCount;
+        private readonly string _diskMonitorPath;
+        private readonly int _currentPid = Environment.ProcessId;
         private readonly List<TelemetrySample> _samples;
+        private readonly Dictionary<string, long> _activeTasks = new Dictionary<string, long>(StringComparer.Ordinal);
+        private readonly List<TelemetryTaskTiming> _topSlowTasks = new List<TelemetryTaskTiming>();
         private readonly Stopwatch _stopwatch = new Stopwatch();
         private readonly DateTimeOffset _startedUtc;
         private readonly int _processorCount = Math.Max(1, Environment.ProcessorCount);
@@ -99,6 +124,11 @@ namespace Dumplings.Host
         private long _peakThreadPoolThreads;
         private long _peakThreadPoolPending;
         private long _peakHandleCount;
+        private long _peakChildProcessCount;
+        private long _peakChildWorkingSet;
+        private long _peakChildPrivateMemory;
+        private long _minDiskAvailableFreeBytes = -1;
+        private long _diskTotalBytes;
         private double _peakProcessCpuPercent;
         private double _peakSystemMemoryLoadPercent;
         private long _totalAvailableMemoryBytes;
@@ -108,7 +138,9 @@ namespace Dumplings.Host
             int maxSamples = 2000,
             bool consoleHeartbeat = false,
             int consoleHeartbeatIntervalMs = 60000,
-            int memoryWarningPercent = 80)
+            int memoryWarningPercent = 80,
+            int topSlowTasksCount = 20,
+            string diskMonitorPath = null)
         {
             if (sampleIntervalMs < 100 || sampleIntervalMs > 300000)
             {
@@ -126,12 +158,18 @@ namespace Dumplings.Host
             {
                 throw new ArgumentOutOfRangeException(nameof(memoryWarningPercent));
             }
+            if (topSlowTasksCount < 0 || topSlowTasksCount > 200)
+            {
+                throw new ArgumentOutOfRangeException(nameof(topSlowTasksCount));
+            }
 
             _sampleIntervalMs = sampleIntervalMs;
             _maxSamples = maxSamples;
             _consoleHeartbeat = consoleHeartbeat;
             _consoleHeartbeatIntervalMs = consoleHeartbeatIntervalMs;
             _memoryWarningPercent = memoryWarningPercent;
+            _topSlowTasksCount = topSlowTasksCount;
+            _diskMonitorPath = string.IsNullOrWhiteSpace(diskMonitorPath) ? Path.GetTempPath() : diskMonitorPath.Trim();
             _samples = new List<TelemetrySample>(Math.Min(maxSamples, 256));
             _startedUtc = DateTimeOffset.UtcNow;
             _stopwatch.Start();
@@ -165,6 +203,110 @@ namespace Dumplings.Host
             lock (_sync)
             {
                 _phase = phase.Trim();
+            }
+        }
+
+        public void RecordTaskStart(string taskName, long startedTimestamp = 0)
+        {
+            if (string.IsNullOrWhiteSpace(taskName))
+            {
+                return;
+            }
+
+            var ts = startedTimestamp > 0 ? startedTimestamp : Stopwatch.GetTimestamp();
+            lock (_sync)
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                _activeTasks[taskName] = ts;
+            }
+        }
+
+        public void RecordTaskComplete(string taskName, string outcome = null, long startedTimestamp = 0)
+        {
+            if (string.IsNullOrWhiteSpace(taskName))
+            {
+                return;
+            }
+
+            var now = Stopwatch.GetTimestamp();
+            lock (_sync)
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                long startTs = startedTimestamp;
+                if (_activeTasks.TryGetValue(taskName, out long recordedStart))
+                {
+                    _activeTasks.Remove(taskName);
+                    if (startTs <= 0)
+                    {
+                        startTs = recordedStart;
+                    }
+                }
+
+                if (_topSlowTasksCount <= 0 || startTs <= 0)
+                {
+                    return;
+                }
+
+                var elapsedMs = Math.Max(0.0, (now - startTs) * TickToMs);
+                InsertTopSlowTaskLocked(taskName, elapsedMs, outcome);
+            }
+        }
+
+        public void RecordTaskTiming(string taskName, double elapsedMs, string outcome = null)
+        {
+            if (string.IsNullOrWhiteSpace(taskName) || elapsedMs < 0)
+            {
+                return;
+            }
+
+            lock (_sync)
+            {
+                if (_disposed || _topSlowTasksCount <= 0)
+                {
+                    return;
+                }
+
+                InsertTopSlowTaskLocked(taskName, elapsedMs, outcome);
+            }
+        }
+
+        private void InsertTopSlowTaskLocked(string taskName, double elapsedMs, string outcome)
+        {
+            var rounded = Math.Round(elapsedMs, 2);
+            if (_topSlowTasks.Count >= _topSlowTasksCount && rounded <= _topSlowTasks[_topSlowTasks.Count - 1].ElapsedMs)
+            {
+                return;
+            }
+
+            var entry = new TelemetryTaskTiming
+            {
+                Task = taskName,
+                ElapsedMs = rounded,
+                Outcome = string.IsNullOrWhiteSpace(outcome) ? "Completed" : outcome.Trim()
+            };
+
+            int insertAt = _topSlowTasks.Count;
+            for (int i = 0; i < _topSlowTasks.Count; i++)
+            {
+                if (rounded > _topSlowTasks[i].ElapsedMs)
+                {
+                    insertAt = i;
+                    break;
+                }
+            }
+
+            _topSlowTasks.Insert(insertAt, entry);
+            if (_topSlowTasks.Count > _topSlowTasksCount)
+            {
+                _topSlowTasks.RemoveAt(_topSlowTasks.Count - 1);
             }
         }
 
@@ -217,6 +359,8 @@ namespace Dumplings.Host
                 var elapsedMs = Math.Max(1L, _stopwatch.ElapsedMilliseconds);
                 var avgCpuPercent = Math.Round((totalCpuDeltaMs / (elapsedMs * (double)_processorCount)) * 100.0, 2);
 
+                var activeList = CaptureActiveTasksLocked(maxCount: 20);
+
                 return new TelemetrySnapshot
                 {
                     StartedUtc = _startedUtc.ToString("O"),
@@ -243,7 +387,10 @@ namespace Dumplings.Host
                         { "ThreadCount", _peakThreadCount },
                         { "ThreadPoolThreadCount", _peakThreadPoolThreads },
                         { "ThreadPoolPendingWorkItems", _peakThreadPoolPending },
-                        { "HandleCount", _peakHandleCount }
+                        { "HandleCount", _peakHandleCount },
+                        { "ChildProcessCount", _peakChildProcessCount },
+                        { "ChildWorkingSetBytes", _peakChildWorkingSet },
+                        { "ChildPrivateMemoryBytes", _peakChildPrivateMemory }
                     },
                     PeakRates = new Dictionary<string, double>(StringComparer.Ordinal)
                     {
@@ -264,9 +411,46 @@ namespace Dumplings.Host
                         { "UserProcessorTimeDeltaMs", Math.Round(userCpuDeltaMs, 2) },
                         { "PrivilegedProcessorTimeDeltaMs", Math.Round(privCpuDeltaMs, 2) }
                     },
+                    DiskSummary = new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        { "MonitoredPath", _diskMonitorPath },
+                        { "TotalBytes", _diskTotalBytes },
+                        { "BaselineFreeBytes", baseline != null ? baseline.DiskAvailableFreeBytes : -1L },
+                        { "FinalFreeBytes", finalSample != null ? finalSample.DiskAvailableFreeBytes : -1L },
+                        { "MinFreeBytes", _minDiskAvailableFreeBytes }
+                    },
+                    TopSlowTasks = _topSlowTasks.ToArray(),
+                    ActiveTasks = activeList,
                     Samples = _samples.ToArray()
                 };
             }
+        }
+
+        private TelemetryTaskTiming[] CaptureActiveTasksLocked(int maxCount)
+        {
+            if (_activeTasks.Count == 0 || maxCount <= 0)
+            {
+                return Array.Empty<TelemetryTaskTiming>();
+            }
+
+            var now = Stopwatch.GetTimestamp();
+            var list = new List<TelemetryTaskTiming>(_activeTasks.Count);
+            foreach (var kv in _activeTasks)
+            {
+                list.Add(new TelemetryTaskTiming
+                {
+                    Task = kv.Key,
+                    ElapsedMs = Math.Round(Math.Max(0.0, (now - kv.Value) * TickToMs), 2),
+                    Outcome = "Running"
+                });
+            }
+
+            list.Sort((a, b) => b.ElapsedMs.CompareTo(a.ElapsedMs));
+            if (list.Count > maxCount)
+            {
+                list.RemoveRange(maxCount, list.Count - maxCount);
+            }
+            return list.ToArray();
         }
 
         private void OpenSamplesWriterLocked(string samplesFilePath)
@@ -378,6 +562,26 @@ namespace Dumplings.Host
             var tpPending = ThreadPool.PendingWorkItemCount;
             var tpCompleted = ThreadPool.CompletedWorkItemCount;
 
+            SampleDescendantProcesses(
+                _currentPid,
+                out int childCount,
+                out long childWs,
+                out long childPriv,
+                out string topChildName,
+                out long topChildWs);
+
+            SampleDiskSpace(_diskMonitorPath, out long diskFreeBytes, out long diskTotalBytes);
+            if (diskTotalBytes > 0)
+            {
+                _diskTotalBytes = diskTotalBytes;
+            }
+            if (diskFreeBytes >= 0 && (_minDiskAvailableFreeBytes < 0 || diskFreeBytes < _minDiskAvailableFreeBytes))
+            {
+                _minDiskAvailableFreeBytes = diskFreeBytes;
+            }
+
+            var activeTaskCount = _activeTasks.Count;
+
             var sample = new TelemetrySample
             {
                 TimestampUtc = DateTimeOffset.UtcNow.ToString("O"),
@@ -404,7 +608,15 @@ namespace Dumplings.Host
                 ThreadPoolThreadCount = tpThreads,
                 ThreadPoolPendingWorkItems = tpPending,
                 ThreadPoolCompletedWorkItems = tpCompleted,
-                HandleCount = handles
+                HandleCount = handles,
+                ChildProcessCount = childCount,
+                ChildWorkingSetBytes = childWs,
+                ChildPrivateMemoryBytes = childPriv,
+                TopChildProcessName = topChildName,
+                TopChildWorkingSetBytes = topChildWs,
+                DiskAvailableFreeBytes = diskFreeBytes,
+                DiskTotalBytes = diskTotalBytes,
+                ActiveTaskCount = activeTaskCount
             };
 
             _totalSamples++;
@@ -424,6 +636,9 @@ namespace Dumplings.Host
             if (tpThreads > _peakThreadPoolThreads) _peakThreadPoolThreads = tpThreads;
             if (tpPending > _peakThreadPoolPending) _peakThreadPoolPending = tpPending;
             if (handles > _peakHandleCount) _peakHandleCount = handles;
+            if (childCount > _peakChildProcessCount) _peakChildProcessCount = childCount;
+            if (childWs > _peakChildWorkingSet) _peakChildWorkingSet = childWs;
+            if (childPriv > _peakChildPrivateMemory) _peakChildPrivateMemory = childPriv;
             if (cpuPercent > _peakProcessCpuPercent) _peakProcessCpuPercent = cpuPercent;
             if (sysMemPct > _peakSystemMemoryLoadPercent) _peakSystemMemoryLoadPercent = sysMemPct;
 
@@ -459,14 +674,261 @@ namespace Dumplings.Host
                         _lastHighMemAlertMs = elapsedMs;
                     }
                     _lastHeartbeatMs = elapsedMs;
-                    EmitConsoleHeartbeat(sample, shouldEmitHighMem);
+                    var runningSummary = shouldEmitHighMem ? CaptureActiveTasksLocked(maxCount: 3) : null;
+                    EmitConsoleHeartbeat(sample, shouldEmitHighMem, runningSummary);
                 }
             }
 
             return sample;
         }
 
-        private static void EmitConsoleHeartbeat(TelemetrySample s, bool highMem)
+        private static void SampleDiskSpace(string path, out long availableFreeBytes, out long totalBytes)
+        {
+            availableFreeBytes = -1;
+            totalBytes = 0;
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return;
+            }
+
+            try
+            {
+                var root = Path.GetPathRoot(Path.GetFullPath(path));
+                if (string.IsNullOrWhiteSpace(root))
+                {
+                    return;
+                }
+
+                var drive = new DriveInfo(root);
+                if (drive.IsReady)
+                {
+                    availableFreeBytes = drive.AvailableFreeSpace;
+                    totalBytes = drive.TotalSize;
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static void SampleDescendantProcesses(
+            int rootPid,
+            out int count,
+            out long totalWs,
+            out long totalPriv,
+            out string topName,
+            out long topWs)
+        {
+            count = 0;
+            totalWs = 0;
+            totalPriv = 0;
+            topName = string.Empty;
+            topWs = 0;
+
+            try
+            {
+                List<int> descendants = null;
+                if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+                {
+                    descendants = GetDescendantPidsWindows(rootPid);
+                }
+                else if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+                {
+                    descendants = GetDescendantPidsLinux(rootPid);
+                }
+
+                if (descendants == null || descendants.Count == 0)
+                {
+                    return;
+                }
+
+                for (int i = 0; i < descendants.Count; i++)
+                {
+                    try
+                    {
+                        using (var p = Process.GetProcessById(descendants[i]))
+                        {
+                            long pWs = 0;
+                            long pPriv = 0;
+                            string pName = string.Empty;
+                            try { pWs = p.WorkingSet64; } catch { pWs = 0; }
+                            try { pPriv = p.PrivateMemorySize64; } catch { pPriv = 0; }
+                            try { pName = p.ProcessName ?? string.Empty; } catch { pName = string.Empty; }
+
+                            count++;
+                            totalWs += pWs;
+                            totalPriv += pPriv;
+                            if (pWs > topWs || (pWs == topWs && string.IsNullOrEmpty(topName)))
+                            {
+                                topWs = pWs;
+                                topName = pName;
+                            }
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static List<int> CollectDescendantsFromMap(int rootPid, Dictionary<int, List<int>> childrenByParent)
+        {
+            if (!childrenByParent.TryGetValue(rootPid, out List<int> direct) || direct.Count == 0)
+            {
+                return null;
+            }
+
+            var result = new List<int>(direct.Count);
+            var seen = new HashSet<int> { rootPid };
+            var queue = new Queue<int>(direct.Count);
+            for (int i = 0; i < direct.Count; i++)
+            {
+                if (seen.Add(direct[i]))
+                {
+                    queue.Enqueue(direct[i]);
+                }
+            }
+
+            while (queue.Count > 0)
+            {
+                int pid = queue.Dequeue();
+                result.Add(pid);
+                if (childrenByParent.TryGetValue(pid, out List<int> grandChildren))
+                {
+                    for (int i = 0; i < grandChildren.Count; i++)
+                    {
+                        if (seen.Add(grandChildren[i]))
+                        {
+                            queue.Enqueue(grandChildren[i]);
+                        }
+                    }
+                }
+            }
+
+            return result;
+        }
+
+        private const uint Th32csSnapProcess = 0x00000002;
+        private static readonly IntPtr InvalidHandleValue = new IntPtr(-1);
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct ProcessEntry32W
+        {
+            public uint dwSize;
+            public uint cntUsage;
+            public uint th32ProcessID;
+            public IntPtr th32DefaultHeapID;
+            public uint th32ModuleID;
+            public uint cntThreads;
+            public uint th32ParentProcessID;
+            public int pcPriClassBase;
+            public uint dwFlags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+            public string szExeFile;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr CreateToolhelp32Snapshot(uint dwFlags, uint th32ProcessID);
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool Process32FirstW(IntPtr hSnapshot, ref ProcessEntry32W lppe);
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool Process32NextW(IntPtr hSnapshot, ref ProcessEntry32W lppe);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        private static List<int> GetDescendantPidsWindows(int rootPid)
+        {
+            IntPtr snap = CreateToolhelp32Snapshot(Th32csSnapProcess, 0);
+            if (snap == IntPtr.Zero || snap == InvalidHandleValue)
+            {
+                return null;
+            }
+
+            try
+            {
+                var childrenByParent = new Dictionary<int, List<int>>(64);
+                var entry = new ProcessEntry32W { dwSize = (uint)Marshal.SizeOf<ProcessEntry32W>() };
+                if (Process32FirstW(snap, ref entry))
+                {
+                    do
+                    {
+                        int pid = unchecked((int)entry.th32ProcessID);
+                        int ppid = unchecked((int)entry.th32ParentProcessID);
+                        if (pid > 0 && ppid > 0 && pid != ppid)
+                        {
+                            if (!childrenByParent.TryGetValue(ppid, out List<int> list))
+                            {
+                                list = new List<int>(2);
+                                childrenByParent[ppid] = list;
+                            }
+                            list.Add(pid);
+                        }
+                        entry.dwSize = (uint)Marshal.SizeOf<ProcessEntry32W>();
+                    }
+                    while (Process32NextW(snap, ref entry));
+                }
+
+                return CollectDescendantsFromMap(rootPid, childrenByParent);
+            }
+            finally
+            {
+                CloseHandle(snap);
+            }
+        }
+
+        private static List<int> GetDescendantPidsLinux(int rootPid)
+        {
+            if (!Directory.Exists("/proc"))
+            {
+                return null;
+            }
+
+            var childrenByParent = new Dictionary<int, List<int>>(64);
+            foreach (var dir in Directory.EnumerateDirectories("/proc"))
+            {
+                var name = Path.GetFileName(dir);
+                if (!int.TryParse(name, NumberStyles.None, CultureInfo.InvariantCulture, out int pid) || pid <= 0)
+                {
+                    continue;
+                }
+
+                try
+                {
+                    var stat = File.ReadAllText(Path.Combine(dir, "stat"));
+                    int closeParen = stat.LastIndexOf(')');
+                    if (closeParen < 0 || closeParen + 2 >= stat.Length)
+                    {
+                        continue;
+                    }
+
+                    // Format after ') ': "<state> <ppid> ..."
+                    var rest = stat.Substring(closeParen + 2).Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                    if (rest.Length >= 2 && int.TryParse(rest[1], NumberStyles.None, CultureInfo.InvariantCulture, out int ppid) && ppid > 0 && ppid != pid)
+                    {
+                        if (!childrenByParent.TryGetValue(ppid, out List<int> list))
+                        {
+                            list = new List<int>(2);
+                            childrenByParent[ppid] = list;
+                        }
+                        list.Add(pid);
+                    }
+                }
+                catch
+                {
+                }
+            }
+
+            return CollectDescendantsFromMap(rootPid, childrenByParent);
+        }
+
+        private static void EmitConsoleHeartbeat(TelemetrySample s, bool highMem, TelemetryTaskTiming[] runningTasks)
         {
             try
             {
@@ -474,9 +936,18 @@ namespace Dumplings.Host
                 var wsMiB = s.WorkingSetBytes / (1024.0 * 1024.0);
                 var privMiB = s.PrivateMemoryBytes / (1024.0 * 1024.0);
                 var mgdMiB = s.ManagedHeapBytes / (1024.0 * 1024.0);
-                var line = string.Format(
+                var childMiB = s.ChildWorkingSetBytes / (1024.0 * 1024.0);
+                var childPart = s.ChildProcessCount > 0 && !string.IsNullOrEmpty(s.TopChildProcessName)
+                    ? string.Format(CultureInfo.InvariantCulture, "{0}/{1:F0}MiB({2})", s.ChildProcessCount, childMiB, s.TopChildProcessName)
+                    : string.Format(CultureInfo.InvariantCulture, "{0}/{1:F0}MiB", s.ChildProcessCount, childMiB);
+                var diskPart = s.DiskAvailableFreeBytes >= 0
+                    ? string.Format(CultureInfo.InvariantCulture, "{0:F1}GiB", s.DiskAvailableFreeBytes / (1024.0 * 1024.0 * 1024.0))
+                    : "n/a";
+
+                var sb = new StringBuilder(192);
+                sb.AppendFormat(
                     CultureInfo.InvariantCulture,
-                    "{0} t={1}s ws={2:F0}MiB priv={3:F0}MiB mgd={4:F0}MiB sysMem={5:F1}% cpu={6:F1}% thr={7} tp={8}/{9} hdl={10} gc={11}/{12}/{13}",
+                    "{0} t={1}s ws={2:F0}MiB priv={3:F0}MiB mgd={4:F0}MiB sysMem={5:F1}% cpu={6:F1}% thr={7} tp={8}/{9} hdl={10} gc={11}/{12}/{13} child={14} disk={15} act={16}",
                     tag,
                     s.ElapsedMs / 1000,
                     wsMiB,
@@ -490,8 +961,22 @@ namespace Dumplings.Host
                     s.HandleCount,
                     s.Gen0Collections,
                     s.Gen1Collections,
-                    s.Gen2Collections);
-                Console.Out.WriteLine(line);
+                    s.Gen2Collections,
+                    childPart,
+                    diskPart,
+                    s.ActiveTaskCount);
+
+                if (runningTasks != null && runningTasks.Length > 0)
+                {
+                    sb.Append(" running=");
+                    for (int i = 0; i < runningTasks.Length; i++)
+                    {
+                        if (i > 0) sb.Append(',');
+                        sb.AppendFormat(CultureInfo.InvariantCulture, "{0}:{1:F0}s", runningTasks[i].Task, runningTasks[i].ElapsedMs / 1000.0);
+                    }
+                }
+
+                Console.Out.WriteLine(sb.ToString());
                 Console.Out.Flush();
             }
             catch

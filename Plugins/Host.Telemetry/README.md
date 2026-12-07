@@ -1,11 +1,11 @@
 # Host.Telemetry
 
-`Host.Telemetry` provides the unified Cordis `host.telemetry` capability, collecting sanitized stage timings, per-installer parser breakdowns, process and system-wide memory/GC counters, CPU usage, and thread-pool/handle metrics without capturing task names, URLs, or credentials.
+`Host.Telemetry` provides the unified Cordis `host.telemetry` capability, collecting stage timings, per-installer parser breakdowns, top slowest tasks, process and system-wide memory/GC counters, CPU usage, thread-pool/handle metrics, descendant child-process memory totals, and free disk space without capturing URLs or credentials.
 
 When enabled (via `Enabled = $true` or `-MeasurePerformance`):
 - Starts a bounded background `Dumplings.Host.TelemetrySampler` on `host:bootstrap` (with incremental JSONL flushing to `telemetry-samples.jsonl` when `WriteSamples` is enabled).
 - Optionally streams compact stdout heartbeats (`[Telemetry]`) and immediate high-memory alerts (`[Telemetry][HIGH-MEM]`) so resource pressure remains visible in CI logs even if a hosted runner terminates abruptly before artifact upload.
-- Stops cleanly on `host:stopping`, writes unified `performance.json` (stages, breakdowns, system info, baseline/final/peaks, GC deltas, CPU summary) under `OutputPath`, and guarantees timer/file cleanup through `$Context.Effect(...)`.
+- Stops cleanly on `host:stopping`, writes unified `performance.json` (stages, breakdowns, top slowest tasks, system info, baseline/final/peaks, GC deltas, CPU summary, disk summary) under `OutputPath`, and guarantees timer/file cleanup through `$Context.Effect(...)`.
 
 ## Configuration
 
@@ -19,7 +19,8 @@ Settings live in `Defaults.psd1` and are validated by `Config.schema.json`:
 - `SamplesFileName`: time-series JSONL file name under `OutputPath` (default `telemetry-samples.jsonl`).
 - `ConsoleHeartbeat`: emit periodic compact stdout heartbeats and high-memory alerts (default `false`; enabled in `Presets/core.yaml`).
 - `ConsoleHeartbeatIntervalMs`: milliseconds between routine stdout heartbeats (`1000`–`3600000`, default `60000`).
-- `MemoryWarningPercent`: system-wide memory load percentage threshold triggering immediate `[Telemetry][HIGH-MEM]` alerts, throttled to at most once every 10s (`1`–`100`, default `80`).
+- `MemoryWarningPercent`: system-wide memory load percentage threshold triggering immediate `[Telemetry][HIGH-MEM]` alerts (with active slow-task summary), throttled to at most once every 10s (`1`–`100`, default `80`).
+- `TopSlowTasksCount`: maximum number of slowest completed tasks recorded in `performance.json` (`0`–`200`, default `20`; set to `0` to omit task names).
 
 ## License
 

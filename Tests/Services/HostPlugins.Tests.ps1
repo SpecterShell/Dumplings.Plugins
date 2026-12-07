@@ -195,9 +195,13 @@ Describe 'Cordis Host.* plugins and Lazy pipeline activation' {
       $ActiveCtx['Storage']['__DumplingsTelemetrySampler'] | Should -Be $Svc.Sampler
 
       Invoke-DumplingsPluginHook -Runtime $RtActive -Name 'host:bootstrap' -Context $ActiveCtx
+      $Svc.Sampler.RecordTaskTiming('Fast.Task', 12.5, 'Succeeded')
+      $Svc.Sampler.RecordTaskTiming('Slow.Task', 4321.25, 'Succeeded')
+      $Svc.Sampler.RecordTaskStart('InFlight.Task')
       for ($i = 0; $i -lt 11; $i++) {
         $null = & $Svc.SampleNow 'manual'
       }
+      $Svc.Sampler.RecordTaskComplete('InFlight.Task', 'Succeeded')
       Start-Sleep -Milliseconds 150
       # Incremental samples file should already exist before host:stopping
       Test-Path -LiteralPath (Join-Path $Dir 'perf-samples.jsonl') | Should -BeTrue
@@ -221,8 +225,15 @@ Describe 'Cordis Host.* plugins and Lazy pipeline activation' {
       $Summary.Peaks.WorkingSetBytes | Should -BeGreaterThan 0
       $Summary.Peaks.ManagedHeapBytes | Should -BeGreaterThan 0
       $Summary.Peaks.ThreadPoolThreadCount | Should -BeGreaterThan 0
+      $Summary.Peaks.ContainsKey('ChildProcessCount') | Should -BeTrue
+      $Summary.Peaks.ContainsKey('ChildWorkingSetBytes') | Should -BeTrue
       $Summary.Cpu.ContainsKey('AverageProcessCpuPercent') | Should -BeTrue
       $Summary.GcDelta.ContainsKey('Gen0') | Should -BeTrue
+      $Summary.Disk.ContainsKey('MinFreeBytes') | Should -BeTrue
+      $Summary.Disk.TotalBytes | Should -BeGreaterThan 0
+      $Summary.TopSlowTasks.Count | Should -Be 3
+      $Summary.TopSlowTasks[0].Task | Should -BeExactly 'Slow.Task'
+      $Summary.TopSlowTasks[0].ElapsedMs | Should -Be 4321.25
 
       $SampleLines = @(Get-Content -LiteralPath $SamplesPath | Where-Object { $_ })
       $SampleLines.Count | Should -Be 10
@@ -231,6 +242,9 @@ Describe 'Cordis Host.* plugins and Lazy pipeline activation' {
       $FirstSample.ContainsKey('ProcessCpuPercent') | Should -BeTrue
       $FirstSample.ContainsKey('SystemMemoryLoadPercent') | Should -BeTrue
       $FirstSample.ContainsKey('ThreadPoolPendingWorkItems') | Should -BeTrue
+      $FirstSample.ContainsKey('ChildProcessCount') | Should -BeTrue
+      $FirstSample.ContainsKey('DiskAvailableFreeBytes') | Should -BeTrue
+      $FirstSample.ContainsKey('ActiveTaskCount') | Should -BeTrue
     } finally {
       $RtActive.Dispose()
     }

@@ -48,6 +48,12 @@
       "minimum": 1,
       "maximum": 100,
       "description": "System-wide memory load percentage threshold that triggers an immediate [Telemetry][HIGH-MEM] alert line (throttled to at most once every 10s)."
+    },
+    "TopSlowTasksCount": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 200,
+      "description": "Maximum number of slowest completed tasks retained in performance.json (set to 0 to omit task names)."
     }
   }
 }

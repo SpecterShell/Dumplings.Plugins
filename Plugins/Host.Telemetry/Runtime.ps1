@@ -25,6 +25,12 @@ $SamplerSourcePath = Join-Path $PSScriptRoot 'Source/Managed/Telemetry/Telemetry
     $ConsoleHeartbeat = if ($Config -and $Config.Contains('ConsoleHeartbeat')) { [bool]$Config['ConsoleHeartbeat'] } else { [bool]$Defaults.ConsoleHeartbeat }
     $ConsoleHeartbeatIntervalMs = if ($Config -and $Config.Contains('ConsoleHeartbeatIntervalMs')) { [int]$Config['ConsoleHeartbeatIntervalMs'] } else { [int]$Defaults.ConsoleHeartbeatIntervalMs }
     $MemoryWarningPercent = if ($Config -and $Config.Contains('MemoryWarningPercent')) { [int]$Config['MemoryWarningPercent'] } else { [int]$Defaults.MemoryWarningPercent }
+    $TopSlowTasksCount = if ($Config -and $Config.Contains('TopSlowTasksCount')) { [int]$Config['TopSlowTasksCount'] } else { [int]$Defaults.TopSlowTasksCount }
+    $DiskMonitorPath = if ($HostContext -and $HostContext.Contains('CachePath') -and -not [string]::IsNullOrWhiteSpace([string]$HostContext['CachePath'])) {
+      [string]$HostContext['CachePath']
+    } else {
+      [IO.Path]::GetTempPath()
+    }
 
     $HostMeasure = $HostContext -and $HostContext.Contains('MeasurePerformance') -and [bool]$HostContext['MeasurePerformance']
     $Enabled = $ConfigEnabled -or $HostMeasure
@@ -54,12 +60,12 @@ $SamplerSourcePath = Join-Path $PSScriptRoot 'Source/Managed/Telemetry/Telemetry
           Import-DumplingsManagedAssembly `
             -Name 'Dumplings.Host.Telemetry' `
             -Path @($SamplerSourcePath) `
-            -RequiredType @('Dumplings.Host.TelemetrySampler', 'Dumplings.Host.TelemetrySample', 'Dumplings.Host.TelemetrySnapshot')
+            -RequiredType @('Dumplings.Host.TelemetrySampler', 'Dumplings.Host.TelemetrySample', 'Dumplings.Host.TelemetrySnapshot', 'Dumplings.Host.TelemetryTaskTiming')
         } else {
           Add-Type -LiteralPath $SamplerSourcePath -ErrorAction Stop
         }
       }
-      $Sampler = [Dumplings.Host.TelemetrySampler]::new($SampleIntervalMs, $MaxSamples, $ConsoleHeartbeat, $ConsoleHeartbeatIntervalMs, $MemoryWarningPercent)
+      $Sampler = [Dumplings.Host.TelemetrySampler]::new($SampleIntervalMs, $MaxSamples, $ConsoleHeartbeat, $ConsoleHeartbeatIntervalMs, $MemoryWarningPercent, $TopSlowTasksCount, $DiskMonitorPath)
       if ($Storage -is [Collections.IDictionary]) { $Storage['__DumplingsTelemetrySampler'] = $Sampler }
     }
 
@@ -134,6 +140,13 @@ $SamplerSourcePath = Join-Path $PSScriptRoot 'Source/Managed/Telemetry/Telemetry
         $Result['PeakRates'] = $Snap.PeakRates
         $Result['GcDelta'] = $Snap.GcDelta
         $Result['Cpu'] = $Snap.CpuSummary
+        $Result['Disk'] = $Snap.DiskSummary
+        if ($TopSlowTasksCount -gt 0) {
+          $Result['TopSlowTasks'] = @($Snap.TopSlowTasks)
+        }
+        if ($Snap.ActiveTasks -and $Snap.ActiveTasks.Length -gt 0) {
+          $Result['ActiveTasks'] = @($Snap.ActiveTasks)
+        }
       }
 
       $Utf8NoBom = [Text.UTF8Encoding]::new($false)
