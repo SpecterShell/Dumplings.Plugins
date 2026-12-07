@@ -40,21 +40,37 @@ function New-DumplingsTaskContextData {
   if ($Properties['Name'] -isnot [string] -or [string]::IsNullOrWhiteSpace($Properties['Name'])) {
     throw 'Task Name must be a nonempty string.'
   }
-  if ($Properties['Path'] -isnot [string] -or [string]::IsNullOrWhiteSpace($Properties['Path'])) {
+
+  $hasScriptText = 'ScriptText' -in $Properties.psbase.Keys -and $Properties['ScriptText'] -is [string] -and -not [string]::IsNullOrWhiteSpace($Properties['ScriptText'])
+  $hasPath = 'Path' -in $Properties.psbase.Keys -and $Properties['Path'] -is [string] -and -not [string]::IsNullOrWhiteSpace($Properties['Path'])
+  $taskPath = $null
+  $scriptPath = $null
+  $scriptText = $null
+  if ($hasPath) {
+    $directory = Get-Item -LiteralPath $Properties['Path'] -Force -ErrorAction Stop
+    if ($directory -isnot [IO.DirectoryInfo]) { throw "Task Path must be a filesystem directory: $($Properties['Path'])" }
+    $taskPath = $Properties['Path']
+    if ($hasScriptText) {
+      $scriptText = [string]$Properties['ScriptText']
+    } else {
+      $scriptPath = Join-Path $directory.FullName 'Script.ps1'
+      if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) { throw "The task script was not found: $scriptPath" }
+    }
+  } elseif ($hasScriptText) {
+    $scriptText = [string]$Properties['ScriptText']
+  } else {
     throw 'Task Path must be a nonempty string.'
   }
-  $directory = Get-Item -LiteralPath $Properties['Path'] -Force -ErrorAction Stop
-  if ($directory -isnot [IO.DirectoryInfo]) { throw "Task Path must be a filesystem directory: $($Properties['Path'])" }
-  $scriptPath = Join-Path $directory.FullName 'Script.ps1'
-  if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) { throw "The task script was not found: $scriptPath" }
 
   if ('Config' -in $Properties.psbase.Keys) {
     $config = $Properties['Config']
     if ($config -isnot [Collections.IDictionary]) { throw 'Task Config must be a dictionary.' }
-  } else {
+  } elseif ($hasPath) {
     $configPath = Join-Path $directory.FullName 'Config.yaml'
     $config = if (Test-Path -LiteralPath $configPath -PathType Leaf) { Read-DumplingsTaskDictionary -Path $configPath }
     $config ??= [ordered]@{}
+  } else {
+    $config = [ordered]@{}
   }
 
   # Borrow injected services from the invocation scope. Copy only the binding map,
@@ -65,15 +81,22 @@ function New-DumplingsTaskContextData {
     foreach ($role in $Properties['Services'].Keys) { $bindings.Add($role, $Properties['Services'][$role]) }
   }
 
-  return [ordered]@{
+  $result = [ordered]@{
     Name                = $Properties['Name']
-    Path                = $Properties['Path']
+    Path                = $taskPath
     Config              = $config
     Services            = [Collections.ObjectModel.ReadOnlyDictionary[string, object]]::new($bindings)
     ScriptPath          = $scriptPath
     InvocationSucceeded = $false
     InvocationSkipped   = $false
   }
+  if ($hasScriptText) {
+    $result['ScriptText'] = $scriptText
+    $result['IsDynamic'] = if ('IsDynamic' -in $Properties.psbase.Keys) { [bool]$Properties['IsDynamic'] } else { $true }
+    if ('ParentTask' -in $Properties.psbase.Keys) { $result['ParentTask'] = $Properties['ParentTask'] }
+    if ('Data' -in $Properties.psbase.Keys) { $result['Data'] = $Properties['Data'] }
+  }
+  return $result
 }
 
 Export-ModuleMember -Function Read-DumplingsTaskDictionary, New-DumplingsTaskContextData

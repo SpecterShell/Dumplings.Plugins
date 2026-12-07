@@ -3,11 +3,7 @@
 
 Describe 'Native task context factories' {
   BeforeAll {
-    $moduleRoot = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '../..')).FullName
-    Import-Module (Join-Path $moduleRoot 'Plugins/Task.Commands/Libraries/Tasks/TaskArtifactOwner.psm1') -Global -ErrorAction Stop
-    foreach ($kind in 'Simple', 'Package') {
-      Import-Module (Join-Path $moduleRoot "Plugins/Task.$kind/Task.$kind.psm1") -ErrorAction Stop
-    }
+    . (Join-Path $PSScriptRoot '../Support/Import-TestPluginSelection.ps1') -Plugin Task.Package, Task.Simple
     $taskDirectory = (New-Item -ItemType Directory -Path (Join-Path $TestDrive 'task [fixture]')).FullName
     [IO.File]::WriteAllText((Join-Path $taskDirectory 'Script.ps1'), 'throw "Do not execute a script during construction."')
     [IO.File]::WriteAllText((Join-Path $taskDirectory 'Config.yaml'), "Skip: true`nNotes: loaded from YAML`n")
@@ -85,5 +81,47 @@ Describe 'Native task context factories' {
       $task.LastState.Installer | Should -HaveCount 0
       $task.LastState.Locale | Should -HaveCount 0
     } finally { $task.ArtifactOwner.Dispose() }
+  }
+
+  It 'creates in-memory dynamic SimpleTask and PackageTask contexts without disk files' {
+    $simple = New-DumplingsSimpleTaskContext -Properties @{
+      Name       = 'Fixture.DynamicSimple'
+      Path       = $null
+      Config     = @{ Type = 'SimpleTask'; Tag = 'dyn' }
+      ScriptText = 'param($Context); $Context.Data.Count'
+      Data       = @{ Count = 3 }
+      ParentTask = 'Fixture.Parent'
+      IsDynamic  = $true
+    }
+    $simple.Path | Should -BeNullOrEmpty
+    $simple.ScriptPath | Should -BeNullOrEmpty
+    $simple.ScriptText | Should -BeExactly 'param($Context); $Context.Data.Count'
+    $simple.IsDynamic | Should -BeTrue
+    $simple.ParentTask | Should -BeExactly 'Fixture.Parent'
+    $simple.Data.Count | Should -Be 3
+
+    $pkg = New-DumplingsPackageTaskContext -Properties @{
+      Name         = 'Fixture.DynamicPackage#archive-1.0'
+      Path         = $null
+      Config       = @{ Type = 'PackageTask'; WinGetIdentifier = 'Fixture.App'; IgnorePRCheck = $true }
+      ScriptText   = 'param($Context); $Context.CurrentState.Version'
+      InitialState = [ordered]@{ Version = '1.0.0'; Installer = @(@{ InstallerUrl = 'https://example.invalid/archive/1.0.0.exe' }) }
+      LastState    = [ordered]@{ Version = '0.9.0' }
+      ParentTask   = 'Fixture.App'
+      IsDynamic    = $true
+    }
+    try {
+      $pkg.Path | Should -BeNullOrEmpty
+      $pkg.ScriptPath | Should -BeNullOrEmpty
+      $pkg.IsDynamic | Should -BeTrue
+      $pkg.Config.IgnorePRCheck | Should -BeTrue
+      $pkg.CurrentState.Version | Should -BeExactly '1.0.0'
+      $pkg.CurrentState.Installer[0].InstallerUrl | Should -BeExactly 'https://example.invalid/archive/1.0.0.exe'
+      $pkg.LastState.Version | Should -BeExactly '0.9.0'
+      $pkg.Status | Should -BeNullOrEmpty
+      $pkg.ArtifactOwner | Should -BeOfType ([IDisposable])
+    } finally {
+      $pkg.ArtifactOwner.Dispose()
+    }
   }
 }

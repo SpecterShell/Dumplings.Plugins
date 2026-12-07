@@ -215,6 +215,10 @@ function Write-DumplingsTaskState {
   $Task = Get-TaskEffectView $Context $PSBoundParameters
   Register-PackageTaskCachedInstallerSignature -Task $Task -Logger (New-DumplingsTaskLogger -Context $Task)
   if (-not $Global:DumplingsPreference.EnableWrite) { return }
+  if ([string]::IsNullOrWhiteSpace([string]$Context.Path)) {
+    Write-Log -Object "Skipping state write for in-memory task '$($Context.Name)' (no task directory)" -Level Verbose
+    return
+  }
 
   if ($UseSnapshots) {
     Write-DumplingsTaskSnapshot -Context $Context -CurrentState $Task.CurrentState

@@ -18,17 +18,30 @@ function New-DumplingsPackageTaskContext {
 
   $context = New-DumplingsTaskContextData -Properties $Properties
   $lastState = [ordered]@{ Version = $null; Installer = @(); Locale = @() }
+  $currentState = [ordered]@{ Version = $null; Installer = @(); Locale = @() }
   $status = [Collections.Generic.List[string]]::new()
   $logs = [Collections.Generic.List[string]]::new()
-  if ($context.Config.StateFormat -ne 2) {
-    $statePath = Join-Path (Split-Path -Parent $context.ScriptPath) 'State.yaml'
-    if (Test-Path -LiteralPath $statePath) {
-      $stored = Read-DumplingsTaskDictionary -Path $statePath
-      if ($stored) {
-        foreach ($key in $stored.psbase.Keys) { $lastState[$key] = $stored[$key] }
+  $hasDiskScript = -not [string]::IsNullOrWhiteSpace([string]$context.ScriptPath)
+  if ($hasDiskScript) {
+    if ($context.Config.StateFormat -ne 2) {
+      $statePath = Join-Path (Split-Path -Parent $context.ScriptPath) 'State.yaml'
+      if (Test-Path -LiteralPath $statePath) {
+        $stored = Read-DumplingsTaskDictionary -Path $statePath
+        if ($stored) {
+          foreach ($key in $stored.psbase.Keys) { $lastState[$key] = $stored[$key] }
+        }
+      } else {
+        $status.Add('New')
       }
+    }
+  } else {
+    if ('LastState' -in $Properties.psbase.Keys -and $Properties['LastState'] -is [Collections.IDictionary]) {
+      foreach ($key in $Properties['LastState'].Keys) { $lastState[$key] = $Properties['LastState'][$key] }
     } else {
       $status.Add('New')
+    }
+    if ('InitialState' -in $Properties.psbase.Keys -and $Properties['InitialState'] -is [Collections.IDictionary]) {
+      foreach ($key in $Properties['InitialState'].Keys) { $currentState[$key] = $Properties['InitialState'][$key] }
     }
   }
   if ('Notes' -in $context.Config.psbase.Keys) { $logs.Add([string]$context.Config['Notes']) }
@@ -37,7 +50,7 @@ function New-DumplingsPackageTaskContext {
   $task = [pscustomobject]($context + [ordered]@{
       Type                       = 'PackageTask'
       LastState                  = $lastState
-      CurrentState               = [ordered]@{ Version = $null; Installer = @(); Locale = @() }
+      CurrentState               = $currentState
       Status                     = $status
       Logs                       = $logs
       ArtifactOwner              = $owner
@@ -63,7 +76,7 @@ function New-DumplingsPackageTaskContext {
       LastQueuedTicket           = $null
     })
   try {
-    if ($task.Config.StateFormat -eq 2) { Initialize-DumplingsTaskState -Context $task }
+    if ($hasDiskScript -and $task.Config.StateFormat -eq 2) { Initialize-DumplingsTaskState -Context $task }
     return $task
   } catch {
     $owner.Dispose()
