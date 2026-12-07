@@ -39,6 +39,7 @@ $SamplerSourcePath = Join-Path $PSScriptRoot 'Source/Managed/Telemetry/Telemetry
 
     $Recorder = $null
     $Sampler = $null
+    $ObserverSubscription = $null
     $PriorPerformance = if ($HostContext -and $HostContext.Contains('Performance')) { $HostContext['Performance'] } else { $null }
     $Storage = if ($HostContext -and $HostContext.Contains('Storage')) { $HostContext['Storage'] } else { $null }
     $HadStoragePerf = $Storage -is [Collections.IDictionary] -and $Storage.Contains('__DumplingsPerformance')
@@ -69,6 +70,10 @@ $SamplerSourcePath = Join-Path $PSScriptRoot 'Source/Managed/Telemetry/Telemetry
       }
       $Sampler = [Dumplings.Host.TelemetrySampler]::new($SampleIntervalMs, $MaxSamples, $ConsoleHeartbeat, $ConsoleHeartbeatIntervalMs, $MemoryWarningPercent, $TopSlowTasksCount, $DiskMonitorPath, $SlowTaskHeartbeatThresholdMs, $SlowTaskHeartbeatIntervalMs)
       if ($Storage -is [Collections.IDictionary]) { $Storage['__DumplingsTelemetrySampler'] = $Sampler }
+      $TaskObservers = if ($HostContext -and $HostContext.Contains('TaskObservers')) { $HostContext['TaskObservers'] } else { $null }
+      if ($null -ne $TaskObservers) {
+        $ObserverSubscription = $TaskObservers.Register($Sampler.CreateStartCallback(), $Sampler.CreateCompleteCallback())
+      }
     }
 
     $RecordFn = {
@@ -199,6 +204,7 @@ $SamplerSourcePath = Join-Path $PSScriptRoot 'Source/Managed/Telemetry/Telemetry
     }
 
     $UndoTelemetry = {
+      if ($null -ne $ObserverSubscription) { $ObserverSubscription.Dispose() }
       if ($null -ne $Sampler) { $Sampler.Dispose() }
       if ($HostContext -is [Collections.IDictionary]) { $HostContext['Performance'] = $PriorPerformance }
       if ($Storage -is [Collections.IDictionary]) {

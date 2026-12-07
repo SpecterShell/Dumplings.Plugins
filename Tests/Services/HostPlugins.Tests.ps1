@@ -254,15 +254,17 @@ Describe 'Cordis Host.* plugins and Lazy pipeline activation' {
     $ActiveCtx['Storage'].ContainsKey('__DumplingsTelemetrySampler') | Should -BeFalse
   }
 
-  It 'Host.Telemetry emits [DumplingsWokN][TaskName] [Heartbeat] lines for long-running tasks' {
+  It 'Host.Telemetry subscribes via Core TaskObservers and emits [DumplingsWokN][TaskName] [Heartbeat] lines for long-running tasks' {
     $Dir = Join-Path $TestDrive 'host-telemetry-slow-heartbeat'
     $null = New-Item -ItemType Directory -Path $Dir -Force
+    $Observers = New-DumplingsTaskObserverRegistry
     $Ctx = [ordered]@{
       RootPath           = $Dir
       OutputPath         = $Dir
       MeasurePerformance = $false
       Storage            = [hashtable]::Synchronized(@{})
       Performance        = $null
+      TaskObservers      = $Observers
     }
     $CoreDef = @{ Id = 'Core.Host'; Provides = @('core.host'); Apply = { param($C) $C.Provide('core.host', $Ctx) }.GetNewClosure() }
     $TelDef = New-TestHostPluginDef -PluginId 'Host.Telemetry' -Config @{
@@ -278,20 +280,26 @@ Describe 'Cordis Host.* plugins and Lazy pipeline activation' {
     $Writer = [IO.StringWriter]::new()
     $Rt = Start-DumplingsPluginRuntime -Plugin @($CoreDef, $TelDef) -Confirm:$false
     try {
+      $Observers.Count | Should -Be 1
       [Console]::SetOut($Writer)
       $Svc = $Rt.Registry.Resolve('host.telemetry', '')
       Invoke-DumplingsPluginHook -Runtime $Rt -Name 'host:bootstrap' -Context $Ctx
-      $Svc.Sampler.RecordTaskStart('Contoso.SlowApp', 'DumplingsWok3')
+      $StartedAt = [Diagnostics.Stopwatch]::GetTimestamp()
+      $Observers.NotifyStart('Contoso.SlowApp', 'DumplingsWok3', $StartedAt)
       Start-Sleep -Milliseconds 450
-      $Svc.Sampler.RecordTaskComplete('Contoso.SlowApp', 'Succeeded')
+      $Observers.NotifyComplete('Contoso.SlowApp', 'DumplingsWok3', 'Succeeded', $StartedAt)
       Invoke-DumplingsPluginHook -Runtime $Rt -Name 'host:stopping' -Context $Ctx -Reverse
       $Snap = $Svc.Sampler.GetSnapshot()
       $Snap.SlowTaskHeartbeatCount | Should -BeGreaterOrEqual 1
+      $Snap.TopSlowTasks.Count | Should -Be 1
+      $Snap.TopSlowTasks[0].Task | Should -BeExactly 'Contoso.SlowApp'
+      $Snap.TopSlowTasks[0].Worker | Should -BeExactly 'DumplingsWok3'
     } finally {
       [Console]::SetOut($OrigOut)
       $Writer.Dispose()
       $Rt.Dispose()
     }
+    $Observers.Count | Should -Be 0
     $Captured = $Writer.ToString()
     $Captured | Should -Match '\[DumplingsWok3\]\[Contoso\.SlowApp\] \[Heartbeat\] Still running \(\d+s'
   }

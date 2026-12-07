@@ -231,6 +231,16 @@ namespace Dumplings.Host
             }
         }
 
+        public Action<string, string, long> CreateStartCallback()
+        {
+            return (taskName, workerName, startedTimestamp) => RecordTaskStart(taskName, workerName, startedTimestamp);
+        }
+
+        public Action<string, string, string, long> CreateCompleteCallback()
+        {
+            return (taskName, workerName, outcome, startedTimestamp) => RecordTaskComplete(taskName, outcome, startedTimestamp);
+        }
+
         public void RecordTaskStart(string taskName, long startedTimestamp = 0)
         {
             RecordTaskStart(taskName, null, startedTimestamp);
