@@ -8,7 +8,7 @@ New-InstallerPipelinePluginDefinition -ManifestPath (Join-Path $PSScriptRoot 'In
   StructuralProbe = {
     param($File, $Resources, $Layout, $ParserContexts)
     $Magic = [Text.Encoding]::ASCII.GetBytes('ADVINSTSFX')
-    if ((Find-BinaryPattern -Path $File.FullName -Pattern $Magic -Maximum 1 -Reverse).Count -gt 0) {
+    if (@(Find-BinaryPattern -Path $File.FullName -Pattern $Magic -Maximum 1 -Reverse).Count -gt 0) {
       $FormatInfo = Get-AdvancedInstallerFormatInfo -Path $File.FullName -ErrorAction SilentlyContinue
       if ($FormatInfo -and $FormatInfo.IsAdvancedInstaller -and $FormatInfo.IsSupported) {
         [pscustomobject]@{

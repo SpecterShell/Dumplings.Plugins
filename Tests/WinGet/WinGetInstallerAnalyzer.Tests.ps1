@@ -1,4 +1,4 @@
-. (Join-Path $PSScriptRoot '..\Support\TestBootstrap.ps1')
+﻿. (Join-Path $PSScriptRoot '..\Support\TestBootstrap.ps1')
 
 BeforeAll {
   . (Join-Path $PSScriptRoot '../Support/TestBootstrap.ps1')
@@ -968,6 +968,38 @@ Describe 'WinGet installer analyzer content detection' {
       $QtResult.Diagnostics.Kind | Should -Be 'Fallback'
       Should -Invoke -CommandName Get-QtInstallerFrameworkInfo -Times 0 -Exactly
     }
+  }
+
+  It 'Should run structural EXE probes cleanly under StrictMode 3 when binary patterns return no matches' {
+    $DummyExe = Join-Path $TestDrive 'strictmode-generic.exe'
+    $Bytes = [byte[]]::new(512)
+    $Bytes[0] = 0x4D; $Bytes[1] = 0x5A # MZ
+    $Bytes[0x3C] = 0x40 # e_lfanew = 0x40
+    $Bytes[0x40] = 0x50; $Bytes[0x41] = 0x45; $Bytes[0x42] = 0x00; $Bytes[0x43] = 0x00 # PE\0\0
+    $Bytes[0x44] = 0x64; $Bytes[0x45] = 0x86 # Machine = AMD64
+    $Bytes[0x54] = 0xF0; $Bytes[0x55] = 0x00 # SizeOfOptionalHeader = 240
+    $Bytes[0x58] = 0x0B; $Bytes[0x59] = 0x02 # OptionalHeader Magic = PE32+
+    [IO.File]::WriteAllBytes($DummyExe, $Bytes)
+
+    $Analysis = & {
+      Set-StrictMode -Version 3
+      Get-WinGetInstallerAnalysis -Path $DummyExe
+    }
+
+    $Analysis | Should -Not -BeNullOrEmpty
+    $Analysis.Path | Should -Be $DummyExe
+  }
+
+  It 'Should project a single suggested architecture cleanly under StrictMode 3' {
+    $Suggestion = & (Get-Module WinGetAnalysis) {
+      Set-StrictMode -Version 3
+      Get-WinGetParserResultSuggestion -Result ([pscustomobject]@{
+          Family                        = 'NSIS'
+          RecommendedWinGetArchitectures = @('x64')
+        })
+    }
+
+    $Suggestion.ManifestFields.Architecture | Should -Be 'x64'
   }
 }
 

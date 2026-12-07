@@ -1094,13 +1094,15 @@ function Get-WinGetParserResultSuggestion {
   }
 
   $SuggestedArchitectures = @(
-    foreach ($Source in $Sources) {
-      $ArchitectureValue = Get-WinGetSuggestionPropertyValue -InputObject $Source -Name @('RecommendedWinGetArchitectures', 'SupportedArchitectures', 'PayloadArchitectures', 'Architectures')
-      foreach ($Architecture in @($ArchitectureValue)) {
-        if ([string]$Architecture -cin @('x86', 'x64', 'arm', 'arm64')) { [string]$Architecture }
+    @(
+      foreach ($Source in $Sources) {
+        $ArchitectureValue = Get-WinGetSuggestionPropertyValue -InputObject $Source -Name @('RecommendedWinGetArchitectures', 'SupportedArchitectures', 'PayloadArchitectures', 'Architectures')
+        foreach ($Architecture in @($ArchitectureValue)) {
+          if ([string]$Architecture -cin @('x86', 'x64', 'arm', 'arm64')) { [string]$Architecture }
+        }
       }
-    }
-  ) | Select-Object -Unique
+    ) | Select-Object -Unique
+  )
   if (-not $Fields.Contains('Architecture') -and $SuggestedArchitectures.Count -eq 1) {
     $Fields['Architecture'] = $SuggestedArchitectures[0]
     for ($Index = 0; $Index -lt $Variants.Count; $Index++) {

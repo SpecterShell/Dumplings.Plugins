@@ -909,22 +909,22 @@ function Get-InstallerStructuralExeFamilyCandidate {
 
   $NsisSignature = [byte[]](0xEF, 0xBE, 0xAD, 0xDE) + [Text.Encoding]::ASCII.GetBytes('NullsoftInst')
   $SignatureScanLength = [Math]::Min($File.Length, 67108864L)
-  if ((Find-BinaryPattern -Path $File.FullName -Pattern $NsisSignature -Length $SignatureScanLength -Maximum 1).Count -gt 0 -and $Seen.Add('NSIS/Nullsoft')) {
+  if (@(Find-BinaryPattern -Path $File.FullName -Pattern $NsisSignature -Length $SignatureScanLength -Maximum 1).Count -gt 0 -and $Seen.Add('NSIS/Nullsoft')) {
     [pscustomobject]@{ Family = 'NSIS/Nullsoft'; Confidence = 'high'; MatchedMarkers = @('DEADBEEF + NullsoftInst') }
   }
 
   $QtCookie = [byte[]](0xF8, 0x68, 0xD6, 0x99, 0x1C, 0x0A, 0x63, 0xC2)
   $TailLength = [Math]::Min($File.Length, 1048576L)
-  if ((Find-BinaryPattern -Path $File.FullName -Pattern $QtCookie -StartOffset ($File.Length - $TailLength) -Length $TailLength -Maximum 1 -Reverse).Count -gt 0 -and $Seen.Add('Qt Installer Framework')) {
+  if (@(Find-BinaryPattern -Path $File.FullName -Pattern $QtCookie -StartOffset ($File.Length - $TailLength) -Length $TailLength -Maximum 1 -Reverse).Count -gt 0 -and $Seen.Add('Qt Installer Framework')) {
     [pscustomobject]@{ Family = 'Qt Installer Framework'; Confidence = 'high'; MatchedMarkers = @('Qt IFW magic cookie') }
   }
 
   $AdvancedInstallerMagic = [Text.Encoding]::ASCII.GetBytes('ADVINSTSFX')
-  if ((Get-EnabledInstallerFamilyRegistry).ByName.ContainsKey('Advanced Installer') -and (Get-Command -Name Get-AdvancedInstallerFormatInfo -ErrorAction Ignore) -and (Find-BinaryPattern -Path $File.FullName -Pattern $AdvancedInstallerMagic -Maximum 1 -Reverse).Count -gt 0) {
+  if ((Get-EnabledInstallerFamilyRegistry).ByName.ContainsKey('Advanced Installer') -and (Get-Command -Name Get-AdvancedInstallerFormatInfo -ErrorAction Ignore) -and @(Find-BinaryPattern -Path $File.FullName -Pattern $AdvancedInstallerMagic -Maximum 1 -Reverse).Count -gt 0) {
     # ADVINSTSFX can occur in unrelated payload bytes. Classification requires the GPL parser to
     # validate the complete footer, catalog records, payload ranges, and selected format profile.
     $FormatInfo = Get-AdvancedInstallerFormatInfo -Path $File.FullName -ErrorAction SilentlyContinue
-    if ($FormatInfo.IsAdvancedInstaller -and $FormatInfo.IsSupported -and $Seen.Add('Advanced Installer')) {
+    if ($FormatInfo -and $FormatInfo.IsAdvancedInstaller -and $FormatInfo.IsSupported -and $Seen.Add('Advanced Installer')) {
       [pscustomobject]@{
         Family         = 'Advanced Installer'
         Confidence     = 'high'
@@ -935,7 +935,7 @@ function Get-InstallerStructuralExeFamilyCandidate {
   }
 
   $InstallBuilderProjectMarker = [Text.Encoding]::ASCII.GetBytes('project.xml')
-  if ((Find-BinaryPattern -Path $File.FullName -Pattern $InstallBuilderProjectMarker -Maximum 1).Count -gt 0 -and $Seen.Add('InstallBuilder')) {
+  if (@(Find-BinaryPattern -Path $File.FullName -Pattern $InstallBuilderProjectMarker -Maximum 1).Count -gt 0 -and $Seen.Add('InstallBuilder')) {
     [pscustomobject]@{ Family = 'InstallBuilder'; Confidence = 'medium'; MatchedMarkers = @('embedded project.xml record') }
   }
 }
