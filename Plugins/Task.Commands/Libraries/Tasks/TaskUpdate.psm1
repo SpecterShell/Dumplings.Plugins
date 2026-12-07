@@ -258,7 +258,8 @@ function Complete-DumplingsTaskUpdate {
     [Parameter(Mandatory)]$Context,
     [Parameter(Mandatory)]$Update,
     [ValidateNotNull()][Collections.IDictionary]$CurrentState = $Update.CandidateState,
-    [switch]$RecoverableSubmission
+    [switch]$RecoverableSubmission,
+    [AllowNull()][Collections.IDictionary]$SubmissionOptions
   )
   if (-not [object]::ReferenceEquals($Context.PendingTaskUpdate, $Update)) { throw 'Task update belongs to another task or has been superseded by a newer check.' }
   if ($Update.Completed) { return }
@@ -333,7 +334,13 @@ function Complete-DumplingsTaskUpdate {
     # Submission logs update the state notification in the same queue session.
     Send-DumplingsTaskMessage -Context $Context -FollowLog
   }
-  if ($Update.ShouldSubmit) { Submit-DumplingsTaskManifest -Context $Context }
+  if ($Update.ShouldSubmit) {
+    if ($null -ne $SubmissionOptions -and $SubmissionOptions.Count -gt 0) {
+      Submit-DumplingsTaskManifest -Context $Context -SubmissionOptions $SubmissionOptions
+    } else {
+      Submit-DumplingsTaskManifest -Context $Context
+    }
+  }
 }
 
 Export-ModuleMember -Function New-DumplingsTaskArtifactOwner, Get-DumplingsTaskStatus, Get-DumplingsTaskUpdate, Complete-DumplingsTaskUpdate, Compare-PackageTaskState

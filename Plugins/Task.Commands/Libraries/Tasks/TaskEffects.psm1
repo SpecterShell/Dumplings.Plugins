@@ -16,10 +16,31 @@ function Write-TaskEffectConsole {
   else { Write-Information -MessageData $Message -InformationAction Continue }
 }
 
+function Get-TaskEffectConfigView {
+  param ($Context, [Collections.IDictionary]$SubmissionOptions)
+
+  if ($null -eq $SubmissionOptions -or $SubmissionOptions.Count -eq 0) {
+    return $Context.Config
+  }
+  $Allowed = @('IgnorePRCheck', 'WinGetIdentifier', 'WinGetNewPackageIdentifier', 'RemoveLastVersion')
+  $Merged = [ordered]@{}
+  if ($Context.Config -is [Collections.IDictionary]) {
+    foreach ($Key in $Context.Config.Keys) { $Merged[$Key] = $Context.Config[$Key] }
+  }
+  foreach ($Key in $SubmissionOptions.Keys) {
+    if ($Key -cnotin $Allowed) {
+      throw "Unsupported submission override '$Key'. Allowed keys: $($Allowed -join ', ')."
+    }
+    $Merged[$Key] = $SubmissionOptions[$Key]
+  }
+  return $Merged
+}
+
 function Get-TaskEffectView {
   param ($Context, [Collections.IDictionary]$Arguments)
 
-  if (-not ($Arguments.ContainsKey('CurrentState') -or $Arguments.ContainsKey('LastState') -or $Arguments.ContainsKey('InstallerFiles'))) {
+  $HasSubmissionOverrides = $Arguments.ContainsKey('SubmissionOptions') -and $null -ne $Arguments['SubmissionOptions'] -and $Arguments['SubmissionOptions'].Count -gt 0
+  if (-not ($Arguments.ContainsKey('CurrentState') -or $Arguments.ContainsKey('LastState') -or $Arguments.ContainsKey('InstallerFiles') -or $HasSubmissionOverrides)) {
     # The adopted release owns late signer observations, its saved log, and verified file evidence.
     return $Context
   }
@@ -27,8 +48,9 @@ function Get-TaskEffectView {
   # The manifest engine annotates installer entries and the signature observer updates state.
   # Neither may modify the caller's snapshot or patch an unrelated, previously written log.
   $Prior = if ($Arguments.ContainsKey('LastState')) { $Arguments.LastState } else { $Context.LastState }
+  $EffectiveConfig = if ($HasSubmissionOverrides) { Get-TaskEffectConfigView -Context $Context -SubmissionOptions $Arguments['SubmissionOptions'] } else { $Context.Config }
   $View = [pscustomobject]@{
-    Name = $Context.Name; Config = $Context.Config; Path = $Context.Path
+    Name = $Context.Name; Config = $EffectiveConfig; Path = $Context.Path
     Services              = Get-TaskEffectField $Context Services
     PublicationResults    = [Collections.Generic.List[object]]::new()
     CurrentState          = Copy-Object ($Arguments.CurrentState ?? $Context.CurrentState)
@@ -331,10 +353,12 @@ function Submit-DumplingsTaskManifest {
     [Parameter(Mandatory)]$Context,
     [ValidateNotNull()][Collections.IDictionary]$CurrentState,
     [AllowNull()][Collections.IDictionary]$LastState,
-    [ValidateNotNull()][Collections.IDictionary]$InstallerFiles
+    [ValidateNotNull()][Collections.IDictionary]$InstallerFiles,
+    [AllowNull()][Collections.IDictionary]$SubmissionOptions
   )
   if (-not $Global:DumplingsPreference.EnableSubmit) { return }
-  if (-not ($Context.Config.Contains('WinGetPackageIdentifier') -or $Context.Config.Contains('WinGetIdentifier'))) { return }
+  $EffectiveConfig = Get-TaskEffectConfigView -Context $Context -SubmissionOptions $SubmissionOptions
+  if (-not ($EffectiveConfig.Contains('WinGetPackageIdentifier') -or $EffectiveConfig.Contains('WinGetIdentifier'))) { return }
   $Bindings = Get-TaskEffectField $Context Services
   if ($Bindings -and $Bindings.Keys -ccontains 'publish') {
     # An explicit empty selection disables publication, rather than falling back
@@ -343,7 +367,7 @@ function Submit-DumplingsTaskManifest {
     $Failures = [Collections.Generic.List[Exception]]::new()
     foreach ($Publication in $Bindings['publish']) {
       try {
-        $SkipAnalysis = $Global:DumplingsPreference.SkipInstallerAnalysis -or $Context.Config.SkipInstallerAnalysis
+        $SkipAnalysis = $Global:DumplingsPreference.SkipInstallerAnalysis -or $EffectiveConfig.SkipInstallerAnalysis
         $OutputRoot = Get-Variable DumplingsOutput -Scope Global -ValueOnly -ErrorAction Ignore
         $OutputRoot ??= Join-Path $PWD 'Outputs'
         $OutputPath = Join-Path (Join-Path (Join-Path $OutputRoot 'WinGet') $Task.Name) $Publication.Id
@@ -361,7 +385,7 @@ function Submit-DumplingsTaskManifest {
     if ($Failures.Count) { throw [AggregateException]::new('One or more manifest publications failed; successful target receipts were retained.', $Failures) }
     return
   }
-  [string]$Identifier = Get-PackageTaskIdentifier -Config $Context.Config
+  [string]$Identifier = Get-PackageTaskIdentifier -Config $EffectiveConfig
   if ([string]::IsNullOrWhiteSpace($Identifier)) { throw 'The effective WinGet submission identifier is null or empty' }
   $Claims = if (Get-Command -Name Get-WinGetSubmissionClaimRegistry -ErrorAction Ignore) {
     Get-WinGetSubmissionClaimRegistry -Storage $Global:DumplingsStorage -Create
@@ -371,16 +395,19 @@ function Submit-DumplingsTaskManifest {
   if ($Claims -isnot [Collections.Concurrent.ConcurrentDictionary[string, string]]) { throw 'The runner-wide WinGet submission claim registry is unavailable or invalid' }
 
   $Task = Get-TaskEffectView $Context $PSBoundParameters
+  $IsDynamic = [bool](Get-TaskEffectField $Context IsDynamic)
+  $ParentTask = Get-TaskEffectField $Context ParentTask
   [string]$Owner = $null
   if (-not $Claims.TryAdd($Identifier, $Context.Name)) {
     $null = $Claims.TryGetValue($Identifier, [ref]$Owner)
-    if ($Owner -cne $Context.Name) {
+    $OwnedByParent = $IsDynamic -and -not [string]::IsNullOrWhiteSpace([string]$ParentTask) -and $Owner -ceq [string]$ParentTask
+    if ($Owner -cne $Context.Name -and -not $OwnedByParent) {
       Write-DumplingsTaskLog -Context $Task -Message "Skipping WinGet submission for ${Identifier}; task '${Owner}' already owns the submission claim" -Level Warning
       return
     }
   }
   Write-DumplingsTaskLog -Context $Task -Message 'Submitting WinGet manifests' -Level Info
-  $SkipAnalysis = $Global:DumplingsPreference.SkipInstallerAnalysis -or $Context.Config.SkipInstallerAnalysis
+  $SkipAnalysis = $Global:DumplingsPreference.SkipInstallerAnalysis -or $EffectiveConfig.SkipInstallerAnalysis
   Send-WinGetManifest -Task $Task -SkipInstallerAnalysis:$SkipAnalysis -Logger (New-DumplingsTaskLogger -Context $Task)
 }
 

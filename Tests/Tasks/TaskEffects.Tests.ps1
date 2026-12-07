@@ -233,6 +233,52 @@ Describe 'Explicit task effects without class methods' -Tag Unit, Offline {
     Should -Invoke New-WinGetGitHubBranch -ModuleName WinGetSubmission -Times 0 -Exactly
     Should -Invoke Send-QueuedTelegramMessage -ModuleName TaskEffects -Times 0 -Exactly
   }
+
+  It 'applies -SubmissionOptions without mutating Context.Config and shares parent submission claims with dynamic child tasks' {
+    $Global:DumplingsPreference = @{ EnableSubmit = $true; Dry = $true }
+    $Captured = [Collections.Generic.List[object]]::new()
+    Mock Send-WinGetManifest -ModuleName TaskEffects {
+      param($Task)
+      $Captured.Add([pscustomobject]@{ Name = $Task.Name; IgnorePRCheck = [bool]$Task.Config['IgnorePRCheck']; NewId = $Task.Config['WinGetNewPackageIdentifier'] })
+    }
+
+    # Unknown override key rejected
+    { Submit-DumplingsTaskManifest -Context $Task -SubmissionOptions @{ BadKey = $true } } | Should -Throw '*Unsupported submission override*'
+
+    # Parent submits with overrides; Config remains immutable
+    Submit-DumplingsTaskManifest -Context $Task -SubmissionOptions @{ IgnorePRCheck = $true; WinGetNewPackageIdentifier = 'Example.Effects.V2' }
+    $Task.Config.ContainsKey('IgnorePRCheck') | Should -BeFalse
+    $Task.Config.ContainsKey('WinGetNewPackageIdentifier') | Should -BeFalse
+    $Captured.Count | Should -Be 1
+    $Captured[0].IgnorePRCheck | Should -BeTrue
+    $Captured[0].NewId | Should -BeExactly 'Example.Effects.V2'
+
+    # Dynamic child spawned by parent inherits parent claim for same identifier
+    $Child = [pscustomobject]@{
+      Name = 'Effects#archive-1.0'; Path = $null; IsDynamic = $true; ParentTask = 'Effects'
+      Config = @{ WinGetIdentifier = 'Example.Effects'; IgnorePRCheck = $true }
+      CurrentState = $Candidate; LastState = [ordered]@{}; InstallerFiles = @{}; InstallerFileEvidence = @{}
+      InstallerSignatureRecords = [ordered]@{}; InstallerSignatureFiles = @{}; InstallerSignatureSources = @{}
+      WrittenStatePath = $null; Logs = [Collections.Generic.List[string]]::new(); MessageEnabled = $false
+    }
+    Submit-DumplingsTaskManifest -Context $Child
+    $Captured.Count | Should -Be 2
+    $Captured[1].Name | Should -BeExactly 'Effects#archive-1.0'
+    $Captured[1].IgnorePRCheck | Should -BeTrue
+
+    # Unrelated task is still blocked by parent's claim
+    $Other = [pscustomobject]@{
+      Name = 'Unrelated.Task'; Path = $null; IsDynamic = $false; ParentTask = $null
+      Config = @{ WinGetIdentifier = 'Example.Effects' }
+      CurrentState = $Candidate; LastState = [ordered]@{}; InstallerFiles = @{}; InstallerFileEvidence = @{}
+      InstallerSignatureRecords = [ordered]@{}; InstallerSignatureFiles = @{}; InstallerSignatureSources = @{}
+      WrittenStatePath = $null; Logs = [Collections.Generic.List[string]]::new(); MessageEnabled = $false
+    }
+    Submit-DumplingsTaskManifest -Context $Other
+    $Captured.Count | Should -Be 2
+    $Other.Logs -join ' ' | Should -Match "already owns the submission claim"
+  }
+
   AfterAll {
     Remove-Item -Path Function:\Write-Log -ErrorAction Ignore
   }
