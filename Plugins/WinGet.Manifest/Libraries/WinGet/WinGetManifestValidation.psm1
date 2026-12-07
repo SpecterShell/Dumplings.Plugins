@@ -1025,8 +1025,26 @@ function Test-WinGetManifestSemantics {
   if ($Manifest.Contains('Localization') -and $null -ne $Manifest['Localization']) {
     $Localizations = @($Manifest['Localization'])
   }
+  $DuplicateLocaleLintFields = @(
+    'Publisher', 'PackageName', 'PublisherUrl', 'PublisherSupportUrl', 'PrivacyUrl',
+    'Author', 'PackageUrl', 'License', 'LicenseUrl', 'Copyright', 'CopyrightUrl',
+    'ShortDescription', 'Moniker'
+  )
   for ($LocalizationIndex = 0; $LocalizationIndex -lt $Localizations.Count; $LocalizationIndex++) {
-    $Diagnostics.AddRange(@(Test-WinGetManifestLocalization -Localization $Localizations[$LocalizationIndex] -ObjectPath "$.Localization[${LocalizationIndex}]"))
+    $Localization = $Localizations[$LocalizationIndex]
+    $LocPath = "$.Localization[${LocalizationIndex}]"
+    $Diagnostics.AddRange(@(Test-WinGetManifestLocalization -Localization $Localization -ObjectPath $LocPath))
+    if ($Localization -is [System.Collections.IDictionary]) {
+      foreach ($FieldName in $DuplicateLocaleLintFields) {
+        if ($Localization.Contains($FieldName) -and $Manifest.Contains($FieldName) -and
+          $Localization[$FieldName] -is [string] -and $Manifest[$FieldName] -is [string] -and
+          -not [string]::IsNullOrWhiteSpace($Localization[$FieldName]) -and
+          $Localization[$FieldName] -ceq $Manifest[$FieldName]) {
+          $LocTag = if ($Localization.Contains('PackageLocale')) { [string]$Localization['PackageLocale'] } else { "#${LocalizationIndex}" }
+          $Diagnostics.Add((New-WinGetManifestDiagnostic -Severity Warning -Id DuplicateLocaleFieldValue -Message "Localization '${LocTag}' repeats default-locale field '${FieldName}' with the same value." -Field $FieldName -Value $Localization[$FieldName] -ObjectPath $LocPath))
+        }
+      }
+    }
   }
   return $Diagnostics.ToArray()
 }

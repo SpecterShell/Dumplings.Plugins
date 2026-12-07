@@ -28,9 +28,16 @@ function Compare-PackageTaskState {
   if (-not $CurrentState.Contains('Version')) { throw 'The current state does not contain Version' }
   if ([string]::IsNullOrWhiteSpace($CurrentState.Version)) { throw 'The current state has an empty Version' }
   if (-not $CheckVersionOnly) {
+    $InstallerCount = @($CurrentState.Installer).Count
+    $InstallerIndex = 0
     foreach ($Entry in $CurrentState.Installer) {
-      if (-not $Entry.Contains('InstallerUrl')) { throw 'One of the installer entries in the current state does not contain InstallerUrl' }
-      if ([string]::IsNullOrWhiteSpace($Entry.InstallerUrl)) { throw 'One of the installer entries in the current state has an empty InstallerUrl' }
+      $InstallerIndex++
+      $SelectorParts = @(foreach ($Key in 'Architecture', 'Scope', 'InstallerLocale', 'InstallerType', 'NestedInstallerType') {
+          if ($Entry -is [Collections.IDictionary] -and $Entry.Contains($Key) -and -not [string]::IsNullOrWhiteSpace([string]$Entry[$Key])) { "${Key}=$($Entry[$Key])" }
+        })
+      $InstallerLabel = "Installer #${InstallerIndex}/${InstallerCount}" + ($SelectorParts.Count ? " ($($SelectorParts -join ', '))" : '')
+      if (-not $Entry.Contains('InstallerUrl')) { throw "[$InstallerLabel] One of the installer entries in the current state does not contain InstallerUrl" }
+      if ([string]::IsNullOrWhiteSpace($Entry.InstallerUrl)) { throw "[$InstallerLabel] One of the installer entries in the current state has an empty InstallerUrl" }
     }
   }
 

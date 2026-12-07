@@ -484,6 +484,17 @@ Describe 'Versionless installer tracking decisions' -Tag Unit {
     { Get-PackageTaskInstallerUpdate $Task $Options } | Should -Throw '*dedicated validator*'
     Should -Invoke Invoke-HttpInstallerDownload -ModuleName InstallerTracking -Times 0 -Exactly
   }
+
+  It 'reports distinct installer-contextual errors for empty, non-HTTP(S), and credentialed URLs' {
+    $Task.CurrentState.Installer[0].InstallerUrl = ''
+    { Get-PackageTaskInstallerUpdate $Task $Options } | Should -Throw '*Installer #1/1*Architecture=x64*non-empty InstallerUrl*'
+
+    $Task.CurrentState.Installer[0].InstallerUrl = 'ftp://example.test/setup.exe'
+    { Get-PackageTaskInstallerUpdate $Task $Options } | Should -Throw '*Installer #1/1*Architecture=x64*absolute HTTP(S) URL*'
+
+    $Task.CurrentState.Installer[0].InstallerUrl = 'https://user:pass@example.test/setup.exe'
+    { Get-PackageTaskInstallerUpdate $Task $Options } | Should -Throw '*Installer #1/1*Architecture=x64*without embedded credentials*'
+  }
 }
 
 Describe 'PackageTask installer tracking lifecycle' -Tag Unit {

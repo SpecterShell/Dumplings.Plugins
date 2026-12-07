@@ -1095,11 +1095,11 @@ function Send-WinGetManifest {
           $RemovalArguments.RemovePackageVersion = $PublishedPackageVersion
           $RemovalArguments.WarnOnRemovalFailure = $RemoveLastVersionIsInferred
         }
-        Update-WinGetPendingPackagePullRequest -Logger $Logger -Reference $PendingReference -Content $NewManifests -PackageVersion $NewPackageVersion -Title $NewCommitName -RepoOwner $UpstreamRepoOwner -RepoName $UpstreamRepoName -RootPath $RootPath @RemovalArguments
+        Update-WinGetPendingPackagePullRequest -Logger $Logger -Reference $PendingReference -Content $NewManifests -PackageIdentifier $NewPackageIdentifier -PackageVersion $NewPackageVersion -Title $NewCommitName -RepoOwner $UpstreamRepoOwner -RepoName $UpstreamRepoName -RootPath $RootPath @RemovalArguments
         Save-TaskReleaseReceipt $Task $NewPackageIdentifier $NewPackageVersion $PendingReference.PullRequest.number
         return
       }
-      if (Test-WinGetPendingPackageContentEquality -Reference $PendingReference -Content $NewManifests -PackageVersion $NewPackageVersion -RootPath $RootPath) {
+      if (Test-WinGetPendingPackageContentEquality -Reference $PendingReference -Content $NewManifests -PackageIdentifier $NewPackageIdentifier -PackageVersion $NewPackageVersion -RootPath $RootPath) {
         $null = & $Logger "Pending PR #$($PendingReference.PullRequest.number) already contains these manifests. Preserving it without a new commit or PR." 'Info'
         Save-TaskReleaseReceipt $Task $NewPackageIdentifier $NewPackageVersion $PendingReference.PullRequest.number
         return

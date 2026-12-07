@@ -1,4 +1,4 @@
-. (Join-Path $PSScriptRoot '..\Support\TestBootstrap.ps1')
+﻿. (Join-Path $PSScriptRoot '..\Support\TestBootstrap.ps1')
 
 $Script:StatusReportModulePath = Join-Path $Script:DumplingsModuleRoot 'Plugins\Messaging.Core\Libraries\Messaging\StatusReport.psm1'
 Import-Module $Script:StatusReportModulePath -Force
@@ -202,5 +202,54 @@ Describe 'Task status report export' -Tag Unit {
     $Json.summary.total | Should -Be 0
     @($Json.tasks).Count | Should -Be 0
     Test-Path -LiteralPath (Join-Path $ReportPath 'index.html') -PathType Leaf | Should -BeTrue
+  }
+
+  It 'classifies failure categories, falls back to error logs, and projects telemetry snapshots' {
+    $Script:TaskStates['Acme.Network'] = 'Failed'
+    $Script:TaskStates['Acme.Validation'] = 'Failed'
+    $Script:TaskStates['Acme.Source'] = 'Failed'
+    $Script:TaskStates['Acme.SimpleLog'] = 'Failed'
+
+    Register-DumplingsTaskStatus -Storage $Script:Storage -TaskName 'Acme.Network' -Task $null -InvocationError 'Response status code does not indicate success: 503 (Service Unavailable).'
+    Register-DumplingsTaskStatus -Storage $Script:Storage -TaskName 'Acme.Validation' -Task $null -InvocationError 'Manifest validation failed: InvalidFieldValue.'
+    Register-DumplingsTaskStatus -Storage $Script:Storage -TaskName 'Acme.Source' -Task $null -InvocationError '[Installer #1/1 (Architecture=x64)] Installer tracking requires a non-empty InstallerUrl.'
+    $SimpleTask = [pscustomobject]@{
+      Config = [ordered]@{ Type = 'SimpleTask' }
+      Logs   = [System.Collections.Generic.List[string]]@('Starting sync', '❌ No matching asset for selector')
+    }
+    Register-DumplingsTaskStatus -Storage $Script:Storage -TaskName 'Acme.SimpleLog' -Task $SimpleTask
+
+    $Sampler = [pscustomobject]@{}
+    $Sampler | Add-Member -MemberType ScriptMethod -Name Snapshot -Value {
+      [pscustomobject]@{
+        ElapsedMs              = 42500
+        SlowTaskHeartbeatCount = 2
+        HighMemoryAlertCount   = 1
+        Peaks                  = [pscustomobject]@{ ManagedMB = 256.4 }
+        DiskSummary            = [pscustomobject]@{ FreeGB = 120.5 }
+        TopSlowTasks           = @([pscustomobject]@{ Task = 'Acme.Slow'; Worker = 'DumplingsWok0'; ElapsedMs = 30200; Outcome = 'Succeeded' })
+      }
+    }
+    $Script:Storage['__DumplingsTelemetrySampler'] = $Sampler
+
+    $ReportPath = Export-DumplingsTaskStatusReport -TaskStates $Script:TaskStates -Storage $Script:Storage -OutputPath $Script:OutputPath -StopReason 'Completed'
+    $Json = Get-Content -LiteralPath (Join-Path $ReportPath 'status.json') -Raw | ConvertFrom-Json
+
+    ($Json.tasks | Where-Object name -EQ 'Acme.Network').errorCategory | Should -BeExactly 'network'
+    ($Json.tasks | Where-Object name -EQ 'Acme.Validation').errorCategory | Should -BeExactly 'validation'
+    ($Json.tasks | Where-Object name -EQ 'Acme.Source').errorCategory | Should -BeExactly 'source'
+    $SimpleEntry = $Json.tasks | Where-Object name -EQ 'Acme.SimpleLog'
+    $SimpleEntry.error | Should -BeExactly 'No matching asset for selector'
+    $SimpleEntry.errorCategory | Should -BeExactly 'source'
+
+    $Json.summary.failureCategories.network | Should -Be 1
+    $Json.summary.failureCategories.validation | Should -Be 1
+    $Json.summary.failureCategories.source | Should -Be 2
+    $Json.telemetry.elapsedSeconds | Should -Be 42.5
+    $Json.telemetry.slowTaskHeartbeatCount | Should -Be 2
+    $Json.telemetry.highMemoryAlertCount | Should -Be 1
+    @($Json.telemetry.topSlowTasks).Count | Should -Be 1
+    $Json.telemetry.topSlowTasks[0].task | Should -BeExactly 'Acme.Slow'
+    $Json.telemetry.topSlowTasks[0].elapsedSeconds | Should -Be 30.2
   }
 }

@@ -314,6 +314,24 @@ Describe 'Trusted pending-package reference selection' -Tag Unit {
     { Get-WinGetPendingPackageReference @Script:Parameters } | Should -Throw '*No trusted open PR*'
     Should -Invoke Read-WinGetGitHubManifests -ModuleName WinGetPendingPackage -Exactly 0
   }
+
+  It 'matches an open PR whose PackageIdentifier differs only in letter case' {
+    $Script:PullRequests[42].title = 'New package: Vendor.package version 1.0'
+    $Script:Files[42] = @(
+      foreach ($Name in @('Vendor.package.yaml', 'Vendor.package.installer.yaml', 'Vendor.package.locale.en-US.yaml')) {
+        [pscustomobject]@{ filename = "manifests/v/Vendor/package/1.0/${Name}"; status = 'added' }
+      }
+    )
+    Mock Read-WinGetGitHubManifests -ModuleName WinGetPendingPackage {
+      New-TestPendingContent -Version '1.0' -Identifier 'Vendor.package'
+    }
+
+    $Result = Get-WinGetPendingPackageReference @Script:Parameters
+    $Result.PackageIdentifier | Should -BeExactly 'Vendor.package'
+    $Result.PackageVersion | Should -BeExactly '1.0'
+    $Result.Paths | Should -Contain 'manifests/v/Vendor/package/1.0/Vendor.package.yaml'
+    Should -Invoke Read-WinGetGitHubManifests -ModuleName WinGetPendingPackage -Exactly 1 -ParameterFilter { $PackageIdentifier -ceq 'Vendor.package' }
+  }
 }
 
 Describe 'Pending PR updates and exact-content comparison' -Tag Unit {
@@ -618,5 +636,40 @@ Describe 'Pending PR updates and exact-content comparison' -Tag Unit {
     Test-WinGetPendingPackageContentEquality -Reference $Script:Reference -Content $SameContent -PackageVersion '2.0' -RootPath manifests | Should -BeFalse
     $SameContent.Locale['en-US'] = $SameContent.Locale['en-US'] -replace 'Test package.', 'Changed package.'
     Test-WinGetPendingPackageContentEquality -Reference $Script:Reference -Content $SameContent -PackageVersion '1.0' -RootPath manifests | Should -BeFalse
+  }
+
+  It 'detects and commits a same-version PackageIdentifier case-rename on an open pending PR' {
+    $OldFiles = @(
+      foreach ($Name in @('Vendor.package.yaml', 'Vendor.package.installer.yaml', 'Vendor.package.locale.en-US.yaml')) {
+        [pscustomobject]@{ filename = "manifests/v/Vendor/package/1.0/${Name}"; status = 'added' }
+      }
+    )
+    $OldContent = New-TestPendingContent -Version '1.0' -Identifier 'Vendor.package'
+    $OldPr = New-TestPendingPullRequest -Version '1.0'
+    $OldPr.title = 'New package: Vendor.package version 1.0'
+    $CaseRef = [pscustomobject]@{
+      PullRequest = $OldPr; PackageIdentifier = 'Vendor.package'; PackageVersion = '1.0'
+      RepoOwner = 'TrustedBot'; RepoName = 'winget-pkgs'; RepoBranch = 'pending-package'; HeadSha = (42).ToString('x40')
+      Content = $OldContent; Manifest = ConvertFrom-WinGetManifestYaml -Content $OldContent
+      Paths = @($OldFiles.filename)
+    }
+    $NewContent = New-TestPendingContent -Version '1.0' -Identifier 'Vendor.Package'
+
+    Test-WinGetPendingPackageContentEquality -Reference $CaseRef -Content $NewContent -PackageIdentifier 'Vendor.Package' -PackageVersion '1.0' -RootPath manifests | Should -BeFalse
+
+    Mock Get-WinGetGitHubPullRequest -ModuleName WinGetPendingPackage { $OldPr }.GetNewClosure()
+    Mock Get-WinGetGitHubPullRequestFile -ModuleName WinGetPendingPackage { $OldFiles }.GetNewClosure()
+
+    Update-WinGetPendingPackagePullRequest -Logger (New-TestPendingLogger $Script:Logs) -Reference $CaseRef -Content $NewContent -PackageIdentifier 'Vendor.Package' -PackageVersion '1.0' -Title 'New package: Vendor.Package version 1.0' -RepoOwner 'microsoft' -RepoName 'winget-pkgs' -RootPath 'manifests'
+
+    Should -Invoke Add-WinGetGitHubManifests -ModuleName WinGetPendingPackage -Exactly 1 -ParameterFilter {
+      $PackageIdentifier -ceq 'Vendor.Package' -and
+      $PackageVersion -ceq '1.0' -and
+      $RemovePath.Count -eq 3 -and
+      ($RemovePath -contains 'manifests/v/Vendor/package/1.0/Vendor.package.yaml')
+    }
+    Should -Invoke Set-WinGetGitHubPullRequestTitle -ModuleName WinGetPendingPackage -Exactly 1 -ParameterFilter {
+      $Title -ceq 'New package: Vendor.Package version 1.0'
+    }
   }
 }

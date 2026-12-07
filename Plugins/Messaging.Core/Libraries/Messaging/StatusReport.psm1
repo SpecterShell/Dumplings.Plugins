@@ -10,6 +10,8 @@ if ($DumplingsDefaultParameterValues) { $PSDefaultParameterValues = $DumplingsDe
 # Force stop on error
 $ErrorActionPreference = 'Stop'
 
+Import-Module (Join-Path $PSScriptRoot 'Messaging.psm1') -Scope Local -ErrorAction Stop
+
 $Script:MessagingCoreDefaults = Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot '../../Defaults.psd1')
 $Script:TaskStatusStoreKey = '__DumplingsTaskStatusRecords'
 # Keep the most recent log entries per task; the tail explains the final outcome
@@ -74,6 +76,22 @@ function Get-TaskPropertyValue {
   if ($null -eq $Task) { return $null }
   $Property = $Task.PSObject.Properties[$Name]
   return $null -ne $Property ? $Property.Value : $null
+}
+
+function Get-DumplingsTaskErrorCategory {
+  param ([AllowNull()][string]$ErrorText)
+
+  if ([string]::IsNullOrWhiteSpace($ErrorText)) { return $null }
+  if ($ErrorText -match '(?i)connection attempt failed|timed? ?out|name or service not known|no such host|host is unknown|ssl|tls|forcibly closed|network|socket|HttpRequestException|5\d\d|429|Too Many Requests|temporarily unavailable|reset by peer') {
+    return 'network'
+  }
+  if ($ErrorText -match '(?i)without embedded credentials|absolute HTTP\(S\) URL|hash mismatch|signature|manifest|schema|invalid version|rollback|PR check|submission claim|does not match') {
+    return 'validation'
+  }
+  if ($ErrorText -match '(?i)\b(403|404|410|423|451)\b|Not Found|Forbidden|Locked|empty Version|empty InstallerUrl|does not contain Version|does not contain InstallerUrl|non-empty InstallerUrl|ChildUri|no matching|not found in|no releases|no assets') {
+    return 'source'
+  }
+  return 'task'
 }
 
 function Register-DumplingsTaskStatus {
@@ -152,10 +170,23 @@ function Register-DumplingsTaskStatus {
     }
   }
 
-  if ($null -ne $InvocationError) {
+  if ($null -ne $InvocationError -and -not [string]::IsNullOrWhiteSpace([string]$InvocationError)) {
     $ErrorText = [string]$InvocationError
     $Record.Error = $ErrorText.Length -gt $Script:TaskStatusErrorLimit ? $ErrorText.Substring(0, $Script:TaskStatusErrorLimit) + '...[truncated]' : $ErrorText
+  } elseif ($null -ne $Task -and $Record.Logs.Count -gt 0) {
+    $Succeeded = Get-TaskPropertyValue -Task $Task -Name 'InvocationSucceeded'
+    $Skipped = Get-TaskPropertyValue -Task $Task -Name 'InvocationSkipped'
+    if ($Succeeded -eq $false -and $Skipped -ne $true) {
+      $LastErrorLog = @($Record.Logs | Where-Object { $_ -like "`u{274C} *" } | Select-Object -Last 1)[0]
+      if ($LastErrorLog) {
+        $FallbackText = $LastErrorLog.Substring(2).Trim()
+        if ($FallbackText) {
+          $Record.Error = $FallbackText.Length -gt $Script:TaskStatusErrorLimit ? $FallbackText.Substring(0, $Script:TaskStatusErrorLimit) + '...[truncated]' : $FallbackText
+        }
+      }
+    }
   }
+  $Record.ErrorCategory = if ($Record.Error) { Get-DumplingsTaskErrorCategory -ErrorText $Record.Error } else { $null }
 
   (Get-DumplingsTaskStatusStore -Storage $Storage)[$TaskName] = $Record
 }
@@ -439,13 +470,14 @@ function Export-DumplingsTaskStatusReport {
   $Records = Get-DumplingsTaskStatusStore -Storage $Storage
 
   $Summary = [ordered]@{
-    total     = 0
-    succeeded = 0
-    failed    = 0
-    skipped   = 0
-    blocked   = 0
-    running   = 0
-    pending   = 0
+    total             = 0
+    succeeded         = 0
+    failed            = 0
+    skipped           = 0
+    blocked           = 0
+    running           = 0
+    pending           = 0
+    failureCategories = [ordered]@{}
   }
 
   $Tasks = [System.Collections.Generic.List[System.Collections.IDictionary]]::new()
@@ -454,19 +486,44 @@ function Export-DumplingsTaskStatusReport {
     if (-not $Records.TryGetValue([string]$TaskState.Key, [ref]$Record)) { $Record = $null }
 
     $State = [string]$TaskState.Value
+    $ErrorText = $null -ne $Record ? $Record['Error'] : $null
+    if ($State -eq 'Failed' -and [string]::IsNullOrWhiteSpace([string]$ErrorText) -and $null -ne $Record -and $Record['Logs'] -and $Record['Logs'].Count -gt 0) {
+      $LastErrorLog = @($Record['Logs'] | Where-Object { $_ -like "`u{274C} *" } | Select-Object -Last 1)[0]
+      if ($LastErrorLog) {
+        $FallbackText = $LastErrorLog.Substring(2).Trim()
+        if ($FallbackText) {
+          $ErrorText = $FallbackText.Length -gt $Script:TaskStatusErrorLimit ? $FallbackText.Substring(0, $Script:TaskStatusErrorLimit) + '...[truncated]' : $FallbackText
+        }
+      }
+    }
+    $ErrorCategory = if ($State -eq 'Failed') {
+      if ($null -ne $Record -and $Record.Contains('ErrorCategory') -and $Record['ErrorCategory']) {
+        [string]$Record['ErrorCategory']
+      } elseif ($ErrorText) {
+        Get-DumplingsTaskErrorCategory -ErrorText $ErrorText
+      } else {
+        'task'
+      }
+    } else {
+      $null
+    }
     $Tasks.Add([ordered]@{
-        name       = [string]$TaskState.Key
-        state      = $State
-        identifier = $null -ne $Record ? $Record['Identifier'] : $null
-        version    = $null -ne $Record ? $Record['Version'] : $null
-        statuses   = $null -ne $Record ? [string[]]$Record['Statuses'] : [string[]]@()
-        logs       = $null -ne $Record ? [string[]]$Record['Logs'] : [string[]]@()
-        error      = $null -ne $Record ? $Record['Error'] : $null
+        name          = [string]$TaskState.Key
+        state         = $State
+        identifier    = $null -ne $Record ? $Record['Identifier'] : $null
+        version       = $null -ne $Record ? $Record['Version'] : $null
+        statuses      = $null -ne $Record ? [string[]]$Record['Statuses'] : [string[]]@()
+        logs          = $null -ne $Record ? [string[]]$Record['Logs'] : [string[]]@()
+        error         = $ErrorText
+        errorCategory = $ErrorCategory
       })
 
     $Summary.total++
     $SummaryKey = $State.ToLower()
     if ($Summary.Contains($SummaryKey)) { $Summary[$SummaryKey]++ }
+    if ($ErrorCategory) {
+      $Summary.failureCategories[$ErrorCategory] = ($Summary.failureCategories.Contains($ErrorCategory) ? [int]$Summary.failureCategories[$ErrorCategory] : 0) + 1
+    }
   }
 
   # Surface failures first, then order by task name
@@ -488,11 +545,43 @@ function Export-DumplingsTaskStatusReport {
     }
   }
 
+  $Telemetry = $null
+  if ($Storage -is [System.Collections.IDictionary] -and $Storage.Contains('__DumplingsTelemetrySampler') -and $null -ne $Storage['__DumplingsTelemetrySampler']) {
+    try {
+      $Sampler = $Storage['__DumplingsTelemetrySampler']
+      if ($Sampler.PSObject.Methods['Snapshot']) {
+        $Snap = $Sampler.Snapshot()
+        if ($null -ne $Snap) {
+          $TopSlow = @(foreach ($Item in @($Snap.TopSlowTasks)) {
+              if ($null -eq $Item) { continue }
+              [ordered]@{
+                task           = [string]$Item.Task
+                worker         = [string]$Item.Worker
+                elapsedSeconds = [Math]::Round([double]$Item.ElapsedMs / 1000.0, 2)
+                outcome        = [string]$Item.Outcome
+              }
+            })
+          $Telemetry = [ordered]@{
+            elapsedSeconds         = [Math]::Round([double]$Snap.ElapsedMs / 1000.0, 2)
+            slowTaskHeartbeatCount = [int]$Snap.SlowTaskHeartbeatCount
+            highMemoryAlertCount   = [int]$Snap.HighMemoryAlertCount
+            peaks                  = $Snap.Peaks
+            diskSummary            = $Snap.DiskSummary
+            topSlowTasks           = $TopSlow
+          }
+        }
+      }
+    } catch {
+      Write-Warning "Failed to capture telemetry summary for status.json: $($_.Exception.Message)"
+    }
+  }
+
   $Payload = [ordered]@{
     generatedAt = (Get-Date -AsUTC).ToString('yyyy-MM-ddTHH:mm:ssZ')
     stopReason  = $StopReason
     run         = $Run
     summary     = $Summary
+    telemetry   = $Telemetry
     tasks       = $SortedTasks
   }
 

@@ -274,3 +274,29 @@ $Context.CurrentState.Output = 'plain'
     }
   }
 }
+
+Describe 'Source provider helpers' -Tag Unit {
+  BeforeAll {
+    Import-Module (Join-Path -Path $PSScriptRoot -ChildPath '../../Plugins/Source.Core/Libraries/Source/SourceProvider.psm1') -Force
+  }
+
+  It 'Select-DumplingsAsset selects matching assets and lists available names on miss' {
+    $Assets = @(
+      [pscustomobject]@{ name = 'app-1.0-linux.tar.gz'; url = 'https://example.test/linux' }
+      [pscustomobject]@{ name = 'app-1.0-win-x64.exe'; url = 'https://example.test/x64' }
+    )
+
+    $Selected = Select-DumplingsAsset -Assets $Assets -NamePattern 'win-x64\.exe$' -Label 'x64 installer'
+    $Selected.name | Should -BeExactly 'app-1.0-win-x64.exe'
+
+    { Select-DumplingsAsset -Assets $Assets -NamePattern 'win-arm64\.exe$' -Label 'arm64 installer' } |
+      Should -Throw '*arm64 installer*app-1.0-linux.tar.gz*app-1.0-win-x64.exe*'
+  }
+
+  It 'Test-HasMeaningfulReleaseBody filters boilerplate and accepts real release notes' {
+    Test-HasMeaningfulReleaseBody -Body $null | Should -BeFalse
+    Test-HasMeaningfulReleaseBody -Body "   `r`n`t  " | Should -BeFalse
+    Test-HasMeaningfulReleaseBody -Body "## What's Changed`n`n**Full Changelog**: https://github.com/org/repo/compare/v1.0...v1.1" | Should -BeFalse
+    Test-HasMeaningfulReleaseBody -Body "## What's Changed`n- Fix installer crash on Windows 11`n**Full Changelog**: https://github.com/org/repo/compare/v1.0...v1.1" | Should -BeTrue
+  }
+}

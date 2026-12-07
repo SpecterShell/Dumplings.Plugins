@@ -89,7 +89,7 @@ function Get-WinGetPendingPackageReference {
     $null = $TrustedAuthors.Add($User)
   }
   $Prefix = Get-WinGetGitHubPackagePath -PackageIdentifier $PackageIdentifier -RootPath $RootPath
-  $FilePattern = '^' + [regex]::Escape($Prefix) + '/(?<Version>[^/]+)/' + [regex]::Escape($PackageIdentifier) + '(?:\.installer|\.locale\.[A-Za-z0-9-]+)?\.yaml$'
+  $FilePattern = '(?i)^' + [regex]::Escape($Prefix) + '/(?<Version>[^/]+)/(?<FileId>' + [regex]::Escape($PackageIdentifier) + ')(?:\.installer|\.locale\.[A-Za-z0-9-]+)?\.yaml$'
   $Seen = [Collections.Generic.HashSet[int]]::new()
   $Best = $null
   $BestSubmitted = $null
@@ -115,6 +115,7 @@ function Get-WinGetPendingPackageReference {
         $Files = @(Get-WinGetGitHubPullRequestFile -PullRequestNumber $Item.number -RepoOwner $RepoOwner -RepoName $RepoName)
         if ($Files.Count -lt 3 -or $Files.Count -ne $PullRequest.changed_files) { throw 'The complete multi-file addition could not be established.' }
         $Version = $null
+        $MatchedIdentifier = $null
         $Paths = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
         $RemovedPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
         $RemovedVersion = $null
@@ -122,11 +123,16 @@ function Get-WinGetPendingPackageReference {
           $Match = [regex]::Match([string]$File.filename, $FilePattern)
           if (-not $Match.Success) { throw 'The PR contains unrelated or unrecognized files.' }
           $FileVersion = $Match.Groups['Version'].Value
+          $FileId = $Match.Groups['FileId'].Value
           if ($FileVersion -in @('.', '..')) { throw 'The version path is invalid.' }
           if ($File.status -ceq 'added') {
             if (-not $Paths.Add([string]$File.filename)) { throw 'The file list contains duplicate additions.' }
             if ($Version -and $Version -cne $FileVersion) { throw 'The PR adds more than one package version.' }
+            if ($MatchedIdentifier -and $MatchedIdentifier -cne $FileId) { throw 'The PR mixes inconsistent PackageIdentifier casing across added manifests.' }
+            $ExpectedPrefix = Get-WinGetGitHubPackagePath -PackageIdentifier $FileId -PackageVersion $FileVersion -RootPath $RootPath
+            if (-not ([string]$File.filename).StartsWith("${ExpectedPrefix}/", [StringComparison]::Ordinal)) { throw 'The PR file path casing does not match its manifest identifier.' }
             $Version = $FileVersion
+            $MatchedIdentifier = $FileId
           } elseif ($PublishedPackageVersion -and $File.status -ceq 'removed') {
             if (-not $RemovedPaths.Add([string]$File.filename)) { throw 'The file list contains duplicate removals.' }
             if ($RemovedVersion -and $RemovedVersion -cne $FileVersion) { throw 'The PR removes more than one package version.' }
@@ -162,14 +168,16 @@ function Get-WinGetPendingPackageReference {
         $Current = Get-WinGetGitHubPullRequest -PullRequestNumber $Item.number -RepoOwner $RepoOwner -RepoName $RepoName
         if ($Current.state -ne 'open' -or $Current.draft -or $Current.merged -or $Current.head.sha -cne $PullRequest.head.sha -or $Current.base.ref -cne $PullRequest.base.ref -or $Current.base.repo.full_name -ine $PullRequest.base.repo.full_name -or $Current.changed_files -ne $Files.Count) { throw 'The PR changed during reference discovery.' }
         $HeadOwner, $HeadRepo = $PullRequest.head.repo.full_name.Split('/')
-        $Content = Read-WinGetGitHubManifests -PackageIdentifier $PackageIdentifier -PackageVersion $Version -RepoOwner $HeadOwner -RepoName $HeadRepo -RepoBranch $PullRequest.head.sha -RootPath $RootPath
+        $ReferenceIdentifier = $MatchedIdentifier ?? $PackageIdentifier
+        $Content = Read-WinGetGitHubManifests -PackageIdentifier $ReferenceIdentifier -PackageVersion $Version -RepoOwner $HeadOwner -RepoName $HeadRepo -RepoBranch $PullRequest.head.sha -RootPath $RootPath
         $Manifest = ConvertFrom-WinGetManifestYaml -Content $Content
-        if ($Manifest.PackageIdentifier -cne $PackageIdentifier -or $Manifest.PackageVersion -cne $Version -or $Manifest.SourceFormat -eq 'singleton') { throw "Manifest '$($Manifest.PackageIdentifier)' version '$($Manifest.PackageVersion)' format '$($Manifest.SourceFormat)' does not match the PR addition for '${PackageIdentifier}' version '${Version}'." }
+        if ($Manifest.PackageIdentifier -cne $ReferenceIdentifier -or $Manifest.PackageVersion -cne $Version -or $Manifest.SourceFormat -eq 'singleton') { throw "Manifest '$($Manifest.PackageIdentifier)' version '$($Manifest.PackageVersion)' format '$($Manifest.SourceFormat)' does not match the PR addition for '${ReferenceIdentifier}' version '${Version}'." }
         $Validation = Get-WinGetManifestValidationResult -Manifest $Manifest
         if ($Validation.HasErrors) { throw "Reference manifest validation failed: $($Validation.Diagnostics.Where({ $_.Severity -eq 'Error' }).Message -join '; ')" }
 
         $Reference = [pscustomobject]@{
           PullRequest           = $PullRequest
+          PackageIdentifier     = $ReferenceIdentifier
           PackageVersion        = $Version
           RepoOwner             = $HeadOwner
           RepoName              = $HeadRepo
@@ -223,13 +231,15 @@ function Test-WinGetPendingPackageContentEquality {
     [Parameter(Mandatory)]$Reference,
     [Parameter(Mandatory)][System.Collections.IDictionary]$Content,
     [Parameter(Mandatory)][string]$PackageVersion,
-    [Parameter(Mandatory)][string]$RootPath
+    [Parameter(Mandatory)][string]$RootPath,
+    [string]$PackageIdentifier
   )
-  $Identifier = $Reference.Manifest.PackageIdentifier
-  $OldPrefix = Get-WinGetGitHubPackagePath -PackageIdentifier $Identifier -PackageVersion $Reference.PackageVersion -RootPath $RootPath
-  $NewPrefix = Get-WinGetGitHubPackagePath -PackageIdentifier $Identifier -PackageVersion $PackageVersion -RootPath $RootPath
-  $OldFiles = @(ConvertTo-WinGetGitHubManifestFileAddition -Manifest $Reference.Content -PackageIdentifier $Identifier -Prefix $OldPrefix)
-  $NewFiles = @(ConvertTo-WinGetGitHubManifestFileAddition -Manifest $Content -PackageIdentifier $Identifier -Prefix $NewPrefix)
+  $OldIdentifier = $Reference.Manifest.PackageIdentifier
+  $NewIdentifier = if (-not [string]::IsNullOrWhiteSpace($PackageIdentifier)) { $PackageIdentifier } else { $OldIdentifier }
+  $OldPrefix = Get-WinGetGitHubPackagePath -PackageIdentifier $OldIdentifier -PackageVersion $Reference.PackageVersion -RootPath $RootPath
+  $NewPrefix = Get-WinGetGitHubPackagePath -PackageIdentifier $NewIdentifier -PackageVersion $PackageVersion -RootPath $RootPath
+  $OldFiles = @(ConvertTo-WinGetGitHubManifestFileAddition -Manifest $Reference.Content -PackageIdentifier $OldIdentifier -Prefix $OldPrefix)
+  $NewFiles = @(ConvertTo-WinGetGitHubManifestFileAddition -Manifest $Content -PackageIdentifier $NewIdentifier -Prefix $NewPrefix)
   return Test-ObjectValueEqual -Left @($OldFiles | Sort-Object -Property { $_['path'] }) -Right @($NewFiles | Sort-Object -Property { $_['path'] })
 }
 
@@ -325,6 +335,7 @@ function Update-WinGetPendingPackagePullRequest {
     [Parameter(Mandatory)][string]$RepoOwner,
     [Parameter(Mandatory)][string]$RepoName,
     [Parameter(Mandatory)][string]$RootPath,
+    [string]$PackageIdentifier,
     [string]$RemovePackageVersion,
     [switch]$WarnOnRemovalFailure
   )
@@ -365,13 +376,14 @@ function Update-WinGetPendingPackagePullRequest {
   }
   # Content and title are separate GitHub writes. A retry after a title failure
   # must repair that title without committing the same manifests again.
-  $NeedsManifestCommit = $AdditionalRemovals.Count -gt 0 -or -not (Test-WinGetPendingPackageContentEquality -Reference $Reference -Content $Content -PackageVersion $PackageVersion -RootPath $RootPath)
+  $TargetIdentifier = if (-not [string]::IsNullOrWhiteSpace($PackageIdentifier)) { $PackageIdentifier } else { $Reference.Manifest.PackageIdentifier }
+  $NeedsManifestCommit = $AdditionalRemovals.Count -gt 0 -or -not (Test-WinGetPendingPackageContentEquality -Reference $Reference -Content $Content -PackageVersion $PackageVersion -RootPath $RootPath -PackageIdentifier $TargetIdentifier)
   if ($NeedsManifestCommit) {
     if ($Reference.RepoBranch -ceq $Current.head.repo.default_branch) { throw 'Refusing to update a pending PR on its repository default branch. Use NewPullRequest instead.' }
     $Repository = Invoke-GitHubApi -Uri "https://api.github.com/repos/$($Reference.RepoOwner)/$($Reference.RepoName)" -ErrorAction Stop
     if (-not $Repository.permissions.push) { throw "The token cannot push to $($Reference.RepoOwner)/$($Reference.RepoName). Use NewPullRequest or grant explicit branch write access." }
 
-    $Identifier = $Reference.Manifest.PackageIdentifier
+    $Identifier = $TargetIdentifier
     $Prefix = Get-WinGetGitHubPackagePath -PackageIdentifier $Identifier -PackageVersion $PackageVersion -RootPath $RootPath
     $Additions = @(ConvertTo-WinGetGitHubManifestFileAddition -Manifest $Content -PackageIdentifier $Identifier -Prefix $Prefix)
     # Previously removed published files are already absent from the head.

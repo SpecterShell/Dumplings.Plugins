@@ -41,6 +41,25 @@ Describe 'github-release option validation' -Tag Unit {
     { & $ValidatePath -Options ([ordered]@{ Repository = $Repository }) } | Should -Throw
   }
 
+  It 'accepts optional IncludePrerelease, TagPattern, AssetPattern, and PerPage options' {
+    {
+      & $ValidatePath -Options ([ordered]@{
+          Repository        = 'owner/repo'
+          IncludePrerelease = $true
+          TagPattern        = '^gui-v\d+'
+          AssetPattern      = '\.exe$'
+          PerPage           = 50
+        })
+    } | Should -Not -Throw
+  }
+
+  It 'rejects invalid filter option types and patterns' {
+    { & $ValidatePath -Options ([ordered]@{ Repository = 'owner/repo'; IncludePrerelease = 'yes' }) } | Should -Throw
+    { & $ValidatePath -Options ([ordered]@{ Repository = 'owner/repo'; TagPattern = '[' }) } | Should -Throw
+    { & $ValidatePath -Options ([ordered]@{ Repository = 'owner/repo'; AssetPattern = '' }) } | Should -Throw
+    { & $ValidatePath -Options ([ordered]@{ Repository = 'owner/repo'; PerPage = 0 }) } | Should -Throw
+  }
+
   It 'rejects <Case> option keys' -ForEach @(
     @{ Case = 'missing'; Options = [ordered]@{} }
     @{ Case = 'mis-cased'; Options = [ordered]@{ repository = 'owner/repo' } }
@@ -83,6 +102,46 @@ Describe 'github-release reader' -Tag Unit {
 
     { & $ReadPath @ReadArguments } | Should -Throw '*GitHub API test failure: HTTP 404 Not Found*'
     Should -Invoke Invoke-GitHubApi -Exactly -Times 1
+  }
+
+  It 'selects the newest non-draft prerelease when IncludePrerelease is true' {
+    $Draft = [pscustomobject]@{ tag_name = 'v2.1.0-draft'; draft = $true; prerelease = $true; assets = @() }
+    $Beta = [pscustomobject]@{ tag_name = 'v2.0.0-beta'; draft = $false; prerelease = $true; assets = @([pscustomobject]@{ name = 'Setup.exe' }) }
+    Mock Invoke-GitHubApi { @($Draft, $Beta) }
+
+    $Result = & $ReadPath -Options ([ordered]@{ Repository = 'Example-Org/PreOnly'; IncludePrerelease = $true }) -Services @{} -Scope ([object]::new())
+
+    $Result.tag_name | Should -BeExactly 'v2.0.0-beta'
+    Should -Invoke Invoke-GitHubApi -Exactly -Times 1 -ParameterFilter {
+      $Uri.AbsoluteUri -ceq 'https://api.github.com/repos/Example-Org/PreOnly/releases?per_page=30'
+    }
+  }
+
+  It 'filters multi-stream releases by TagPattern and AssetPattern while skipping prereleases by default' {
+    $Core = [pscustomobject]@{ tag_name = 'core-v195'; draft = $false; prerelease = $false; assets = @([pscustomobject]@{ name = 'core-linux.tar.gz' }) }
+    $GuiPre = [pscustomobject]@{ tag_name = 'gui-v193-rc1'; draft = $false; prerelease = $true; assets = @([pscustomobject]@{ name = 'app-win-x64.exe' }) }
+    $GuiNoWin = [pscustomobject]@{ tag_name = 'gui-v192.1'; draft = $false; prerelease = $false; assets = @([pscustomobject]@{ name = 'app-mac.dmg' }) }
+    $GuiWin = [pscustomobject]@{ tag_name = 'gui-v192'; draft = $false; prerelease = $false; assets = @([pscustomobject]@{ name = 'app-win-x64.exe' }) }
+    Mock Invoke-GitHubApi { @($Core, $GuiPre, $GuiNoWin, $GuiWin) }
+
+    $Result = & $ReadPath -Options ([ordered]@{
+        Repository   = 'Example-Org/MultiStream'
+        TagPattern   = '^gui-v'
+        AssetPattern = '-win-x64\.exe$'
+        PerPage      = 20
+      }) -Services @{} -Scope ([object]::new())
+
+    $Result.tag_name | Should -BeExactly 'gui-v192'
+    Should -Invoke Invoke-GitHubApi -Exactly -Times 1 -ParameterFilter {
+      $Uri.AbsoluteUri -ceq 'https://api.github.com/repos/Example-Org/MultiStream/releases?per_page=20'
+    }
+  }
+
+  It 'throws a diagnostic message listing inspected tags when no release matches' {
+    Mock Invoke-GitHubApi { @([pscustomobject]@{ tag_name = 'core-v1'; draft = $false; prerelease = $false; assets = @() }) }
+
+    { & $ReadPath -Options ([ordered]@{ Repository = 'Example-Org/Empty'; TagPattern = '^gui-' }) -Services @{} -Scope ([object]::new()) } |
+      Should -Throw '*core-v1*'
   }
 }
 

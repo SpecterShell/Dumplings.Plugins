@@ -180,4 +180,83 @@ function Invoke-DumplingsTaskSource {
   & $Binding.ScriptPath -Options $Binding.Options -Services $Binding.Services -Scope $Scope
 }
 
-Export-ModuleMember -Function Register-DumplingsSourceProvider, Resolve-DumplingsTaskSource, Invoke-DumplingsTaskSource
+function Select-DumplingsAsset {
+  <#
+  .SYNOPSIS
+    Select the first matching release asset and emit a diagnostic listing available assets when none matches.
+  .PARAMETER Assets
+    Collection of release asset objects (for example GitHub release assets).
+  .PARAMETER NamePattern
+    Regular expression matched against the asset name property.
+  .PARAMETER ExcludePattern
+    Optional regular expression rejecting matching asset names.
+  .PARAMETER Predicate
+    Optional scriptblock receiving each candidate asset as $_ and returning truthy on match.
+  .PARAMETER NameProperty
+    Property name holding the asset filename. Defaults to 'name'.
+  .PARAMETER Label
+    Optional human-readable selector label included in the error message (for example 'x64 installer').
+  #>
+  [CmdletBinding()]
+  param (
+    [AllowEmptyCollection()][AllowNull()][object[]]$Assets = @(),
+    [string]$NamePattern,
+    [string]$ExcludePattern,
+    [scriptblock]$Predicate,
+    [ValidateNotNullOrEmpty()][string]$NameProperty = 'name',
+    [string]$Label
+  )
+
+  $Items = @($Assets | Where-Object { $null -ne $_ })
+  $Names = [Collections.Generic.List[string]]::new()
+  foreach ($Item in $Items) {
+    $Name = if ($Item -is [Collections.IDictionary]) {
+      [string]$Item[$NameProperty]
+    } elseif ($Item.PSObject.Properties[$NameProperty]) {
+      [string]$Item.$NameProperty
+    } else {
+      [string]$Item
+    }
+    $Names.Add($Name)
+    if ($NamePattern -and $Name -notmatch $NamePattern) { continue }
+    if ($ExcludePattern -and $Name -match $ExcludePattern) { continue }
+    if ($Predicate) {
+      $Matched = @($Item | Where-Object $Predicate).Count -gt 0
+      if (-not $Matched) { continue }
+    }
+    return $Item
+  }
+
+  $Criteria = [Collections.Generic.List[string]]::new()
+  if ($Label) { $Criteria.Add($Label) }
+  if ($NamePattern) { $Criteria.Add("NamePattern='$NamePattern'") }
+  if ($ExcludePattern) { $Criteria.Add("ExcludePattern='$ExcludePattern'") }
+  $CriteriaText = if ($Criteria.Count) { " ($($Criteria -join ', '))" } else { '' }
+  $Preview = @($Names | Select-Object -First 20)
+  $Suffix = if ($Names.Count -gt 20) { ", ... (+$($Names.Count - 20) more)" } else { '' }
+  $Available = if ($Preview.Count) { ($Preview -join ', ') + $Suffix } else { '<none>' }
+  throw "No matching asset found${CriteriaText}. Available assets ($($Names.Count)): [$Available]."
+}
+
+function Test-HasMeaningfulReleaseBody {
+  <#
+  .SYNOPSIS
+    Return true when a release body contains substantive notes beyond boilerplate headers or a bare Full Changelog link.
+  #>
+  [CmdletBinding()]
+  [OutputType([bool])]
+  param ([AllowNull()][AllowEmptyString()][string]$Body)
+
+  if ([string]::IsNullOrWhiteSpace($Body)) { return $false }
+  foreach ($RawLine in ($Body -split '\r?\n')) {
+    $Line = $RawLine.Trim()
+    if ([string]::IsNullOrEmpty($Line)) { continue }
+    if ($Line -match '^#{1,6}\s*(?i:what''?s\s+changed|changelog|release\s+notes|changes)\s*:?\s*$') { continue }
+    if ($Line -match '^(?:\*{1,2}|_{1,2})?(?i:full\s+changelog)(?:\*{1,2}|_{1,2})?\s*:\s*https?://\S+\s*$') { continue }
+    if ($Line -match '^[-*_]{3,}\s*$') { continue }
+    return $true
+  }
+  return $false
+}
+
+Export-ModuleMember -Function Register-DumplingsSourceProvider, Resolve-DumplingsTaskSource, Invoke-DumplingsTaskSource, Select-DumplingsAsset, Test-HasMeaningfulReleaseBody

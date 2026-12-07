@@ -1,4 +1,4 @@
-. (Join-Path $PSScriptRoot '..\Support\TestBootstrap.ps1')
+﻿. (Join-Path $PSScriptRoot '..\Support\TestBootstrap.ps1')
 
 BeforeDiscovery {
   if (-not ([System.Management.Automation.PSTypeName]'Dumplings.Versioning.WinGetVersion').Type) {
@@ -461,6 +461,38 @@ Describe 'WinGet manifest semantic validation' {
       $Diagnostics.Id | Should -Contain 'FieldNotSupported'
       $Diagnostics.Id | Should -Contain 'ApproximateVersionNotAllowed'
       $Diagnostics.Id | Should -Contain 'InvalidFieldValue'
+    }
+  }
+
+  It 'Warns when a non-default localization repeats default-locale values identically' {
+    InModuleScope WinGetManifestValidation {
+      $Manifest = [ordered]@{
+        PackageVersion   = '1.0.0'
+        PackageLocale    = 'en-US'
+        Publisher        = 'Contoso'
+        PackageName      = 'Widget'
+        ShortDescription = 'English description'
+        Localization     = @(
+          [ordered]@{
+            PackageLocale    = 'zh-CN'
+            Publisher        = 'Contoso'
+            PackageName      = 'Widget'
+            ShortDescription = '中文简介'
+          }
+        )
+      }
+      $Installer = [ordered]@{
+        InstallerType = 'inno'; _EffectiveInstallerType = 'inno'; Architecture = 'x64'
+        InstallerUrl = 'https://example.test/setup.exe'; InstallerSha256 = 'A' * 64
+      }
+
+      $Diagnostics = @(Test-WinGetManifestSemantics -Manifest $Manifest -EffectiveInstallers @($Installer))
+      $Dupes = @($Diagnostics | Where-Object Id -EQ 'DuplicateLocaleFieldValue')
+      $Dupes.Count | Should -Be 2
+      $Dupes.Severity | Sort-Object -Unique | Should -Be @('Warning')
+      ($Dupes.Field -join ',') | Should -BeLike '*Publisher*'
+      ($Dupes.Field -join ',') | Should -BeLike '*PackageName*'
+      @($Diagnostics | Where-Object Severity -EQ 'Error').Count | Should -Be 0
     }
   }
 }

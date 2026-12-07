@@ -287,7 +287,19 @@ function Get-PackageTaskInstallerUpdate {
       if (($Settings.Probe -or $Settings.Download) -and [string]::IsNullOrWhiteSpace($Settings.RequestKey)) { throw 'Custom Probe/Download callbacks require a stable, non-secret RequestKey.' }
       if ($Settings.Validator -eq 'Header' -and [string]::IsNullOrWhiteSpace($Settings.HeaderName)) { throw 'Header tracking requires HeaderName.' }
       $Uri = $null
-      if (-not [uri]::TryCreate([string]$Installer.InstallerUrl, [UriKind]::Absolute, [ref]$Uri) -or $Uri.Scheme -notin 'https', 'http' -or $Uri.UserInfo) { throw 'Installer tracking requires an HTTP(S) URL without embedded credentials.' }
+      $SelectorParts = @(foreach ($Key in 'Architecture', 'Scope', 'InstallerLocale', 'InstallerType', 'NestedInstallerType') {
+          if ($Installer.Contains($Key) -and -not [string]::IsNullOrWhiteSpace([string]$Installer[$Key])) { "${Key}=$($Installer[$Key])" }
+        })
+      $InstallerLabel = "Installer #$($Index + 1)/$($Candidate.Installer.Count)" + ($SelectorParts.Count ? " ($($SelectorParts -join ', '))" : '')
+      if ([string]::IsNullOrWhiteSpace([string]$Installer.InstallerUrl)) {
+        throw "[$InstallerLabel] Installer tracking requires a non-empty InstallerUrl."
+      }
+      if (-not [uri]::TryCreate([string]$Installer.InstallerUrl, [UriKind]::Absolute, [ref]$Uri) -or $Uri.Scheme -notin 'https', 'http') {
+        throw "[$InstallerLabel] Installer tracking requires an absolute HTTP(S) URL."
+      }
+      if ($Uri.UserInfo) {
+        throw "[$InstallerLabel] Installer tracking requires an HTTP(S) URL without embedded credentials."
+      }
       $Key = Get-InstallerTrackingKey $Installer $Settings.Key
       if (-not $Keys.Add($Key)) { throw 'Ambiguous installer tracking selectors; assign distinct Key values in Installers overrides.' }
       $Identity = Get-InstallerTrackingRequestIdentity $Uri $Settings
