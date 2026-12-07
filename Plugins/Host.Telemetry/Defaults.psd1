@@ -1,5 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 @{
-  Enabled        = $false
-  OutputFileName = 'performance.json'
+  Enabled                    = $false
+  SampleIntervalMs           = 5000
+  MaxSamples                 = 2000
+  WriteSamples               = $true
+  OutputFileName             = 'performance.json'
+  SamplesFileName            = 'telemetry-samples.jsonl'
+  ConsoleHeartbeat           = $false
+  ConsoleHeartbeatIntervalMs = 60000
+  MemoryWarningPercent       = 80
 }

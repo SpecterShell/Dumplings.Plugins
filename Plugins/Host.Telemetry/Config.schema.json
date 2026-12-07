@@ -5,12 +5,49 @@
   "properties": {
     "Enabled": {
       "type": "boolean",
-      "description": "Always enable sanitized aggregate performance recording even when -MeasurePerformance is not passed."
+      "description": "Always enable unified stage, parser, memory, CPU, and GC telemetry even when -MeasurePerformance is not passed."
+    },
+    "SampleIntervalMs": {
+      "type": "integer",
+      "minimum": 100,
+      "maximum": 300000,
+      "description": "Interval in milliseconds between periodic background resource samples."
+    },
+    "MaxSamples": {
+      "type": "integer",
+      "minimum": 10,
+      "maximum": 100000,
+      "description": "Maximum number of time-series samples retained in memory and written to SamplesFileName; running peaks continue updating if capped."
+    },
+    "WriteSamples": {
+      "type": "boolean",
+      "description": "Incrementally flush time-series samples as JSONL to SamplesFileName alongside OutputFileName."
     },
     "OutputFileName": {
       "type": "string",
       "minLength": 1,
-      "description": "JSON file name written under the host OutputPath when the host stops."
+      "description": "Unified summary JSON file name written under the host OutputPath when the host stops."
+    },
+    "SamplesFileName": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Time-series JSONL file name flushed under the host OutputPath when WriteSamples is enabled."
+    },
+    "ConsoleHeartbeat": {
+      "type": "boolean",
+      "description": "Emit periodic compact telemetry heartbeats (and high-memory alerts) to stdout so metrics survive abrupt runner termination."
+    },
+    "ConsoleHeartbeatIntervalMs": {
+      "type": "integer",
+      "minimum": 1000,
+      "maximum": 3600000,
+      "description": "Minimum interval in milliseconds between routine stdout telemetry heartbeat lines."
+    },
+    "MemoryWarningPercent": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100,
+      "description": "System-wide memory load percentage threshold that triggers an immediate [Telemetry][HIGH-MEM] alert line (throttled to at most once every 10s)."
     }
   }
 }

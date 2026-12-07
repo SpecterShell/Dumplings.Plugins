@@ -137,8 +137,8 @@ Describe 'Cordis Host.* plugins and Lazy pipeline activation' {
     $HostCtx['Storage'].ContainsKey('__DumplingsPerformance') | Should -BeFalse
   }
 
-  It 'Host.MemoryProfiler stays idle when disabled and exports bounded profile and samples when enabled' {
-    $Dir = Join-Path $TestDrive 'host-mem-profiler'
+  It 'Host.Telemetry stays idle when disabled and exports unified stage, memory, CPU, GC, and thread-pool telemetry when enabled' {
+    $Dir = Join-Path $TestDrive 'host-telemetry-unified'
     $null = New-Item -ItemType Directory -Path $Dir -Force
 
     # Disabled by default when MeasurePerformance is false
@@ -147,74 +147,95 @@ Describe 'Cordis Host.* plugins and Lazy pipeline activation' {
       OutputPath         = $Dir
       MeasurePerformance = $false
       Storage            = [hashtable]::Synchronized(@{})
+      Performance        = $null
     }
     $CoreIdle = @{ Id = 'Core.Host'; Provides = @('core.host'); Apply = { param($Ctx) $Ctx.Provide('core.host', $IdleCtx) }.GetNewClosure() }
-    $IdleDef = New-TestHostPluginDef -PluginId 'Host.MemoryProfiler' -Config @{}
+    $IdleDef = New-TestHostPluginDef -PluginId 'Host.Telemetry' -Config @{}
     $RtIdle = Start-DumplingsPluginRuntime -Plugin @($CoreIdle, $IdleDef) -Confirm:$false
     try {
-      $Svc = $RtIdle.Registry.Resolve('host.memory-profiler', '')
+      $Svc = $RtIdle.Registry.Resolve('host.telemetry', '')
       $Svc.Enabled | Should -BeFalse
+      $Svc.Recorder | Should -BeNullOrEmpty
       $Svc.Sampler | Should -BeNullOrEmpty
-      $IdleCtx['Storage'].ContainsKey('__DumplingsMemoryProfiler') | Should -BeFalse
+      $IdleCtx['Storage'].ContainsKey('__DumplingsPerformance') | Should -BeFalse
+      $IdleCtx['Storage'].ContainsKey('__DumplingsTelemetrySampler') | Should -BeFalse
       Invoke-DumplingsPluginHook -Runtime $RtIdle -Name 'host:bootstrap' -Context $IdleCtx
       Invoke-DumplingsPluginHook -Runtime $RtIdle -Name 'host:stopping' -Context $IdleCtx -Reverse
-      Test-Path -LiteralPath (Join-Path $Dir 'memory-profile.json') | Should -BeFalse
+      Test-Path -LiteralPath (Join-Path $Dir 'performance.json') | Should -BeFalse
+      Test-Path -LiteralPath (Join-Path $Dir 'telemetry-samples.jsonl') | Should -BeFalse
     } finally {
       $RtIdle.Dispose()
     }
 
-    # Enabled via config with fast interval and tight MaxSamples cap
+    # Enabled via config with fast interval, incremental JSONL flush, and tight MaxSamples cap
     $ActiveCtx = [ordered]@{
       RootPath           = $Dir
       OutputPath         = $Dir
       MeasurePerformance = $false
       Storage            = [hashtable]::Synchronized(@{})
+      Performance        = $null
     }
     $CoreActive = @{ Id = 'Core.Host'; Provides = @('core.host'); Apply = { param($Ctx) $Ctx.Provide('core.host', $ActiveCtx) }.GetNewClosure() }
-    $ActiveDef = New-TestHostPluginDef -PluginId 'Host.MemoryProfiler' -Config @{
+    $ActiveDef = New-TestHostPluginDef -PluginId 'Host.Telemetry' -Config @{
       Enabled          = $true
       SampleIntervalMs = 100
       MaxSamples       = 10
       WriteSamples     = $true
-      OutputFileName   = 'mem-summary.json'
-      SamplesFileName  = 'mem-samples.jsonl'
+      OutputFileName   = 'perf-unified.json'
+      SamplesFileName  = 'perf-samples.jsonl'
+      ConsoleHeartbeat = $false
     }
     $RtActive = Start-DumplingsPluginRuntime -Plugin @($CoreActive, $ActiveDef) -Confirm:$false
     try {
-      $Svc = $RtActive.Registry.Resolve('host.memory-profiler', '')
+      $Svc = $RtActive.Registry.Resolve('host.telemetry', '')
       $Svc.Enabled | Should -BeTrue
+      $Svc.Recorder | Should -Not -BeNullOrEmpty
       $Svc.Sampler | Should -Not -BeNullOrEmpty
-      $ActiveCtx['Storage']['__DumplingsMemoryProfiler'] | Should -Be $Svc
+      $ActiveCtx['Storage']['__DumplingsPerformance'] | Should -Be $Svc.Recorder
+      $ActiveCtx['Storage']['__DumplingsTelemetrySampler'] | Should -Be $Svc.Sampler
 
       Invoke-DumplingsPluginHook -Runtime $RtActive -Name 'host:bootstrap' -Context $ActiveCtx
       for ($i = 0; $i -lt 11; $i++) {
         $null = & $Svc.SampleNow 'manual'
       }
       Start-Sleep -Milliseconds 150
+      # Incremental samples file should already exist before host:stopping
+      Test-Path -LiteralPath (Join-Path $Dir 'perf-samples.jsonl') | Should -BeTrue
+
       Invoke-DumplingsPluginHook -Runtime $RtActive -Name 'host:stopping' -Context $ActiveCtx -Reverse
 
-      $SummaryPath = Join-Path $Dir 'mem-summary.json'
-      $SamplesPath = Join-Path $Dir 'mem-samples.jsonl'
+      $SummaryPath = Join-Path $Dir 'perf-unified.json'
+      $SamplesPath = Join-Path $Dir 'perf-samples.jsonl'
       Test-Path -LiteralPath $SummaryPath | Should -BeTrue
       Test-Path -LiteralPath $SamplesPath | Should -BeTrue
 
       $Summary = Get-Content -LiteralPath $SummaryPath -Raw | ConvertFrom-Json -AsHashtable
-      $Summary.SchemaVersion | Should -Be 1
-      $Summary.RetainedSamples | Should -Be 10
-      $Summary.TotalSamples | Should -BeGreaterThan 10
-      $Summary.Truncated | Should -BeTrue
+      $Summary.SchemaVersion | Should -Be 2
+      $Summary.PeakWorkingSetBytes | Should -BeGreaterThan 0
+      $Summary.System.ProcessorCount | Should -BeGreaterThan 0
+      $Summary.Sampling.RetainedSamples | Should -Be 10
+      $Summary.Sampling.TotalSamples | Should -BeGreaterThan 10
+      $Summary.Sampling.Truncated | Should -BeTrue
       $Summary.Baseline.Phase | Should -BeExactly 'bootstrap'
       $Summary.Final.Phase | Should -BeExactly 'stopping'
       $Summary.Peaks.WorkingSetBytes | Should -BeGreaterThan 0
       $Summary.Peaks.ManagedHeapBytes | Should -BeGreaterThan 0
+      $Summary.Peaks.ThreadPoolThreadCount | Should -BeGreaterThan 0
+      $Summary.Cpu.ContainsKey('AverageProcessCpuPercent') | Should -BeTrue
+      $Summary.GcDelta.ContainsKey('Gen0') | Should -BeTrue
 
       $SampleLines = @(Get-Content -LiteralPath $SamplesPath | Where-Object { $_ })
       $SampleLines.Count | Should -Be 10
-      ($SampleLines[0] | ConvertFrom-Json -AsHashtable).Phase | Should -BeExactly 'bootstrap'
+      $FirstSample = $SampleLines[0] | ConvertFrom-Json -AsHashtable
+      $FirstSample.Phase | Should -BeExactly 'bootstrap'
+      $FirstSample.ContainsKey('ProcessCpuPercent') | Should -BeTrue
+      $FirstSample.ContainsKey('SystemMemoryLoadPercent') | Should -BeTrue
+      $FirstSample.ContainsKey('ThreadPoolPendingWorkItems') | Should -BeTrue
     } finally {
       $RtActive.Dispose()
     }
-    $ActiveCtx['Storage'].ContainsKey('__DumplingsMemoryProfiler') | Should -BeFalse
+    $ActiveCtx['Storage'].ContainsKey('__DumplingsPerformance') | Should -BeFalse
+    $ActiveCtx['Storage'].ContainsKey('__DumplingsTelemetrySampler') | Should -BeFalse
   }
 
   It 'New-InstallerPipelinePluginDefinition defers LoadModules until first Analyze call' {

@@ -1,13 +1,25 @@
 # Host.Telemetry
 
-`Host.Telemetry` provides the Cordis `host.telemetry` capability that records sanitized aggregate performance metrics and writes `performance.json` under the host output directory on `host:stopping`.
+`Host.Telemetry` provides the unified Cordis `host.telemetry` capability, collecting sanitized stage timings, per-installer parser breakdowns, process and system-wide memory/GC counters, CPU usage, and thread-pool/handle metrics without capturing task names, URLs, or credentials.
+
+When enabled (via `Enabled = $true` or `-MeasurePerformance`):
+- Starts a bounded background `Dumplings.Host.TelemetrySampler` on `host:bootstrap` (with incremental JSONL flushing to `telemetry-samples.jsonl` when `WriteSamples` is enabled).
+- Optionally streams compact stdout heartbeats (`[Telemetry]`) and immediate high-memory alerts (`[Telemetry][HIGH-MEM]`) so resource pressure remains visible in CI logs even if a hosted runner terminates abruptly before artifact upload.
+- Stops cleanly on `host:stopping`, writes unified `performance.json` (stages, breakdowns, system info, baseline/final/peaks, GC deltas, CPU summary) under `OutputPath`, and guarantees timer/file cleanup through `$Context.Effect(...)`.
 
 ## Configuration
 
 Settings live in `Defaults.psd1` and are validated by `Config.schema.json`:
 
-- `Enabled`: enable performance recording even without `-MeasurePerformance` (default `false`).
-- `OutputFileName`: output JSON file name under `OutputPath` (default `performance.json`).
+- `Enabled`: enable telemetry even without `-MeasurePerformance` (default `false`; enabled in `Presets/core.yaml`).
+- `SampleIntervalMs`: milliseconds between background resource samples (`100`–`300000`, default `5000`).
+- `MaxSamples`: maximum retained/flushed time-series samples (`10`–`100000`, default `2000`); running peaks continue updating if capped.
+- `WriteSamples`: incrementally flush time-series samples to `SamplesFileName` (default `true`).
+- `OutputFileName`: unified summary JSON file name under `OutputPath` (default `performance.json`).
+- `SamplesFileName`: time-series JSONL file name under `OutputPath` (default `telemetry-samples.jsonl`).
+- `ConsoleHeartbeat`: emit periodic compact stdout heartbeats and high-memory alerts (default `false`; enabled in `Presets/core.yaml`).
+- `ConsoleHeartbeatIntervalMs`: milliseconds between routine stdout heartbeats (`1000`–`3600000`, default `60000`).
+- `MemoryWarningPercent`: system-wide memory load percentage threshold triggering immediate `[Telemetry][HIGH-MEM]` alerts, throttled to at most once every 10s (`1`–`100`, default `80`).
 
 ## License
 
