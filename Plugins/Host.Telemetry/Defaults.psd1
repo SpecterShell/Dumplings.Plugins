@@ -8,6 +8,8 @@
   SamplesFileName            = 'telemetry-samples.jsonl'
   ConsoleHeartbeat           = $false
   ConsoleHeartbeatIntervalMs = 60000
-  MemoryWarningPercent       = 80
-  TopSlowTasksCount          = 20
+  MemoryWarningPercent         = 80
+  TopSlowTasksCount            = 20
+  SlowTaskHeartbeatThresholdMs = 30000
+  SlowTaskHeartbeatIntervalMs  = 30000
 }

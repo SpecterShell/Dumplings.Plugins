@@ -26,6 +26,8 @@ $SamplerSourcePath = Join-Path $PSScriptRoot 'Source/Managed/Telemetry/Telemetry
     $ConsoleHeartbeatIntervalMs = if ($Config -and $Config.Contains('ConsoleHeartbeatIntervalMs')) { [int]$Config['ConsoleHeartbeatIntervalMs'] } else { [int]$Defaults.ConsoleHeartbeatIntervalMs }
     $MemoryWarningPercent = if ($Config -and $Config.Contains('MemoryWarningPercent')) { [int]$Config['MemoryWarningPercent'] } else { [int]$Defaults.MemoryWarningPercent }
     $TopSlowTasksCount = if ($Config -and $Config.Contains('TopSlowTasksCount')) { [int]$Config['TopSlowTasksCount'] } else { [int]$Defaults.TopSlowTasksCount }
+    $SlowTaskHeartbeatThresholdMs = if ($Config -and $Config.Contains('SlowTaskHeartbeatThresholdMs')) { [int]$Config['SlowTaskHeartbeatThresholdMs'] } else { [int]$Defaults.SlowTaskHeartbeatThresholdMs }
+    $SlowTaskHeartbeatIntervalMs = if ($Config -and $Config.Contains('SlowTaskHeartbeatIntervalMs')) { [int]$Config['SlowTaskHeartbeatIntervalMs'] } else { [int]$Defaults.SlowTaskHeartbeatIntervalMs }
     $DiskMonitorPath = if ($HostContext -and $HostContext.Contains('CachePath') -and -not [string]::IsNullOrWhiteSpace([string]$HostContext['CachePath'])) {
       [string]$HostContext['CachePath']
     } else {
@@ -65,7 +67,7 @@ $SamplerSourcePath = Join-Path $PSScriptRoot 'Source/Managed/Telemetry/Telemetry
           Add-Type -LiteralPath $SamplerSourcePath -ErrorAction Stop
         }
       }
-      $Sampler = [Dumplings.Host.TelemetrySampler]::new($SampleIntervalMs, $MaxSamples, $ConsoleHeartbeat, $ConsoleHeartbeatIntervalMs, $MemoryWarningPercent, $TopSlowTasksCount, $DiskMonitorPath)
+      $Sampler = [Dumplings.Host.TelemetrySampler]::new($SampleIntervalMs, $MaxSamples, $ConsoleHeartbeat, $ConsoleHeartbeatIntervalMs, $MemoryWarningPercent, $TopSlowTasksCount, $DiskMonitorPath, $SlowTaskHeartbeatThresholdMs, $SlowTaskHeartbeatIntervalMs)
       if ($Storage -is [Collections.IDictionary]) { $Storage['__DumplingsTelemetrySampler'] = $Sampler }
     }
 
@@ -131,8 +133,9 @@ $SamplerSourcePath = Join-Path $PSScriptRoot 'Source/Managed/Telemetry/Telemetry
           MaxSamples           = $Snap.MaxSamples
           TotalSamples         = $Snap.TotalSamples
           RetainedSamples      = $Snap.RetainedSamples
-          Truncated            = $Snap.Truncated
-          HighMemoryAlertCount = $Snap.HighMemoryAlertCount
+          Truncated               = $Snap.Truncated
+          HighMemoryAlertCount    = $Snap.HighMemoryAlertCount
+          SlowTaskHeartbeatCount  = $Snap.SlowTaskHeartbeatCount
         }
         $Result['Baseline'] = $Snap.Baseline
         $Result['Final'] = $Snap.Final

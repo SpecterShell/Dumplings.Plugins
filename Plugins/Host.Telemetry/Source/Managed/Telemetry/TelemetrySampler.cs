@@ -14,8 +14,17 @@ namespace Dumplings.Host
     public sealed class TelemetryTaskTiming
     {
         public string Task { get; set; } = string.Empty;
+        public string Worker { get; set; } = string.Empty;
         public double ElapsedMs { get; set; }
         public string Outcome { get; set; } = string.Empty;
+    }
+
+    internal sealed class ActiveTaskState
+    {
+        public string Task;
+        public string Worker;
+        public long StartedTimestamp;
+        public long LastHeartbeatMs;
     }
 
     public sealed class TelemetrySample
@@ -68,6 +77,7 @@ namespace Dumplings.Host
         public int RetainedSamples { get; set; }
         public bool Truncated { get; set; }
         public int HighMemoryAlertCount { get; set; }
+        public int SlowTaskHeartbeatCount { get; set; }
         public TelemetrySample Baseline { get; set; }
         public TelemetrySample Final { get; set; }
         public Dictionary<string, long> Peaks { get; set; }
@@ -92,9 +102,11 @@ namespace Dumplings.Host
         private readonly int _memoryWarningPercent;
         private readonly int _topSlowTasksCount;
         private readonly string _diskMonitorPath;
+        private readonly int _slowTaskHeartbeatThresholdMs;
+        private readonly int _slowTaskHeartbeatIntervalMs;
         private readonly int _currentPid = Environment.ProcessId;
         private readonly List<TelemetrySample> _samples;
-        private readonly Dictionary<string, long> _activeTasks = new Dictionary<string, long>(StringComparer.Ordinal);
+        private readonly Dictionary<string, ActiveTaskState> _activeTasks = new Dictionary<string, ActiveTaskState>(StringComparer.Ordinal);
         private readonly List<TelemetryTaskTiming> _topSlowTasks = new List<TelemetryTaskTiming>();
         private readonly Stopwatch _stopwatch = new Stopwatch();
         private readonly DateTimeOffset _startedUtc;
@@ -107,6 +119,7 @@ namespace Dumplings.Host
         private int _totalSamples;
         private bool _truncated;
         private int _highMemoryAlertCount;
+        private int _slowTaskHeartbeatCount;
         private TelemetrySample _baseline;
         private TelemetrySample _final;
         private long _lastCpuWallMs;
@@ -140,7 +153,9 @@ namespace Dumplings.Host
             int consoleHeartbeatIntervalMs = 60000,
             int memoryWarningPercent = 80,
             int topSlowTasksCount = 20,
-            string diskMonitorPath = null)
+            string diskMonitorPath = null,
+            int slowTaskHeartbeatThresholdMs = 30000,
+            int slowTaskHeartbeatIntervalMs = 30000)
         {
             if (sampleIntervalMs < 100 || sampleIntervalMs > 300000)
             {
@@ -162,6 +177,14 @@ namespace Dumplings.Host
             {
                 throw new ArgumentOutOfRangeException(nameof(topSlowTasksCount));
             }
+            if (slowTaskHeartbeatThresholdMs < 0 || slowTaskHeartbeatThresholdMs > 3600000)
+            {
+                throw new ArgumentOutOfRangeException(nameof(slowTaskHeartbeatThresholdMs));
+            }
+            if (slowTaskHeartbeatIntervalMs < 100 || slowTaskHeartbeatIntervalMs > 3600000)
+            {
+                throw new ArgumentOutOfRangeException(nameof(slowTaskHeartbeatIntervalMs));
+            }
 
             _sampleIntervalMs = sampleIntervalMs;
             _maxSamples = maxSamples;
@@ -170,6 +193,8 @@ namespace Dumplings.Host
             _memoryWarningPercent = memoryWarningPercent;
             _topSlowTasksCount = topSlowTasksCount;
             _diskMonitorPath = string.IsNullOrWhiteSpace(diskMonitorPath) ? Path.GetTempPath() : diskMonitorPath.Trim();
+            _slowTaskHeartbeatThresholdMs = slowTaskHeartbeatThresholdMs;
+            _slowTaskHeartbeatIntervalMs = slowTaskHeartbeatIntervalMs;
             _samples = new List<TelemetrySample>(Math.Min(maxSamples, 256));
             _startedUtc = DateTimeOffset.UtcNow;
             _stopwatch.Start();
@@ -208,12 +233,18 @@ namespace Dumplings.Host
 
         public void RecordTaskStart(string taskName, long startedTimestamp = 0)
         {
+            RecordTaskStart(taskName, null, startedTimestamp);
+        }
+
+        public void RecordTaskStart(string taskName, string workerName, long startedTimestamp = 0)
+        {
             if (string.IsNullOrWhiteSpace(taskName))
             {
                 return;
             }
 
             var ts = startedTimestamp > 0 ? startedTimestamp : Stopwatch.GetTimestamp();
+            var worker = string.IsNullOrWhiteSpace(workerName) ? "DumplingsWok" : workerName.Trim();
             lock (_sync)
             {
                 if (_disposed)
@@ -221,7 +252,13 @@ namespace Dumplings.Host
                     return;
                 }
 
-                _activeTasks[taskName] = ts;
+                _activeTasks[taskName] = new ActiveTaskState
+                {
+                    Task = taskName,
+                    Worker = worker,
+                    StartedTimestamp = ts,
+                    LastHeartbeatMs = -1
+                };
             }
         }
 
@@ -241,12 +278,14 @@ namespace Dumplings.Host
                 }
 
                 long startTs = startedTimestamp;
-                if (_activeTasks.TryGetValue(taskName, out long recordedStart))
+                string worker = string.Empty;
+                if (_activeTasks.TryGetValue(taskName, out ActiveTaskState state))
                 {
                     _activeTasks.Remove(taskName);
+                    worker = state.Worker ?? string.Empty;
                     if (startTs <= 0)
                     {
-                        startTs = recordedStart;
+                        startTs = state.StartedTimestamp;
                     }
                 }
 
@@ -256,11 +295,11 @@ namespace Dumplings.Host
                 }
 
                 var elapsedMs = Math.Max(0.0, (now - startTs) * TickToMs);
-                InsertTopSlowTaskLocked(taskName, elapsedMs, outcome);
+                InsertTopSlowTaskLocked(taskName, worker, elapsedMs, outcome);
             }
         }
 
-        public void RecordTaskTiming(string taskName, double elapsedMs, string outcome = null)
+        public void RecordTaskTiming(string taskName, double elapsedMs, string outcome = null, string workerName = null)
         {
             if (string.IsNullOrWhiteSpace(taskName) || elapsedMs < 0)
             {
@@ -274,11 +313,11 @@ namespace Dumplings.Host
                     return;
                 }
 
-                InsertTopSlowTaskLocked(taskName, elapsedMs, outcome);
+                InsertTopSlowTaskLocked(taskName, workerName ?? string.Empty, elapsedMs, outcome);
             }
         }
 
-        private void InsertTopSlowTaskLocked(string taskName, double elapsedMs, string outcome)
+        private void InsertTopSlowTaskLocked(string taskName, string worker, double elapsedMs, string outcome)
         {
             var rounded = Math.Round(elapsedMs, 2);
             if (_topSlowTasks.Count >= _topSlowTasksCount && rounded <= _topSlowTasks[_topSlowTasks.Count - 1].ElapsedMs)
@@ -289,6 +328,7 @@ namespace Dumplings.Host
             var entry = new TelemetryTaskTiming
             {
                 Task = taskName,
+                Worker = worker ?? string.Empty,
                 ElapsedMs = rounded,
                 Outcome = string.IsNullOrWhiteSpace(outcome) ? "Completed" : outcome.Trim()
             };
@@ -374,6 +414,7 @@ namespace Dumplings.Host
                     RetainedSamples = _samples.Count,
                     Truncated = _truncated,
                     HighMemoryAlertCount = _highMemoryAlertCount,
+                    SlowTaskHeartbeatCount = _slowTaskHeartbeatCount,
                     Baseline = baseline,
                     Final = finalSample,
                     Peaks = new Dictionary<string, long>(StringComparer.Ordinal)
@@ -440,7 +481,8 @@ namespace Dumplings.Host
                 list.Add(new TelemetryTaskTiming
                 {
                     Task = kv.Key,
-                    ElapsedMs = Math.Round(Math.Max(0.0, (now - kv.Value) * TickToMs), 2),
+                    Worker = kv.Value.Worker ?? string.Empty,
+                    ElapsedMs = Math.Round(Math.Max(0.0, (now - kv.Value.StartedTimestamp) * TickToMs), 2),
                     Outcome = "Running"
                 });
             }
@@ -676,6 +718,11 @@ namespace Dumplings.Host
                     _lastHeartbeatMs = elapsedMs;
                     var runningSummary = shouldEmitHighMem ? CaptureActiveTasksLocked(maxCount: 3) : null;
                     EmitConsoleHeartbeat(sample, shouldEmitHighMem, runningSummary);
+                }
+
+                if (_slowTaskHeartbeatThresholdMs > 0 && _activeTasks.Count > 0)
+                {
+                    EmitSlowTaskHeartbeatsLocked(sample);
                 }
             }
 
@@ -981,6 +1028,73 @@ namespace Dumplings.Host
             }
             catch
             {
+            }
+        }
+
+        private void EmitSlowTaskHeartbeatsLocked(TelemetrySample s)
+        {
+            var now = Stopwatch.GetTimestamp();
+            var due = new List<KeyValuePair<ActiveTaskState, long>>();
+            foreach (var kv in _activeTasks)
+            {
+                var state = kv.Value;
+                var taskElapsedMs = (long)Math.Max(0.0, (now - state.StartedTimestamp) * TickToMs);
+                if (taskElapsedMs < _slowTaskHeartbeatThresholdMs)
+                {
+                    continue;
+                }
+
+                if (state.LastHeartbeatMs < 0 || (taskElapsedMs - state.LastHeartbeatMs) >= _slowTaskHeartbeatIntervalMs)
+                {
+                    state.LastHeartbeatMs = taskElapsedMs;
+                    due.Add(new KeyValuePair<ActiveTaskState, long>(state, taskElapsedMs));
+                }
+            }
+
+            if (due.Count == 0)
+            {
+                return;
+            }
+
+            due.Sort((a, b) => b.Value.CompareTo(a.Value));
+            for (int i = 0; i < due.Count; i++)
+            {
+                var state = due[i].Key;
+                var taskElapsedSec = due[i].Value / 1000.0;
+                _slowTaskHeartbeatCount++;
+                try
+                {
+                    var worker = string.IsNullOrEmpty(state.Worker) ? "DumplingsWok" : state.Worker;
+                    string line;
+                    if (s != null && s.ChildProcessCount > 0)
+                    {
+                        var childMiB = s.ChildWorkingSetBytes / (1024.0 * 1024.0);
+                        var childDetail = string.IsNullOrEmpty(s.TopChildProcessName)
+                            ? string.Format(CultureInfo.InvariantCulture, "{0}/{1:F0}MiB", s.ChildProcessCount, childMiB)
+                            : string.Format(CultureInfo.InvariantCulture, "{0}/{1:F0}MiB({2})", s.ChildProcessCount, childMiB, s.TopChildProcessName);
+                        line = string.Format(
+                            CultureInfo.InvariantCulture,
+                            "[{0}][{1}] [Heartbeat] Still running ({2:F0}s, child={3})",
+                            worker,
+                            state.Task,
+                            taskElapsedSec,
+                            childDetail);
+                    }
+                    else
+                    {
+                        line = string.Format(
+                            CultureInfo.InvariantCulture,
+                            "[{0}][{1}] [Heartbeat] Still running ({2:F0}s)",
+                            worker,
+                            state.Task,
+                            taskElapsedSec);
+                    }
+                    Console.Out.WriteLine(line);
+                    Console.Out.Flush();
+                }
+                catch
+                {
+                }
             }
         }
 

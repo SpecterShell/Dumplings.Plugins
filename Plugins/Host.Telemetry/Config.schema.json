@@ -54,6 +54,18 @@
       "minimum": 0,
       "maximum": 200,
       "description": "Maximum number of slowest completed tasks retained in performance.json (set to 0 to omit task names)."
+    },
+    "SlowTaskHeartbeatThresholdMs": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 3600000,
+      "description": "Elapsed milliseconds before a running DumplingsWok task emits a [DumplingsWokN][TaskName] [Heartbeat] line when ConsoleHeartbeat is enabled (0 disables)."
+    },
+    "SlowTaskHeartbeatIntervalMs": {
+      "type": "integer",
+      "minimum": 100,
+      "maximum": 3600000,
+      "description": "Minimum interval in milliseconds between repeated slow-task [Heartbeat] lines for the same running task."
     }
   }
 }

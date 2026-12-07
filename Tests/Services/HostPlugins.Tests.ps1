@@ -195,9 +195,9 @@ Describe 'Cordis Host.* plugins and Lazy pipeline activation' {
       $ActiveCtx['Storage']['__DumplingsTelemetrySampler'] | Should -Be $Svc.Sampler
 
       Invoke-DumplingsPluginHook -Runtime $RtActive -Name 'host:bootstrap' -Context $ActiveCtx
-      $Svc.Sampler.RecordTaskTiming('Fast.Task', 12.5, 'Succeeded')
-      $Svc.Sampler.RecordTaskTiming('Slow.Task', 4321.25, 'Succeeded')
-      $Svc.Sampler.RecordTaskStart('InFlight.Task')
+      $Svc.Sampler.RecordTaskTiming('Fast.Task', 12.5, 'Succeeded', 'DumplingsWok0')
+      $Svc.Sampler.RecordTaskTiming('Slow.Task', 4321.25, 'Succeeded', 'DumplingsWok1')
+      $Svc.Sampler.RecordTaskStart('InFlight.Task', 'DumplingsWok2')
       for ($i = 0; $i -lt 11; $i++) {
         $null = & $Svc.SampleNow 'manual'
       }
@@ -233,7 +233,9 @@ Describe 'Cordis Host.* plugins and Lazy pipeline activation' {
       $Summary.Disk.TotalBytes | Should -BeGreaterThan 0
       $Summary.TopSlowTasks.Count | Should -Be 3
       $Summary.TopSlowTasks[0].Task | Should -BeExactly 'Slow.Task'
+      $Summary.TopSlowTasks[0].Worker | Should -BeExactly 'DumplingsWok1'
       $Summary.TopSlowTasks[0].ElapsedMs | Should -Be 4321.25
+      $Summary.Sampling.ContainsKey('SlowTaskHeartbeatCount') | Should -BeTrue
 
       $SampleLines = @(Get-Content -LiteralPath $SamplesPath | Where-Object { $_ })
       $SampleLines.Count | Should -Be 10
@@ -250,6 +252,48 @@ Describe 'Cordis Host.* plugins and Lazy pipeline activation' {
     }
     $ActiveCtx['Storage'].ContainsKey('__DumplingsPerformance') | Should -BeFalse
     $ActiveCtx['Storage'].ContainsKey('__DumplingsTelemetrySampler') | Should -BeFalse
+  }
+
+  It 'Host.Telemetry emits [DumplingsWokN][TaskName] [Heartbeat] lines for long-running tasks' {
+    $Dir = Join-Path $TestDrive 'host-telemetry-slow-heartbeat'
+    $null = New-Item -ItemType Directory -Path $Dir -Force
+    $Ctx = [ordered]@{
+      RootPath           = $Dir
+      OutputPath         = $Dir
+      MeasurePerformance = $false
+      Storage            = [hashtable]::Synchronized(@{})
+      Performance        = $null
+    }
+    $CoreDef = @{ Id = 'Core.Host'; Provides = @('core.host'); Apply = { param($C) $C.Provide('core.host', $Ctx) }.GetNewClosure() }
+    $TelDef = New-TestHostPluginDef -PluginId 'Host.Telemetry' -Config @{
+      Enabled                      = $true
+      SampleIntervalMs             = 100
+      ConsoleHeartbeat             = $true
+      ConsoleHeartbeatIntervalMs   = 60000
+      SlowTaskHeartbeatThresholdMs = 150
+      SlowTaskHeartbeatIntervalMs  = 200
+      WriteSamples                 = $false
+    }
+    $OrigOut = [Console]::Out
+    $Writer = [IO.StringWriter]::new()
+    $Rt = Start-DumplingsPluginRuntime -Plugin @($CoreDef, $TelDef) -Confirm:$false
+    try {
+      [Console]::SetOut($Writer)
+      $Svc = $Rt.Registry.Resolve('host.telemetry', '')
+      Invoke-DumplingsPluginHook -Runtime $Rt -Name 'host:bootstrap' -Context $Ctx
+      $Svc.Sampler.RecordTaskStart('Contoso.SlowApp', 'DumplingsWok3')
+      Start-Sleep -Milliseconds 450
+      $Svc.Sampler.RecordTaskComplete('Contoso.SlowApp', 'Succeeded')
+      Invoke-DumplingsPluginHook -Runtime $Rt -Name 'host:stopping' -Context $Ctx -Reverse
+      $Snap = $Svc.Sampler.GetSnapshot()
+      $Snap.SlowTaskHeartbeatCount | Should -BeGreaterOrEqual 1
+    } finally {
+      [Console]::SetOut($OrigOut)
+      $Writer.Dispose()
+      $Rt.Dispose()
+    }
+    $Captured = $Writer.ToString()
+    $Captured | Should -Match '\[DumplingsWok3\]\[Contoso\.SlowApp\] \[Heartbeat\] Still running \(\d+s'
   }
 
   It 'New-InstallerPipelinePluginDefinition defers LoadModules until first Analyze call' {

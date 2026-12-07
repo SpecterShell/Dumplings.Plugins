@@ -21,6 +21,8 @@ Settings live in `Defaults.psd1` and are validated by `Config.schema.json`:
 - `ConsoleHeartbeatIntervalMs`: milliseconds between routine stdout heartbeats (`1000`–`3600000`, default `60000`).
 - `MemoryWarningPercent`: system-wide memory load percentage threshold triggering immediate `[Telemetry][HIGH-MEM]` alerts (with active slow-task summary), throttled to at most once every 10s (`1`–`100`, default `80`).
 - `TopSlowTasksCount`: maximum number of slowest completed tasks recorded in `performance.json` (`0`–`200`, default `20`; set to `0` to omit task names).
+- `SlowTaskHeartbeatThresholdMs`: elapsed milliseconds before a long-running task emits `[DumplingsWokN][TaskName] [Heartbeat] Still running (<elapsed>s)` when `ConsoleHeartbeat` is enabled (`0`–`3600000`, default `30000`; `0` disables).
+- `SlowTaskHeartbeatIntervalMs`: interval in milliseconds between repeated slow-task `[Heartbeat]` lines for the same running task (`100`–`3600000`, default `30000`).
 
 ## License
 
