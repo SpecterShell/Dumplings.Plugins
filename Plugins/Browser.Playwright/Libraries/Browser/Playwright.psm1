@@ -76,10 +76,6 @@ function Import-PlaywrightTaskBridge {
     $null = Import-DumplingsManagedAssembly -Name 'Dumplings.PlaywrightTaskBridge' -Path @($SourcePath) -RequiredType @('Dumplings.Playwright.PlaywrightTaskBridge')
     return
   }
-  if (Get-Command -Name 'Import-InstallerManagedSource' -ErrorAction Ignore) {
-    $null = Import-InstallerManagedSource -Path @($SourcePath) -TypeName 'Dumplings.Playwright.PlaywrightTaskBridge'
-    return
-  }
   $Mutex = [Threading.Mutex]::new($false, 'Local\Dumplings-PlaywrightTaskBridge')
   $Acquired = $false
   try {
@@ -234,8 +230,6 @@ function Import-PlaywrightRuntime {
     ) + @((Join-Path $PSHOME 'Microsoft.Bcl.AsyncInterfaces.dll'), $AssemblyPath)
     if (Get-Command -Name 'Import-DumplingsManagedAssembly' -ErrorAction Ignore) {
       $null = Import-DumplingsManagedAssembly -Name 'Dumplings.PlaywrightSession' -Path @($SessionSource) -RequiredType @('Dumplings.Playwright.PlaywrightSession') -ReferencedAssemblies $References
-    } elseif (Get-Command -Name 'Import-InstallerManagedSource' -ErrorAction Ignore) {
-      $null = Import-InstallerManagedSource -Path @($SessionSource) -TypeName 'Dumplings.Playwright.PlaywrightSession' -ReferencedAssemblies $References
     } else {
       $Mutex = [Threading.Mutex]::new($false, 'Local\Dumplings-PlaywrightSession')
       $Acquired = $false

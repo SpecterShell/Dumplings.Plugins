@@ -491,4 +491,14 @@ function Save-WinGetPublicationReceipt {
   Save-DumplingsTaskData -Context $Task
 }
 
+if (Get-Command -Name Register-DumplingsTaskDeliveryProvider -ErrorAction Ignore) {
+  Register-DumplingsTaskDeliveryProvider -Kind 'Publication' -Handlers @{
+    InvokePublication = {
+      param($Publication, $Task, [bool]$Dry, [string]$OutputPath, [bool]$SkipInstallerAnalysis, $Logger)
+      Invoke-WinGetManifestPublication -Publication $Publication -Task $Task -Dry:$Dry -OutputPath $OutputPath -SkipInstallerAnalysis:$SkipInstallerAnalysis -Logger $Logger
+    }
+    SaveReceipt       = { param($Task, $Receipt) Save-WinGetPublicationReceipt -Task $Task -Receipt $Receipt }
+  }
+}
+
 Export-ModuleMember -Function Get-WinGetPublicationContentHash, New-WinGetManifestPublicationDefinition, Invoke-WinGetManifestPublication, Save-WinGetPublicationReceipt, Get-WinGetPublicationBinding

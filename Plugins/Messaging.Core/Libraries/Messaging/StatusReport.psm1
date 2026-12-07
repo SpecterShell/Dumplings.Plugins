@@ -119,14 +119,11 @@ function Register-DumplingsTaskStatus {
   }
 
   if ($null -ne $Task) {
-    # Effective package identifier, mirroring the WinGet submission claim precedence
     $Config = Get-TaskPropertyValue -Task $Task -Name 'Config'
     if ($Config -is [System.Collections.IDictionary]) {
-      foreach ($Key in 'WinGetNewPackageIdentifier', 'WinGetNewIdentifier', 'WinGetPackageIdentifier', 'WinGetIdentifier') {
-        if ($Config.Contains($Key) -and -not [string]::IsNullOrWhiteSpace([string]$Config[$Key])) {
-          $Record.Identifier = [string]$Config[$Key]
-          break
-        }
+      $Identifier = Get-PackageTaskIdentifier -Config $Config
+      if (-not [string]::IsNullOrWhiteSpace($Identifier)) {
+        $Record.Identifier = $Identifier
       }
     }
 

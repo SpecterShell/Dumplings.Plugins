@@ -61,9 +61,7 @@ function Test-InstallerTrackingCompleteArtifact {
     $Headers.Keys -icontains 'Content-Range'
   } else { $Headers -match '(?im)^Content-Range\s*:' }
   if ($Status -eq 206 -or $HasRange) {
-    return $Observation.GetType().FullName -ceq 'Dumplings.WinGetDownload.DownloadResult' -and
-    $Observation.Method -ceq 'DeliveryOptimization' -and $Observation.Success -and $Observation.Completed -and
-    $null -ne $Observation.ContentLength -and $Observation.BytesDownloaded -eq $File.Length
+    return Test-HttpInstallerCompleteRangeArtifact -File $File -Observation $Observation
   }
   return $true
 }
@@ -166,10 +164,10 @@ function Invoke-InstallerTrackingProbe {
   else {
     $Arguments = @{ Uri = $Uri; Method = $Options.Method; Header = $Options.Headers }
     foreach ($Name in 'UserAgent', 'Proxy') { if ($Options.Contains($Name)) { $Arguments[$Name] = $Options[$Name] } }
-    $Response = Get-WinGetWinINetResponseHeader @Arguments
+    $Response = Invoke-HttpInstallerHeaderProbe @Arguments
     if ($Arguments.Method -eq 'HEAD' -and $Response.StatusCode -in 405, 501) {
       $Arguments.Method = 'GET'
-      $Response = Get-WinGetWinINetResponseHeader @Arguments
+      $Response = Invoke-HttpInstallerHeaderProbe @Arguments
     }
   }
   $Status = Get-InstallerTrackingValue $Response StatusCode
@@ -393,13 +391,13 @@ function Get-PackageTaskInstallerUpdate {
           } else {
             $Arguments = @{ Uri = $Record.Uri; DestinationPath = $Destination; Header = $Settings.Headers }
             foreach ($Name in 'UserAgent', 'Proxy') { if ($Settings.Contains($Name)) { $Arguments[$Name] = $Settings[$Name] } }
-            $Downloaded = Invoke-WinGetInstallerDownload @Arguments
+            $Downloaded = Invoke-HttpInstallerDownload @Arguments
             $Path = (Get-Item -LiteralPath $Downloaded.DestinationPath -ErrorAction Stop).FullName
             $null = $OwnedFiles.Add($Path)
             $IdentityBefore = Get-InstallerTrackingFileIdentity $Path
             $Sha256 = $Downloaded.Sha256
             if ([string]$Sha256 -notmatch '^[a-fA-F0-9]{64}$') { $Sha256 = (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash }
-            $Response = ConvertFrom-WinGetDownloadResponseHeader -Result $Downloaded -Uri $Record.Uri
+            $Response = ConvertFrom-HttpInstallerDownloadResponseHeader -Result $Downloaded -Uri $Record.Uri
             # The native downloader has already validated complete-file success.
             # DO may omit HTTP evidence, or expose a successful range response.
             # Neither absence nor a partial Content-Length proves a validator.

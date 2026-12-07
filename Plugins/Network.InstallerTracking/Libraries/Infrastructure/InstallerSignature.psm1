@@ -73,12 +73,34 @@ function Get-InstallerSignatureVariantKey {
   return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes(($Selectors | ConvertTo-Json -Compress))))
 }
 
+$Script:InstallerSignatureHostAdapter = $null
+
+function Register-InstallerSignatureHostAdapter {
+  <#
+  .SYNOPSIS
+    Register task-host logging and state-data persistence callbacks for installer signature observation.
+  #>
+  [CmdletBinding()]
+  param (
+    [scriptblock]$LoggerFactory,
+    [scriptblock]$GetTaskData,
+    [scriptblock]$SaveTaskData
+  )
+
+  $Script:InstallerSignatureHostAdapter = @{
+    LoggerFactory = $LoggerFactory
+    GetTaskData   = $GetTaskData
+    SaveTaskData  = $SaveTaskData
+  }
+}
+
 function Get-InstallerSignatureLogger {
   param ($Task)
 
   # The standalone installer stage can observe signatures without task commands.
-  if ($Task -and (Get-Command New-DumplingsTaskLogger -ErrorAction Ignore)) {
-    return New-DumplingsTaskLogger -Context $Task
+  $Adapter = $Script:InstallerSignatureHostAdapter
+  if ($Task -and $Adapter -and $Adapter.LoggerFactory) {
+    return & $Adapter.LoggerFactory $Task
   }
   { param($Message, $Level) if ($Level -eq 'Warning') { Write-Warning $Message } else { Write-Verbose $Message } }
 }
@@ -120,12 +142,14 @@ function Sync-PackageTaskInstallerSignature {
       # A detached effect view must not persist signer history on the owning task.
       if (-not $Task.PSObject.Properties['TaskData']) { return }
       if (-not $Global:DumplingsPreference.EnableWrite -or $Global:DumplingsPreference['Dry']) { return }
-      $Data = Get-DumplingsTaskData -Context $Task
+      $Adapter = $Script:InstallerSignatureHostAdapter
+      if (-not $Adapter -or -not $Adapter.GetTaskData -or -not $Adapter.SaveTaskData) { return }
+      $Data = & $Adapter.GetTaskData $Task
       if ($Records.Count -eq 0) {
         if (-not $Data.Contains('InstallerSignatures')) { return }
         $Data.Remove('InstallerSignatures')
       } else { $Data.InstallerSignatures = [ordered]@{ SchemaVersion = 1; Variants = $Records } }
-      Save-DumplingsTaskData -Context $Task
+      & $Adapter.SaveTaskData $Task
       return
     }
     if ($Records.Count -eq 0) {
@@ -277,4 +301,4 @@ function Register-PackageTaskCachedInstallerSignature {
   Sync-PackageTaskInstallerSignature -Task $Task -Logger $Logger
 }
 
-Export-ModuleMember -Function Get-InstallerSignatureObservation, Get-InstallerSignatureVariantKey, Register-PackageTaskInstallerSignature, Register-PackageTaskCachedInstallerSignature, Sync-PackageTaskInstallerSignature
+Export-ModuleMember -Function Register-InstallerSignatureHostAdapter, Get-InstallerSignatureObservation, Get-InstallerSignatureVariantKey, Register-PackageTaskInstallerSignature, Register-PackageTaskCachedInstallerSignature, Sync-PackageTaskInstallerSignature

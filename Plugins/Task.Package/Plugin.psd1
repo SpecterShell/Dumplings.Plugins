@@ -6,10 +6,7 @@
   License           = 'Apache-2.0'
   PowerShellVersion = '7.4'
   TaskType          = 'PackageTask'
-  Dependencies      = @(
-    'Content.ElectronBuilderFeed', 'Messaging.Telegram', 'Task.Base'
-    'Task.Commands', 'Task.InstallerCommands', 'WinGet.Submission'
-  )
+  Dependencies      = @('Task.Base', 'Task.Commands', 'WinGet.Submission')
   Modules           = @('Task.Package.psm1')
   Initialize        = 'Initialize.ps1'
   Runtime           = 'Runtime.ps1'

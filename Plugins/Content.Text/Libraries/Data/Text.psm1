@@ -118,10 +118,16 @@ function Read-BoundedTextStream {
   try {
     $Length = $Stream.Length - $OriginalPosition
     if ($Length -gt $MaximumBytes) { throw "The text stream exceeds the configured $MaximumBytes-byte limit." }
-    # A fixed view also bounds a growing file and makes BOM-less detection relative to the
-    # requested text, not a preceding binary header. The caller retains the underlying stream.
-    Import-InstallerInfrastructure
-    $Range = New-BoundedReadStream -Stream $Stream -Offset $OriginalPosition -Length $Length -LeaveOpen
+    # Copy the bounded slice into a fixed MemoryStream so BOM-less detection is relative to the
+    # requested text and a growing file cannot exceed MaximumBytes. The caller retains the underlying stream.
+    $Buffer = [byte[]]::new([int]$Length)
+    $TotalRead = 0
+    while ($TotalRead -lt $Buffer.Length) {
+      $Read = $Stream.Read($Buffer, $TotalRead, $Buffer.Length - $TotalRead)
+      if ($Read -le 0) { break }
+      $TotalRead += $Read
+    }
+    $Range = [IO.MemoryStream]::new($Buffer, 0, $TotalRead, $false)
     $InferredEncoding = if ($DetectBomlessUnicode) { Get-BomlessUnicodeTextEncoding -Stream $Range }
     $Encoding = if ($InferredEncoding) { $InferredEncoding } else { [Text.UTF8Encoding]::new($false, $true) }
     $Reader = [IO.StreamReader]::new($Range, $Encoding, $true, 4096, $true)
@@ -170,11 +176,7 @@ function Read-BoundedTextFile {
 
   # Resolve first because .NET's process current directory may differ from
   # PowerShell's provider location in worker runspaces.
-  $ResolvedPath = if (Get-Command -Name Resolve-InstallerFileSystemPath -ErrorAction SilentlyContinue) {
-    Resolve-InstallerFileSystemPath -Path $Path -PathType Leaf
-  } else {
-    (Get-Item -LiteralPath $Path -Force -ErrorAction Stop).FullName
-  }
+  $ResolvedPath = (Get-Item -LiteralPath $Path -Force -ErrorAction Stop).FullName
 
   $InputStream = [IO.File]::Open($ResolvedPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
   try {

@@ -7,7 +7,7 @@
   PowerShellVersion = '7.4'
   Dependencies      = @(
     'Data.Conversion', 'Data.Versioning', 'Installer.Toolkit'
-    'WinGet.Download'
+    'Network.Web'
   )
   Modules           = @('Libraries/Networking/InstallerTracking.psm1', 'Libraries/Infrastructure/InstallerSignature.psm1')
   Initialize        = 'Initialize.ps1'

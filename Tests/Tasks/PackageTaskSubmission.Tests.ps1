@@ -47,7 +47,7 @@ Describe 'PackageTask WinGet submission claims' -Tag Unit {
     $Global:SubmissionTestCalls = [Collections.Generic.List[string]]::new()
     $Global:SubmissionTestSkipInstallerAnalysis = [Collections.Generic.List[bool]]::new()
     $Global:SubmissionTestShouldFail = $false
-    Mock Send-WinGetManifest -ModuleName TaskEffects {
+    Mock Send-WinGetManifest -ModuleName WinGetSubmission {
       param ($Task, [switch]$SkipInstallerAnalysis, [scriptblock]$Logger)
       if ($Global:SubmissionTestShouldFail) { throw 'synthetic submission failure' }
       $Global:SubmissionTestCalls.Add($Task.Name)

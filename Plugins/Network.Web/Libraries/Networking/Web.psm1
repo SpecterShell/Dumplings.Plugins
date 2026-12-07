@@ -390,4 +390,206 @@ function Test-RetryDelayBudget {
   $DelaySeconds -le $MaximumSeconds -and $DelaySeconds -le ($MaximumTotalSeconds - $UsedSeconds)
 }
 
-Export-ModuleMember -Function Split-Uri, Join-Uri, Get-RedirectedUrl, Get-WebResponseHeader, Get-RedirectedUrls, Get-RedirectedUrl1st, Get-EmbeddedJson, Get-EmbeddedLinks, Read-ResponseContent, Test-RetryDelayBudget -Variable DumplingsDefaultUserAgent, DumplingsBrowserUserAgent, DumplingsInternetExplorerUserAgent
+$Script:HttpInstallerTransport = $null
+
+function New-HttpRangeStream {
+  <#
+  .SYNOPSIS
+    Open a bounded seekable HTTP stream for metadata reads.
+  .DESCRIPTION
+    Requires a strong ETag and exact 206 byte ranges. The opening probe may
+    follow redirects; later reads remain on the final URI and use If-Match.
+    There is no full-download fallback. Close or dispose the returned stream.
+    A stream is for one reader and does not verify the full artifact hash.
+  #>
+  [CmdletBinding()]
+  [OutputType([IO.Stream])]
+  param (
+    [Parameter(Mandatory)][object]$Uri,
+    [ValidateRange(1, [int]::MaxValue)][int]$MaxRequests = 64,
+    [ValidateRange(1, [long]::MaxValue)][long]$MaxBytes = 16MB,
+    [ValidateRange(1, 3600)][int]$TimeoutSec = 30,
+    [ValidateRange(1, 1048576)][int]$BlockSize = 64KB,
+    [switch]$RecordRanges
+  )
+
+  if ($Uri -isnot [uri] -and $Uri -isnot [string]) {
+    throw [IO.IOException]::new('HTTP range transport requires a URI or string.')
+  }
+  $Address = $Uri -is [uri] ? $Uri.OriginalString : $Uri
+  $SourcePath = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '../../Source/Managed/Networking/HttpRangeStream.cs') -ErrorAction Stop).FullName
+  if (-not ([System.Management.Automation.PSTypeName]'Dumplings.Networking.HttpRangeStream').Type) {
+    if (Get-Command -Name 'Import-DumplingsManagedAssembly' -ErrorAction Ignore) {
+      $null = Import-DumplingsManagedAssembly -Name 'Dumplings.Networking.HttpRangeStream' -Path @($SourcePath) -RequiredType @('Dumplings.Networking.HttpRangeStream')
+    } else {
+      $Mutex = [System.Threading.Mutex]::new($false, 'Local\Dumplings-HttpRangeStream-Loader')
+      $Acquired = $false
+      try {
+        try { $Acquired = $Mutex.WaitOne([timespan]::FromMinutes(2)) } catch [System.Threading.AbandonedMutexException] { $Acquired = $true }
+        if (-not $Acquired) { throw 'Timed out loading Dumplings.Networking.HttpRangeStream.' }
+        if (-not ([System.Management.Automation.PSTypeName]'Dumplings.Networking.HttpRangeStream').Type) {
+          Add-Type -LiteralPath $SourcePath -ErrorAction Stop
+        }
+      } finally {
+        if ($Acquired) { $Mutex.ReleaseMutex() }
+        $Mutex.Dispose()
+      }
+    }
+  }
+  return [Dumplings.Networking.HttpRangeStream]::Open($Address, $MaxRequests, $MaxBytes, $TimeoutSec, $BlockSize, $RecordRanges.IsPresent)
+}
+
+function Register-HttpInstallerTransport {
+  <#
+  .SYNOPSIS
+    Register an HTTP header-probe and file-download transport provider for installer tracking.
+  #>
+  [CmdletBinding()]
+  param (
+    [Parameter(Mandatory)][scriptblock]$Probe,
+    [Parameter(Mandatory)][scriptblock]$Download,
+    [scriptblock]$ConvertHeaders,
+    [scriptblock]$TestCompleteRangeArtifact
+  )
+
+  $Script:HttpInstallerTransport = @{
+    Probe                     = $Probe
+    Download                  = $Download
+    ConvertHeaders            = $ConvertHeaders
+    TestCompleteRangeArtifact = $TestCompleteRangeArtifact
+  }
+}
+
+function Invoke-HttpInstallerHeaderProbe {
+  <#
+  .SYNOPSIS
+    Probe HTTP response headers using the registered installer transport or Invoke-WebRequest fallback.
+  #>
+  [CmdletBinding()]
+  param (
+    [Parameter(Mandatory)][uri]$Uri,
+    [string]$Method = 'HEAD',
+    [Collections.IDictionary]$Header,
+    [string]$UserAgent,
+    [string]$Proxy
+  )
+
+  $Transport = $Script:HttpInstallerTransport
+  if ($Transport -and $Transport.Probe) {
+    $Arguments = @{ Uri = $Uri; Method = $Method }
+    if ($Header) { $Arguments['Header'] = $Header }
+    if ($PSBoundParameters.ContainsKey('UserAgent') -and -not [string]::IsNullOrWhiteSpace($UserAgent)) { $Arguments['UserAgent'] = $UserAgent }
+    if ($PSBoundParameters.ContainsKey('Proxy') -and -not [string]::IsNullOrWhiteSpace($Proxy)) { $Arguments['Proxy'] = $Proxy }
+    return & $Transport.Probe $Arguments
+  }
+
+  $IwrParams = @{ Uri = $Uri; Method = $Method; SkipHttpErrorCheck = $true; ErrorAction = 'Stop' }
+  if ($Header) { $IwrParams['Headers'] = $Header }
+  if ($UserAgent) { $IwrParams['UserAgent'] = $UserAgent }
+  if ($Proxy) { $IwrParams['Proxy'] = $Proxy }
+  $Resp = Invoke-WebRequest @IwrParams
+  $Headers = [ordered]@{}
+  foreach ($Key in $Resp.Headers.Keys) { $Headers[$Key] = $Resp.Headers[$Key] }
+  return [pscustomobject]@{
+    StatusCode = [int]$Resp.StatusCode
+    Headers    = $Headers
+    Uri        = $Uri.AbsoluteUri
+  }
+}
+
+function Invoke-HttpInstallerDownload {
+  <#
+  .SYNOPSIS
+    Download an installer artifact using the registered installer transport or Invoke-WebRequest fallback.
+  #>
+  [CmdletBinding()]
+  param (
+    [Parameter(Mandatory)][uri]$Uri,
+    [Parameter(Mandatory)][string]$DestinationPath,
+    [Collections.IDictionary]$Header,
+    [string]$UserAgent,
+    [string]$Proxy
+  )
+
+  $Transport = $Script:HttpInstallerTransport
+  if ($Transport -and $Transport.Download) {
+    $Arguments = @{ Uri = $Uri; DestinationPath = $DestinationPath }
+    if ($Header) { $Arguments['Header'] = $Header }
+    if ($PSBoundParameters.ContainsKey('UserAgent') -and -not [string]::IsNullOrWhiteSpace($UserAgent)) { $Arguments['UserAgent'] = $UserAgent }
+    if ($PSBoundParameters.ContainsKey('Proxy') -and -not [string]::IsNullOrWhiteSpace($Proxy)) { $Arguments['Proxy'] = $Proxy }
+    return & $Transport.Download $Arguments
+  }
+
+  $IwrParams = @{ Uri = $Uri; OutFile = $DestinationPath; PassThru = $true; ErrorAction = 'Stop' }
+  if ($Header) { $IwrParams['Headers'] = $Header }
+  if ($UserAgent) { $IwrParams['UserAgent'] = $UserAgent }
+  if ($Proxy) { $IwrParams['Proxy'] = $Proxy }
+  $Resp = Invoke-WebRequest @IwrParams
+  $Headers = [ordered]@{}
+  foreach ($Key in $Resp.Headers.Keys) { $Headers[$Key] = $Resp.Headers[$Key] }
+  $Hash = (Get-FileHash -LiteralPath $DestinationPath -Algorithm SHA256 -ErrorAction Stop).Hash
+  return [pscustomobject]@{
+    DestinationPath = $DestinationPath
+    Sha256          = $Hash
+    HttpStatusCode  = [int]$Resp.StatusCode
+    Headers         = $Headers
+    FinalUri        = $Uri.AbsoluteUri
+    Success         = $true
+    Completed       = $true
+  }
+}
+
+function ConvertFrom-HttpInstallerDownloadResponseHeader {
+  <#
+  .SYNOPSIS
+    Normalize response headers from a transport download result.
+  #>
+  [CmdletBinding()]
+  param (
+    [Parameter(Mandatory)]$Result,
+    [Parameter(Mandatory)][uri]$Uri
+  )
+
+  $Transport = $Script:HttpInstallerTransport
+  if ($Transport -and $Transport.ConvertHeaders) {
+    return & $Transport.ConvertHeaders $Result $Uri
+  }
+
+  $StatusCode = if ($Result -is [Collections.IDictionary]) {
+    $Result['HttpStatusCode'] ?? $Result['StatusCode']
+  } elseif ($Result.PSObject.Properties['HttpStatusCode']) {
+    $Result.HttpStatusCode
+  } elseif ($Result.PSObject.Properties['StatusCode']) {
+    $Result.StatusCode
+  } else { $null }
+  $Headers = [ordered]@{}
+  $RawHeaders = if ($Result -is [Collections.IDictionary]) { $Result['Headers'] } elseif ($Result.PSObject.Properties['Headers']) { $Result.Headers } else { $null }
+  if ($RawHeaders -is [Collections.IDictionary]) {
+    foreach ($Key in $RawHeaders.Keys) { $Headers[$Key] = $RawHeaders[$Key] }
+  }
+  return [pscustomobject]@{
+    StatusCode = $StatusCode
+    Headers    = $Headers
+    Uri        = $Uri.AbsoluteUri
+  }
+}
+
+function Test-HttpInstallerCompleteRangeArtifact {
+  <#
+  .SYNOPSIS
+    Determine whether a 206/Content-Range transport result represents a validated complete download.
+  #>
+  [OutputType([bool])]
+  param (
+    [Parameter(Mandatory)][IO.FileInfo]$File,
+    [Parameter(Mandatory)]$Observation
+  )
+
+  $Transport = $Script:HttpInstallerTransport
+  if ($Transport -and $Transport.TestCompleteRangeArtifact) {
+    return [bool](& $Transport.TestCompleteRangeArtifact $File $Observation)
+  }
+  return $false
+}
+
+Export-ModuleMember -Function Split-Uri, Join-Uri, Get-RedirectedUrl, Get-WebResponseHeader, Get-RedirectedUrls, Get-RedirectedUrl1st, Get-EmbeddedJson, Get-EmbeddedLinks, Read-ResponseContent, Test-RetryDelayBudget, New-HttpRangeStream, Register-HttpInstallerTransport, Invoke-HttpInstallerHeaderProbe, Invoke-HttpInstallerDownload, ConvertFrom-HttpInstallerDownloadResponseHeader, Test-HttpInstallerCompleteRangeArtifact -Variable DumplingsDefaultUserAgent, DumplingsBrowserUserAgent, DumplingsInternetExplorerUserAgent

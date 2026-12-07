@@ -45,12 +45,12 @@ Describe 'Migrated versionless task scripts' -Tag Unit -Skip:(-not (Test-Path (J
     Mock Get-WinGetInstallerReleaseDate -ModuleName WinGetManifestUpdate { $null }
     Mock Get-FileHash -ModuleName WinGetManifestUpdate { throw 'Tracking hashes should be reused' }
     Mock New-TempFile -ModuleName InstallerTracking { Join-Path $TestDrive ([guid]::NewGuid().ToString('N')) }
-    Mock Invoke-WinGetInstallerDownload -ModuleName InstallerTracking {
+    Mock Invoke-HttpInstallerDownload -ModuleName InstallerTracking {
       param($Uri, $DestinationPath)
       [IO.File]::WriteAllBytes($DestinationPath, [byte[]](1, 2, 3))
       @{ DestinationPath = $DestinationPath; FinalUri = [string]$Uri; HttpStatusCode = 200; ResponseHeaders = "HTTP/1.1 200 OK`r`nETag: sample`r`nLast-Modified: Tue, 22 Sep 2026 10:00:00 GMT`r`nContent-Length: 3`r`nContent-MD5: opaque`r`nx-goog-hash: md5=opaque`r`n"; Sha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([byte[]](1, 2, 3))) }
     }
-    Mock Get-WinGetWinINetResponseHeader -ModuleName InstallerTracking {
+    Mock Invoke-HttpInstallerHeaderProbe -ModuleName InstallerTracking {
       @{ StatusCode = 200; Headers = @{ ETag = 'sample'; 'Last-Modified' = 'Tue, 22 Sep 2026 10:00:00 GMT'; 'Content-Length' = '3'; 'Content-MD5' = 'opaque'; 'x-goog-hash' = 'md5=opaque' } }
     }
   }
@@ -105,7 +105,7 @@ Describe 'Migrated versionless task scripts' -Tag Unit -Skip:(-not (Test-Path (J
       $Task.Status.Clear()
       & $Task.ScriptPath -Context $Task
       Test-ObjectValueEqual $Task.LastState $Task.CurrentState | Should -BeTrue
-      Should -Invoke Invoke-WinGetInstallerDownload -ModuleName InstallerTracking -Times $Downloads -Exactly
+      Should -Invoke Invoke-HttpInstallerDownload -ModuleName InstallerTracking -Times $Downloads -Exactly
       Test-Path (Join-Path $Directory.FullName 'State.yaml') | Should -BeFalse
     } finally { $Task.ArtifactOwner.Dispose() }
   }

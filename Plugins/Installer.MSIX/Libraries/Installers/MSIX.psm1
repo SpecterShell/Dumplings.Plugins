@@ -351,7 +351,7 @@ function Get-MSIXTopLevelInfo {
     Caller-owned, readable, seekable stream for the entire archive address space, starting at byte
     zero. The parser restores the original position and does not close the stream.
   .PARAMETER Uri
-    HTTP(S) package or bundle URI. Requires New-WinGetHttpRangeStream from WinGet.Download and
+    HTTP(S) package or bundle URI. Requires New-HttpRangeStream from Network.Web and
     uses its default request, transfer, and time limits. This command closes the stream it opens
     and does not fall back to a full download on transport or metadata failure.
   .PARAMETER MaximumArchiveReadBytes
@@ -378,10 +378,10 @@ function Get-MSIXTopLevelInfo {
   $Position = $InputView = $null
   try {
     if ($OwnsStream) {
-      if (!(Get-Command -Name New-WinGetHttpRangeStream -ErrorAction Ignore)) {
-        throw 'MSIX HTTP inspection requires the New-WinGetHttpRangeStream transport command.'
+      if (!(Get-Command -Name New-HttpRangeStream -ErrorAction Ignore)) {
+        throw 'MSIX HTTP inspection requires the New-HttpRangeStream transport command.'
       }
-      $Stream = New-WinGetHttpRangeStream -Uri $Uri -ErrorAction Stop
+      $Stream = New-HttpRangeStream -Uri $Uri -ErrorAction Stop
     }
     if (!$Stream.CanRead -or !$Stream.CanSeek) { throw 'MSIX metadata requires a readable, seekable archive stream.' }
     $Position = $Stream.Position

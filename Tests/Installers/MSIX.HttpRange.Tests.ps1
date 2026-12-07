@@ -8,9 +8,9 @@ BeforeAll {
   foreach ($Name in 'Runtime', 'Binary', 'InstallerDiagnostics') {
     Import-Module (Resolve-DumplingsTestModulePath "Plugins/Installer.Toolkit/Libraries/Infrastructure/$Name.psm1") -ErrorAction Stop
   }
+  Import-Module (Resolve-DumplingsTestModulePath 'Plugins/Network.Web/Libraries/Networking/Web.psm1') -ErrorAction Stop
   Import-Module (Resolve-DumplingsTestModulePath 'Plugins/Installer.MSIX/Libraries/Installers/MSIX.psm1') -ErrorAction Stop
-  Import-Module (Resolve-DumplingsTestModulePath 'Plugins/WinGet.Download/Libraries/WinGet/WinGetDownload.psm1') -ErrorAction Stop
-  Get-Command -Name New-WinGetHttpRangeStream -ErrorAction Stop | Out-Null
+  Get-Command -Name New-HttpRangeStream -ErrorAction Stop | Out-Null
 }
 
 Describe 'MSIX HTTP range inspection' {
@@ -30,14 +30,14 @@ Describe 'MSIX HTTP range inspection' {
     } finally { $Zip.Dispose() }
 
     $script:Opened = [IO.File]::OpenRead($Path)
-    Mock New-WinGetHttpRangeStream -ModuleName MSIX { $script:Opened }
+    Mock New-HttpRangeStream -ModuleName MSIX { $script:Opened }
     $Meta = Get-MSIXTopLevelInfo -Uri 'http://127.0.0.1/fixture'
     $Meta.PackageKind | Should -BeExactly 'Package'
     $script:Opened.CanRead | Should -BeFalse
     $script:Opened = [IO.File]::OpenRead($Path)
     { Get-MSIXTopLevelInfo -Uri 'http://127.0.0.1/fixture' -MaximumArchiveReadBytes 32 } | Should -Throw
     $script:Opened.CanRead | Should -BeFalse
-    Should -Invoke New-WinGetHttpRangeStream -ModuleName MSIX -Exactly -Times 2 -ParameterFilter { $Uri -eq 'http://127.0.0.1/fixture' }
+    Should -Invoke New-HttpRangeStream -ModuleName MSIX -Exactly -Times 2 -ParameterFilter { $Uri -eq 'http://127.0.0.1/fixture' }
   }
 
   It 'does not fall back when the server ignores Range' {
@@ -97,7 +97,7 @@ Describe 'MSIX HTTP range inspection' {
       $Server = Start-MSIXHttpTestServer -Path $Path
       $Stream = $null
       try {
-        $Stream = New-WinGetHttpRangeStream -Uri $Server.Uri
+        $Stream = New-HttpRangeStream -Uri $Server.Uri
         $Stream.Length | Should -Be $Full.Length
         foreach ($Offset in 0L, 65520L, ($Full.Length - 64)) {
           $Full.Position = $Stream.Position = $Offset

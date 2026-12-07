@@ -1252,4 +1252,8 @@ function Get-WinGetInstallerAnalysis {
   }
 }
 
+if (Get-Command -Name Register-InstallerNestedAnalyzer -ErrorAction Ignore) {
+  Register-InstallerNestedAnalyzer -Mode 'WinGet' -Handler { param($Arguments) Get-WinGetInstallerAnalysis @Arguments }
+}
+
 Export-ModuleMember -Function Get-WinGetInstallerAnalysis

@@ -41,10 +41,10 @@ Describe 'Versionless installer tracking decisions' -Tag Unit {
     }
     $ExistingTestFiles = @(Get-ChildItem $TestDrive -File).FullName
     Mock New-TempFile -ModuleName InstallerTracking { Join-Path $TestDrive ([guid]::NewGuid().ToString('N')) }
-    Mock Get-WinGetWinINetResponseHeader -ModuleName InstallerTracking {
+    Mock Invoke-HttpInstallerHeaderProbe -ModuleName InstallerTracking {
       [pscustomobject]@{ StatusCode = 200; Headers = $Global:TrackingProbeHeaders; RequestUri = 'https://example.test/setup.exe' }
     }
-    Mock Invoke-WinGetInstallerDownload -ModuleName InstallerTracking {
+    Mock Invoke-HttpInstallerDownload -ModuleName InstallerTracking {
       param ($Uri, $DestinationPath)
       [IO.File]::WriteAllBytes($DestinationPath, $Global:TrackingBytes)
       [pscustomobject]@{
@@ -63,7 +63,7 @@ Describe 'Versionless installer tracking decisions' -Tag Unit {
     $Second = Get-PackageTaskInstallerUpdate $Task $Options
     $Second.Outcome | Should -Be 'Unchanged'
     $Second.ShouldWrite | Should -BeFalse
-    Should -Invoke Invoke-WinGetInstallerDownload -ModuleName InstallerTracking -Times 1 -Exactly
+    Should -Invoke Invoke-HttpInstallerDownload -ModuleName InstallerTracking -Times 1 -Exactly
     $Global:TrackingReadCalls.Count | Should -Be 1
   }
 
@@ -122,7 +122,7 @@ Describe 'Versionless installer tracking decisions' -Tag Unit {
     $null = Get-PackageTaskInstallerUpdate $Task $Options
     $Global:TrackingProbeHeaders.Remove('ETag')
     $null = Get-PackageTaskInstallerUpdate $Task $Options
-    Should -Invoke Invoke-WinGetInstallerDownload -ModuleName InstallerTracking -Times 3 -Exactly
+    Should -Invoke Invoke-HttpInstallerDownload -ModuleName InstallerTracking -Times 3 -Exactly
   }
 
   It 'uses download validators rather than caching a raced probe' {
@@ -143,7 +143,7 @@ Describe 'Versionless installer tracking decisions' -Tag Unit {
     @{ Status = 206; Headers = 'Content-Length: 1'; Mode = 'ContentLength' }
   ) {
     $Options.Validator = $Mode
-    Mock Invoke-WinGetInstallerDownload -ModuleName InstallerTracking {
+    Mock Invoke-HttpInstallerDownload -ModuleName InstallerTracking {
       param($Uri, $DestinationPath)
       [IO.File]::WriteAllBytes($DestinationPath, [byte[]](1, 2, 3))
       [Dumplings.WinGetDownload.DownloadResult]@{
@@ -182,7 +182,7 @@ Describe 'Versionless installer tracking decisions' -Tag Unit {
     $null = Save-TrackingBaseline $Task $Options
     $Global:TrackingProbeHeaders = @{ $Header = $New }
     (Get-PackageTaskInstallerUpdate $Task $Options).Outcome | Should -Be 'Unchanged'
-    Should -Invoke Invoke-WinGetInstallerDownload -ModuleName InstallerTracking -Times 1 -Exactly
+    Should -Invoke Invoke-HttpInstallerDownload -ModuleName InstallerTracking -Times 1 -Exactly
   }
 
   It 'verifies regressed timestamps and malformed lengths rather than accepting them' {
@@ -195,7 +195,7 @@ Describe 'Versionless installer tracking decisions' -Tag Unit {
     $Options.Validator = 'ContentLength'
     $Global:TrackingProbeHeaders = @{ 'Content-Length' = '-1' }
     $null = Get-PackageTaskInstallerUpdate $Task $Options
-    Should -Invoke Invoke-WinGetInstallerDownload -ModuleName InstallerTracking -Times 3 -Exactly
+    Should -Invoke Invoke-HttpInstallerDownload -ModuleName InstallerTracking -Times 3 -Exactly
   }
 
   It 'selects a compound checksum member and falls back to Hash with no usable headers' {
@@ -208,35 +208,35 @@ Describe 'Versionless installer tracking decisions' -Tag Unit {
     (Get-PackageTaskInstallerUpdate $Task $Options).Outcome | Should -Be 'Unchanged'
     $Global:TrackingProbeHeaders = @{}
     $null = Get-PackageTaskInstallerUpdate $Task $Options
-    Should -Invoke Invoke-WinGetInstallerDownload -ModuleName InstallerTracking -Times 2 -Exactly
+    Should -Invoke Invoke-HttpInstallerDownload -ModuleName InstallerTracking -Times 2 -Exactly
   }
 
   It 'Hash mode downloads every run but reads the version only when bytes change' {
     $Options.Validator = 'Hash'
     $null = Save-TrackingBaseline $Task $Options
     (Get-PackageTaskInstallerUpdate $Task $Options).Outcome | Should -Be 'Unchanged'
-    Should -Invoke Get-WinGetWinINetResponseHeader -ModuleName InstallerTracking -Times 0 -Exactly
-    Should -Invoke Invoke-WinGetInstallerDownload -ModuleName InstallerTracking -Times 2 -Exactly
+    Should -Invoke Invoke-HttpInstallerHeaderProbe -ModuleName InstallerTracking -Times 0 -Exactly
+    Should -Invoke Invoke-HttpInstallerDownload -ModuleName InstallerTracking -Times 2 -Exactly
     $Global:TrackingReadCalls.Count | Should -Be 1
   }
 
   It 'falls back from unsupported HEAD to GET, but rejects authentication failures' {
     $null = Save-TrackingBaseline $Task $Options
-    Mock Get-WinGetWinINetResponseHeader -ModuleName InstallerTracking {
+    Mock Invoke-HttpInstallerHeaderProbe -ModuleName InstallerTracking {
       param($Method)
       if ($Method -eq 'HEAD') { return @{ StatusCode = 405; Headers = @{} } }
       return @{ StatusCode = 200; Headers = $Global:TrackingProbeHeaders }
     }
     (Get-PackageTaskInstallerUpdate $Task $Options).Outcome | Should -Be 'Unchanged'
-    Should -Invoke Get-WinGetWinINetResponseHeader -ModuleName InstallerTracking -Times 1 -Exactly -ParameterFilter { $Method -eq 'GET' }
-    Mock Get-WinGetWinINetResponseHeader -ModuleName InstallerTracking { @{ StatusCode = 403; Headers = @{ ETag = '"one"' } } }
+    Should -Invoke Invoke-HttpInstallerHeaderProbe -ModuleName InstallerTracking -Times 1 -Exactly -ParameterFilter { $Method -eq 'GET' }
+    Mock Invoke-HttpInstallerHeaderProbe -ModuleName InstallerTracking { @{ StatusCode = 403; Headers = @{ ETag = '"one"' } } }
     { Get-PackageTaskInstallerUpdate $Task $Options } | Should -Throw '*403*'
   }
 
   It 'shares downloads across architectures, preserves readers, and handles reordered entries' {
     $Task.CurrentState.Installer += [ordered]@{ Architecture = 'x86'; InstallerUrl = 'https://example.test/setup.exe' }
     $null = Save-TrackingBaseline $Task $Options
-    Should -Invoke Invoke-WinGetInstallerDownload -ModuleName InstallerTracking -Times 1 -Exactly
+    Should -Invoke Invoke-HttpInstallerDownload -ModuleName InstallerTracking -Times 1 -Exactly
     $Global:TrackingReadCalls | Should -Be @('x64', 'x86')
     $Task.CurrentState.Installer = @($Task.CurrentState.Installer[1], $Task.CurrentState.Installer[0])
     (Get-PackageTaskInstallerUpdate $Task $Options).Outcome | Should -Be 'Unchanged'
@@ -245,7 +245,7 @@ Describe 'Versionless installer tracking decisions' -Tag Unit {
   It 'does not let an unchanged architecture hide a changed one and rejects inconsistent releases' {
     $Task.CurrentState.Installer += [ordered]@{ Architecture = 'x86'; InstallerUrl = 'https://example.test/x86.exe' }
     $null = Save-TrackingBaseline $Task $Options
-    Mock Get-WinGetWinINetResponseHeader -ModuleName InstallerTracking {
+    Mock Invoke-HttpInstallerHeaderProbe -ModuleName InstallerTracking {
       param($Uri)
       @{ StatusCode = 200; Headers = @{ ETag = $(if ($Uri.AbsolutePath -eq '/x86.exe') { '"changed"' } else { '"one"' }) } }
     }
@@ -254,7 +254,7 @@ Describe 'Versionless installer tracking decisions' -Tag Unit {
     $Before = Copy-Object $Task.LastState
     { Get-PackageTaskInstallerUpdate $Task $Options } | Should -Throw '*inconsistent*'
     Test-ObjectValueEqual $Task.LastState $Before | Should -BeTrue
-    Should -Invoke Invoke-WinGetInstallerDownload -ModuleName InstallerTracking -Times 3 -Exactly
+    Should -Invoke Invoke-HttpInstallerDownload -ModuleName InstallerTracking -Times 3 -Exactly
   }
 
   It 'uses one downloaded payload for all shared entries when any entry lacks history' {
@@ -267,7 +267,7 @@ Describe 'Versionless installer tracking decisions' -Tag Unit {
     @($Result.Artifacts.Sha256 | Sort-Object -Unique).Count | Should -Be 1
     @($Result.Artifacts | Where-Object Downloaded).Count | Should -Be 2
     $Result.Artifacts[0].Sha256 | Should -Not -Be $First.Artifacts[0].Sha256
-    Should -Invoke Invoke-WinGetInstallerDownload -ModuleName InstallerTracking -Times 2 -Exactly
+    Should -Invoke Invoke-HttpInstallerDownload -ModuleName InstallerTracking -Times 2 -Exactly
     $Global:TrackingReadCalls | Should -Be @('x64', 'x86', 'x64', 'x86')
   }
 
@@ -276,7 +276,7 @@ Describe 'Versionless installer tracking decisions' -Tag Unit {
     $null = Save-TrackingBaseline $Task $Options
     $Options.Headers['X-Flavor'] = 'two'
     $Result = Get-PackageTaskInstallerUpdate $Task $Options
-    Should -Invoke Invoke-WinGetInstallerDownload -ModuleName InstallerTracking -Times 2 -Exactly
+    Should -Invoke Invoke-HttpInstallerDownload -ModuleName InstallerTracking -Times 2 -Exactly
     $Serialized = $Result.CandidateState.InstallerTracking | ConvertTo-Json -Depth 10
     $Serialized | Should -Not -Match 'SECRET|Authorization|https://|[A-Z]:\\'
   }
@@ -318,11 +318,11 @@ Describe 'Versionless installer tracking decisions' -Tag Unit {
     $Result.Outcome | Should -Be 'EvidenceChanged'
     $Result.CandidateState.Contains('ETag') | Should -BeFalse
     $Task.LastState.ETag | Should -Be @('"one"')
-    Should -Invoke Invoke-WinGetInstallerDownload -ModuleName InstallerTracking -Times 2 -Exactly
+    Should -Invoke Invoke-HttpInstallerDownload -ModuleName InstallerTracking -Times 2 -Exactly
     $Global:TrackingReadCalls.Count | Should -Be 2
     $Task.LastState.Installer[0].Remove('InstallerSha256')
     $null = Get-PackageTaskInstallerUpdate $Task $Options
-    Should -Invoke Invoke-WinGetInstallerDownload -ModuleName InstallerTracking -Times 3 -Exactly
+    Should -Invoke Invoke-HttpInstallerDownload -ModuleName InstallerTracking -Times 3 -Exactly
   }
 
   It 'verifies an indexed legacy SHA256 without requiring or deleting a root hash field' {
@@ -338,7 +338,7 @@ Describe 'Versionless installer tracking decisions' -Tag Unit {
     $Global:TrackingBytes = [byte[]](4, 5)
     (Get-PackageTaskInstallerUpdate $Task $Options).Outcome | Should -Be 'Rebuilt'
     $Global:TrackingReadCalls.Count | Should -Be 2
-    Should -Invoke Get-WinGetWinINetResponseHeader -ModuleName InstallerTracking -Times 0 -Exactly
+    Should -Invoke Invoke-HttpInstallerHeaderProbe -ModuleName InstallerTracking -Times 0 -Exactly
     $Options.Validator = 'ETag'
     { Get-PackageTaskInstallerUpdate $Task $Options } | Should -Throw '*ValidatorField*'
   }
@@ -354,7 +354,7 @@ Describe 'Versionless installer tracking decisions' -Tag Unit {
     $result.Accepted | Should -BeFalse
     $result.ShouldSubmit | Should -BeFalse
     $result.ShouldWrite | Should -BeFalse
-    Should -Invoke Invoke-WinGetInstallerDownload -ModuleName InstallerTracking -Times 0 -Exactly
+    Should -Invoke Invoke-HttpInstallerDownload -ModuleName InstallerTracking -Times 0 -Exactly
     (Get-PackageTaskInstallerUpdate $Task $Options -Force).Outcome | Should -Be Forced
     $Global:TrackingProbeHeaders['Last-Modified'] = 'Fri, 04 Dec 2026 00:00:00 GMT'
     $result = Get-PackageTaskInstallerUpdate $Task $Options
@@ -372,7 +372,7 @@ Describe 'Versionless installer tracking decisions' -Tag Unit {
     $Global:TrackingHeaders = 'Last-Modified: Thu, 03 Dec 2026 00:00:00 GMT'
     $null = Save-TrackingBaseline $Task $Options
     $Before = Copy-Object $Task.LastState
-    Mock Get-WinGetWinINetResponseHeader -ModuleName InstallerTracking {
+    Mock Invoke-HttpInstallerHeaderProbe -ModuleName InstallerTracking {
       param($Uri)
       $Stamp = if (([uri]$Uri).LocalPath -eq '/x64.exe') { 'Fri, 04 Dec 2026 00:00:00 GMT' } else { 'Tue, 01 Dec 2026 00:00:00 GMT' }
       @{ StatusCode = 200; Headers = @{ 'Last-Modified' = $Stamp }; RequestUri = [string]$Uri }
@@ -381,8 +381,8 @@ Describe 'Versionless installer tracking decisions' -Tag Unit {
     $Result.Outcome | Should -BeExactly 'OlderLastModified'
     $Result.ShouldSubmit | Should -BeFalse
     (Test-ObjectValueEqual $Task.LastState $Before) | Should -BeTrue
-    Should -Invoke Get-WinGetWinINetResponseHeader -ModuleName InstallerTracking -Times 2 -Exactly
-    Should -Invoke Invoke-WinGetInstallerDownload -ModuleName InstallerTracking -Times 2 -Exactly
+    Should -Invoke Invoke-HttpInstallerHeaderProbe -ModuleName InstallerTracking -Times 2 -Exactly
+    Should -Invoke Invoke-HttpInstallerDownload -ModuleName InstallerTracking -Times 2 -Exactly
   }
 
   It 'retains caller-owned custom downloads and removes only owned files after errors' {
@@ -428,11 +428,11 @@ Describe 'Versionless installer tracking decisions' -Tag Unit {
     $Evidence.IsComplete | Should -BeTrue
     ($Result | ConvertTo-Json -Depth 12) | Should -Not -Match 'Set-Cookie'
     @($Result.CandidateState.InstallerTracking.Artifacts.Values)[0].AcceptedValues | Should -Be @('"custom"')
-    Should -Invoke Invoke-WinGetInstallerDownload -ModuleName InstallerTracking -Times 0 -Exactly
+    Should -Invoke Invoke-HttpInstallerDownload -ModuleName InstallerTracking -Times 0 -Exactly
   }
 
   It 'propagates cancellation and removes partial downloads' {
-    Mock Invoke-WinGetInstallerDownload -ModuleName InstallerTracking {
+    Mock Invoke-HttpInstallerDownload -ModuleName InstallerTracking {
       param($DestinationPath)
       [IO.File]::WriteAllText($DestinationPath, 'partial')
       throw [OperationCanceledException]::new('cancelled')
@@ -453,7 +453,7 @@ Describe 'Versionless installer tracking decisions' -Tag Unit {
     $null = Save-TrackingBaseline $Task $Options
     $Options.ReadVersion = { '3.0' }
     (Get-PackageTaskInstallerUpdate $Task $Options).Outcome | Should -Be 'Updated'
-    Should -Invoke Invoke-WinGetInstallerDownload -ModuleName InstallerTracking -Times 2 -Exactly
+    Should -Invoke Invoke-HttpInstallerDownload -ModuleName InstallerTracking -Times 2 -Exactly
   }
 
   It 'applies a corrected manifest version even when the comparison version is unchanged' {
@@ -469,7 +469,7 @@ Describe 'Versionless installer tracking decisions' -Tag Unit {
     $Options.Probe = { param($Uri, $Settings) @{ StatusCode = 200; Headers = @{ ETag = '"one"' }; RequestUri = [string]$Uri } }
     $null = Save-TrackingBaseline $Task $Options
     (Get-PackageTaskInstallerUpdate $Task $Options).Outcome | Should -Be 'Unchanged'
-    Should -Invoke Get-WinGetWinINetResponseHeader -ModuleName InstallerTracking -Times 0 -Exactly
+    Should -Invoke Invoke-HttpInstallerHeaderProbe -ModuleName InstallerTracking -Times 0 -Exactly
     $Key = @($Task.LastState.InstallerTracking.Artifacts.Keys)[0]
     $Task.LastState.InstallerTracking.Artifacts[$Key] = 'invalid'
     { Get-PackageTaskInstallerUpdate $Task $Options } | Should -Throw '*Malformed*'
@@ -482,7 +482,7 @@ Describe 'Versionless installer tracking decisions' -Tag Unit {
     }
     $Options.LegacyState = @{ ValidatorField = 'Version' }
     { Get-PackageTaskInstallerUpdate $Task $Options } | Should -Throw '*dedicated validator*'
-    Should -Invoke Invoke-WinGetInstallerDownload -ModuleName InstallerTracking -Times 0 -Exactly
+    Should -Invoke Invoke-HttpInstallerDownload -ModuleName InstallerTracking -Times 0 -Exactly
   }
 }
 
@@ -512,7 +512,7 @@ Describe 'PackageTask installer tracking lifecycle' -Tag Unit {
     Mock Register-PackageTaskCachedInstallerSignature -ModuleName TaskUpdate {}
     Mock Register-PackageTaskCachedInstallerSignature -ModuleName TaskEffects {}
     Mock New-TempFile -ModuleName InstallerTracking { Join-Path $TestDrive ([guid]::NewGuid().ToString('N')) }
-    Mock Invoke-WinGetInstallerDownload -ModuleName InstallerTracking {
+    Mock Invoke-HttpInstallerDownload -ModuleName InstallerTracking {
       param($Uri, $DestinationPath)
       [IO.File]::WriteAllText($DestinationPath, 'installer')
       [pscustomobject]@{ DestinationPath = $DestinationPath; Sha256 = 'B' * 64; FinalUri = [string]$Uri; HttpStatusCode = 200; ResponseHeaders = '' }
@@ -632,7 +632,7 @@ Describe 'PackageTask installer tracking lifecycle' -Tag Unit {
     Complete-DumplingsTaskUpdate -Context $Task -Update $First
     $Task.LastState = Copy-Object $Task.CurrentState
     $Task.Status.Clear()
-    Mock Invoke-WinGetInstallerDownload -ModuleName InstallerTracking {
+    Mock Invoke-HttpInstallerDownload -ModuleName InstallerTracking {
       param($Uri, $DestinationPath)
       [IO.File]::WriteAllText($DestinationPath, 'replacement')
       @{ DestinationPath = $DestinationPath; Sha256 = 'C' * 64; FinalUri = [string]$Uri; HttpStatusCode = 200; ResponseHeaders = '' }

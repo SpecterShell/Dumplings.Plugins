@@ -491,13 +491,13 @@ function Get-WinGetKnownInstallerManifestInfo {
         if ($Architecture -in @('x86', 'x64', 'arm64')) { $Arguments.Architecture = $Architecture }
         if ($Scope -in @('user', 'machine')) { $Arguments.Scope = $Scope }
         if ($PSBoundParameters.ContainsKey('CommandLine')) { $Arguments.CommandLine = $CommandLine }
-        $Info = Get-NSISInfo @Arguments
+        $Info = Invoke-UpdateFamilyCommand -Name 'Get-NSISInfo' -Arguments $Arguments
         return [pscustomobject]@{ ParserName = 'NSIS'; DetectedInstallerType = (& $InstallerTypeFor $Info); InputObject = @($Info); Diagnostics = (& $DiagnosticsFor $Info) }
       }
       'inno' {
         $Arguments = @{ Path = $Path }
         if ($Architecture -in @('x86', 'x64', 'arm64')) { $Arguments.Architecture = $Architecture }
-        $Info = Get-InnoInfo @Arguments
+        $Info = Invoke-UpdateFamilyCommand -Name 'Get-InnoInfo' -Arguments $Arguments
         return [pscustomobject]@{ ParserName = 'Inno Setup'; DetectedInstallerType = (& $InstallerTypeFor $Info); InputObject = @($Info); Diagnostics = (& $DiagnosticsFor $Info) }
       }
       { $_ -cin @('msix', 'appx') } {
@@ -790,7 +790,7 @@ function Get-WinGetGenericInstallerManifestInfo {
       }
       $MsiInfoArguments = @{ Installer = $Metadata }
       if ($Architecture -cin @('x86', 'x64', 'arm64')) { $MsiInfoArguments.Architecture = $Architecture }
-      $MsiInfo = Get-AdvancedInstallerMsiInfo @MsiInfoArguments
+      $MsiInfo = Invoke-UpdateFamilyCommand -Name 'Get-AdvancedInstallerMsiInfo' -Arguments $MsiInfoArguments
     } elseif ($SuccessfulParser.Name -ceq 'dotNetInstaller') {
       if (-not $Metadata) {
         $Diagnostics.Add((New-InstallerDiagnostic -Id 'DotNetInstaller.MetadataUnavailable' -Source 'dotNetInstaller' -Message 'dotNetInstaller detection did not return parser metadata.' -Kind Incomplete -Areas Metadata -AffectedFields ProductCode, AppsAndFeaturesEntries, DefaultInstallLocation))
@@ -1187,7 +1187,7 @@ function Update-WinGetInstallerPartialMetadata {
     $BoundObserved = if ($Operation.PartialBinder) {
       @(& $Operation.PartialBinder @BindArgs)
     } elseif (Get-Command Resolve-WinGetPartialArtifactBinding -ErrorAction Ignore) {
-      @(Resolve-WinGetPartialArtifactBinding @BindArgs)
+      @(Invoke-UpdateFamilyCommand -Name 'Resolve-WinGetPartialArtifactBinding' -Arguments $BindArgs)
     } else {
       throw 'Binding prior partial observations requires a WinGet.Update.Partial service exposing BindArtifact or WinGet.Analysis.Partial.'
     }
@@ -1423,6 +1423,12 @@ function Get-WinGetInstallerReleaseDate {
     return $null
   }
   return $Parsed.ToUniversalTime().ToString('yyyy-MM-dd')
+}
+
+function Invoke-UpdateFamilyCommand {
+  param ([Parameter(Mandatory)][string]$Name, [Collections.IDictionary]$Arguments = @{} )
+  $Cmd = Get-Command -Name $Name -ErrorAction Stop | Select-Object -First 1
+  & $Cmd @Arguments
 }
 
 function Get-WinGetManifestUpdateAffectedField {

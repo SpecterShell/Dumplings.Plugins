@@ -655,4 +655,57 @@ function ConvertTo-PackageTaskMessage {
   return $(if ($Telegram) { $Result } else { $Result.ReplaceLineEndings("`n`n") })
 }
 
-Export-ModuleMember -Function 'Get-MessageTextLength', 'Split-MessageText', 'ConvertTo-SanitizedMessageHtml', 'Split-HtmlMessage', 'Get-PackageTaskIdentifier', 'ConvertTo-PackageTaskMessage'
+function Get-MessageQueueTransportRegistry {
+  $Key = 'Dumplings.Messaging.TransportRegistry'
+  $Existing = [AppDomain]::CurrentDomain.GetData($Key)
+  if ($Existing -is [Collections.Concurrent.ConcurrentDictionary[string, object]]) {
+    return $Existing
+  }
+  $Created = [Collections.Concurrent.ConcurrentDictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+  [Threading.Monitor]::Enter([AppDomain]::CurrentDomain)
+  try {
+    $Existing = [AppDomain]::CurrentDomain.GetData($Key)
+    if ($Existing -is [Collections.Concurrent.ConcurrentDictionary[string, object]]) {
+      return $Existing
+    }
+    [AppDomain]::CurrentDomain.SetData($Key, $Created)
+    return $Created
+  } finally {
+    [Threading.Monitor]::Exit([AppDomain]::CurrentDomain)
+  }
+}
+
+function Register-MessageQueueTransport {
+  <#
+  .SYNOPSIS
+    Register a messaging transport plugin with the process-wide message queue dispatcher.
+  #>
+  [CmdletBinding()]
+  param (
+    [Parameter(Mandatory)][ValidateNotNullOrWhiteSpace()][string]$Name,
+    [Parameter(Mandatory)][ValidateNotNullOrWhiteSpace()][string]$SendCommand,
+    [string[]]$ModulePaths = @(),
+    [type]$SessionType = [System.Collections.Generic.List[System.Tuple[string, string]]]
+  )
+
+  $Registry = Get-MessageQueueTransportRegistry
+  $Registry[$Name] = @{
+    Name        = $Name
+    SendCommand = $SendCommand
+    ModulePaths = [string[]]@($ModulePaths | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    SessionType = $SessionType
+  }
+}
+
+function Get-MessageQueueTransportDescriptor {
+  param ([Parameter(Mandatory)][string]$Transport)
+
+  $Registry = Get-MessageQueueTransportRegistry
+  $Descriptor = $null
+  if ($Registry.TryGetValue($Transport, [ref]$Descriptor)) {
+    return $Descriptor
+  }
+  return $null
+}
+
+Export-ModuleMember -Function 'Get-MessageTextLength', 'Split-MessageText', 'ConvertTo-SanitizedMessageHtml', 'Split-HtmlMessage', 'Get-PackageTaskIdentifier', 'ConvertTo-PackageTaskMessage', 'Register-MessageQueueTransport', 'Get-MessageQueueTransportDescriptor'

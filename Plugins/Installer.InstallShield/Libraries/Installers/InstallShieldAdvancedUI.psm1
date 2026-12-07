@@ -503,10 +503,7 @@ function Get-InstallShieldAdvancedUiNestedPackageInfo {
               }
               { $_ -in @('Exe', 'Msp') } {
                 $Parser = 'WinGet installer analyzer'
-                if (-not (Get-Command Get-WinGetInstallerAnalysis -ErrorAction SilentlyContinue)) {
-                  throw 'Get-WinGetInstallerAnalysis is not loaded in the current runspace.'
-                }
-                $NestedInfo = Get-WinGetInstallerAnalysis -Path $TargetFile.ResolvedPath
+                $NestedInfo = Invoke-InstallerNestedAnalysis -Mode WinGet -Arguments @{ Path = $TargetFile.ResolvedPath }
                 break
               }
               default {

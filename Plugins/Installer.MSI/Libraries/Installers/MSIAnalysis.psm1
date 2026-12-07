@@ -1,5 +1,12 @@
 #Requires -Version 7.4
 # SPDX-License-Identifier: MIT
+
+function Invoke-MsiOptionalCommand {
+  param ([Parameter(Mandatory)][string]$Name, [Collections.IDictionary]$Arguments = @{} )
+  $Cmd = Get-Command -Name $Name -ErrorAction Stop | Select-Object -First 1
+  & $Cmd @Arguments
+}
+
 # MSI domain interpretation is independent of the native database and payload readers.
 
 $conditionSource = Join-Path $PSScriptRoot '../../Source/Managed/MSI/MsiConditionEvaluator.cs'
@@ -810,7 +817,10 @@ function Get-MsiAppsAndFeaturesInfoFromStaticTableInfo {
   $InstallerBuilderEvidence = Get-MsiBuilderEvidenceFromStaticTableInfo -StaticTableInfo $StaticTableInfo
   $InstallerBuilder = $InstallerBuilderEvidence.Builder
   $InstallShieldProjectInfo = if (Get-Command -Name Get-MsiInstallShieldProjectTypeFromStaticTableInfo -ErrorAction Ignore) {
-    Get-MsiInstallShieldProjectTypeFromStaticTableInfo -StaticTableInfo $StaticTableInfo -InstallerBuilder $InstallerBuilder
+    Invoke-MsiOptionalCommand -Name 'Get-MsiInstallShieldProjectTypeFromStaticTableInfo' -Arguments @{
+      StaticTableInfo  = $StaticTableInfo
+      InstallerBuilder = $InstallerBuilder
+    }
   } else {
     [pscustomobject]@{ ProjectType = $null }
   }
@@ -888,15 +898,24 @@ function Get-MsiInspectionFromStaticSnapshot {
   $ArchitectureInfo = Get-MsiArchitectureInfoFromStaticTableInfo -StaticTableInfo $StaticTableInfo
   $AssociationInfo = Get-MsiAssociationInfoFromStaticTableInfo -StaticTableInfo $StaticTableInfo
   $InstallShieldProjectInfo = if (Get-Command -Name Get-MsiInstallShieldProjectTypeFromStaticTableInfo -ErrorAction Ignore) {
-    Get-MsiInstallShieldProjectTypeFromStaticTableInfo -StaticTableInfo $StaticTableInfo -InstallerBuilder $AppsAndFeaturesInfo.InstallerBuilder
+    Invoke-MsiOptionalCommand -Name 'Get-MsiInstallShieldProjectTypeFromStaticTableInfo' -Arguments @{
+      StaticTableInfo  = $StaticTableInfo
+      InstallerBuilder = $AppsAndFeaturesInfo.InstallerBuilder
+    }
   } else {
     [pscustomobject]@{ ProjectType = $null }
   }
   $InstallShieldScriptActions = [object[]]@(if (Get-Command -Name Get-MsiInstallShieldScriptActionInfo -ErrorAction Ignore) {
-      Get-MsiInstallShieldScriptActionInfo -StaticTableInfo $StaticTableInfo -ProjectTypeInfo $InstallShieldProjectInfo
+      Invoke-MsiOptionalCommand -Name 'Get-MsiInstallShieldScriptActionInfo' -Arguments @{
+        StaticTableInfo = $StaticTableInfo
+        ProjectTypeInfo = $InstallShieldProjectInfo
+      }
     })
   $InstallShieldLauncherRequirement = if (Get-Command -Name Get-MsiInstallShieldLauncherRequirement -ErrorAction Ignore) {
-    Get-MsiInstallShieldLauncherRequirement -ProjectTypeInfo $InstallShieldProjectInfo -ScriptActions $InstallShieldScriptActions
+    Invoke-MsiOptionalCommand -Name 'Get-MsiInstallShieldLauncherRequirement' -Arguments @{
+      ProjectTypeInfo = $InstallShieldProjectInfo
+      ScriptActions   = $InstallShieldScriptActions
+    }
   } else {
     $null
   }

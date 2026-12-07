@@ -1,9 +1,9 @@
-﻿# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: Apache-2.0
 #Requires -Version 7.4
 
 Describe 'Explicit task effects without class methods' -Tag Unit, Offline {
   BeforeAll {
-    . (Join-Path $PSScriptRoot '../Support/Import-TestPluginSelection.ps1') -Plugin Task.Package
+    . (Join-Path $PSScriptRoot '../Support/Import-TestPluginSelection.ps1') -Plugin Task.Package, Messaging.Telegram
     function global:Write-Log { param($Object, $Level) }
   }
   BeforeEach {
@@ -98,14 +98,14 @@ Describe 'Explicit task effects without class methods' -Tag Unit, Offline {
 
   It 'applies all permission gates even with explicit inputs' {
     Mock Send-QueuedTelegramMessage -ModuleName TaskEffects { throw 'unexpected message' }
-    Mock Send-WinGetManifest -ModuleName TaskEffects { throw 'unexpected submission' }
+    Mock Send-WinGetManifest -ModuleName WinGetSubmission { throw 'unexpected submission' }
     Write-DumplingsTaskState -Context $Task -CurrentState $Candidate
     Send-DumplingsTaskMessage -Context $Task -CurrentState $Candidate
     Submit-DumplingsTaskManifest -Context $Task -CurrentState $Candidate
     Test-Path (Join-Path $Task.Path 'State.yaml') | Should -BeFalse
     $Global:DumplingsStorage.__DumplingsWinGetSubmissionClaims.Count | Should -Be 0
     Should -Invoke Send-QueuedTelegramMessage -ModuleName TaskEffects -Times 0 -Exactly
-    Should -Invoke Send-WinGetManifest -ModuleName TaskEffects -Times 0 -Exactly
+    Should -Invoke Send-WinGetManifest -ModuleName WinGetSubmission -Times 0 -Exactly
   }
 
   It 'writes B with isolated signer history and leaves A and its log intact' {
@@ -237,7 +237,7 @@ Describe 'Explicit task effects without class methods' -Tag Unit, Offline {
   It 'applies -SubmissionOptions without mutating Context.Config and shares parent submission claims with dynamic child tasks' {
     $Global:DumplingsPreference = @{ EnableSubmit = $true; Dry = $true }
     $Captured = [Collections.Generic.List[object]]::new()
-    Mock Send-WinGetManifest -ModuleName TaskEffects {
+    Mock Send-WinGetManifest -ModuleName WinGetSubmission {
       param($Task)
       $Captured.Add([pscustomobject]@{ Name = $Task.Name; IgnorePRCheck = [bool]$Task.Config['IgnorePRCheck']; NewId = $Task.Config['WinGetNewPackageIdentifier'] })
     }

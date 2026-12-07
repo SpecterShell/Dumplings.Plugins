@@ -9,7 +9,7 @@ using System.Net.Http.Headers;
 using System.Threading;
 using System.Threading.Tasks;
 
-namespace Dumplings.WinGetDownload
+namespace Dumplings.Networking
 {
     /// <summary>A completed range without source URLs, headers, or credentials.</summary>
     public sealed class HttpRangeRead

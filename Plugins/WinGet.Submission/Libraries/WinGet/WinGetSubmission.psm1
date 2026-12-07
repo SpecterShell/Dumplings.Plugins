@@ -1,4 +1,4 @@
-# Apply default function parameters
+﻿# Apply default function parameters
 if ($DumplingsDefaultParameterValues) { $PSDefaultParameterValues = $DumplingsDefaultParameterValues }
 # Force stop on error
 $ErrorActionPreference = 'Stop'
@@ -1737,6 +1737,15 @@ function Get-WinGetSubmissionClaimRegistry {
   }
   $Storage[$Key] = $Created
   return $Created
+}
+
+if (Get-Command -Name Register-DumplingsTaskDeliveryProvider -ErrorAction Ignore) {
+  Register-DumplingsTaskDeliveryProvider -Kind 'Legacy' -Handlers @{
+    GetClaimRegistry  = { param($Storage) Get-WinGetSubmissionClaimRegistry -Storage $Storage -Create }
+    SendManifest      = { param($Task, [bool]$SkipInstallerAnalysis, $Logger) Send-WinGetManifest -Task $Task -SkipInstallerAnalysis:$SkipInstallerAnalysis -Logger $Logger }
+    GetRepository     = { param($Config, [bool]$IceBinding) Get-WinGetSubmissionRepository -Config $Config -IceBinding:$IceBinding }
+    SubmitIceMetadata = { param($Context, $Item, $Values) Submit-DumplingsIceMetadata -Context $Context -Item $Item -Values $Values -ErrorAction Stop }
+  }
 }
 
 Export-ModuleMember -Function '*-WinGet*', Submit-DumplingsIceMetadata

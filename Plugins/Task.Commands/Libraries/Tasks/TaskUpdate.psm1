@@ -285,8 +285,12 @@ function Complete-DumplingsTaskUpdate {
     if ($RecoverableSubmission -and $Context.Config.StateFormat -eq 2 -and $Update.ShouldWrite -and $Update.ShouldSubmit -and
       $Global:DumplingsPreference['EnableWrite'] -and $Global:DumplingsPreference['EnableSubmit'] -and !$Global:DumplingsPreference['Dry'] -and
       $Update.LastState.Version -and [ChunkVersion]$Snapshot.Version -gt [ChunkVersion]$Update.LastState.Version) {
+      $LegacyProvider = Get-DumplingsTaskDeliveryProvider -Kind 'Legacy'
+      if (-not $LegacyProvider -or -not $LegacyProvider.Contains('GetRepository')) {
+        throw 'No legacy manifest submission provider is registered.'
+      }
       $Snapshot.FullSubmissionIntent = [ordered]@{
-        Repository          = Get-WinGetSubmissionRepository -Config $Context.Config -IceBinding
+        Repository          = & $LegacyProvider['GetRepository'] $Context.Config $true
         ReferenceIdentifier = $Context.Config['WinGetPackageIdentifier'] ?? $Context.Config['WinGetIdentifier']
         PackageIdentifier   = Get-PackageTaskIdentifier -Config $Context.Config
         PackageVersion      = [string]($Snapshot.RealVersion ?? $Snapshot.Version)

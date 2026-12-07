@@ -5,7 +5,7 @@ function Enable-DumplingsTestInstallerPreset {
     return $false
   }
   $null = . (Join-Path $PSScriptRoot 'Import-TestPluginSelection.ps1') -Plugin Installer.Toolkit,
-  Installer.MSI, Installer.AdvancedInstaller, Installer.Inno,
+  Installer.MSI, Installer.InstallShield, Installer.Squirrel, Installer.AdvancedInstaller, Installer.Inno,
   Installer.NSIS, Installer.QtInstallerFramework, Installer.SetupFactory
   return $true
 }

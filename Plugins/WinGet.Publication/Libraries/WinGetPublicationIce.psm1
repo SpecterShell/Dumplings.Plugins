@@ -385,4 +385,11 @@ function Submit-DumplingsPublicationIceMetadata {
   return 'Delivered'
 }
 
+if (Get-Command -Name Register-DumplingsTaskDeliveryProvider -ErrorAction Ignore) {
+  Register-DumplingsTaskDeliveryProvider -Kind 'Publication' -Handlers @{
+    GetIceBinding     = { param($Publication) Get-WinGetPublicationIceBinding -Publication $Publication -ErrorAction Stop }
+    SubmitIceMetadata = { param($Context, $Item, $Values) Submit-DumplingsPublicationIceMetadata -Context $Context -Item $Item -Values $Values -ErrorAction Stop }
+  }
+}
+
 Export-ModuleMember -Function Get-WinGetPublicationIceBinding, Submit-DumplingsPublicationIceMetadata

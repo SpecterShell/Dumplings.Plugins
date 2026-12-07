@@ -6,7 +6,7 @@
   License           = 'Apache-2.0 AND MIT'
   PowerShellVersion = '7.4'
   Activation        = 'Lazy'
-  Dependencies      = @('Installer.Toolkit')
+  Dependencies      = @('Installer.Toolkit', 'Network.Web')
   Modules           = @('Libraries/Installers/MSIX.psm1')
   Runtime           = 'Runtime.ps1'
 }

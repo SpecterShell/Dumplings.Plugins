@@ -3,8 +3,7 @@
 
 Describe 'WinGet HTTP range stream' -Tag Unit {
   BeforeAll {
-    $root = (Resolve-Path "$PSScriptRoot/../..").ProviderPath
-    Import-Module "$root/Plugins/WinGet.Download/Libraries/WinGet/WinGetDownload.psm1" -ErrorAction Stop
+    . (Join-Path $PSScriptRoot '../Support/Import-TestPluginSelection.ps1') -Plugin WinGet.Download
     if (-not ('Dumplings.Tests.HttpRangeFixture' -as [type])) {
       Add-Type -LiteralPath "$PSScriptRoot/WinGetHttpRangeFixture.cs" -ErrorAction Stop
     }

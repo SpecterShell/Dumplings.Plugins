@@ -111,10 +111,6 @@ function Import-DumplingsBrowserLeasePool {
     $null = Import-DumplingsManagedAssembly -Name 'Dumplings.BrowserLeasePool' -Path @($SourcePath) -RequiredType @('Dumplings.WebDriver.WebDriverLeasePool')
     return
   }
-  if (Get-Command -Name 'Import-InstallerManagedSource' -ErrorAction Ignore) {
-    $null = Import-InstallerManagedSource -Path @($SourcePath) -TypeName 'Dumplings.WebDriver.WebDriverLeasePool'
-    return
-  }
   $Mutex = [Threading.Mutex]::new($false, 'Local\Dumplings-WebDriverLeaseBroker')
   $Acquired = $false
   try {

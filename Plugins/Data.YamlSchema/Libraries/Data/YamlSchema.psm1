@@ -11,10 +11,6 @@ function Import-YamlSchemaEngine {
     $null = Import-DumplingsManagedAssembly -Name 'Dumplings.YamlSchema' -Path @($SourcePath) -RequiredType @('Dumplings.YamlSchema.YamlSchemaEngine')
     return
   }
-  if (Get-Command -Name 'Import-InstallerManagedSource' -ErrorAction Ignore) {
-    $null = Import-InstallerManagedSource -Path @($SourcePath) -TypeName 'Dumplings.YamlSchema.YamlSchemaEngine'
-    return
-  }
   $Mutex = [System.Threading.Mutex]::new($false, 'Local\Dumplings-YamlSchema-Loader')
   $Acquired = $false
   try {

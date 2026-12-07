@@ -574,4 +574,18 @@ function Send-MatrixMessage {
   }
 }
 
+if (Get-Command -Name Register-MessageQueueTransport -ErrorAction Ignore) {
+  $MatrixModulePaths = [Collections.Generic.List[string]]::new()
+  foreach ($DepMod in @('Text', 'HTML', 'Web')) {
+    $Loaded = Get-Module -Name $DepMod | Select-Object -First 1
+    if ($Loaded -and $Loaded.Path) { $MatrixModulePaths.Add($Loaded.Path) }
+  }
+  $MatrixModulePaths.Add((Join-Path $PSScriptRoot 'Matrix.psm1'))
+  Register-MessageQueueTransport `
+    -Name 'Matrix' `
+    -SendCommand 'Send-MatrixMessage' `
+    -ModulePaths $MatrixModulePaths.ToArray() `
+    -SessionType ([System.Collections.Generic.List[System.Tuple[string, string]]])
+}
+
 Export-ModuleMember -Function Get-MatrixApiException, Invoke-MatrixApi, Test-MatrixRoomEncrypted, Assert-MatrixPlaintextAllowed, ConvertTo-MatrixMessageContent, Invoke-MatrixMessageWrite, New-MatrixMessage, Remove-MatrixMessage, Update-MatrixMessage, Send-MatrixMessage

@@ -13,10 +13,6 @@ function Invoke-DataConversionCachedTypeLoad {
     $null = Import-DumplingsManagedAssembly -Name $Name -Path @($SourcePath) -RequiredType @($TypeName)
     return
   }
-  if (Get-Command -Name 'Import-InstallerManagedSource' -ErrorAction Ignore) {
-    $null = Import-InstallerManagedSource -Path @($SourcePath) -TypeName $TypeName
-    return
-  }
   $CacheDir = $null
   $Override = $env:DUMPLINGS_ASSEMBLY_CACHE
   if (-not [string]::IsNullOrWhiteSpace($Override)) {

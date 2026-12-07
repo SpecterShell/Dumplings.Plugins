@@ -459,7 +459,11 @@ function Get-DellUpdatePackageNestedInfo {
   if ($Depth -gt 3) { throw 'Dell nested wrapper depth exceeds the limit.' }
   if ([IO.Path]::GetExtension($Path) -ieq '.msi') { return [pscustomobject]@{ Family = 'MSI'; Info = Get-MsiInstallerInfo -Path $Path } }
   if (Test-DellUpdatePackage -Path $Path) { throw 'Nested Dell packages require separate applicability analysis.' }
-  $Analysis = Get-InstallerAnalysis -Path $Path -ExtractEmbeddedMsi -CommandLine ('"' + $Path + '" ' + $Arguments)
+  $Analysis = Invoke-InstallerNestedAnalysis -Mode Generic -Arguments @{
+    Path               = $Path
+    ExtractEmbeddedMsi = $true
+    CommandLine        = ('"' + $Path + '" ' + $Arguments)
+  }
   $Successful = @($Analysis.ParserResults | Where-Object Success)
   if ($Successful.Count -ne 1) { throw 'The selected Dell payload has no unique supported nested installer parser.' }
   $Result = $Successful[0].Result

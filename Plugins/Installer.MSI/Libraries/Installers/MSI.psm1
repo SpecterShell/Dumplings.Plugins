@@ -1,4 +1,11 @@
 # SPDX-License-Identifier: MIT
+
+function Invoke-MsiOptionalCommand {
+  param ([Parameter(Mandatory)][string]$Name, [Collections.IDictionary]$Arguments = @{} )
+  $Cmd = Get-Command -Name $Name -ErrorAction Stop | Select-Object -First 1
+  & $Cmd @Arguments
+}
+
 # Format sources: https://github.com/wixtoolset/wix
 # MSI Word Count elevation bit: https://learn.microsoft.com/windows/win32/msi/word-count-summary
 # MSI runtime elevation properties: https://learn.microsoft.com/windows/win32/msi/msirunningelevated-
@@ -565,7 +572,11 @@ function Get-MsiInstallerInfo {
       $scriptReader = {
         param($snapshot, $actions)
         if (Get-Command -Name Get-MsiInstallShieldEmbeddedScriptInfo -ErrorAction Ignore) {
-          Get-MsiInstallShieldEmbeddedScriptInfo -Database $nativeDatabase -StaticTableInfo $snapshot -ScriptActions $actions
+          Invoke-MsiOptionalCommand -Name 'Get-MsiInstallShieldEmbeddedScriptInfo' -Arguments @{
+            Database        = $nativeDatabase
+            StaticTableInfo = $snapshot
+            ScriptActions   = $actions
+          }
         }
       }.GetNewClosure()
       $chromiumReader = {

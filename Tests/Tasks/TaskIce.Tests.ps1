@@ -18,7 +18,7 @@ Describe 'Deferred task metadata' -Tag Unit {
     $data = @{ PendingMetadata = @($item) }
     Mock Get-DumplingsTaskData -ModuleName TaskIce { return $data }
     Mock Save-DumplingsTaskData -ModuleName TaskIce {}
-    Mock Submit-DumplingsIceMetadata -ModuleName TaskIce { 'Delivered' }
+    Mock Submit-DumplingsIceMetadata -ModuleName WinGetSubmission { 'Delivered' }
     Mock Write-DumplingsTaskWarning -ModuleName TaskIce {}
     Mock Write-DumplingsTaskLog -ModuleName TaskIce {}
     Set-Content "$TestDrive/Ice.ps1" 'param($Target, $Lookup, $Fields, $Response) if ($Response) { return $Response }; return @{}'
@@ -88,7 +88,7 @@ Describe 'Deferred task metadata' -Tag Unit {
     $item.RemainingRuns | Should -Be 0
     $item.LastRunId | Should -Be 'third'
     Should -Invoke Save-DumplingsTaskData -ModuleName TaskIce -Times 3 -Exactly
-    Should -Invoke Submit-DumplingsIceMetadata -ModuleName TaskIce -Times 0 -Exactly
+    Should -Invoke Submit-DumplingsIceMetadata -ModuleName WinGetSubmission -Times 0 -Exactly
   }
 
   It 'reopens only the explicitly selected exhausted snapshot and locale for one lookup' {
@@ -140,31 +140,31 @@ Describe 'Deferred task metadata' -Tag Unit {
     Should -Invoke Invoke-TaskIceLookup -ModuleName TaskIce -Times 3 -Exactly -ParameterFilter {
       $Target.PackageLocale -ceq 'en-US' -and $Target.SourceVersion -ceq '1' -and $Lookup.CurrentVersion -ceq '0'
     }
-    Should -Invoke Submit-DumplingsIceMetadata -ModuleName TaskIce -Times 0 -Exactly
+    Should -Invoke Submit-DumplingsIceMetadata -ModuleName WinGetSubmission -Times 0 -Exactly
   }
 
   It 'persists recovered values before delivery and retries delivery without invoking the source again' {
     $Global:DumplingsPreference.EnableSubmit = $true
     Set-Content "$TestDrive/Ice.ps1" 'param($Target, $Lookup, $Fields, $Response) return @{ ReleaseNotes = "Notes for $($Target.SourceVersion)" }'
-    Mock Submit-DumplingsIceMetadata -ModuleName TaskIce { throw 'Lost response' }
+    Mock Submit-DumplingsIceMetadata -ModuleName WinGetSubmission { throw 'Lost response' }
     Invoke-DumplingsTaskIce $task 'one'
     $item.PendingFields.Count | Should -Be 0
     $item['Values'].ReleaseNotes | Should -Be 'Notes for 1'
     $item.RemainingRuns | Should -Be 2
     Remove-Item -LiteralPath "$TestDrive/Ice.ps1"
-    Mock Submit-DumplingsIceMetadata -ModuleName TaskIce { 'Delivered' }
+    Mock Submit-DumplingsIceMetadata -ModuleName WinGetSubmission { 'Delivered' }
     Invoke-DumplingsTaskIce $task 'two'
     Invoke-DumplingsTaskIce $task 'three'
     $item.DeliveryStatus | Should -Be 'Delivered'
     $item['Values'].Count | Should -Be 0
-    Should -Invoke Submit-DumplingsIceMetadata -ModuleName TaskIce -Times 2 -Exactly
+    Should -Invoke Submit-DumplingsIceMetadata -ModuleName WinGetSubmission -Times 2 -Exactly
   }
 
   It 'retains the undelivered values and warns once on a conflict' {
     $Global:DumplingsPreference.EnableSubmit = $true
     $item.PendingFields = @()
     $item['Values'].ReleaseNotes = 'Recovered notes'
-    Mock Submit-DumplingsIceMetadata -ModuleName TaskIce { 'Conflict' }
+    Mock Submit-DumplingsIceMetadata -ModuleName WinGetSubmission { 'Conflict' }
     Invoke-DumplingsTaskIce $task 'first'
     Invoke-DumplingsTaskIce $task 'second'
     $item.DeliveryStatus | Should -Be 'Conflict'
@@ -177,11 +177,11 @@ Describe 'Deferred task metadata' -Tag Unit {
     $Global:DumplingsPreference.EnableSubmit = $true
     $Global:DumplingsPreference.Dry = $true
     Set-Content "$TestDrive/Ice.ps1" 'param($Target, $Lookup, $Fields, $Response) return @{ ReleaseNotes = $Target.SourceVersion }'
-    Mock Submit-DumplingsIceMetadata -ModuleName TaskIce { 'DryRun' }
+    Mock Submit-DumplingsIceMetadata -ModuleName WinGetSubmission { 'DryRun' }
     Invoke-DumplingsTaskIce $task 'dry'
     $item.RemainingRuns | Should -Be 3
     $item['Values'].Count | Should -Be 0
-    Should -Invoke Submit-DumplingsIceMetadata -ModuleName TaskIce -Times 1 -Exactly -ParameterFilter { $Values.ReleaseNotes -ceq '1' }
+    Should -Invoke Submit-DumplingsIceMetadata -ModuleName WinGetSubmission -Times 1 -Exactly -ParameterFilter { $Values.ReleaseNotes -ceq '1' }
     Should -Invoke Save-DumplingsTaskData -ModuleName TaskIce -Times 0 -Exactly
   }
 
@@ -218,7 +218,7 @@ Describe 'Ice delivery across process restarts' -Tag Offline {
       Write-DumplingsTaskSnapshot $initial $initial.CurrentState
       $snapshot = (Get-FileHash "$TestDrive/Log_1.yaml").Hash
       Mock Write-DumplingsTaskWarning -ModuleName TaskIce {}
-      Mock Submit-DumplingsIceMetadata -ModuleName TaskIce { throw 'Simulated lost GitHub response' }
+      Mock Submit-DumplingsIceMetadata -ModuleName WinGetSubmission { throw 'Simulated lost GitHub response' }
       foreach ($run in 'no-notes', 'late-notes', 'retry-delivery') {
         $context = New-DumplingsPackageTaskContext -Properties $properties
         $contexts.Add($context)
@@ -229,7 +229,7 @@ Describe 'Ice delivery across process restarts' -Tag Offline {
         } elseif ($run -eq 'retry-delivery') {
           $item['Values'].ReleaseNotes | Should -Be 'Late notes for 2.0'
           Remove-Item "$TestDrive/Ice.ps1"
-          Mock Submit-DumplingsIceMetadata -ModuleName TaskIce { 'Delivered' }
+          Mock Submit-DumplingsIceMetadata -ModuleName WinGetSubmission { 'Delivered' }
         }
         Invoke-DumplingsTaskIce $context $run
       }
@@ -237,7 +237,7 @@ Describe 'Ice delivery across process restarts' -Tag Offline {
       $persisted.DeliveryStatus | Should -Be 'Delivered'
       $persisted.RemainingRuns | Should -Be 1
       (Get-FileHash "$TestDrive/Log_1.yaml").Hash | Should -Be $snapshot
-      Should -Invoke Submit-DumplingsIceMetadata -ModuleName TaskIce -Times 2 -Exactly
+      Should -Invoke Submit-DumplingsIceMetadata -ModuleName WinGetSubmission -Times 2 -Exactly
       Should -Invoke Write-DumplingsTaskWarning -ModuleName TaskIce -Times 1 -Exactly
     } finally {
       foreach ($context in $contexts) { $context.ArtifactOwner.Dispose() }

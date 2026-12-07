@@ -433,6 +433,12 @@ function Get-InstallerPeTypeEvidence {
   }
 }
 
+function Invoke-AnalyzerFamilyCommand {
+  param ([Parameter(Mandatory)][string]$Name, [Collections.IDictionary]$Arguments = @{} )
+  $Cmd = Get-Command -Name $Name -ErrorAction Stop | Select-Object -First 1
+  & $Cmd @Arguments
+}
+
 function Get-InstallerPortableEvidence {
   <#
   .SYNOPSIS
@@ -492,7 +498,7 @@ function Get-InstallerPortableEvidence {
   } catch { $null = $_ }
   if ($TauriGateMarker) {
     try {
-      $TauriExecutableInfo = Get-TauriExecutableInfo -Path $Path -ErrorAction Stop
+      $TauriExecutableInfo = Invoke-AnalyzerFamilyCommand -Name 'Get-TauriExecutableInfo' -Arguments @{ Path = $Path; ErrorAction = 'Stop' }
     } catch {
       $TauriDiagnostics.Add((New-InstallerDiagnostic -Id 'Tauri.ParserFailed' -Source 'Tauri' `
             -Message $_.Exception.Message -Kind Incomplete -Areas @('Detection', 'Metadata', 'Extraction') `
@@ -530,7 +536,7 @@ function Get-InstallerPackageSignatureEvidence {
   )
 
   try {
-    $SignatureSha256 = Get-MSIXSignatureHash -Path $Path -ErrorAction SilentlyContinue
+    $SignatureSha256 = Invoke-AnalyzerFamilyCommand -Name 'Get-MSIXSignatureHash' -Arguments @{ Path = $Path; ErrorAction = 'SilentlyContinue' }
   } catch {
     $SignatureSha256 = $null
   }
@@ -840,10 +846,10 @@ function Get-InstallerStructuralExeFamilyCandidate {
   # Zero Install launchers are managed PEs with a named embedded bootstrap
   # configuration. Requiring the CLR ManifestResource row avoids classifying
   # unrelated .NET applications that merely mention Zero Install in strings.
-  $ManagedConfig = Get-PEManagedResourceInfo -Path $File.FullName -Name @('ZeroInstall.EmbeddedConfig.txt', 'ZeroInstall.config.ini', 'ZeroInstall.BootstrapConfig.ini') -MaximumResources 16384 -MaximumResourceBytes 1048576 -ErrorAction SilentlyContinue | Select-Object -First 1
+  $ManagedConfig = try { Get-PEManagedResourceInfo -Path $File.FullName -Name @('ZeroInstall.EmbeddedConfig.txt', 'ZeroInstall.config.ini', 'ZeroInstall.BootstrapConfig.ini') -MaximumResources 16384 -MaximumResourceBytes 1048576 -ErrorAction SilentlyContinue | Select-Object -First 1 } catch { $null }
   if ($ManagedConfig -and $Seen.Add('Zero Install')) {
     [pscustomobject]@{ Family = 'Zero Install'; Confidence = 'high'; MatchedMarkers = @("CLR ManifestResource $($ManagedConfig.Name)") }
-  } elseif ((Get-Command -Name Test-ZeroInstallInstaller -ErrorAction Ignore) -and (Test-ZeroInstallInstaller -Path $File.FullName) -and $Seen.Add('Zero Install')) {
+  } elseif ((Get-Command -Name Test-ZeroInstallInstaller -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-ZeroInstallInstaller' -Arguments @{ Path = $File.FullName }) -and $Seen.Add('Zero Install')) {
     # The 2.11.0-2.11.5 bootstrapper predates customizable resources. Its
     # exact CLR type identity is the structural record used by the family probe.
     [pscustomobject]@{ Family = 'Zero Install'; Confidence = 'high'; MatchedMarkers = @('CLR type ZeroInstall.Bootstrap.BootstrapProcess') }
@@ -852,7 +858,7 @@ function Get-InstallerStructuralExeFamilyCandidate {
   # dotNetInstaller requires exactly one bounded CUSTOM/RES_CONFIGURATION
   # resource whose XML root is configurations. The focused probe does not stage
   # cabinets, so this remains cheap and rejects marker-only application files.
-  if ((Get-Command -Name Test-DotNetInstaller -ErrorAction Ignore) -and (Test-DotNetInstaller -Path $File.FullName -Resource $Resources) -and $Seen.Add('dotNetInstaller')) {
+  if ((Get-Command -Name Test-DotNetInstaller -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-DotNetInstaller' -Arguments @{ Path = $File.FullName; Resource = $Resources }) -and $Seen.Add('dotNetInstaller')) {
     [pscustomobject]@{ Family = 'dotNetInstaller'; Confidence = 'high'; MatchedMarkers = @('CUSTOM/RES_CONFIGURATION + configurations XML root') }
   }
 
@@ -861,17 +867,17 @@ function Get-InstallerStructuralExeFamilyCandidate {
   } elseif ($null -ne $ParserContexts) {
     # Keep the complete validated container alive through the parser call. No
     # stream or mutable catalog is added to public family evidence or JSON.
-    $DellContext = Test-DellUpdatePackage -Path $File.FullName -PassThru
+    $DellContext = Invoke-AnalyzerFamilyCommand -Name 'Test-DellUpdatePackage' -Arguments @{ Path = $File.FullName; PassThru = $true }
     if ($DellContext) { $ParserContexts['Dell Update Package'] = $DellContext }
     $null -ne $DellContext
-  } else { Test-DellUpdatePackage -Path $File.FullName }
+  } else { Invoke-AnalyzerFamilyCommand -Name 'Test-DellUpdatePackage' -Arguments @{ Path = $File.FullName } }
   if ($DellDetected -and $Seen.Add('Dell Update Package')) {
     [pscustomobject]@{ Family = 'Dell Update Package'; Confidence = 'high'; MatchedMarkers = @('DUPFramework PE identity + bounded ZIP/7z overlay + MUPDefinition') }
   }
 
   # Astrum detection validates a generation-specific footer, source-backed legacy runtime identity,
   # protected configuration, and complete payload catalog rather than relying on marker strings.
-  if ((Get-Command -Name Test-AstrumInstallWizard -ErrorAction Ignore) -and (Test-AstrumInstallWizard -Path $File.FullName) -and $Seen.Add('Astrum InstallWizard')) {
+  if ((Get-Command -Name Test-AstrumInstallWizard -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-AstrumInstallWizard' -Arguments @{ Path = $File.FullName }) -and $Seen.Add('Astrum InstallWizard')) {
     [pscustomobject]@{ Family = 'Astrum InstallWizard'; Confidence = 'high'; MatchedMarkers = @('Astrum 1.x/2.x footer + protected configuration + bounded payload catalog') }
   }
 
@@ -879,31 +885,31 @@ function Get-InstallerStructuralExeFamilyCandidate {
   # protected password/configuration, bounded archive, and compiled catalog.
   # The direct-MSI route additionally requires AKInstallerMSI Summary
   # Information from the nested database.
-  if ((Get-Command -Name Test-AKInstaller -ErrorAction Ignore) -and (Test-AKInstaller -Path $File.FullName) -and $Seen.Add('AKInstaller')) {
+  if ((Get-Command -Name Test-AKInstaller -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-AKInstaller' -Arguments @{ Path = $File.FullName }) -and $Seen.Add('AKInstaller')) {
     [pscustomobject]@{ Family = 'AKInstaller'; Confidence = 'high'; MatchedMarkers = @('AKInstaller classic/legacy/modern footer and catalog or AKInstallerMSI nested database identity') }
   }
 
   # TigerSetup has a CRC-protected footer and hashed, schema-aware metadata.
-  if ((Get-Command -Name Test-TigerSetupInstaller -ErrorAction Ignore) -and (Test-TigerSetupInstaller -Path $File.FullName) -and $Seen.Add('TigerSetup')) {
+  if ((Get-Command -Name Test-TigerSetupInstaller -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-TigerSetupInstaller' -Arguments @{ Path = $File.FullName }) -and $Seen.Add('TigerSetup')) {
     [pscustomobject]@{ Family = 'TigerSetup'; Confidence = 'high'; MatchedMarkers = @('PE + TigerSetup generation-specific footer/layout + hashed metadata') }
   }
 
   # Kachina is a native Tauri executable with a validated JSON-bearing TLV
   # stream. Route it before managed MicaSetup and generic Tauri evidence.
-  if ((Get-Command -Name Test-KachinaInstaller -ErrorAction Ignore) -and (Test-KachinaInstaller -Path $File.FullName) -and $Seen.Add('Kachina')) {
+  if ((Get-Command -Name Test-KachinaInstaller -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-KachinaInstaller' -Arguments @{ Path = $File.FullName }) -and $Seen.Add('Kachina')) {
     [pscustomobject]@{ Family = 'Kachina'; Confidence = 'high'; MatchedMarkers = @('PE overlay Kachina TLV stream + compiled configuration') }
   }
 
   # MicaSetup detection requires both its managed host model and the WPF payload
   # stream. This rejects ordinary WPF applications and native Kachina installers.
-  if ((Get-Command -Name Test-MicaSetupInstaller -ErrorAction Ignore) -and (Test-MicaSetupInstaller -Path $File.FullName) -and $Seen.Add('MicaSetup')) {
+  if ((Get-Command -Name Test-MicaSetupInstaller -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-MicaSetupInstaller' -Arguments @{ Path = $File.FullName }) -and $Seen.Add('MicaSetup')) {
     [pscustomobject]@{ Family = 'MicaSetup'; Confidence = 'high'; MatchedMarkers = @('CLR MicaSetup configuration host + WPF resources/setups/publish.7z') }
   }
 
   # CreateInstall projects may contain no GEA payload and may omit all product-name
   # markers. The compiled GE4 program and referenced MAINVAR table are the authoritative structure,
   # so run the bounded Boolean probe rather than relying on the heuristic text scan.
-  if ((Get-Command -Name Test-CreateInstall -ErrorAction Ignore) -and (Test-CreateInstall -Path $File.FullName) -and $Seen.Add('CreateInstall')) {
+  if ((Get-Command -Name Test-CreateInstall -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-CreateInstall' -Arguments @{ Path = $File.FullName }) -and $Seen.Add('CreateInstall')) {
     [pscustomobject]@{ Family = 'CreateInstall'; Confidence = 'high'; MatchedMarkers = @('.gentee GE4 program + referenced MAINVAR table') }
   }
 
@@ -923,7 +929,7 @@ function Get-InstallerStructuralExeFamilyCandidate {
   if ((Get-EnabledInstallerFamilyRegistry).ByName.ContainsKey('Advanced Installer') -and (Get-Command -Name Get-AdvancedInstallerFormatInfo -ErrorAction Ignore) -and @(Find-BinaryPattern -Path $File.FullName -Pattern $AdvancedInstallerMagic -Maximum 1 -Reverse).Count -gt 0) {
     # ADVINSTSFX can occur in unrelated payload bytes. Classification requires the GPL parser to
     # validate the complete footer, catalog records, payload ranges, and selected format profile.
-    $FormatInfo = Get-AdvancedInstallerFormatInfo -Path $File.FullName -ErrorAction SilentlyContinue
+    $FormatInfo = Invoke-AnalyzerFamilyCommand -Name 'Get-AdvancedInstallerFormatInfo' -Arguments @{ Path = $File.FullName; ErrorAction = 'SilentlyContinue' }
     if ($FormatInfo -and $FormatInfo.IsAdvancedInstaller -and $FormatInfo.IsSupported -and $Seen.Add('Advanced Installer')) {
       [pscustomobject]@{
         Family         = 'Advanced Installer'
@@ -1234,7 +1240,7 @@ function Invoke-InstallerMsiAnalysis {
   )
 
   $AnalyzerInstallerPath = $InstallerPath
-  $MsiInfo = Get-MsiInstallerInfo -Path $AnalyzerInstallerPath
+  $MsiInfo = Invoke-AnalyzerFamilyCommand -Name 'Get-MsiInstallerInfo' -Arguments @{ Path = $AnalyzerInstallerPath }
   $AllUsers = $MsiInfo.AllUsers
   # WinGet distinguishes MSI databases authored by WiX from other MSI packages.
   # Preserve that distinction only when the structured table classifier proves it;
@@ -1290,8 +1296,8 @@ function Invoke-InstallerMsixAnalysis {
   )
 
   $AnalyzerInstallerPath = $InstallerPath
-  $PackageTypeInfo = Get-MSIXPackageTypeInfo -Path $InstallerPath
-  $Manifests = @(Get-MSIXManifestXmlList -Path $InstallerPath -ErrorAction SilentlyContinue)
+  $PackageTypeInfo = Invoke-AnalyzerFamilyCommand -Name 'Get-MSIXPackageTypeInfo' -Arguments @{ Path = $InstallerPath }
+  $Manifests = @(Invoke-AnalyzerFamilyCommand -Name 'Get-MSIXManifestXmlList' -Arguments @{ Path = $InstallerPath; ErrorAction = 'SilentlyContinue' })
   $Identity = @($Manifests | ForEach-Object { $_.Package.Identity } | Where-Object { $_ } | Select-Object -First 1)[0]
   $SignatureEvidence = Get-InstallerPackageSignatureEvidence -Path $InstallerPath
   $PackageDependencies = foreach ($Manifest in $Manifests) {
@@ -1303,8 +1309,8 @@ function Invoke-InstallerMsixAnalysis {
       }
     }
   }
-  $DependencyInfo = ConvertTo-MSIXManifestDependencyInfo -PackageDependencies @($PackageDependencies)
-  $AssociationInfo = ConvertTo-MSIXManifestAssociationInfo -Manifest $Manifests
+  $DependencyInfo = Invoke-AnalyzerFamilyCommand -Name 'ConvertTo-MSIXManifestDependencyInfo' -Arguments @{ PackageDependencies = @($PackageDependencies) }
+  $AssociationInfo = Invoke-AnalyzerFamilyCommand -Name 'ConvertTo-MSIXManifestAssociationInfo' -Arguments @{ Manifest = $Manifests }
   $TargetDeviceFamilies = foreach ($Manifest in $Manifests) {
     foreach ($Element in $Manifest.GetElementsByTagName('TargetDeviceFamily')) {
       [pscustomobject]@{ Name = [string]$Element.Name; MinVersion = [string]$Element.MinVersion }
@@ -1330,8 +1336,8 @@ function Invoke-InstallerMsixAnalysis {
     PackageKind                = $PackageTypeInfo.PackageKind
     InstallerTypeEvidence      = $PackageTypeInfo.Evidence
     InstallerTypeAmbiguous     = $PackageTypeInfo.IsAmbiguous
-    ProductVersion             = if ($Identity) { $Identity.Version } else { Read-ProductVersionFromMSIX -Path $AnalyzerInstallerPath -ErrorAction SilentlyContinue }
-    PackageFamilyName          = if ($Identity) { "$($Identity.Name)_$(Get-MSIXPublisherHash -PublisherName $Identity.Publisher)" } else { Read-FamilyNameFromMSIX -Path $AnalyzerInstallerPath -ErrorAction SilentlyContinue }
+    ProductVersion             = if ($Identity) { $Identity.Version } else { Invoke-AnalyzerFamilyCommand -Name 'Read-ProductVersionFromMSIX' -Arguments @{ Path = $AnalyzerInstallerPath; ErrorAction = 'SilentlyContinue' } }
+    PackageFamilyName          = if ($Identity) { "$($Identity.Name)_$(Invoke-AnalyzerFamilyCommand -Name 'Get-MSIXPublisherHash' -Arguments @{ PublisherName = $Identity.Publisher })" } else { Invoke-AnalyzerFamilyCommand -Name 'Read-FamilyNameFromMSIX' -Arguments @{ Path = $AnalyzerInstallerPath; ErrorAction = 'SilentlyContinue' } }
     Architecture               = if ($Identity) { [string]$Identity.ProcessorArchitecture } else { $null }
     Platform                   = @($SupportedTargetDeviceFamilies | Select-Object -ExpandProperty Name -Unique)
     MinimumOSVersion           = $MinimumOSVersion
@@ -1773,14 +1779,14 @@ function Invoke-InstallerExeParser {
       Invoke-InstallerDetector -Name 'Dell Update Package' -ScriptBlock {
         $DellArguments = @{ Path = $AnalyzerInstallerPath; CommandLine = $CommandLine }
         if ($null -ne $ParserContexts -and $ParserContexts.Contains('Dell Update Package')) { $DellArguments.AnalysisContext = $ParserContexts['Dell Update Package'] }
-        $Info = Get-DellUpdatePackageInfo @DellArguments
+        $Info = Invoke-AnalyzerFamilyCommand -Name 'Get-DellUpdatePackageInfo' -Arguments $DellArguments
         ConvertTo-GenericExeParserEvidence -Family 'Dell Update Package' -Info $Info
       }
     }
 
     if (Test-InstallerCandidateFamily -Family 'AKInstaller' -CommandName Get-AKInstallerInfo) {
       Invoke-InstallerDetector -Name 'AKInstaller' -ScriptBlock {
-        $Info = Get-AKInstallerInfo -Path $AnalyzerInstallerPath
+        $Info = Invoke-AnalyzerFamilyCommand -Name 'Get-AKInstallerInfo' -Arguments @{ Path = $AnalyzerInstallerPath }
         $Evidence = ConvertTo-GenericExeParserEvidence -Family 'AKInstaller' -Info $Info
         $Evidence.NestedInstallerFiles = @($Info.PayloadFiles.Path)
         $Evidence | Add-Member -NotePropertyName ProductLine -NotePropertyValue $Info.ProductLine -Force
@@ -1791,7 +1797,7 @@ function Invoke-InstallerExeParser {
 
     if (Test-InstallerCandidateFamily -Family 'Astrum InstallWizard' -CommandName Get-AstrumInstallWizardInfo) {
       Invoke-InstallerDetector -Name 'Astrum InstallWizard' -ScriptBlock {
-        $Info = Get-AstrumInstallWizardInfo -Path $AnalyzerInstallerPath
+        $Info = Invoke-AnalyzerFamilyCommand -Name 'Get-AstrumInstallWizardInfo' -Arguments @{ Path = $AnalyzerInstallerPath }
         $Evidence = ConvertTo-GenericExeParserEvidence -Family 'Astrum InstallWizard' -Info $Info
         $Evidence.NestedInstallerFiles = @($Info.PayloadCatalog.Path)
         $Evidence | Add-Member -NotePropertyName PayloadArchitectures -NotePropertyValue @($Info.PayloadArchitectures) -Force
@@ -1802,14 +1808,14 @@ function Invoke-InstallerExeParser {
 
     if (Test-InstallerCandidateFamily -Family 'TigerSetup' -CommandName Get-TigerSetupInfo) {
       Invoke-InstallerDetector -Name 'TigerSetup' -ScriptBlock {
-        $Info = Get-TigerSetupInfo -Path $AnalyzerInstallerPath -CommandLine $CommandLine
+        $Info = Invoke-AnalyzerFamilyCommand -Name 'Get-TigerSetupInfo' -Arguments @{ Path = $AnalyzerInstallerPath; CommandLine = $CommandLine }
         ConvertTo-GenericExeParserEvidence -Family 'TigerSetup' -Info $Info
       }
     }
 
     if (Test-InstallerCandidateFamily -Family 'Kachina' -CommandName Get-KachinaInfo) {
       Invoke-InstallerDetector -Name 'Kachina' -ScriptBlock {
-        $Info = Get-KachinaInfo -Path $AnalyzerInstallerPath
+        $Info = Invoke-AnalyzerFamilyCommand -Name 'Get-KachinaInfo' -Arguments @{ Path = $AnalyzerInstallerPath }
         $Evidence = ConvertTo-GenericExeParserEvidence -Family 'Kachina' -Info $Info
         $Evidence.NestedInstallerFiles = @($Info.PayloadFiles.Path)
         $Evidence | Add-Member -NotePropertyName PayloadArchitectures -NotePropertyValue @($Info.PayloadArchitectures) -Force
@@ -1823,7 +1829,7 @@ function Invoke-InstallerExeParser {
 
     if (Test-InstallerCandidateFamily -Family 'MicaSetup' -CommandName Get-MicaSetupInfo) {
       Invoke-InstallerDetector -Name 'MicaSetup' -ScriptBlock {
-        $Info = Get-MicaSetupInfo -Path $AnalyzerInstallerPath
+        $Info = Invoke-AnalyzerFamilyCommand -Name 'Get-MicaSetupInfo' -Arguments @{ Path = $AnalyzerInstallerPath }
         $Evidence = ConvertTo-GenericExeParserEvidence -Family 'MicaSetup' -Info $Info
         $Evidence.NestedInstallerFiles = @($Info.PayloadFiles.Path)
         $Evidence | Add-Member -NotePropertyName PayloadArchitectures -NotePropertyValue @($Info.PayloadArchitectures) -Force
@@ -1834,7 +1840,7 @@ function Invoke-InstallerExeParser {
 
     if (Test-InstallerCandidateFamily -Family 'Zero Install' -CommandName Get-ZeroInstallInfo) {
       Invoke-InstallerDetector -Name 'Zero Install' -ScriptBlock {
-        $Info = Get-ZeroInstallInfo -Path $AnalyzerInstallerPath
+        $Info = Invoke-AnalyzerFamilyCommand -Name 'Get-ZeroInstallInfo' -Arguments @{ Path = $AnalyzerInstallerPath }
         $Evidence = ConvertTo-GenericExeParserEvidence -Family 'Zero Install' -Info $Info
 
         $Evidence
@@ -1843,7 +1849,7 @@ function Invoke-InstallerExeParser {
 
     if (Test-InstallerCandidateFamily -Family 'Chromium Setup' -CommandName Get-ChromiumSetupInfo) {
       Invoke-InstallerDetector -Name 'Chromium Setup' -ScriptBlock {
-        $Info = Get-ChromiumSetupInfo -Path $AnalyzerInstallerPath
+        $Info = Invoke-AnalyzerFamilyCommand -Name 'Get-ChromiumSetupInfo' -Arguments @{ Path = $AnalyzerInstallerPath }
         [pscustomobject]@{
           Family               = 'Chromium Setup'
           Confidence           = 'high'
@@ -1871,7 +1877,7 @@ function Invoke-InstallerExeParser {
 
     if (Test-InstallerCandidateFamily -Family 'Wise' -CommandName Get-WiseInfo) {
       Invoke-InstallerDetector -Name 'Wise' -ScriptBlock {
-        $Info = Get-WiseInfo -Path $AnalyzerInstallerPath
+        $Info = Invoke-AnalyzerFamilyCommand -Name 'Get-WiseInfo' -Arguments @{ Path = $AnalyzerInstallerPath }
         [pscustomobject]@{
           Family                  = 'Wise'
           Confidence              = 'high'
@@ -1897,7 +1903,7 @@ function Invoke-InstallerExeParser {
 
     if (Test-InstallerCandidateFamily -Family 'Setup Factory' -CommandName Get-SetupFactoryInfo) {
       Invoke-InstallerDetector -Name 'Setup Factory' -ScriptBlock {
-        $Info = Get-SetupFactoryInfo -Path $AnalyzerInstallerPath
+        $Info = Invoke-AnalyzerFamilyCommand -Name 'Get-SetupFactoryInfo' -Arguments @{ Path = $AnalyzerInstallerPath }
         [pscustomobject]@{
           Family                  = 'Setup Factory'
           Confidence              = 'high'
@@ -1917,7 +1923,7 @@ function Invoke-InstallerExeParser {
 
     if (Test-InstallerCandidateFamily -Family 'InstallAnywhere' -CommandName Get-InstallAnywhereInfo) {
       Invoke-InstallerDetector -Name 'InstallAnywhere' -ScriptBlock {
-        $Info = Get-InstallAnywhereInfo -Path $AnalyzerInstallerPath
+        $Info = Invoke-AnalyzerFamilyCommand -Name 'Get-InstallAnywhereInfo' -Arguments @{ Path = $AnalyzerInstallerPath }
         [pscustomobject]@{
           Family                  = 'InstallAnywhere'
           Confidence              = 'high'
@@ -1938,7 +1944,7 @@ function Invoke-InstallerExeParser {
 
     if (Test-InstallerCandidateFamily -Family 'Actual Installer' -CommandName Get-ActualInstallerInfo) {
       Invoke-InstallerDetector -Name 'Actual Installer' -ScriptBlock {
-        $Info = Get-ActualInstallerInfo -Path $AnalyzerInstallerPath
+        $Info = Invoke-AnalyzerFamilyCommand -Name 'Get-ActualInstallerInfo' -Arguments @{ Path = $AnalyzerInstallerPath }
         [pscustomobject]@{
           Family                  = 'Actual Installer'
           Confidence              = 'high'
@@ -1962,7 +1968,7 @@ function Invoke-InstallerExeParser {
         if (-not (Get-PELayout -Path $AnalyzerInstallerPath)) {
           throw 'The candidate does not contain a valid PE and structured InstallBuilder container.'
         }
-        $Info = Get-InstallBuilderInfo -Path $AnalyzerInstallerPath
+        $Info = Invoke-AnalyzerFamilyCommand -Name 'Get-InstallBuilderInfo' -Arguments @{ Path = $AnalyzerInstallerPath }
         if (-not $Info.CookfsInfo -and @($Info.MetakitLayouts).Count -eq 0) {
           throw 'The candidate does not contain a validated InstallBuilder Metakit or CookFS container.'
         }
@@ -1988,31 +1994,31 @@ function Invoke-InstallerExeParser {
 
     if (Test-InstallerCandidateFamily -Family 'InstallForge' -CommandName Get-InstallForgeInfo) {
       Invoke-InstallerDetector -Name 'InstallForge' -ScriptBlock {
-        ConvertTo-GenericExeParserEvidence -Family 'InstallForge' -Info (Get-InstallForgeInfo -Path $AnalyzerInstallerPath)
+        ConvertTo-GenericExeParserEvidence -Family 'InstallForge' -Info (Invoke-AnalyzerFamilyCommand -Name 'Get-InstallForgeInfo' -Arguments @{ Path = $AnalyzerInstallerPath })
       }
     }
 
     if (Test-InstallerCandidateFamily -Family 'InstallAware' -CommandName Get-InstallAwareInfo) {
       Invoke-InstallerDetector -Name 'InstallAware' -ScriptBlock {
-        ConvertTo-GenericExeParserEvidence -Family 'InstallAware' -Info (Get-InstallAwareInfo -Path $AnalyzerInstallerPath)
+        ConvertTo-GenericExeParserEvidence -Family 'InstallAware' -Info (Invoke-AnalyzerFamilyCommand -Name 'Get-InstallAwareInfo' -Arguments @{ Path = $AnalyzerInstallerPath })
       }
     }
 
     if (Test-InstallerCandidateFamily -Family 'Paquet Builder' -CommandName Get-PaquetBuilderInfo) {
       Invoke-InstallerDetector -Name 'Paquet Builder' -ScriptBlock {
-        ConvertTo-GenericExeParserEvidence -Family 'Paquet Builder' -Info (Get-PaquetBuilderInfo -Path $AnalyzerInstallerPath)
+        ConvertTo-GenericExeParserEvidence -Family 'Paquet Builder' -Info (Invoke-AnalyzerFamilyCommand -Name 'Get-PaquetBuilderInfo' -Arguments @{ Path = $AnalyzerInstallerPath })
       }
     }
 
     if (Test-InstallerCandidateFamily -Family 'QSetup' -CommandName Get-QSetupInfo) {
       Invoke-InstallerDetector -Name 'QSetup' -ScriptBlock {
-        ConvertTo-GenericExeParserEvidence -Family 'QSetup' -Info (Get-QSetupInfo -Path $AnalyzerInstallerPath)
+        ConvertTo-GenericExeParserEvidence -Family 'QSetup' -Info (Invoke-AnalyzerFamilyCommand -Name 'Get-QSetupInfo' -Arguments @{ Path = $AnalyzerInstallerPath })
       }
     }
 
     if (Test-InstallerCandidateFamily -Family 'DeployMaster' -CommandName Get-DeployMasterInfo) {
       Invoke-InstallerDetector -Name 'DeployMaster' -ScriptBlock {
-        $Info = Get-DeployMasterInfo -Path $AnalyzerInstallerPath
+        $Info = Invoke-AnalyzerFamilyCommand -Name 'Get-DeployMasterInfo' -Arguments @{ Path = $AnalyzerInstallerPath }
         $Confidence = if ($Info.RuntimeProductName -match '(?i)DeployMaster' -or $Info.FileDescription -match '(?i)DeployMaster') { 'high' } else { 'medium' }
         ConvertTo-GenericExeParserEvidence -Family 'DeployMaster' -Info $Info -Confidence $Confidence
       }
@@ -2020,13 +2026,13 @@ function Invoke-InstallerExeParser {
 
     if (Test-InstallerCandidateFamily -Family 'CreateInstall' -CommandName Get-CreateInstallInfo) {
       Invoke-InstallerDetector -Name 'CreateInstall' -ScriptBlock {
-        ConvertTo-GenericExeParserEvidence -Family 'CreateInstall' -Info (Get-CreateInstallInfo -Path $AnalyzerInstallerPath)
+        ConvertTo-GenericExeParserEvidence -Family 'CreateInstall' -Info (Invoke-AnalyzerFamilyCommand -Name 'Get-CreateInstallInfo' -Arguments @{ Path = $AnalyzerInstallerPath })
       }
     }
 
     if (Test-InstallerCandidateFamily -Family 'InstallMate' -CommandName Get-InstallMateInfo) {
       Invoke-InstallerDetector -Name 'InstallMate' -ScriptBlock {
-        ConvertTo-GenericExeParserEvidence -Family 'InstallMate' -Info (Get-InstallMateInfo -Path $AnalyzerInstallerPath)
+        ConvertTo-GenericExeParserEvidence -Family 'InstallMate' -Info (Invoke-AnalyzerFamilyCommand -Name 'Get-InstallMateInfo' -Arguments @{ Path = $AnalyzerInstallerPath })
       }
     }
 
@@ -2034,11 +2040,11 @@ function Invoke-InstallerExeParser {
       Invoke-InstallerDetector -Name 'InstallShield' -ScriptBlock {
         $TemporaryPath = New-TempFolder
         try {
-          $Info = Get-InstallShieldInfo -Path $AnalyzerInstallerPath -DestinationPath $TemporaryPath
+          $Info = Invoke-AnalyzerFamilyCommand -Name 'Get-InstallShieldInfo' -Arguments @{ Path = $AnalyzerInstallerPath; DestinationPath = $TemporaryPath }
           # Parse a Setup.ini-selected MSI before deleting the extraction tree.
           # The detached MSI result remains usable by manifest updates, while
           # the outer metadata retains InstallShield variant/selection evidence.
-          $MsiInfo = $Info.HasMsi -and $Info.Variant -ne 'Advanced UI' ? (Get-InstallShieldMsiInfo -Installer $Info) : $null
+          $MsiInfo = $Info.HasMsi -and $Info.Variant -ne 'Advanced UI' ? (Invoke-AnalyzerFamilyCommand -Name 'Get-InstallShieldMsiInfo' -Arguments @{ Installer = $Info }) : $null
           $Evidence = ConvertTo-GenericExeParserEvidence -Family 'InstallShield' -Info ($null -eq $MsiInfo ? $Info : $MsiInfo)
           $Evidence.Metadata = $Info
           $Evidence | Add-Member -NotePropertyName Variant -NotePropertyValue $Info.Variant -Force
@@ -2061,7 +2067,7 @@ function Invoke-InstallerExeParser {
 
   if (Test-InstallerCandidateFamily -Family '7z SFX' -MinimumConfidence medium -CommandName Get-SevenZipSfxInfo) {
     $WrapperResult = Invoke-InstallerDetector -Name '7z SFX' -ScriptBlock {
-      $Info = Get-SevenZipSfxInfo -Path $AnalyzerInstallerPath
+      $Info = Invoke-AnalyzerFamilyCommand -Name 'Get-SevenZipSfxInfo' -Arguments @{ Path = $AnalyzerInstallerPath }
       [pscustomobject]@{
         Family               = '7z SFX'
         Confidence           = 'high'
@@ -2079,7 +2085,7 @@ function Invoke-InstallerExeParser {
 
   if (Test-InstallerCandidateFamily -Family 'WinRAR GUI SFX' -MinimumConfidence medium -CommandName Get-WinRarSfxInfo) {
     $WrapperResult = Invoke-InstallerDetector -Name 'WinRAR GUI SFX' -ScriptBlock {
-      $Info = Get-WinRarSfxInfo -Path $AnalyzerInstallerPath
+      $Info = Invoke-AnalyzerFamilyCommand -Name 'Get-WinRarSfxInfo' -Arguments @{ Path = $AnalyzerInstallerPath }
       [pscustomobject]@{
         Family               = 'WinRAR GUI SFX'
         Confidence           = 'high'
@@ -2095,7 +2101,7 @@ function Invoke-InstallerExeParser {
 
   if (Test-InstallerCandidateFamily -Family 'IExpress' -MinimumConfidence medium -CommandName Get-IExpressInfo) {
     $WrapperResult = Invoke-InstallerDetector -Name 'IExpress' -ScriptBlock {
-      $Info = Get-IExpressInfo -Path $AnalyzerInstallerPath
+      $Info = Invoke-AnalyzerFamilyCommand -Name 'Get-IExpressInfo' -Arguments @{ Path = $AnalyzerInstallerPath }
       [pscustomobject]@{
         Family               = 'IExpress'
         Confidence           = 'high'
@@ -2111,7 +2117,7 @@ function Invoke-InstallerExeParser {
 
   if (Test-InstallerCandidateFamily -Family 'dotNetInstaller' -MinimumConfidence medium -CommandName Get-DotNetInstallerInfo) {
     $WrapperResult = Invoke-InstallerDetector -Name 'dotNetInstaller' -ScriptBlock {
-      $Info = Get-DotNetInstallerInfo -Path $AnalyzerInstallerPath
+      $Info = Invoke-AnalyzerFamilyCommand -Name 'Get-DotNetInstallerInfo' -Arguments @{ Path = $AnalyzerInstallerPath }
       [pscustomobject]@{
         Family               = 'dotNetInstaller'
         Confidence           = 'high'
@@ -2132,11 +2138,11 @@ function Invoke-InstallerExeParser {
 
   if (Test-InstallerCandidateFamily -Family 'Burn' -CommandName Get-BurnEngineInfo) {
     $KnownResult = Invoke-InstallerDetector -Name 'Burn' -ScriptBlock {
-      $Info = Get-BurnEngineInfo -Path $AnalyzerInstallerPath
-      $StubPath = Get-BurnStub -Path $AnalyzerInstallerPath
+      $Info = Invoke-AnalyzerFamilyCommand -Name 'Get-BurnEngineInfo' -Arguments @{ Path = $AnalyzerInstallerPath }
+      $StubPath = Invoke-AnalyzerFamilyCommand -Name 'Get-BurnStub' -Arguments @{ Path = $AnalyzerInstallerPath }
       try {
-        $BootstrapperApplicationData = Get-BurnBootstrapperApplicationData -StubPath $StubPath -ErrorAction SilentlyContinue
-        $Manifest = Get-BurnManifest -StubPath $StubPath
+        $BootstrapperApplicationData = Invoke-AnalyzerFamilyCommand -Name 'Get-BurnBootstrapperApplicationData' -Arguments @{ StubPath = $StubPath; ErrorAction = 'SilentlyContinue' }
+        $Manifest = Invoke-AnalyzerFamilyCommand -Name 'Get-BurnManifest' -Arguments @{ StubPath = $StubPath }
       } finally {
         Remove-Item -LiteralPath $StubPath -Force -ErrorAction SilentlyContinue
       }
@@ -2163,7 +2169,7 @@ function Invoke-InstallerExeParser {
 
   if (Test-InstallerCandidateFamily -Family 'Inno Setup' -CommandName Get-InnoInfo) {
     $KnownResult = Invoke-InstallerDetector -Name 'Inno' -ScriptBlock {
-      $Info = Get-InnoInfo -Path $AnalyzerInstallerPath
+      $Info = Invoke-AnalyzerFamilyCommand -Name 'Get-InnoInfo' -Arguments @{ Path = $AnalyzerInstallerPath }
       [pscustomobject]@{
         Family         = 'Inno Setup'
         Confidence     = 'high'
@@ -2185,7 +2191,7 @@ function Invoke-InstallerExeParser {
       # unknown existing-file predicates into upgrade and maintenance paths;
       # installed-state analysis remains available through Get-NSISInfo's
       # explicit virtual filesystem parameters.
-      $Info = Get-NSISInfo -Path $AnalyzerInstallerPath -FileSystemComplete -CommandLine $CommandLine
+      $Info = Invoke-AnalyzerFamilyCommand -Name 'Get-NSISInfo' -Arguments @{ Path = $AnalyzerInstallerPath; FileSystemComplete = $true; CommandLine = $CommandLine }
       [pscustomobject]@{
         Family                             = 'NSIS/Nullsoft'
         Confidence                         = 'high'
@@ -2212,8 +2218,8 @@ function Invoke-InstallerExeParser {
 
   if (Test-InstallerCandidateFamily -Family 'Advanced Installer' -CommandName Get-AdvancedInstallerInfo) {
     $KnownResult = Invoke-InstallerDetector -Name 'Advanced Installer' -ScriptBlock {
-      $Info = Get-AdvancedInstallerInfo -Path $AnalyzerInstallerPath
-      $MsiInfo = if ($ShouldExtractEmbeddedMsi) { Get-AdvancedInstallerMsiInfo -Installer $Info -ErrorAction SilentlyContinue } else { $null }
+      $Info = Invoke-AnalyzerFamilyCommand -Name 'Get-AdvancedInstallerInfo' -Arguments @{ Path = $AnalyzerInstallerPath }
+      $MsiInfo = if ($ShouldExtractEmbeddedMsi) { Invoke-AnalyzerFamilyCommand -Name 'Get-AdvancedInstallerMsiInfo' -Arguments @{ Installer = $Info; ErrorAction = 'SilentlyContinue' } } else { $null }
       [pscustomobject]@{
         Family                  = 'Advanced Installer'
         Confidence              = 'high'
@@ -2231,14 +2237,14 @@ function Invoke-InstallerExeParser {
 
   if (Test-InstallerCandidateFamily -Family 'Qt Installer Framework' -CommandName Get-QtInstallerFrameworkInfo) {
     $KnownResult = Invoke-InstallerDetector -Name 'Qt Installer Framework' -ScriptBlock {
-      $FormatInfo = Get-QtInstallerFrameworkFormatInfo -Path $AnalyzerInstallerPath
+      $FormatInfo = Invoke-AnalyzerFamilyCommand -Name 'Get-QtInstallerFrameworkFormatInfo' -Arguments @{ Path = $AnalyzerInstallerPath }
       if (-not $FormatInfo.IsQtInstallerFramework -or -not $FormatInfo.IsSupported) {
         throw 'The file does not contain a structurally supported Qt Installer Framework format.'
       }
       if ($FormatInfo.MediaRole -ne 'Installer') {
         throw "The Qt Installer Framework media role is '$($FormatInfo.MediaRole)', not Installer."
       }
-      $Info = Get-QtInstallerFrameworkInfo -Path $AnalyzerInstallerPath
+      $Info = Invoke-AnalyzerFamilyCommand -Name 'Get-QtInstallerFrameworkInfo' -Arguments @{ Path = $AnalyzerInstallerPath }
       [pscustomobject]@{
         Family                               = 'Qt Installer Framework'
         Confidence                           = 'high'
@@ -2268,7 +2274,7 @@ function Invoke-InstallerExeParser {
 
   if (Test-InstallerCandidateFamily -Family 'install4j' -CommandName Get-Install4jInfo) {
     $KnownResult = Invoke-InstallerDetector -Name 'install4j' -ScriptBlock {
-      $Info = Get-Install4jInfo -Path $AnalyzerInstallerPath
+      $Info = Invoke-AnalyzerFamilyCommand -Name 'Get-Install4jInfo' -Arguments @{ Path = $AnalyzerInstallerPath }
       [pscustomobject]@{
         Family            = 'install4j'
         Confidence        = if ($Info.Config) { 'high' } else { 'medium' }
@@ -2289,7 +2295,7 @@ function Invoke-InstallerExeParser {
 
   if ((Test-InstallerCandidateFamily -Family 'Squirrel' -CommandName Get-SquirrelInfo) -or (Test-InstallerCandidateFamily -Family 'Velopack' -CommandName Get-SquirrelInfo)) {
     $KnownResult = Invoke-InstallerDetector -Name 'Squirrel/Velopack' -ScriptBlock {
-      $Info = Get-SquirrelInfo -Path $AnalyzerInstallerPath
+      $Info = Invoke-AnalyzerFamilyCommand -Name 'Get-SquirrelInfo' -Arguments @{ Path = $AnalyzerInstallerPath }
       [pscustomobject]@{
         Family                 = $Info.Family
         Confidence             = $Info.Confidence
@@ -2550,6 +2556,10 @@ function Get-InstallerAnalysis {
   process {
     Invoke-InstallerAnalysisCore -Path $Path -ScanBytes $ScanBytes -ExtractEmbeddedMsi:$ExtractEmbeddedMsi -CommandLine $CommandLine
   }
+}
+
+if (Get-Command -Name Register-InstallerNestedAnalyzer -ErrorAction Ignore) {
+  Register-InstallerNestedAnalyzer -Mode 'Generic' -Handler { param($Arguments) Get-InstallerAnalysis @Arguments }
 }
 
 Export-ModuleMember -Function Get-InstallerAnalysis, Set-WinGetAnalysisRuntimeState

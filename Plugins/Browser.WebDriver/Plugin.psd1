@@ -5,7 +5,7 @@
   Description       = 'Scoped Selenium WebDriver sessions and task lease cleanup.'
   License           = 'Apache-2.0'
   PowerShellVersion = '7.4'
-  Dependencies      = @('Browser.Common')
+  Dependencies      = @('Browser.Common', 'Installer.Toolkit')
   Modules           = @('Libraries/Browser/WebDriver.psm1')
   Runtime           = 'Runtime.ps1'
   Defaults          = 'Defaults.psd1'

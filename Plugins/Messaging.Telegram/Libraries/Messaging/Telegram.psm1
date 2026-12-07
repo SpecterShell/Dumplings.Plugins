@@ -466,4 +466,18 @@ function Send-TelegramMessage {
   }
 }
 
+if (Get-Command -Name Register-MessageQueueTransport -ErrorAction Ignore) {
+  $TelegramModulePaths = [Collections.Generic.List[string]]::new()
+  foreach ($DepMod in @('Text', 'Web')) {
+    $Loaded = Get-Module -Name $DepMod | Select-Object -First 1
+    if ($Loaded -and $Loaded.Path) { $TelegramModulePaths.Add($Loaded.Path) }
+  }
+  $TelegramModulePaths.Add((Join-Path $PSScriptRoot 'Telegram.psm1'))
+  Register-MessageQueueTransport `
+    -Name 'Telegram' `
+    -SendCommand 'Send-TelegramMessage' `
+    -ModulePaths $TelegramModulePaths.ToArray() `
+    -SessionType ([System.Collections.Generic.List[System.Tuple[string, long]]])
+}
+
 Export-ModuleMember -Function ConvertTo-TelegramEscapedCode, ConvertTo-TelegramEscapedText, ConvertFrom-TelegramMarkdownV2, Get-TelegramApiException, Invoke-TelegramApi, Invoke-TelegramMessageWrite, New-TelegramMessage, Remove-TelegramMessage, Send-TelegramMessage, Update-TelegramMessage

@@ -347,20 +347,20 @@ Describe 'Package task state file I/O' -Tag Unit, Offline {
 
     $Global:DumplingsPreference.EnableSubmit = $true
     Mock Write-DumplingsTaskWarning -ModuleName TaskIce {}
-    Mock Submit-DumplingsIceMetadata -ModuleName TaskIce { throw 'Offline lost delivery response' }
+    Mock Submit-DumplingsIceMetadata -ModuleName WinGetSubmission { throw 'Offline lost delivery response' }
     Invoke-DumplingsTaskIce (New-StateStoreContext) 'failed-delivery'
     $AwaitingDelivery = (Read-StateStoreFile 'Data.yaml').PendingMetadata[0]
     $AwaitingDelivery.DeliveryStatus | Should -BeNullOrEmpty
     $AwaitingDelivery['Values'].ReleaseNotes | Should -BeExactly 'Exact English notes'
     $AwaitingDelivery.PullRequestNumber | Should -Be 41
 
-    Mock Submit-DumplingsIceMetadata -ModuleName TaskIce { 'Delivered' }
+    Mock Submit-DumplingsIceMetadata -ModuleName WinGetSubmission { 'Delivered' }
     Invoke-DumplingsTaskIce (New-StateStoreContext) 'confirmed-delivery'
     $Delivered = (Read-StateStoreFile 'Data.yaml').PendingMetadata[0]
     $Delivered.DeliveryStatus | Should -BeExactly 'Delivered'
     $Delivered['Values'].Count | Should -Be 0
     $Delivered.PullRequestNumber | Should -Be 41
-    Should -Invoke Submit-DumplingsIceMetadata -ModuleName TaskIce -Times 2 -Exactly -ParameterFilter {
+    Should -Invoke Submit-DumplingsIceMetadata -ModuleName WinGetSubmission -Times 2 -Exactly -ParameterFilter {
       $Item.Target.PackageLocale -ceq 'en-US' -and $Values.ReleaseNotes -ceq 'Exact English notes'
     }
   }

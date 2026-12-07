@@ -108,13 +108,21 @@ function Register-DumplingsTaskIce {
   }
   $services = ($Context.PSObject.Properties['Services'])?.Value
   if ($services -is [Collections.IDictionary] -and 'publish' -in $services.psbase.Keys) {
+    $PubProvider = Get-DumplingsTaskDeliveryProvider -Kind 'Publication'
+    if (-not $PubProvider -or -not $PubProvider.Contains('GetIceBinding')) {
+      throw 'No publication Ice delivery provider is registered.'
+    }
     # TaskStateStore carries Target through both the immutable log and the retry queue.
     $registeredTarget.PublicationBindings = @(foreach ($publication in $services['publish']) {
-        Get-WinGetPublicationIceBinding -Publication $publication -ErrorAction Stop
+        & $PubProvider['GetIceBinding'] $publication
       })
     if (!$registeredTarget.PublicationBindings.Count) { $budget = 0 }
   } else {
-    $registeredTarget.Repository = Get-WinGetSubmissionRepository -Config $Context.Config -IceBinding
+    $LegacyProvider = Get-DumplingsTaskDeliveryProvider -Kind 'Legacy'
+    if (-not $LegacyProvider -or -not $LegacyProvider.Contains('GetRepository')) {
+      throw 'No legacy manifest submission provider is registered.'
+    }
+    $registeredTarget.Repository = & $LegacyProvider['GetRepository'] $Context.Config $true
   }
   if ($policy.Locales) {
     if ($policy.Locales -isnot [Collections.IList] -or $Target.PackageLocale -cnotin $policy.Locales) { throw 'Ice target locale is not in Ice.Locales.' }
@@ -203,9 +211,17 @@ function Invoke-DumplingsTaskIce {
     if (!$pref.EnableSubmit -or !$item['Values'].psbase.Count -or (!$scoped -and $item.DeliveryStatus -eq 'Conflict')) { continue }
     try {
       $outcome = if ($scoped) {
-        Submit-DumplingsPublicationIceMetadata -Context $Context -Item $item -Values $item['Values'] -ErrorAction Stop
+        $PubProvider = Get-DumplingsTaskDeliveryProvider -Kind 'Publication'
+        if (-not $PubProvider -or -not $PubProvider.Contains('SubmitIceMetadata')) {
+          throw 'No publication Ice delivery provider is registered.'
+        }
+        & $PubProvider['SubmitIceMetadata'] $Context $item $item['Values']
       } else {
-        Submit-DumplingsIceMetadata -Context $Context -Item $item -Values $item['Values'] -ErrorAction Stop
+        $LegacyProvider = Get-DumplingsTaskDeliveryProvider -Kind 'Legacy'
+        if (-not $LegacyProvider -or -not $LegacyProvider.Contains('SubmitIceMetadata')) {
+          throw 'No legacy Ice delivery provider is registered.'
+        }
+        & $LegacyProvider['SubmitIceMetadata'] $Context $item $item['Values']
       }
       if ($outcome -notin 'Delivered', 'Conflict', 'Pending', 'DryRun') { throw 'Invalid deferred metadata delivery outcome.' }
     } catch {

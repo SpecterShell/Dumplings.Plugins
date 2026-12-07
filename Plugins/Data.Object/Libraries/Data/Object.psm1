@@ -13,10 +13,6 @@ function Import-DataObjectHelper {
     $null = Import-DumplingsManagedAssembly -Name 'Dumplings.DataObject' -Path @($SourcePath) -RequiredType @('Dumplings.DataObject.DataObjectHelper')
     return
   }
-  if (Get-Command -Name 'Import-InstallerManagedSource' -ErrorAction Ignore) {
-    $null = Import-InstallerManagedSource -Path @($SourcePath) -TypeName 'Dumplings.DataObject.DataObjectHelper'
-    return
-  }
   $Mutex = [System.Threading.Mutex]::new($false, 'Local\Dumplings-DataObject-Loader')
   $Acquired = $false
   try {

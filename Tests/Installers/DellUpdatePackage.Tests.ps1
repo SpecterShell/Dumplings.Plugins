@@ -367,7 +367,7 @@ Describe 'Dell archive and nested evidence' {
   It 'reuses parsed InstallShield metadata and preserves suite-owned ARP rather than selecting an MSI' {
     Mock Test-DellUpdatePackage -ModuleName DellUpdatePackage { $false }
     Mock Get-InstallShieldInfo -ModuleName DellUpdatePackage { throw 'Must not parse the nested container twice' }
-    Mock Get-InstallerAnalysis -ModuleName DellUpdatePackage {
+    Mock Get-InstallerAnalysis -ModuleName InstallerAnalyzer {
       [pscustomobject]@{ ParserResults = @([pscustomobject]@{ Success = $true; Result = [pscustomobject]@{
               Family = 'InstallShield'; MsiInfo = $null
               Metadata = [pscustomobject]@{ Variant = 'Advanced UI'; HasMsi = $true; ProductCode = '{SUITE}'; Diagnostics = @() }
@@ -380,25 +380,25 @@ Describe 'Dell archive and nested evidence' {
       $Info.Info.ProductCode | Should -Be '{SUITE}'
       $Info.Family | Should -Be 'InstallShield'
     }
-    Should -Invoke Get-InstallerAnalysis -ModuleName DellUpdatePackage -Times 1 -Exactly
+    Should -Invoke Get-InstallerAnalysis -ModuleName InstallerAnalyzer -Times 1 -Exactly
     Should -Invoke Get-InstallShieldInfo -ModuleName DellUpdatePackage -Times 0 -Exactly
   }
 
   It 'forwards MUP arguments into NSIS simulation without suppressing resolved metadata' {
     Mock Test-DellUpdatePackage -ModuleName DellUpdatePackage { $false }
-    Mock Get-InstallerAnalysis -ModuleName DellUpdatePackage {
+    Mock Get-InstallerAnalysis -ModuleName InstallerAnalyzer {
       [pscustomobject]@{ ParserResults = @([pscustomobject]@{ Success = $true; Result = [pscustomobject]@{ Family = 'NSIS/Nullsoft'; Metadata = [pscustomobject]@{ ProductCode = 'Machine'; Diagnostics = @() } } }) }
     }
     InModuleScope DellUpdatePackage -Parameters @{ Path = $Script:ZipPath; WorkPath = $TestDrive } {
       (Get-DellUpdatePackageNestedInfo -Path $Path -WorkPath $WorkPath -Arguments '/S /ALLUSERS' -Budget ([pscustomobject]@{ Remaining = 1024 }) -Diagnostics ([Collections.Generic.List[object]]::new())).Info.ProductCode | Should -Be 'Machine'
       @(Get-DellUpdatePackageCommandAffectedField -Arguments '/S /ALLUSERS' -Family 'NSIS/Nullsoft').Count | Should -Be 0
     }
-    Should -Invoke Get-InstallerAnalysis -ModuleName DellUpdatePackage -Times 1 -Exactly -ParameterFilter { $CommandLine.EndsWith(' /S /ALLUSERS') }
+    Should -Invoke Get-InstallerAnalysis -ModuleName InstallerAnalyzer -Times 1 -Exactly -ParameterFilter { $CommandLine.EndsWith(' /S /ALLUSERS') }
   }
 
   It 'rejects a fourth SFX layer before allocating or extracting its output' {
     Mock Test-DellUpdatePackage -ModuleName DellUpdatePackage { $false }
-    Mock Get-InstallerAnalysis -ModuleName DellUpdatePackage {
+    Mock Get-InstallerAnalysis -ModuleName InstallerAnalyzer {
       [pscustomobject]@{ ParserResults = @([pscustomobject]@{ Success = $true; Result = [pscustomobject]@{
               Family = '7z SFX'; Metadata = [pscustomobject]@{ Diagnostics = @(); ExecutedPayloads = @('child.exe'); ExecutedPayload = 'child.exe' }
             }
@@ -417,7 +417,7 @@ Describe 'Dell archive and nested evidence' {
     @{ ChildName = './child.exe' }
   ) {
     Mock Test-DellUpdatePackage -ModuleName DellUpdatePackage { $false }
-    Mock Get-InstallerAnalysis -ModuleName DellUpdatePackage {
+    Mock Get-InstallerAnalysis -ModuleName InstallerAnalyzer {
       $Result = if ([IO.Path]::GetFileName($Path) -ceq 'Child.EXE') {
         [pscustomobject]@{ Family = 'MSI'; Metadata = [pscustomobject]@{ ProductCode = 'Selected'; Diagnostics = @() } }
       } else {
@@ -439,7 +439,7 @@ Describe 'Dell archive and nested evidence' {
       $Info.Info.ProductCode | Should -Be 'Selected'
       $Info.ExecutionChain[0].SelectedPayload | Should -Be $ChildName
     }
-    Should -Invoke Get-InstallerAnalysis -ModuleName DellUpdatePackage -Times 1 -Exactly -ParameterFilter { [IO.Path]::GetFileName($Path) -ceq 'Child.EXE' }
+    Should -Invoke Get-InstallerAnalysis -ModuleName InstallerAnalyzer -Times 1 -Exactly -ParameterFilter { [IO.Path]::GetFileName($Path) -ceq 'Child.EXE' }
   }
 
   It 'marks transforms, identity and path overrides without matching unrelated property names' {

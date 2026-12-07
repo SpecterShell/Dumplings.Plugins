@@ -963,4 +963,78 @@ function Invoke-InstallerFamilyOperation {
   return $result
 }
 
-Export-ModuleMember -Function Import-InstallerFamilyPlugin, New-InstallerFamilyPluginDefinition, New-InstallerFamilyRegistry, Invoke-InstallerFamilyOperation, Get-EnabledInstallerFamilyRegistry, Get-InstallerParserPluginCatalog, Enable-InstallerParserPreset, Disable-InstallerParserPreset, New-InstallerPipeline, Get-InstallerPipeline, Set-ActiveInstallerPipeline, New-InstallerPipelinePluginDefinition, Invoke-IndependentInstallerCommand, Get-IndependentInstallerImportPath, Get-InstallerToolkitLibraryRoot, Get-NativeInstallerFamilyInitializerPath
+function Get-InstallerNestedAnalyzerRegistry {
+  $Key = 'Dumplings.Installer.NestedAnalyzerRegistry'
+  $Existing = [AppDomain]::CurrentDomain.GetData($Key)
+  if ($Existing -is [Collections.Concurrent.ConcurrentDictionary[string, object]]) {
+    return $Existing
+  }
+  $Created = [Collections.Concurrent.ConcurrentDictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+  [Threading.Monitor]::Enter([AppDomain]::CurrentDomain)
+  try {
+    $Existing = [AppDomain]::CurrentDomain.GetData($Key)
+    if ($Existing -is [Collections.Concurrent.ConcurrentDictionary[string, object]]) {
+      return $Existing
+    }
+    [AppDomain]::CurrentDomain.SetData($Key, $Created)
+    return $Created
+  } finally {
+    [Threading.Monitor]::Exit([AppDomain]::CurrentDomain)
+  }
+}
+
+function Register-InstallerNestedAnalyzer {
+  <#
+  .SYNOPSIS
+    Register an installer analyzer callback (Generic or WinGet) for nested-payload recursion.
+  #>
+  [CmdletBinding()]
+  param (
+    [Parameter(Mandatory)][ValidateSet('Generic', 'WinGet')][string]$Mode,
+    [Parameter(Mandatory)][scriptblock]$Handler
+  )
+
+  $Registry = Get-InstallerNestedAnalyzerRegistry
+  $Registry[$Mode] = $Handler
+}
+
+function Invoke-InstallerNestedAnalysis {
+  <#
+  .SYNOPSIS
+    Invoke the registered nested installer analyzer without hard-coding WinGet.Analysis dependencies.
+  #>
+  [CmdletBinding()]
+  param (
+    [Parameter(Mandatory)][ValidateSet('Generic', 'WinGet')][string]$Mode,
+    [Collections.IDictionary]$Arguments = @{}
+  )
+
+  $Registry = Get-InstallerNestedAnalyzerRegistry
+  $Handler = $null
+  if ($Registry.TryGetValue($Mode, [ref]$Handler) -and $null -ne $Handler) {
+    return & $Handler $Arguments
+  }
+  $CommandName = if ($Mode -eq 'WinGet') { 'Get-WinGetInstallerAnalysis' } else { 'Get-InstallerAnalysis' }
+  $Fallback = Get-Command -Name $CommandName -ErrorAction Ignore | Select-Object -First 1
+  if ($Fallback) {
+    return & $Fallback @Arguments
+  }
+  throw "$CommandName is not loaded in the current runspace."
+}
+
+function Invoke-InstallerFamilyCommand {
+  <#
+  .SYNOPSIS
+    Invoke an optional/registered installer family parser command dynamically.
+  #>
+  [CmdletBinding()]
+  param (
+    [Parameter(Mandatory)][ValidateNotNullOrWhiteSpace()][string]$Command,
+    [Collections.IDictionary]$Arguments = @{}
+  )
+
+  $Resolved = Get-Command -Name $Command -CommandType Function -ErrorAction Stop | Select-Object -First 1
+  & $Resolved @Arguments
+}
+
+Export-ModuleMember -Function Import-InstallerFamilyPlugin, New-InstallerFamilyPluginDefinition, New-InstallerFamilyRegistry, Invoke-InstallerFamilyOperation, Get-EnabledInstallerFamilyRegistry, Get-InstallerParserPluginCatalog, Enable-InstallerParserPreset, Disable-InstallerParserPreset, New-InstallerPipeline, Get-InstallerPipeline, Set-ActiveInstallerPipeline, New-InstallerPipelinePluginDefinition, Invoke-IndependentInstallerCommand, Get-IndependentInstallerImportPath, Get-InstallerToolkitLibraryRoot, Get-NativeInstallerFamilyInitializerPath, Register-InstallerNestedAnalyzer, Invoke-InstallerNestedAnalysis, Invoke-InstallerFamilyCommand

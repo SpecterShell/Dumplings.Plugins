@@ -1,6 +1,68 @@
 # SPDX-License-Identifier: Apache-2.0
 #Requires -Version 7.4
 
+function Get-TaskDeliveryProviderRegistry {
+  $Key = 'Dumplings.Tasks.DeliveryProviderRegistry'
+  $Existing = [AppDomain]::CurrentDomain.GetData($Key)
+  if ($Existing -is [Collections.Concurrent.ConcurrentDictionary[string, object]]) {
+    return $Existing
+  }
+  $Created = [Collections.Concurrent.ConcurrentDictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+  [Threading.Monitor]::Enter([AppDomain]::CurrentDomain)
+  try {
+    $Existing = [AppDomain]::CurrentDomain.GetData($Key)
+    if ($Existing -is [Collections.Concurrent.ConcurrentDictionary[string, object]]) {
+      return $Existing
+    }
+    [AppDomain]::CurrentDomain.SetData($Key, $Created)
+    return $Created
+  } finally {
+    [Threading.Monitor]::Exit([AppDomain]::CurrentDomain)
+  }
+}
+
+function Register-DumplingsTaskDeliveryProvider {
+  <#
+  .SYNOPSIS
+    Register delivery callbacks (submission, publication, Ice metadata) for task effects.
+  #>
+  [CmdletBinding()]
+  param (
+    [Parameter(Mandatory)][ValidateSet('Legacy', 'Publication')][string]$Kind,
+    [Parameter(Mandatory)][Collections.IDictionary]$Handlers
+  )
+
+  $Registry = Get-TaskDeliveryProviderRegistry
+  [Threading.Monitor]::Enter($Registry)
+  try {
+    $Current = [ordered]@{}
+    $Existing = $null
+    if ($Registry.TryGetValue($Kind, [ref]$Existing) -and $Existing -is [Collections.IDictionary]) {
+      foreach ($Key in $Existing.Keys) { $Current[$Key] = $Existing[$Key] }
+    }
+    foreach ($Key in $Handlers.Keys) { $Current[$Key] = $Handlers[$Key] }
+    $Registry[$Kind] = $Current
+  } finally {
+    [Threading.Monitor]::Exit($Registry)
+  }
+}
+
+function Get-DumplingsTaskDeliveryProvider {
+  <#
+  .SYNOPSIS
+    Retrieve a registered task delivery provider by kind.
+  #>
+  [CmdletBinding()]
+  param ([Parameter(Mandatory)][ValidateSet('Legacy', 'Publication')][string]$Kind)
+
+  $Registry = Get-TaskDeliveryProviderRegistry
+  $Provider = $null
+  if ($Registry.TryGetValue($Kind, [ref]$Provider)) {
+    return $Provider
+  }
+  return $null
+}
+
 function Get-TaskEffectField {
   param ($Context, [string]$Name)
 
@@ -361,6 +423,10 @@ function Submit-DumplingsTaskManifest {
   if (-not ($EffectiveConfig.Contains('WinGetPackageIdentifier') -or $EffectiveConfig.Contains('WinGetIdentifier'))) { return }
   $Bindings = Get-TaskEffectField $Context Services
   if ($Bindings -and $Bindings.Keys -ccontains 'publish') {
+    $PubProvider = Get-DumplingsTaskDeliveryProvider -Kind 'Publication'
+    if (-not $PubProvider -or -not $PubProvider.Contains('InvokePublication') -or -not $PubProvider.Contains('SaveReceipt')) {
+      throw 'No publication delivery provider is registered for bound task publications.'
+    }
     # An explicit empty selection disables publication, rather than falling back
     # to global repository preferences. Each target gets an independent view.
     $Task = Get-TaskEffectView $Context $PSBoundParameters
@@ -371,10 +437,10 @@ function Submit-DumplingsTaskManifest {
         $OutputRoot = Get-Variable DumplingsOutput -Scope Global -ValueOnly -ErrorAction Ignore
         $OutputRoot ??= Join-Path $PWD 'Outputs'
         $OutputPath = Join-Path (Join-Path (Join-Path $OutputRoot 'WinGet') $Task.Name) $Publication.Id
-        $Result = Invoke-WinGetManifestPublication -Publication $Publication -Task $Task -Dry:$Global:DumplingsPreference['Dry'] -OutputPath $OutputPath -SkipInstallerAnalysis:$SkipAnalysis -Logger (New-DumplingsTaskLogger -Context $Task)
+        $Result = & $PubProvider['InvokePublication'] $Publication $Task ([bool]$Global:DumplingsPreference['Dry']) $OutputPath ([bool]$SkipAnalysis) (New-DumplingsTaskLogger -Context $Task)
         $Results = Get-TaskEffectField $Task PublicationResults
         if ($null -ne $Results) { $Results.Add($Result) }
-        Save-WinGetPublicationReceipt -Task $Task -Receipt $Result
+        & $PubProvider['SaveReceipt'] $Task $Result
         $Link = if ($Result['PullRequestUrl']) { " - $($Result.PullRequestUrl)" } else { '' }
         Write-DumplingsTaskLog -Context $Task -Message "Publication '$($Publication.Id)': $($Result.Status)$Link" -Level Info
       } catch {
@@ -387,8 +453,12 @@ function Submit-DumplingsTaskManifest {
   }
   [string]$Identifier = Get-PackageTaskIdentifier -Config $EffectiveConfig
   if ([string]::IsNullOrWhiteSpace($Identifier)) { throw 'The effective WinGet submission identifier is null or empty' }
-  $Claims = if (Get-Command -Name Get-WinGetSubmissionClaimRegistry -ErrorAction Ignore) {
-    Get-WinGetSubmissionClaimRegistry -Storage $Global:DumplingsStorage -Create
+  $LegacyProvider = Get-DumplingsTaskDeliveryProvider -Kind 'Legacy'
+  if (-not $LegacyProvider -or -not $LegacyProvider.Contains('SendManifest')) {
+    throw 'No legacy manifest submission provider is registered.'
+  }
+  $Claims = if ($LegacyProvider.Contains('GetClaimRegistry')) {
+    & $LegacyProvider['GetClaimRegistry'] $Global:DumplingsStorage
   } elseif ($Global:DumplingsStorage) {
     $Global:DumplingsStorage['__DumplingsWinGetSubmissionClaims']
   } else { $null }
@@ -408,7 +478,7 @@ function Submit-DumplingsTaskManifest {
   }
   Write-DumplingsTaskLog -Context $Task -Message 'Submitting WinGet manifests' -Level Info
   $SkipAnalysis = $Global:DumplingsPreference.SkipInstallerAnalysis -or $EffectiveConfig.SkipInstallerAnalysis
-  Send-WinGetManifest -Task $Task -SkipInstallerAnalysis:$SkipAnalysis -Logger (New-DumplingsTaskLogger -Context $Task)
+  & $LegacyProvider['SendManifest'] $Task ([bool]$SkipAnalysis) (New-DumplingsTaskLogger -Context $Task)
 }
 
 function Resume-DumplingsTaskSubmission {
@@ -437,7 +507,11 @@ function Resume-DumplingsTaskSubmission {
     $SourceVersion -cne $Context.LastState.Version -or !$Context.LastState.FullSubmissionIntent) { return $false }
   $Intent = $Context.LastState.FullSubmissionIntent
   $ReferenceId = $Context.Config['WinGetPackageIdentifier'] ?? $Context.Config['WinGetIdentifier']
-  $Repository = Get-WinGetSubmissionRepository -Config $Context.Config -IceBinding
+  $LegacyProvider = Get-DumplingsTaskDeliveryProvider -Kind 'Legacy'
+  if (-not $LegacyProvider -or -not $LegacyProvider.Contains('GetRepository')) {
+    throw 'No legacy manifest submission provider is registered.'
+  }
+  $Repository = & $LegacyProvider['GetRepository'] $Context.Config $true
   if ($Intent.ReferenceIdentifier -cne $ReferenceId -or $Intent.PackageIdentifier -cne (Get-PackageTaskIdentifier -Config $Context.Config) -or
     $Intent.PackageVersion -cne ($Context.LastState.RealVersion ?? $Context.LastState.Version) -or
     !(Test-ObjectValueEqual -Left $Intent.Repository -Right $Repository)) {
@@ -457,4 +531,11 @@ function Resume-DumplingsTaskSubmission {
   return $true
 }
 
-Export-ModuleMember -Function Write-DumplingsTaskLog, Write-DumplingsTaskWarning, New-DumplingsTaskLogger, Show-DumplingsTaskState, Write-DumplingsTaskState, Send-DumplingsTaskMessage, Reset-DumplingsTaskMessage, Submit-DumplingsTaskManifest, Resume-DumplingsTaskSubmission
+if (Get-Command -Name Register-InstallerSignatureHostAdapter -ErrorAction Ignore) {
+  Register-InstallerSignatureHostAdapter `
+    -LoggerFactory { param($Task) New-DumplingsTaskLogger -Context $Task } `
+    -GetTaskData { param($Task) Get-DumplingsTaskData -Context $Task } `
+    -SaveTaskData { param($Task) Save-DumplingsTaskData -Context $Task }
+}
+
+Export-ModuleMember -Function Register-DumplingsTaskDeliveryProvider, Get-DumplingsTaskDeliveryProvider, Write-DumplingsTaskLog, Write-DumplingsTaskWarning, New-DumplingsTaskLogger, Show-DumplingsTaskState, Write-DumplingsTaskState, Send-DumplingsTaskMessage, Reset-DumplingsTaskMessage, Submit-DumplingsTaskManifest, Resume-DumplingsTaskSubmission

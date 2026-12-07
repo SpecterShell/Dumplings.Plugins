@@ -5,7 +5,7 @@
   Description       = 'Register WinGet and chunk version comparison types.'
   License           = 'Apache-2.0'
   PowerShellVersion = '7.4'
-  Dependencies      = @('Installer.Toolkit')
+  Dependencies      = @()
   Modules           = @()
   Initialize        = 'Initialize.ps1'
 }

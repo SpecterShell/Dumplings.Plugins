@@ -50,12 +50,7 @@ function New-WinGetHttpRangeStream {
     [switch]$RecordRanges
   )
 
-  if ($Uri -isnot [uri] -and $Uri -isnot [string]) {
-    throw [IO.IOException]::new('HTTP range transport requires a URI or string.')
-  }
-  $Address = $Uri -is [uri] ? $Uri.OriginalString : $Uri
-  $null = Import-InstallerManagedSource -Path (Join-Path $PluginRoot 'Source/Managed/WinGet/WinGetHttpRangeStream.cs') -TypeName 'Dumplings.WinGetDownload.HttpRangeStream'
-  return [Dumplings.WinGetDownload.HttpRangeStream]::Open($Address, $MaxRequests, $MaxBytes, $TimeoutSec, $BlockSize, $RecordRanges.IsPresent)
+  return New-HttpRangeStream @PSBoundParameters
 }
 
 function Invoke-WinGetDownloadWingetMutex {
@@ -1448,5 +1443,16 @@ function Test-WinGetInstallerDownload {
     }
   }
 }
+
+Register-HttpInstallerTransport `
+  -Probe { param([hashtable]$Arguments) Get-WinGetWinINetResponseHeader @Arguments } `
+  -Download { param([hashtable]$Arguments) Invoke-WinGetInstallerDownload @Arguments } `
+  -ConvertHeaders { param($Result, [uri]$Uri) ConvertFrom-WinGetDownloadResponseHeader -Result $Result -Uri $Uri } `
+  -TestCompleteRangeArtifact {
+    param([IO.FileInfo]$File, $Observation)
+    return $Observation.GetType().FullName -ceq 'Dumplings.WinGetDownload.DownloadResult' -and
+      $Observation.Method -ceq 'DeliveryOptimization' -and $Observation.Success -and $Observation.Completed -and
+      $null -ne $Observation.ContentLength -and $Observation.BytesDownloaded -eq $File.Length
+  }
 
 Export-ModuleMember -Function New-WinGetHttpRangeStream, Get-WinGetDownloadUserAgent, Get-WinGetWinINetRedirectedUrl, Get-WinGetDeliveryOptimizationRedirectedUrl, Get-WinGetWinINetResponseHeader, Get-WinGetDeliveryOptimizationResponseHeader, ConvertFrom-WinGetDownloadResponseHeader, Invoke-WinGetWinINetDownload, Invoke-WinGetDeliveryOptimizationDownload, Invoke-WinGetInstallerDownload, Test-WinGetInstallerDownload

@@ -10,24 +10,24 @@ $Script:MessageQueueRuntimeStorageKey = '__DumplingsMessageQueueRuntime'
 $Script:StandaloneMessageQueueRuntime = $null
 $Script:DumplingsPluginConfiguration = Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot '../../Defaults.psd1')
 $Script:MessageQueueWorkerScript = @'
-param ($Runtime, $TargetId, $ModulePath)
+param ($Runtime, $TargetId, $ModulePath, $TransportDescriptor)
 
 $ErrorActionPreference = 'Stop'
 try {
   $LibraryPath = Split-Path -Parent $ModulePath
-  $Plugins = Join-Path $LibraryPath '../../..'
-  $Transport = $TargetId.Split(':', 2)[0]
-  Import-Module (Join-Path $Plugins 'Content.Text/Libraries/Data/Text.psm1') -Global
   Import-Module (Join-Path $LibraryPath 'Messaging.psm1') -Global
-  if ($Transport -eq 'Matrix') {
-    Import-Module (Join-Path $Plugins 'Content.Html/Libraries/Data/HTML.psm1') -Global
+  if ($TransportDescriptor -and $TransportDescriptor.ModulePaths) {
+    foreach ($Path in @($TransportDescriptor.ModulePaths)) {
+      if (-not [string]::IsNullOrWhiteSpace([string]$Path) -and (Test-Path -LiteralPath $Path)) {
+        Import-Module $Path -Global
+      }
+    }
   }
-  Import-Module (Join-Path $Plugins "Messaging.$Transport/Libraries/Messaging/$Transport.psm1") -Global
   $QueueModule = Import-Module $ModulePath -PassThru
   & $QueueModule {
-    param ($WorkerRuntime, $WorkerTargetId)
-    Invoke-MessageQueueTargetWorker -Runtime $WorkerRuntime -TargetId $WorkerTargetId
-  } $Runtime $TargetId
+    param ($WorkerRuntime, $WorkerTargetId, $WorkerTransport)
+    Invoke-MessageQueueTargetWorker -Runtime $WorkerRuntime -TargetId $WorkerTargetId -TransportDescriptor $WorkerTransport
+  } $Runtime $TargetId $TransportDescriptor
 } catch {
   # A fatal worker initialization error must release pending waiters immediately.
   $Runtime.Broker.CancelTarget($TargetId, "The message queue worker failed: $($_.Exception.Message)")
@@ -46,10 +46,6 @@ function Import-MessageQueueBroker {
   $SourcePath = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..' '..' 'Source' 'Managed' 'Messaging' 'MessageQueueBroker.cs') -ErrorAction Stop).FullName
   if (Get-Command -Name 'Import-DumplingsManagedAssembly' -ErrorAction Ignore) {
     $null = Import-DumplingsManagedAssembly -Name 'Dumplings.MessageQueueBroker' -Path @($SourcePath) -RequiredType @('Dumplings.Messaging.MessageQueueBroker')
-    return
-  }
-  if (Get-Command -Name 'Import-InstallerManagedSource' -ErrorAction Ignore) {
-    $null = Import-InstallerManagedSource -Path @($SourcePath) -TypeName 'Dumplings.Messaging.MessageQueueBroker'
     return
   }
 
@@ -143,6 +139,19 @@ function Get-MessageQueueTargetId {
   return "${Transport}:$([Convert]::ToHexString($Hash))"
 }
 
+function Get-LocalMessageQueueTransportDescriptor {
+  param ([Parameter(Mandatory)][string]$Transport)
+
+  $Registry = [AppDomain]::CurrentDomain.GetData('Dumplings.Messaging.TransportRegistry')
+  if ($Registry -is [Collections.Concurrent.ConcurrentDictionary[string, object]]) {
+    $Descriptor = $null
+    if ($Registry.TryGetValue($Transport, [ref]$Descriptor)) {
+      return $Descriptor
+    }
+  }
+  return $null
+}
+
 function Start-MessageQueueTargetWorker {
   param (
     [Parameter(Mandatory)]$Runtime,
@@ -155,6 +164,9 @@ function Start-MessageQueueTargetWorker {
     if ($Runtime.Workers.ContainsKey($TargetId)) { return }
     if ($Runtime.Stopped -or -not $Runtime.Broker.IsAccepting) { throw 'The message queue is stopping' }
 
+    $Transport = $TargetId.Split(':', 2)[0]
+    $TransportDescriptor = Get-LocalMessageQueueTransportDescriptor -Transport $Transport
+
     $Runspace = [runspacefactory]::CreateRunspace()
     $PowerShell = $null
     try {
@@ -164,7 +176,8 @@ function Start-MessageQueueTargetWorker {
       $null = $PowerShell.AddScript($Script:MessageQueueWorkerScript).
       AddArgument($Runtime).
       AddArgument($TargetId).
-      AddArgument((Join-Path $PSScriptRoot 'MessageQueue.psm1'))
+      AddArgument((Join-Path $PSScriptRoot 'MessageQueue.psm1')).
+      AddArgument($TransportDescriptor)
       $AsyncResult = $PowerShell.BeginInvoke()
       $Runtime.Workers[$TargetId] = [pscustomobject]@{
         TargetId    = $TargetId
@@ -184,20 +197,22 @@ function Start-MessageQueueTargetWorker {
 
 function Get-MessageQueueSession {
   param (
-    [Parameter(Mandatory)][ValidateSet('Telegram', 'Matrix')][string]$Transport,
+    [Parameter(Mandatory)][string]$Transport,
     [Parameter(Mandatory)][string]$SessionKey,
-    [Parameter(Mandatory)][System.Collections.Generic.Dictionary[string, object]]$Sessions
+    [Parameter(Mandatory)][System.Collections.Generic.Dictionary[string, object]]$Sessions,
+    $TransportDescriptor
   )
 
   if ($Sessions.ContainsKey($SessionKey)) {
     Write-Output -InputObject $Sessions[$SessionKey] -NoEnumerate
     return
   }
-  if ($Transport -eq 'Telegram') {
-    $Session = [System.Collections.Generic.List[System.Tuple[string, long]]]::new()
+  $SessionType = if ($TransportDescriptor -and $TransportDescriptor.SessionType) {
+    $TransportDescriptor.SessionType
   } else {
-    $Session = [System.Collections.Generic.List[System.Tuple[string, string]]]::new()
+    [System.Collections.Generic.List[System.Tuple[string, string]]]
   }
+  $Session = [Activator]::CreateInstance($SessionType)
   $Sessions[$SessionKey] = $Session
   Write-Output -InputObject $Session -NoEnumerate
 }
@@ -209,7 +224,8 @@ function Invoke-MessageQueueTargetWorker {
   #>
   param (
     [Parameter(Mandatory)]$Runtime,
-    [Parameter(Mandatory)][string]$TargetId
+    [Parameter(Mandatory)][string]$TargetId,
+    $TransportDescriptor
   )
 
   $Sessions = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -230,19 +246,19 @@ function Invoke-MessageQueueTargetWorker {
 
     $Payload = [Collections.IDictionary]$WorkItem.Payload
     try {
+      $Descriptor = $TransportDescriptor ?? (Get-LocalMessageQueueTransportDescriptor -Transport $WorkItem.Ticket.Transport)
+      if (-not $Descriptor -or [string]::IsNullOrWhiteSpace([string]$Descriptor.SendCommand)) {
+        throw "No messaging transport is registered for '$($WorkItem.Ticket.Transport)'."
+      }
       $Parameters = @{}
       foreach ($Entry in $Payload.GetEnumerator()) { $Parameters[$Entry.Key] = $Entry.Value }
       if (-not [string]::IsNullOrWhiteSpace($WorkItem.Ticket.SessionKey)) {
         $Parameters.Session = Get-MessageQueueSession -Transport $WorkItem.Ticket.Transport `
-          -SessionKey $WorkItem.Ticket.SessionKey -Sessions $Sessions
+          -SessionKey $WorkItem.Ticket.SessionKey -Sessions $Sessions -TransportDescriptor $Descriptor
       }
       $Parameters.RateLimitContext = $RateLimitContext
 
-      if ($WorkItem.Ticket.Transport -eq 'Telegram') {
-        $null = Send-TelegramMessage @Parameters
-      } else {
-        $null = Send-MatrixMessage @Parameters
-      }
+      $null = & $Descriptor.SendCommand @Parameters
       $Runtime.Broker.Complete($WorkItem, $true, $null)
     } catch {
       $ErrorMessage = [string]$_.Exception.Message
