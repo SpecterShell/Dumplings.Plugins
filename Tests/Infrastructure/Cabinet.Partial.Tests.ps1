@@ -4,7 +4,9 @@
 BeforeAll {
   . (Join-Path $PSScriptRoot '../Support/CabinetFixture.ps1')
   $Root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
+  Import-Module "$Root/Plugins/Installer.Toolkit/Libraries/Infrastructure/Runtime.psm1" -ErrorAction Stop
   Import-Module "$Root/Plugins/Installer.Toolkit/Libraries/Infrastructure/Cabinet.psm1" -ErrorAction Stop
+  Import-Module "$Root/Plugins/Network.Web/Libraries/Networking/Web.psm1" -ErrorAction Stop
   Import-Module "$Root/Plugins/WinGet.Download/Libraries/WinGet/WinGetDownload.psm1" -ErrorAction Stop
   if (!('Dumplings.Tests.HttpRangeFixture' -as [type])) { Add-Type -Path "$Root/Tests/Services/WinGetHttpRangeFixture.cs" }
 }

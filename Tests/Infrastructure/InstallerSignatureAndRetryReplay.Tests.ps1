@@ -330,12 +330,12 @@ Describe 'Acquisition failure, retry after failed submission, hash mismatch, and
     Mock Show-DumplingsTaskState -ModuleName TaskUpdate {}
     Mock New-Item -ModuleName TaskEffects -ParameterFilter { $ItemType -eq 'SymbolicLink' } {}
     Mock New-TempFile -ModuleName InstallerTracking { Join-Path $TestDrive ([guid]::NewGuid().ToString('N')) }
-    Mock Invoke-WinGetInstallerDownload -ModuleName InstallerTracking {
+    Mock Invoke-HttpInstallerDownload -ModuleName InstallerTracking {
       param($Uri, $DestinationPath)
       [IO.File]::Copy($GoodPath, $DestinationPath, $true)
       [pscustomobject]@{ DestinationPath = $DestinationPath; Sha256 = $GoodSha256; FinalUri = [string]$Uri; HttpStatusCode = 200; ResponseHeaders = '' }
     }
-    Mock Send-WinGetManifest -ModuleName TaskEffects {
+    Mock Send-WinGetManifest -ModuleName WinGetSubmission {
       $Global:ReplaySubmitState.Attempts++
       if ($Global:ReplaySubmitState.Attempts -eq 1) { throw 'GitHub API 503 during PR creation.' }
     }
