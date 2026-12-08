@@ -280,6 +280,32 @@ function Add-MessageQueueRequest {
     [Parameter(Mandatory)][System.Collections.IDictionary]$Payload
   )
 
+  if ((Get-Command -Name Test-DumplingsCoordinatorRpc -ErrorAction Ignore) -and (Test-DumplingsCoordinatorRpc)) {
+    $PlainPayload = [ordered]@{}
+    foreach ($Entry in $Payload.GetEnumerator()) { $PlainPayload[[string]$Entry.Key] = $Entry.Value }
+    $Response = Invoke-DumplingsCoordinatorRpc -Method 'messaging.enqueue' -Params @{
+      Transport  = $Transport
+      TargetId   = $TargetId
+      QueueKey   = $QueueKey
+      SessionKey = $SessionKey
+      Payload    = $PlainPayload
+    }
+    $RemoteTicket = [Dumplings.Messaging.MessageQueueTicket]::CreateRemote(
+      [guid]$Response['RequestId'],
+      $Transport,
+      $TargetId,
+      $QueueKey,
+      $SessionKey
+    )
+    if ($Response.ContainsKey('State') -and -not [string]::IsNullOrWhiteSpace([string]$Response['State'])) {
+      [Nullable[guid]]$SupersededBy = if ($Response.ContainsKey('SupersededByRequestId') -and -not [string]::IsNullOrWhiteSpace([string]$Response['SupersededByRequestId'])) {
+        [guid]$Response['SupersededByRequestId']
+      } else { $null }
+      $RemoteTicket.SyncRemoteState([Dumplings.Messaging.MessageQueueRequestState]$Response['State'], $Response['ErrorMessage'], $SupersededBy)
+    }
+    return $RemoteTicket
+  }
+
   $Runtime = Get-MessageQueueRuntime
   $Ticket = $Runtime.Broker.Enqueue($Transport, $TargetId, $QueueKey, $SessionKey, $Payload)
   try {
@@ -385,8 +411,36 @@ function Wait-MessageQueueRequest {
   )
 
   process {
-    $Timeout = $TimeoutSeconds -lt 0 ? [Threading.Timeout]::InfiniteTimeSpan : [timespan]::FromSeconds($TimeoutSeconds)
-    if (-not $Ticket.Wait($Timeout)) { throw [TimeoutException]::new("Timed out waiting for message queue request '$($Ticket.RequestId)'.") }
+    if ($Ticket.IsRemote) {
+      $Deadline = if ($TimeoutSeconds -lt 0) { [DateTime]::MaxValue } else { [DateTime]::UtcNow.AddSeconds($TimeoutSeconds) }
+      while ($true) {
+        $PollTimeoutMs = if ($TimeoutSeconds -lt 0) {
+          15000
+        } elseif ($TimeoutSeconds -eq 0) {
+          1000
+        } else {
+          $RemMs = [int][Math]::Ceiling(($Deadline - [DateTime]::UtcNow).TotalMilliseconds)
+          [Math]::Clamp($RemMs, 100, 15000)
+        }
+        $StateRes = Invoke-DumplingsCoordinatorRpc -Method 'messaging.ticket-state' -Params @{ RequestId = $Ticket.RequestId.ToString() } -TimeoutMilliseconds $PollTimeoutMs
+        if (-not $StateRes -or -not [bool]$StateRes['Found']) {
+          throw [InvalidOperationException]::new("Coordinator message queue ticket '$($Ticket.RequestId)' was not found.")
+        }
+        $ParsedState = [Dumplings.Messaging.MessageQueueRequestState]$StateRes['State']
+        [Nullable[guid]]$SupersededBy = if ($StateRes.ContainsKey('SupersededByRequestId') -and -not [string]::IsNullOrWhiteSpace([string]$StateRes['SupersededByRequestId'])) {
+          [guid]$StateRes['SupersededByRequestId']
+        } else { $null }
+        $Ticket.SyncRemoteState($ParsedState, $StateRes['ErrorMessage'], $SupersededBy)
+        if ($Ticket.IsCompleted) { break }
+        if ($TimeoutSeconds -eq 0 -or [DateTime]::UtcNow -ge $Deadline) {
+          throw [TimeoutException]::new("Timed out waiting for message queue request '$($Ticket.RequestId)'.")
+        }
+        [Threading.Thread]::Sleep(25)
+      }
+    } else {
+      $Timeout = $TimeoutSeconds -lt 0 ? [Threading.Timeout]::InfiniteTimeSpan : [timespan]::FromSeconds($TimeoutSeconds)
+      if (-not $Ticket.Wait($Timeout)) { throw [TimeoutException]::new("Timed out waiting for message queue request '$($Ticket.RequestId)'.") }
+    }
     if ($Ticket.State -in @('Failed', 'Cancelled')) {
       throw [InvalidOperationException]::new("Message queue request '$($Ticket.RequestId)' ended as $($Ticket.State): $($Ticket.ErrorMessage)")
     }

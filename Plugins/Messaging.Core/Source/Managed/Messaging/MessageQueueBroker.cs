@@ -25,13 +25,24 @@ namespace Dumplings.Messaging
         private int _disposed;
 
         internal MessageQueueTicket(string transport, string targetId, string queueKey, string sessionKey)
+            : this(Guid.NewGuid(), transport, targetId, queueKey, sessionKey, isRemote: false)
         {
-            RequestId = Guid.NewGuid();
+        }
+
+        private MessageQueueTicket(Guid requestId, string transport, string targetId, string queueKey, string sessionKey, bool isRemote)
+        {
+            RequestId = requestId;
             Transport = transport;
             TargetId = targetId;
             QueueKey = queueKey;
             SessionKey = sessionKey;
+            IsRemote = isRemote;
             CreatedAtUtc = DateTime.UtcNow;
+        }
+
+        public static MessageQueueTicket CreateRemote(Guid requestId, string transport, string targetId, string queueKey, string sessionKey)
+        {
+            return new MessageQueueTicket(requestId, transport, targetId, queueKey, sessionKey, isRemote: true);
         }
 
         public Guid RequestId { get; private set; }
@@ -39,6 +50,7 @@ namespace Dumplings.Messaging
         public string TargetId { get; private set; }
         public string QueueKey { get; private set; }
         public string SessionKey { get; private set; }
+        public bool IsRemote { get; private set; }
         public DateTime CreatedAtUtc { get; private set; }
         public DateTime? StartedAtUtc { get; private set; }
         public DateTime? CompletedAtUtc { get; private set; }
@@ -91,6 +103,22 @@ namespace Dumplings.Messaging
             SupersededByRequestId = replacementRequestId;
             CompletedAtUtc = DateTime.UtcNow;
             _completion.Set();
+        }
+
+        public void SyncRemoteState(MessageQueueRequestState state, string errorMessage, Guid? supersededByRequestId = null)
+        {
+            if (!IsRemote) throw new InvalidOperationException("SyncRemoteState is only valid for remote tickets.");
+            Volatile.Write(ref _state, (int)state);
+            ErrorMessage = errorMessage;
+            if (supersededByRequestId.HasValue) SupersededByRequestId = supersededByRequestId;
+            if (state == MessageQueueRequestState.Succeeded ||
+                state == MessageQueueRequestState.Failed ||
+                state == MessageQueueRequestState.Cancelled ||
+                state == MessageQueueRequestState.Superseded)
+            {
+                CompletedAtUtc ??= DateTime.UtcNow;
+                _completion.Set();
+            }
         }
 
         public void Dispose()

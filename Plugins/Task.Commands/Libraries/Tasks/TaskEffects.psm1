@@ -435,23 +435,42 @@ function Submit-DumplingsTaskManifest {
   if (-not $LegacyProvider -or -not $LegacyProvider.Contains('SendManifest')) {
     throw 'No legacy manifest submission provider is registered.'
   }
-  $Claims = if ($LegacyProvider.Contains('GetClaimRegistry')) {
-    & $LegacyProvider['GetClaimRegistry'] $Global:DumplingsStorage
-  } elseif ($Global:DumplingsStorage) {
-    $Global:DumplingsStorage['__DumplingsWinGetSubmissionClaims']
-  } else { $null }
-  if ($Claims -isnot [Collections.Concurrent.ConcurrentDictionary[string, string]]) { throw 'The runner-wide WinGet submission claim registry is unavailable or invalid' }
-
   $Task = Get-TaskEffectView $Context $PSBoundParameters
   $IsDynamic = [bool](Get-TaskEffectField $Context IsDynamic)
   $ParentTask = Get-TaskEffectField $Context ParentTask
-  [string]$Owner = $null
-  if (-not $Claims.TryAdd($Identifier, $Context.Name)) {
-    $null = $Claims.TryGetValue($Identifier, [ref]$Owner)
-    $OwnedByParent = $IsDynamic -and -not [string]::IsNullOrWhiteSpace([string]$ParentTask) -and $Owner -ceq [string]$ParentTask
-    if ($Owner -cne $Context.Name -and -not $OwnedByParent) {
+  $AllowOwners = if ($IsDynamic -and -not [string]::IsNullOrWhiteSpace([string]$ParentTask)) { @([string]$ParentTask) } else { @() }
+  if ((Get-Command -Name Test-DumplingsCoordinatorRpc -ErrorAction Ignore) -and (Test-DumplingsCoordinatorRpc)) {
+    $ClaimResult = if ($LegacyProvider.Contains('RequestClaim')) {
+      & $LegacyProvider['RequestClaim'] $Identifier $Context.Name $AllowOwners $Global:DumplingsStorage
+    } else {
+      Invoke-DumplingsCoordinatorRpc -Method 'core.claim.acquire' -Params @{
+        Namespace  = 'winget.submission'
+        Key        = $Identifier
+        Owner      = $Context.Name
+        AllowOwner = $AllowOwners
+      }
+    }
+    if (-not [bool]$ClaimResult['Acquired']) {
+      $Owner = [string]$ClaimResult['Owner']
       Write-DumplingsTaskLog -Context $Task -Message "Skipping WinGet submission for ${Identifier}; task '${Owner}' already owns the submission claim" -Level Warning
       return
+    }
+  } else {
+    $Claims = if ($LegacyProvider.Contains('GetClaimRegistry')) {
+      & $LegacyProvider['GetClaimRegistry'] $Global:DumplingsStorage
+    } elseif ($Global:DumplingsStorage) {
+      $Global:DumplingsStorage['__DumplingsWinGetSubmissionClaims']
+    } else { $null }
+    if ($Claims -isnot [Collections.Concurrent.ConcurrentDictionary[string, string]]) { throw 'The runner-wide WinGet submission claim registry is unavailable or invalid' }
+
+    [string]$Owner = $null
+    if (-not $Claims.TryAdd($Identifier, $Context.Name)) {
+      $null = $Claims.TryGetValue($Identifier, [ref]$Owner)
+      $OwnedByParent = $IsDynamic -and -not [string]::IsNullOrWhiteSpace([string]$ParentTask) -and $Owner -ceq [string]$ParentTask
+      if ($Owner -cne $Context.Name -and -not $OwnedByParent) {
+        Write-DumplingsTaskLog -Context $Task -Message "Skipping WinGet submission for ${Identifier}; task '${Owner}' already owns the submission claim" -Level Warning
+        return
+      }
     }
   }
   Write-DumplingsTaskLog -Context $Task -Message 'Submitting WinGet manifests' -Level Info

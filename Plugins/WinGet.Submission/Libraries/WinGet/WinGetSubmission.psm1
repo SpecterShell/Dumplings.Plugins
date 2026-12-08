@@ -1739,9 +1739,52 @@ function Get-WinGetSubmissionClaimRegistry {
   return $Created
 }
 
+function Request-WinGetSubmissionClaim {
+  <#
+  .SYNOPSIS
+    Atomically acquire a runner-wide WinGet submission or publication claim across ThreadJob and Process workers.
+  .OUTPUTS
+    Hashtable with Acquired ([bool]) and Owner ([string]).
+  #>
+  [CmdletBinding()]
+  [OutputType([hashtable])]
+  param (
+    [Parameter(Mandatory)][ValidateNotNullOrWhiteSpace()][string]$Key,
+    [Parameter(Mandatory)][ValidateNotNullOrWhiteSpace()][string]$Owner,
+    [AllowEmptyCollection()][string[]]$AllowOwner = @(),
+    [Collections.IDictionary]$Storage = (Get-Variable -Name DumplingsStorage -Scope Global -ValueOnly -ErrorAction Ignore)
+  )
+
+  if ((Get-Command -Name Test-DumplingsCoordinatorRpc -ErrorAction Ignore) -and (Test-DumplingsCoordinatorRpc)) {
+    $Response = Invoke-DumplingsCoordinatorRpc -Method 'core.claim.acquire' -Params @{
+      Namespace  = 'winget.submission'
+      Key        = $Key
+      Owner      = $Owner
+      AllowOwner = @($AllowOwner | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    }
+    return @{
+      Acquired = [bool]$Response['Acquired']
+      Owner    = [string]$Response['Owner']
+    }
+  }
+
+  $Claims = Get-WinGetSubmissionClaimRegistry -Storage $Storage -Create
+  if ($Claims -isnot [Collections.Concurrent.ConcurrentDictionary[string, string]]) {
+    throw 'The runner-wide WinGet submission claim registry is unavailable or invalid'
+  }
+  [string]$ExistingOwner = $null
+  if ($Claims.TryAdd($Key, $Owner)) {
+    return @{ Acquired = $true; Owner = $Owner }
+  }
+  $null = $Claims.TryGetValue($Key, [ref]$ExistingOwner)
+  $Allowed = ($ExistingOwner -ceq $Owner) -or (@($AllowOwner | Where-Object { -not [string]::IsNullOrWhiteSpace($_) -and $ExistingOwner -ceq $_ }).Count -gt 0)
+  return @{ Acquired = $Allowed; Owner = $ExistingOwner }
+}
+
 if (Get-Command -Name Register-DumplingsTaskDeliveryProvider -ErrorAction Ignore) {
   Register-DumplingsTaskDeliveryProvider -Kind 'Legacy' -Handlers @{
     GetClaimRegistry  = { param($Storage) Get-WinGetSubmissionClaimRegistry -Storage $Storage -Create }
+    RequestClaim      = { param([string]$Key, [string]$Owner, [string[]]$AllowOwner, $Storage) Request-WinGetSubmissionClaim -Key $Key -Owner $Owner -AllowOwner $AllowOwner -Storage $Storage }
     SendManifest      = { param($Task, [bool]$SkipInstallerAnalysis, $Logger) Send-WinGetManifest -Task $Task -SkipInstallerAnalysis:$SkipInstallerAnalysis -Logger $Logger }
     GetRepository     = { param($Config, [bool]$IceBinding) Get-WinGetSubmissionRepository -Config $Config -IceBinding:$IceBinding }
     SubmitIceMetadata = { param($Context, $Item, $Values) Submit-DumplingsIceMetadata -Context $Context -Item $Item -Values $Values -ErrorAction Stop }

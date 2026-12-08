@@ -6,7 +6,7 @@ $PluginRoot = $PSScriptRoot
   Apply = {
     param($Context, $Config)
     $OwnerRoot = $PluginRoot
-    $Context.On('runner:starting', {
+    $Context.On('providers:register', {
         param($EventContext)
         $Registry = $EventContext['Registry']
         $Scope = $EventContext['Scope']

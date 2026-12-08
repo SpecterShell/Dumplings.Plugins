@@ -267,20 +267,35 @@ function Invoke-WinGetManifestPublication {
   $KeyParts = @($Target.Kind, $Target.RepositoryId, $Target.ManifestPath, $Identifier)
   if ($Publication.Config.Mode -ceq 'Commit') { $KeyParts += $BaseRef }
   $ClaimKey = ConvertTo-Json -InputObject $KeyParts -Compress
-  $Storage = Get-Variable DumplingsStorage -Scope Global -ValueOnly -ErrorAction Ignore
-  $Claims = if ($Storage -and (Get-Command -Name Get-WinGetSubmissionClaimRegistry -ErrorAction Ignore)) {
-    Get-WinGetSubmissionClaimRegistry -Storage $Storage -Create
-  } elseif ($Storage) {
-    $Storage['__DumplingsWinGetSubmissionClaims']
-  } else { $null }
-  if ($Claims -is [Collections.Concurrent.ConcurrentDictionary[string, string]]) {
-    $Owner = $null
-    if (!$Claims.TryAdd($ClaimKey, $Task.Name)) {
-      $null = $Claims.TryGetValue($ClaimKey, [ref]$Owner)
-      if ($Owner -cne $Task.Name) {
-        $Receipt.Status = 'ClaimedByAnotherTask'
-        $null = & $Logger "Skipping '$Identifier' for '$($Publication.Id)'; task '$Owner' owns the destination claim." 'Warning'
-        return $Receipt
+  if ((Get-Command -Name Test-DumplingsCoordinatorRpc -ErrorAction Ignore) -and (Test-DumplingsCoordinatorRpc)) {
+    $ClaimResult = Invoke-DumplingsCoordinatorRpc -Method 'core.claim.acquire' -Params @{
+      Namespace  = 'winget.submission'
+      Key        = $ClaimKey
+      Owner      = $Task.Name
+      AllowOwner = @()
+    }
+    if (-not [bool]$ClaimResult['Acquired']) {
+      $Owner = [string]$ClaimResult['Owner']
+      $Receipt.Status = 'ClaimedByAnotherTask'
+      $null = & $Logger "Skipping '$Identifier' for '$($Publication.Id)'; task '$Owner' owns the destination claim." 'Warning'
+      return $Receipt
+    }
+  } else {
+    $Storage = Get-Variable DumplingsStorage -Scope Global -ValueOnly -ErrorAction Ignore
+    $Claims = if ($Storage -and (Get-Command -Name Get-WinGetSubmissionClaimRegistry -ErrorAction Ignore)) {
+      Get-WinGetSubmissionClaimRegistry -Storage $Storage -Create
+    } elseif ($Storage) {
+      $Storage['__DumplingsWinGetSubmissionClaims']
+    } else { $null }
+    if ($Claims -is [Collections.Concurrent.ConcurrentDictionary[string, string]]) {
+      $Owner = $null
+      if (!$Claims.TryAdd($ClaimKey, $Task.Name)) {
+        $null = $Claims.TryGetValue($ClaimKey, [ref]$Owner)
+        if ($Owner -cne $Task.Name) {
+          $Receipt.Status = 'ClaimedByAnotherTask'
+          $null = & $Logger "Skipping '$Identifier' for '$($Publication.Id)'; task '$Owner' owns the destination claim." 'Warning'
+          return $Receipt
+        }
       }
     }
   }

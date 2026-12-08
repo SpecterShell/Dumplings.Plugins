@@ -195,6 +195,12 @@ function Register-DumplingsTaskStatus {
   $Record.ErrorCategory = if ($Record.Error) { Get-DumplingsTaskErrorCategory -ErrorText $Record.Error } else { $null }
 
   (Get-DumplingsTaskStatusStore -Storage $Storage)[$TaskName] = $Record
+  if ((Get-Command -Name Test-DumplingsCoordinatorRpc -ErrorAction Ignore) -and (Test-DumplingsCoordinatorRpc)) {
+    $null = Invoke-DumplingsCoordinatorRpc -Method 'messaging.record-status' -Params @{
+      TaskName = $TaskName
+      Record   = $Record
+    }
+  }
 }
 
 function Get-DumplingsTaskStatusPage {

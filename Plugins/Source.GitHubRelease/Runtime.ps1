@@ -9,7 +9,7 @@ $Definition.Apply = {
   & $BaseApply $Context $Config
   $OwnerRoot = $PluginRoot
 
-  $Context.On('runner:starting', {
+  $Context.On('providers:register', {
       param($EventContext)
       $Registry = $EventContext['Registry']
       if ($null -eq $Registry) { throw 'The GitHub release startup hook requires a provider registry.' }
