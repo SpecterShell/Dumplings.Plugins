@@ -97,6 +97,14 @@ Describe 'github-release reader' -Tag Unit {
     }
   }
 
+  It 'flattens a single nested release array returned by the list endpoint' {
+    $Nested = , @(
+      [pscustomobject]@{ tag_name = 'v2.0.0-beta'; draft = $false; prerelease = $true; assets = @([pscustomobject]@{ name = 'app-win-x64.exe' }) }
+    )
+    $Result = & $ReadPath -Options ([ordered]@{ Repository = 'Example-Org/Nested'; IncludePrerelease = $true; AssetPattern = 'win-x64\.exe$' }) -Request { , $Nested }
+    $Result.tag_name | Should -BeExactly 'v2.0.0-beta'
+  }
+
   It 'propagates a terminating API error without retrying' {
     Mock Invoke-GitHubApi { throw 'GitHub API test failure: HTTP 404 Not Found' }
 

@@ -566,4 +566,38 @@ Describe 'Test-WinGetManifest' {
     { Test-WinGetManifest -Path $WarningPath } | Should -Not -Throw
     { Test-WinGetManifest -Path $WarningPath -ErrorOnWarning -WarningAction SilentlyContinue } | Should -Throw
   }
+
+  It 'Warns on out-of-order manifest fields without failing validity and clarifies subdirectory path errors' {
+    $OutOfOrderPath = Join-Path $TestDrive 'out-of-order.yaml'
+    $OutOfOrder = @'
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.12.0.schema.json
+PackageIdentifier: Test.Order
+PackageVersion: 1.0.0
+PackageLocale: en-US
+ShortDescription: Out of order description.
+Publisher: Test Publisher
+PackageName: Test Package
+License: MIT
+InstallerType: inno
+Installers:
+- Architecture: x64
+  InstallerUrl: https://example.test/setup.exe
+  InstallerSha256: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+ManifestType: singleton
+ManifestVersion: 1.12.0
+'@
+    Set-Content -LiteralPath $OutOfOrderPath -Value $OutOfOrder -Encoding utf8NoBOM
+
+    $OrderResult = Get-WinGetManifestValidationResult -Path $OutOfOrderPath
+    $OrderResult.IsValid | Should -BeTrue
+    $OrderResult.HasWarnings | Should -BeTrue
+    $OrderResult.Warnings.Id | Should -Contain 'ManifestFieldOrderMismatch'
+
+    $ParentDir = New-Item -ItemType Directory -Path (Join-Path $TestDrive '2fa0') -Force
+    $null = New-Item -ItemType Directory -Path (Join-Path $ParentDir.FullName '1.0.0') -Force
+    $SubdirResult = Get-WinGetManifestValidationResult -Path $ParentDir.FullName
+    $SubdirResult.IsValid | Should -BeFalse
+    $SubdirResult.Errors.Id | Should -Contain 'InvalidManifestPath'
+    ($SubdirResult.Errors.Message -join ' ') | Should -BeLike '*leaf package version directory*'
+  }
 }

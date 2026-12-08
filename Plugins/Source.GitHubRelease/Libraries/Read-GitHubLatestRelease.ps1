@@ -22,6 +22,9 @@ if (-not $NeedsListQuery) {
 $PerPage = if ($Options.Contains('PerPage')) { [int]$Options['PerPage'] } else { 30 }
 $Uri = [uri]"https://api.github.com/repos/$($Options.Repository)/releases?per_page=$PerPage"
 $Releases = @(if ($Request) { & $Request $Uri } else { Invoke-GitHubApi -Uri $Uri -ErrorAction Stop })
+if ($Releases.Count -eq 1 -and $Releases[0] -is [System.Collections.IList]) {
+  $Releases = @($Releases[0])
+}
 
 foreach ($Release in $Releases) {
   if ($null -eq $Release) { continue }

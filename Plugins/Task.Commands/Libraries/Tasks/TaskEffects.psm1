@@ -1,30 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 #Requires -Version 7.4
 
-function Get-TaskDeliveryProviderRegistry {
-  $Key = 'Dumplings.Tasks.DeliveryProviderRegistry'
-  $Existing = [AppDomain]::CurrentDomain.GetData($Key)
-  if ($Existing -is [Collections.Concurrent.ConcurrentDictionary[string, object]]) {
-    return $Existing
-  }
-  $Created = [Collections.Concurrent.ConcurrentDictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
-  [Threading.Monitor]::Enter([AppDomain]::CurrentDomain)
-  try {
-    $Existing = [AppDomain]::CurrentDomain.GetData($Key)
-    if ($Existing -is [Collections.Concurrent.ConcurrentDictionary[string, object]]) {
-      return $Existing
-    }
-    [AppDomain]::CurrentDomain.SetData($Key, $Created)
-    return $Created
-  } finally {
-    [Threading.Monitor]::Exit([AppDomain]::CurrentDomain)
-  }
-}
+# Keep delivery provider scriptblocks strictly runspace-local so module-bound
+# scriptblocks from one worker runspace are never invoked concurrently or after
+# teardown from another ThreadJob runspace.
+$Script:TaskDeliveryProviderRegistry = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
 
 function Register-DumplingsTaskDeliveryProvider {
   <#
   .SYNOPSIS
-    Register delivery callbacks (submission, publication, Ice metadata) for task effects.
+    Register delivery callbacks (submission, publication, Ice metadata) for task effects in the current runspace.
   #>
   [CmdletBinding()]
   param (
@@ -32,32 +17,25 @@ function Register-DumplingsTaskDeliveryProvider {
     [Parameter(Mandatory)][Collections.IDictionary]$Handlers
   )
 
-  $Registry = Get-TaskDeliveryProviderRegistry
-  [Threading.Monitor]::Enter($Registry)
-  try {
-    $Current = [ordered]@{}
-    $Existing = $null
-    if ($Registry.TryGetValue($Kind, [ref]$Existing) -and $Existing -is [Collections.IDictionary]) {
-      foreach ($Key in $Existing.Keys) { $Current[$Key] = $Existing[$Key] }
-    }
-    foreach ($Key in $Handlers.Keys) { $Current[$Key] = $Handlers[$Key] }
-    $Registry[$Kind] = $Current
-  } finally {
-    [Threading.Monitor]::Exit($Registry)
+  $Current = [ordered]@{}
+  $Existing = $null
+  if ($Script:TaskDeliveryProviderRegistry.TryGetValue($Kind, [ref]$Existing) -and $Existing -is [Collections.IDictionary]) {
+    foreach ($Key in $Existing.Keys) { $Current[$Key] = $Existing[$Key] }
   }
+  foreach ($Key in $Handlers.Keys) { $Current[$Key] = $Handlers[$Key] }
+  $Script:TaskDeliveryProviderRegistry[$Kind] = $Current
 }
 
 function Get-DumplingsTaskDeliveryProvider {
   <#
   .SYNOPSIS
-    Retrieve a registered task delivery provider by kind.
+    Retrieve a registered task delivery provider by kind for the current runspace.
   #>
   [CmdletBinding()]
   param ([Parameter(Mandatory)][ValidateSet('Legacy', 'Publication')][string]$Kind)
 
-  $Registry = Get-TaskDeliveryProviderRegistry
   $Provider = $null
-  if ($Registry.TryGetValue($Kind, [ref]$Provider)) {
+  if ($Script:TaskDeliveryProviderRegistry.TryGetValue($Kind, [ref]$Provider)) {
     return $Provider
   }
   return $null

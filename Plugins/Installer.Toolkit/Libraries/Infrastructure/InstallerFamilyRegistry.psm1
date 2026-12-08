@@ -963,30 +963,14 @@ function Invoke-InstallerFamilyOperation {
   return $result
 }
 
-function Get-InstallerNestedAnalyzerRegistry {
-  $Key = 'Dumplings.Installer.NestedAnalyzerRegistry'
-  $Existing = [AppDomain]::CurrentDomain.GetData($Key)
-  if ($Existing -is [Collections.Concurrent.ConcurrentDictionary[string, object]]) {
-    return $Existing
-  }
-  $Created = [Collections.Concurrent.ConcurrentDictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
-  [Threading.Monitor]::Enter([AppDomain]::CurrentDomain)
-  try {
-    $Existing = [AppDomain]::CurrentDomain.GetData($Key)
-    if ($Existing -is [Collections.Concurrent.ConcurrentDictionary[string, object]]) {
-      return $Existing
-    }
-    [AppDomain]::CurrentDomain.SetData($Key, $Created)
-    return $Created
-  } finally {
-    [Threading.Monitor]::Exit([AppDomain]::CurrentDomain)
-  }
-}
+# Keep nested-analyzer callbacks strictly runspace-local so module-bound
+# scriptblocks are never invoked across ThreadJob runspaces.
+$Script:InstallerNestedAnalyzerRegistry = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
 
 function Register-InstallerNestedAnalyzer {
   <#
   .SYNOPSIS
-    Register an installer analyzer callback (Generic or WinGet) for nested-payload recursion.
+    Register an installer analyzer callback (Generic or WinGet) for nested-payload recursion in the current runspace.
   #>
   [CmdletBinding()]
   param (
@@ -994,8 +978,7 @@ function Register-InstallerNestedAnalyzer {
     [Parameter(Mandatory)][scriptblock]$Handler
   )
 
-  $Registry = Get-InstallerNestedAnalyzerRegistry
-  $Registry[$Mode] = $Handler
+  $Script:InstallerNestedAnalyzerRegistry[$Mode] = $Handler
 }
 
 function Invoke-InstallerNestedAnalysis {
@@ -1009,9 +992,8 @@ function Invoke-InstallerNestedAnalysis {
     [Collections.IDictionary]$Arguments = @{}
   )
 
-  $Registry = Get-InstallerNestedAnalyzerRegistry
   $Handler = $null
-  if ($Registry.TryGetValue($Mode, [ref]$Handler) -and $null -ne $Handler) {
+  if ($Script:InstallerNestedAnalyzerRegistry.TryGetValue($Mode, [ref]$Handler) -and $null -ne $Handler) {
     return & $Handler $Arguments
   }
   $CommandName = if ($Mode -eq 'WinGet') { 'Get-WinGetInstallerAnalysis' } else { 'Get-InstallerAnalysis' }

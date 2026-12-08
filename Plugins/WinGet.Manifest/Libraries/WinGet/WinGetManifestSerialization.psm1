@@ -230,7 +230,7 @@ function Get-WinGetManifestDocumentSet {
   } else {
     $Children = @(Get-ChildItem -LiteralPath $ResolvedPath -Force | Sort-Object Name)
     $Subdirectory = $Children | Where-Object PSIsContainer | Select-Object -First 1
-    if ($Subdirectory) { throw "Subdirectory not supported in manifest path: $($Subdirectory.FullName)" }
+    if ($Subdirectory) { throw "Subdirectory not supported in manifest path: $($Subdirectory.FullName). Pass the leaf package version directory containing the manifest YAML files." }
     $Files = @($Children | Where-Object { -not $_.PSIsContainer -and $_.Extension -in @('.yaml', '.yml') })
     if ($Files.Count -eq 0) { throw "No manifest file found in ${ResolvedPath}" }
     $Documents = @($Files | ForEach-Object {

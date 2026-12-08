@@ -557,26 +557,30 @@ function Export-DumplingsTaskStatusReport {
   if ($Storage -is [System.Collections.IDictionary] -and $Storage.Contains('__DumplingsTelemetrySampler') -and $null -ne $Storage['__DumplingsTelemetrySampler']) {
     try {
       $Sampler = $Storage['__DumplingsTelemetrySampler']
-      if ($Sampler.PSObject.Methods['Snapshot']) {
-        $Snap = $Sampler.Snapshot()
-        if ($null -ne $Snap) {
-          $TopSlow = @(foreach ($Item in @($Snap.TopSlowTasks)) {
-              if ($null -eq $Item) { continue }
-              [ordered]@{
-                task           = [string]$Item.Task
-                worker         = [string]$Item.Worker
-                elapsedSeconds = [Math]::Round([double]$Item.ElapsedMs / 1000.0, 2)
-                outcome        = [string]$Item.Outcome
-              }
-            })
-          $Telemetry = [ordered]@{
-            elapsedSeconds         = [Math]::Round([double]$Snap.ElapsedMs / 1000.0, 2)
-            slowTaskHeartbeatCount = [int]$Snap.SlowTaskHeartbeatCount
-            highMemoryAlertCount   = [int]$Snap.HighMemoryAlertCount
-            peaks                  = $Snap.Peaks
-            diskSummary            = $Snap.DiskSummary
-            topSlowTasks           = $TopSlow
-          }
+      $Snap = if ($Sampler.PSObject.Methods['GetSnapshot']) {
+        $Sampler.GetSnapshot()
+      } elseif ($Sampler.PSObject.Methods['Snapshot']) {
+        $Sampler.Snapshot()
+      } else {
+        $null
+      }
+      if ($null -ne $Snap) {
+        $TopSlow = @(foreach ($Item in @($Snap.TopSlowTasks)) {
+            if ($null -eq $Item) { continue }
+            [ordered]@{
+              task           = [string]$Item.Task
+              worker         = [string]$Item.Worker
+              elapsedSeconds = [Math]::Round([double]$Item.ElapsedMs / 1000.0, 2)
+              outcome        = [string]$Item.Outcome
+            }
+          })
+        $Telemetry = [ordered]@{
+          elapsedSeconds         = [Math]::Round([double]$Snap.ElapsedMs / 1000.0, 2)
+          slowTaskHeartbeatCount = [int]$Snap.SlowTaskHeartbeatCount
+          highMemoryAlertCount   = [int]$Snap.HighMemoryAlertCount
+          peaks                  = $Snap.Peaks
+          diskSummary            = $Snap.DiskSummary
+          topSlowTasks           = $TopSlow
         }
       }
     } catch {

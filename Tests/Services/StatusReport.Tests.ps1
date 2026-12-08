@@ -220,7 +220,7 @@ Describe 'Task status report export' -Tag Unit {
     Register-DumplingsTaskStatus -Storage $Script:Storage -TaskName 'Acme.SimpleLog' -Task $SimpleTask
 
     $Sampler = [pscustomobject]@{}
-    $Sampler | Add-Member -MemberType ScriptMethod -Name Snapshot -Value {
+    $Sampler | Add-Member -MemberType ScriptMethod -Name GetSnapshot -Value {
       [pscustomobject]@{
         ElapsedMs              = 42500
         SlowTaskHeartbeatCount = 2

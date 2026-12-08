@@ -117,11 +117,20 @@ namespace Dumplings.WinGetDownload
         {
             if (!cancellation.IsCancellationRequested) cancellation.Cancel();
             Action action;
-            lock (sync) action = cancellationAction;
+            lock (sync)
+            {
+                action = cancellationAction;
+                cancellationAction = null;
+            }
             if (action != null)
             {
-                try { action(); }
-                catch { }
+                // Run handle teardown asynchronously so a wedged native transport call
+                // (e.g., WinINet InternetCloseHandle) cannot block the caller's timeout path.
+                Task.Run(() =>
+                {
+                    try { action(); }
+                    catch { }
+                });
             }
         }
 

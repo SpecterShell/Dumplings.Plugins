@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+﻿# SPDX-License-Identifier: Apache-2.0
 #Requires -Version 7.4
 
 Describe 'Explicit task effects without class methods' -Tag Unit, Offline {
@@ -277,6 +277,35 @@ Describe 'Explicit task effects without class methods' -Tag Unit, Offline {
     Submit-DumplingsTaskManifest -Context $Other
     $Captured.Count | Should -Be 2
     $Other.Logs -join ' ' | Should -Match "already owns the submission claim"
+  }
+
+  It 'isolates delivery provider scriptblocks per ThreadJob runspace' {
+    $EffectsModulePath = (Get-Module TaskEffects).Path
+    $Jobs = @(1..2 | ForEach-Object {
+        $WorkerId = $_
+        Start-ThreadJob -ArgumentList $EffectsModulePath, $WorkerId -ScriptBlock {
+          param($ModPath, $Id)
+          Import-Module $ModPath -Force -ErrorAction Stop
+          $MyRunspaceId = [runspace]::DefaultRunspace.Id
+          Register-DumplingsTaskDeliveryProvider -Kind 'Legacy' -Handlers @{
+            Probe = { [pscustomobject]@{ Worker = $Id; DefiningRunspace = $MyRunspaceId; ExecutingRunspace = [runspace]::DefaultRunspace.Id } }.GetNewClosure()
+          }
+          Start-Sleep -Milliseconds 150
+          $Provider = Get-DumplingsTaskDeliveryProvider -Kind 'Legacy'
+          & $Provider['Probe']
+        }
+      })
+    try {
+      $Jobs | Wait-Job | Out-Null
+      $Results = @($Jobs | Receive-Job)
+      $Results.Count | Should -Be 2
+      foreach ($Item in $Results) {
+        $Item.DefiningRunspace | Should -Be $Item.ExecutingRunspace
+      }
+      @($Results.Worker | Sort-Object) | Should -Be @(1, 2)
+    } finally {
+      $Jobs | Remove-Job -Force
+    }
   }
 
   AfterAll {

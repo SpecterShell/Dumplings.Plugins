@@ -406,6 +406,7 @@ function Invoke-WinGetDownloadOperation {
     [ValidateRange(0, [int]::MaxValue)][int]$MaximumTotalRetryDelaySeconds = 60,
     [ValidateRange(0, [int]::MaxValue)][int]$ConnectionTimeoutSeconds = 15,
     [ValidateRange(0, [int]::MaxValue)][int]$OperationTimeoutSeconds = 15,
+    [ValidateRange(0, 86400)][int]$MaximumDurationSeconds = 600,
     [ValidateRange(1, [int]::MaxValue)][int]$ProgressId = 174593042,
     [scriptblock]$ResultValidator
   )
@@ -440,6 +441,10 @@ function Invoke-WinGetDownloadOperation {
         if ($OperationTimeoutSeconds -gt 0 -and $ResponseStarted -and $Now -ge $LastActivity.AddSeconds($OperationTimeoutSeconds)) {
           $Operation.Cancel()
           throw [TimeoutException]::new("$Activity exceeded the $OperationTimeoutSeconds-second operation timeout without receiving more data.")
+        }
+        if ($MaximumDurationSeconds -gt 0 -and $Now -ge $Started.AddSeconds($MaximumDurationSeconds)) {
+          $Operation.Cancel()
+          throw [TimeoutException]::new("$Activity exceeded the $MaximumDurationSeconds-second maximum duration limit.")
         }
         if ($Now -lt $NextProgress) { continue }
         $Downloaded = ConvertTo-WinGetDownloadSize -Bytes ([Math]::Max(0L, [long]$Progress.BytesDownloaded))
@@ -605,6 +610,7 @@ function Invoke-WinGetWinINetDownload {
     [string]$UserAgent = (Get-WinGetDownloadUserAgent),
     [Alias('TimeoutSec')][ValidateRange(0, [int]::MaxValue)][int]$ConnectionTimeoutSeconds = $Script:DumplingsPluginConfiguration.ConnectionTimeoutSeconds,
     [ValidateRange(0, [int]::MaxValue)][int]$OperationTimeoutSeconds = $Script:DumplingsPluginConfiguration.OperationTimeoutSeconds,
+    [ValidateRange(0, 86400)][int]$MaximumDurationSeconds = 600,
     [ValidateRange(0, [int]::MaxValue)][int]$MaximumRetryCount = $Script:DumplingsPluginConfiguration.MaximumRetryCount,
     [ValidateRange(1, [int]::MaxValue)][int]$RetryIntervalSec = $Script:DumplingsPluginConfiguration.RetryIntervalSec,
     [ValidateRange(0, [int]::MaxValue)][int]$MaximumRetryDelaySeconds = $Script:DumplingsPluginConfiguration.MaximumRetryDelaySeconds,
@@ -633,7 +639,7 @@ function Invoke-WinGetWinINetDownload {
     Open-WinGetWinINetDownloadOperation @Argument
   } -OperationArgument $OperationArgument -Activity 'Downloading installer with WinINet' -MaximumRetryCount $MaximumRetryCount -RetryIntervalSec $RetryIntervalSec `
     -MaximumRetryDelaySeconds $MaximumRetryDelaySeconds -MaximumTotalRetryDelaySeconds $MaximumTotalRetryDelaySeconds `
-    -ConnectionTimeoutSeconds $ConnectionTimeoutSeconds -OperationTimeoutSeconds $OperationTimeoutSeconds -ResultValidator $ResultValidator
+    -ConnectionTimeoutSeconds $ConnectionTimeoutSeconds -OperationTimeoutSeconds $OperationTimeoutSeconds -MaximumDurationSeconds $MaximumDurationSeconds -ResultValidator $ResultValidator
 }
 
 function Invoke-WinGetDeliveryOptimizationDownload {
@@ -672,7 +678,7 @@ function Invoke-WinGetDeliveryOptimizationDownload {
     [ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$ExpectedSha256,
     [Collections.IDictionary]$Header,
     [ValidateRange(1, 3600)][int]$NoProgressTimeoutSeconds = 60,
-    [ValidateRange(0, 86400)][int]$MaximumDurationSeconds = 3600,
+    [ValidateRange(0, 86400)][int]$MaximumDurationSeconds = 600,
     [string]$DisplayName = 'Windows Package Manager',
     [Alias('TimeoutSec')][ValidateRange(0, [int]::MaxValue)][int]$ConnectionTimeoutSeconds = $Script:DumplingsPluginConfiguration.ConnectionTimeoutSeconds,
     [ValidateRange(0, [int]::MaxValue)][int]$OperationTimeoutSeconds = $Script:DumplingsPluginConfiguration.OperationTimeoutSeconds,
@@ -706,7 +712,7 @@ function Invoke-WinGetDeliveryOptimizationDownload {
     Open-WinGetDeliveryOptimizationDownloadOperation @Argument
   } -OperationArgument $OperationArgument -Activity 'Downloading installer with Delivery Optimization' -MaximumRetryCount $MaximumRetryCount -RetryIntervalSec $RetryIntervalSec `
     -MaximumRetryDelaySeconds $MaximumRetryDelaySeconds -MaximumTotalRetryDelaySeconds $MaximumTotalRetryDelaySeconds `
-    -ConnectionTimeoutSeconds $ConnectionTimeoutSeconds -OperationTimeoutSeconds $OperationTimeoutSeconds -ResultValidator $ResultValidator
+    -ConnectionTimeoutSeconds $ConnectionTimeoutSeconds -OperationTimeoutSeconds $OperationTimeoutSeconds -MaximumDurationSeconds $MaximumDurationSeconds -ResultValidator $ResultValidator
 }
 
 function ConvertFrom-WinGetDownloadResponseHeader {
@@ -820,7 +826,7 @@ function Invoke-WinGetDeliveryOptimizationResponseRequest {
     [ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$ExpectedSha256,
     [Collections.IDictionary]$Header,
     [ValidateRange(1, 3600)][int]$NoProgressTimeoutSeconds = 60,
-    [ValidateRange(0, 86400)][int]$MaximumDurationSeconds = 3600,
+    [ValidateRange(0, 86400)][int]$MaximumDurationSeconds = 600,
     [Alias('TimeoutSec')][ValidateRange(0, [int]::MaxValue)][int]$ConnectionTimeoutSeconds = 15,
     [ValidateRange(0, [int]::MaxValue)][int]$OperationTimeoutSeconds = 15,
     [ValidateRange(0, [int]::MaxValue)][int]$MaximumRetryCount = 3,
@@ -1001,7 +1007,7 @@ function Get-WinGetDeliveryOptimizationRedirectedUrl {
     [ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$ExpectedSha256,
     [Collections.IDictionary]$Header,
     [ValidateRange(1, 3600)][int]$NoProgressTimeoutSeconds = 60,
-    [ValidateRange(0, 86400)][int]$MaximumDurationSeconds = 3600,
+    [ValidateRange(0, 86400)][int]$MaximumDurationSeconds = 600,
     [Alias('TimeoutSec')][ValidateRange(0, [int]::MaxValue)][int]$ConnectionTimeoutSeconds = 15,
     [ValidateRange(0, [int]::MaxValue)][int]$OperationTimeoutSeconds = 15,
     [ValidateRange(0, [int]::MaxValue)][int]$MaximumRetryCount = 3,
@@ -1058,7 +1064,7 @@ function Get-WinGetDeliveryOptimizationResponseHeader {
     [ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$ExpectedSha256,
     [Collections.IDictionary]$Header,
     [ValidateRange(1, 3600)][int]$NoProgressTimeoutSeconds = 60,
-    [ValidateRange(0, 86400)][int]$MaximumDurationSeconds = 3600,
+    [ValidateRange(0, 86400)][int]$MaximumDurationSeconds = 600,
     [Alias('TimeoutSec')][ValidateRange(0, [int]::MaxValue)][int]$ConnectionTimeoutSeconds = 15,
     [ValidateRange(0, [int]::MaxValue)][int]$OperationTimeoutSeconds = 15,
     [ValidateRange(0, [int]::MaxValue)][int]$MaximumRetryCount = 3,
@@ -1321,7 +1327,7 @@ function Test-WinGetInstallerDownload {
     [Collections.IDictionary]$Header,
     [string]$Proxy,
     [ValidateRange(1, 3600)][int]$NoProgressTimeoutSeconds = 60,
-    [ValidateRange(0, 86400)][int]$MaximumDurationSeconds = 3600,
+    [ValidateRange(0, 86400)][int]$MaximumDurationSeconds = 600,
     [Alias('TimeoutSec')][ValidateRange(0, [int]::MaxValue)][int]$ConnectionTimeoutSeconds = 15,
     [ValidateRange(0, [int]::MaxValue)][int]$OperationTimeoutSeconds = 15,
     [ValidateRange(0, [int]::MaxValue)][int]$MaximumRetryCount = 3,
@@ -1444,15 +1450,17 @@ function Test-WinGetInstallerDownload {
   }
 }
 
-Register-HttpInstallerTransport `
-  -Probe { param([hashtable]$Arguments) Get-WinGetWinINetResponseHeader @Arguments } `
-  -Download { param([hashtable]$Arguments) Invoke-WinGetInstallerDownload @Arguments } `
-  -ConvertHeaders { param($Result, [uri]$Uri) ConvertFrom-WinGetDownloadResponseHeader -Result $Result -Uri $Uri } `
-  -TestCompleteRangeArtifact {
-    param([IO.FileInfo]$File, $Observation)
-    return $Observation.GetType().FullName -ceq 'Dumplings.WinGetDownload.DownloadResult' -and
-      $Observation.Method -ceq 'DeliveryOptimization' -and $Observation.Success -and $Observation.Completed -and
-      $null -ne $Observation.ContentLength -and $Observation.BytesDownloaded -eq $File.Length
-  }
+if (Get-Command -Name Register-HttpInstallerTransport -ErrorAction Ignore) {
+  Register-HttpInstallerTransport `
+    -Probe { param([hashtable]$Arguments) Get-WinGetWinINetResponseHeader @Arguments } `
+    -Download { param([hashtable]$Arguments) Invoke-WinGetInstallerDownload @Arguments } `
+    -ConvertHeaders { param($Result, [uri]$Uri) ConvertFrom-WinGetDownloadResponseHeader -Result $Result -Uri $Uri } `
+    -TestCompleteRangeArtifact {
+      param([IO.FileInfo]$File, $Observation)
+      return $Observation.GetType().FullName -ceq 'Dumplings.WinGetDownload.DownloadResult' -and
+        $Observation.Method -ceq 'DeliveryOptimization' -and $Observation.Success -and $Observation.Completed -and
+        $null -ne $Observation.ContentLength -and $Observation.BytesDownloaded -eq $File.Length
+    }
+}
 
 Export-ModuleMember -Function New-WinGetHttpRangeStream, Get-WinGetDownloadUserAgent, Get-WinGetWinINetRedirectedUrl, Get-WinGetDeliveryOptimizationRedirectedUrl, Get-WinGetWinINetResponseHeader, Get-WinGetDeliveryOptimizationResponseHeader, ConvertFrom-WinGetDownloadResponseHeader, Invoke-WinGetWinINetDownload, Invoke-WinGetDeliveryOptimizationDownload, Invoke-WinGetInstallerDownload, Test-WinGetInstallerDownload

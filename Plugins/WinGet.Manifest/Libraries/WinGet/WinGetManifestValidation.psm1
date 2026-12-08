@@ -536,6 +536,48 @@ function Test-WinGetManifestSchemaHeaders {
   return $Diagnostics.ToArray()
 }
 
+function Test-WinGetManifestFieldOrder {
+  <#
+  .SYNOPSIS
+    Emit Warning diagnostics when a physical manifest's keys diverge from canonical schema property order.
+  #>
+  param (
+    [object[]]$Documents,
+    [string]$ManifestVersion
+  )
+
+  $Diagnostics = [System.Collections.Generic.List[object]]::new()
+  if ((Resolve-WinGetManifestSchemaVersion $ManifestVersion) -ceq '0.1.0') { return $Diagnostics.ToArray() }
+
+  foreach ($Document in $Documents) {
+    if ($Document.ManifestType -cin @('shadow', 'merged', 'unknown')) { continue }
+    if ($Document.TypedData -isnot [System.Collections.IDictionary]) { continue }
+    $Schema = try { Get-WinGetManifestSchema -ManifestType $Document.ManifestType -ManifestVersion $ManifestVersion -Raw } catch { $null }
+    if ($null -eq $Schema -or -not ($Schema['properties'] -is [System.Collections.IDictionary])) { continue }
+
+    $OrderMap = [System.Collections.Generic.Dictionary[string, int]]::new([System.StringComparer]::Ordinal)
+    $Position = 0
+    foreach ($SchemaKey in $Schema['properties'].Keys) {
+      $OrderMap[[string]$SchemaKey] = $Position++
+    }
+
+    $LastIndex = -1
+    $LastKey = $null
+    foreach ($Key in $Document.TypedData.Keys) {
+      $KeyName = [string]$Key
+      $Index = 0
+      if (-not $OrderMap.TryGetValue($KeyName, [ref]$Index)) { continue }
+      if ($Index -lt $LastIndex) {
+        $Diagnostics.Add((New-WinGetManifestDiagnostic -Severity Warning -Id ManifestFieldOrderMismatch -Message "Field '${KeyName}' appears after '${LastKey}', which diverges from the canonical WinGet schema order." -Field $KeyName -Value $KeyName -File $Document.FileName))
+      } else {
+        $LastIndex = $Index
+        $LastKey = $KeyName
+      }
+    }
+  }
+  return $Diagnostics.ToArray()
+}
+
 function Merge-WinGetManifestValidationSet {
   <#
   .SYNOPSIS
@@ -1143,6 +1185,9 @@ function Get-WinGetManifestValidationResult {
       # Schema headers are warnings from manifest version 1.7 onward, matching
       # winget validate's strict-warning exit option.
       $Diagnostics.AddRange(@(Test-WinGetManifestSchemaHeaders -Documents $Documents -ManifestVersion $InputResult.ManifestVersion))
+      if ($PSCmdlet.ParameterSetName -ceq 'Path') {
+        $Diagnostics.AddRange(@(Test-WinGetManifestFieldOrder -Documents $Documents -ManifestVersion $InputResult.ManifestVersion))
+      }
     }
   }
 
