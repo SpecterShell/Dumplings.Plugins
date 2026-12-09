@@ -158,7 +158,7 @@ function Get-YamlSchemaValue {
         if (-not $AllowNetworkReference) {
           throw "Network schema reference '${ReferenceSource}' is disabled"
         }
-        $ReferenceSchema = Invoke-RestMethod -Uri $ReferenceUri -Method Get
+        $ReferenceSchema = Invoke-RestMethod -Uri $ReferenceUri -Method Get -ConnectionTimeoutSeconds 15 -OperationTimeoutSeconds 30
         if ($ReferenceSchema -isnot [System.Collections.IDictionary]) {
           $ReferenceSchema = $ReferenceSchema | ConvertTo-Json -Depth 100 | ConvertFrom-Json -AsHashtable
         }

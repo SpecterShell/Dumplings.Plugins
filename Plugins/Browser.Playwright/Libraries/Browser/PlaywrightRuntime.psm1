@@ -135,7 +135,7 @@ function Save-DumplingsPlaywrightRuntime {
   try {
     for ($Attempt = 1; $Attempt -le $MaximumRetryCount; $Attempt++) {
       try {
-        Invoke-WebRequest -Uri $Lock.PackageUri -OutFile $PackagePath -MaximumRetryCount 0 -ErrorAction Stop
+        Invoke-WebRequest -Uri $Lock.PackageUri -OutFile $PackagePath -ConnectionTimeoutSeconds 30 -OperationTimeoutSeconds 300 -MaximumRetryCount 0 -ErrorAction Stop
         $LastError = $null
         break
       } catch {
