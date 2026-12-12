@@ -731,4 +731,141 @@ function Get-PEManagedTargetFramework {
   }
 }
 
-Export-ModuleMember -Function Read-PEFileBytes, Read-PEUInt16, Read-PEUInt32, Read-PEUInt64, Convert-PEVirtualAddressToFileOffset, Get-PEMachineName, Get-PESubsystemName, Get-PELayout, Get-PESubsystemInfo, Get-PERequestedExecutionLevel, Get-PEOverlayOffset, Get-PEResourceInfo, Get-PEManagedResourceInfo, Read-PEResourceData, Get-PEVersionStringTable, Export-PEResourceData, Get-PEDataDirectory, Get-PEImportedDll, Get-PEDelayImportedDll, Get-PEClrHeader, Get-PEManagedTargetFramework, Get-PEPartialInfo
+function Get-InstallerPortableAuthenticodeMetadata {
+  <#
+  .SYNOPSIS
+    Extract embedded Authenticode CMS signer metadata from a PE or AppX/MSIX file without OS WinVerifyTrust.
+  .DESCRIPTION
+    Performs bounded cross-platform decoding of either the PE IMAGE_DIRECTORY_ENTRY_SECURITY
+    PKCS#7 blob or the AppX/MSIX AppxSignature.p7x PKCX-framed CMS blob. Never fabricates a
+    Valid trust verdict and never reports Unsigned/NotSigned when parsing fails.
+  .OUTPUTS
+    Ordered dictionary with Status (SignedUnverified, NoEmbeddedSignature, ExtractionError),
+    Format (PE, AppxPackage, AppxBundle, Unknown), and optional CertificateSha256, Subject, Issuer.
+  #>
+  [CmdletBinding()]
+  [OutputType([Collections.IDictionary])]
+  param (
+    [Parameter(Mandatory)][string]$Path,
+    [ValidateRange(65536, 16777216)][int]$MaximumSignatureBytes = 4194304
+  )
+
+  $Result = [ordered]@{ Status = 'ExtractionError'; Format = 'Unknown' }
+  $Stream = $null
+  $View = $null
+  $Archive = $null
+  $EntryStream = $null
+  $SignerCert = $null
+  try {
+    Import-InstallerInfrastructure
+    $File = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if ($File -isnot [IO.FileInfo] -or $File.Length -lt 4) { return $Result }
+
+    $Stream = [IO.File]::Open($File.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    $Magic = [byte[]]::new(8)
+    $MagicRead = $Stream.Read($Magic, 0, 8)
+    if ($MagicRead -lt 4) { return $Result }
+    $Stream.Position = 0
+
+    $Pkcs7 = $null
+    if ($Magic[0] -eq 0x4D -and $Magic[1] -eq 0x5A) {
+      # PE image: inspect IMAGE_DIRECTORY_ENTRY_SECURITY via PEImageReader.
+      if (-not ([Management.Automation.PSTypeName]'Dumplings.InstallerInfrastructure.PEImageReader').Type) {
+        return $Result
+      }
+      $Layout = [Dumplings.InstallerInfrastructure.PEImageReader]::ReadLayout($Stream, $false)
+      if ($null -eq $Layout) { return $Result }
+      $Result.Format = 'PE'
+      $SecurityDir = $null
+      if ($Layout.DataDirectories -and $Layout.DataDirectories.ContainsKey('Certificate')) {
+        $SecurityDir = $Layout.DataDirectories['Certificate']
+      }
+      if ($null -eq $SecurityDir -or [uint32]$SecurityDir.Size -eq 0 -or [long]$SecurityDir.Offset -le 0) {
+        $Result.Status = 'NoEmbeddedSignature'
+        return $Result
+      }
+      $Pkcs7 = [Dumplings.InstallerInfrastructure.PEImageReader]::ReadSecurityCertificateBytes($Stream, $Layout, $MaximumSignatureBytes, $false)
+      if ($null -eq $Pkcs7 -or $Pkcs7.Length -eq 0) { return $Result }
+    } elseif ($Magic[0] -eq 0x50 -and $Magic[1] -eq 0x4B -and $Magic[2] -eq 0x03 -and $Magic[3] -eq 0x04) {
+      # AppX/MSIX package or bundle: use shared OPC structural inspection + PKCX-framed AppxSignature.p7x.
+      $View = New-BoundedReadStream -Stream $Stream -Offset 0 -Length $Stream.Length -LeaveOpen -MaximumReadBytes 16777216
+      $Archive = [IO.Compression.ZipArchive]::new($View, [IO.Compression.ZipArchiveMode]::Read, $true)
+      $Structure = Get-InstallerZipPackageStructure -Archive $Archive
+      if ($Structure.Kind -ceq 'PlainZip') {
+        $Result.Format = 'Zip'
+        $Result.Status = 'UnsupportedFormat'
+        return $Result
+      }
+      $Result.Format = $Structure.Kind
+      if ($Structure.HasDuplicateCorePart) { return $Result }
+      if (-not $Structure.HasSignaturePart -or $null -eq $Structure.SignatureEntry) {
+        $Result.Status = 'NoEmbeddedSignature'
+        return $Result
+      }
+      $SignatureEntry = $Structure.SignatureEntry
+      if ($SignatureEntry.Length -le 4 -or $SignatureEntry.Length -gt $MaximumSignatureBytes) {
+        return $Result
+      }
+      $EntryStream = $SignatureEntry.Open()
+      $Mem = [IO.MemoryStream]::new()
+      try {
+        $null = [Dumplings.InstallerInfrastructure.BinaryIO]::CopyBounded($EntryStream, $Mem, $MaximumSignatureBytes, $SignatureEntry.Length)
+        if ($EntryStream.ReadByte() -ge 0) { return $Result }
+        $RawP7x = $Mem.ToArray()
+      } finally {
+        $Mem.Dispose()
+      }
+      # AppxSignature.p7x must start with the 4-byte ASCII 'PKCX' header followed by DER CMS SignedData.
+      if ($RawP7x.Length -le 4 -or $RawP7x[0] -ne 0x50 -or $RawP7x[1] -ne 0x4B -or $RawP7x[2] -ne 0x43 -or $RawP7x[3] -ne 0x58) {
+        return $Result
+      }
+      $Pkcs7 = [byte[]]::new($RawP7x.Length - 4)
+      [Array]::Copy($RawP7x, 4, $Pkcs7, 0, $Pkcs7.Length)
+    } elseif ($MagicRead -ge 8 -and $Magic[0] -eq 0xD0 -and $Magic[1] -eq 0xCF -and $Magic[2] -eq 0x11 -and $Magic[3] -eq 0xE0 -and $Magic[4] -eq 0xA1 -and $Magic[5] -eq 0xB1 -and $Magic[6] -eq 0x1A -and $Magic[7] -eq 0xE1) {
+      # OLE Compound File (MSI/MSP/MST): portable Authenticode extraction is not yet implemented.
+      $Result.Format = 'CompoundFile'
+      $Result.Status = 'UnsupportedFormat'
+      return $Result
+    } elseif ($Magic[0] -eq 0x4D -and $Magic[1] -eq 0x53 -and $Magic[2] -eq 0x43 -and $Magic[3] -eq 0x46) {
+      # Cabinet (CAB)
+      $Result.Format = 'Cabinet'
+      $Result.Status = 'UnsupportedFormat'
+      return $Result
+    } elseif ($File.Extension.ToLowerInvariant() -cin @('.ps1', '.psm1', '.psd1', '.ps1xml', '.cat')) {
+      $Result.Format = $File.Extension.TrimStart('.').ToUpperInvariant()
+      $Result.Status = 'UnsupportedFormat'
+      return $Result
+    } else {
+      return $Result
+    }
+
+    if (-not ([Management.Automation.PSTypeName]'System.Security.Cryptography.Pkcs.SignedCms').Type) {
+      $PkcsDll = Join-Path $PSHOME 'System.Security.Cryptography.Pkcs.dll'
+      if ([IO.File]::Exists($PkcsDll)) { $null = [Reflection.Assembly]::LoadFrom($PkcsDll) }
+    }
+    if (-not ([Management.Automation.PSTypeName]'System.Security.Cryptography.Pkcs.SignedCms').Type) {
+      return $Result
+    }
+    $Cms = [System.Security.Cryptography.Pkcs.SignedCms]::new()
+    $Cms.Decode($Pkcs7)
+    if ($Cms.SignerInfos.Count -eq 0 -or $null -eq $Cms.SignerInfos[0].Certificate) {
+      return $Result
+    }
+    $SignerCert = $Cms.SignerInfos[0].Certificate
+    $Result.Status = 'SignedUnverified'
+    $Result.CertificateSha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($SignerCert.RawData))
+    $Result.Subject = [string]$SignerCert.Subject
+    $Result.Issuer = [string]$SignerCert.Issuer
+    return $Result
+  } catch {
+    return [ordered]@{ Status = 'ExtractionError'; Format = $Result.Format }
+  } finally {
+    if ($SignerCert -is [IDisposable]) { $SignerCert.Dispose() }
+    if ($EntryStream) { $EntryStream.Dispose() }
+    if ($Archive) { $Archive.Dispose() }
+    if ($View) { $View.Dispose() }
+    if ($Stream) { $Stream.Dispose() }
+  }
+}
+
+Export-ModuleMember -Function Read-PEFileBytes, Read-PEUInt16, Read-PEUInt32, Read-PEUInt64, Convert-PEVirtualAddressToFileOffset, Get-PEMachineName, Get-PESubsystemName, Get-PELayout, Get-PESubsystemInfo, Get-PERequestedExecutionLevel, Get-PEOverlayOffset, Get-PEResourceInfo, Get-PEManagedResourceInfo, Read-PEResourceData, Get-PEVersionStringTable, Export-PEResourceData, Get-PEDataDirectory, Get-PEImportedDll, Get-PEDelayImportedDll, Get-PEClrHeader, Get-PEManagedTargetFramework, Get-PEPartialInfo, Get-InstallerPortableAuthenticodeMetadata

@@ -35,20 +35,32 @@ Describe 'Authenticode observation contract' {
     [IO.File]::WriteAllText($Path, '# unsigned test')
   }
   It 'reads a real signed host executable without executing or modifying it' {
-    $Result = Get-InstallerSignatureObservation -Path (Join-Path $PSHOME 'pwsh.exe')
+    if (-not $IsWindows) { Set-ItResult -Skipped -Because 'Windows Authenticode API test requires Windows.'; return }
+    $PwshExe = Join-Path $PSHOME 'pwsh.exe'
+    $Result = Get-InstallerSignatureObservation -Path $PwshExe
     $Result.Presence | Should -Be 'Signed'
     $Result.CertificateSha256 | Should -Match '^[A-F0-9]{64}$'
     $Result.Subject | Should -Match 'Microsoft'
+
+    # Portable CMS mode must decode embedded signer metadata independently as UnverifiedPortable.
+    $Portable = Get-InstallerSignatureObservation -Path $PwshExe -PortableOnly
+    $Portable.Presence | Should -BeExactly 'Signed'
+    $Portable.VerificationStatus | Should -BeExactly 'UnverifiedPortable'
+    $Portable.CertificateSha256 | Should -Match '^[A-F0-9]{64}$'
+    $Portable.Subject | Should -Match 'Microsoft'
   }
   It 'reports an actually unsigned script' {
+    if (-not $IsWindows) { Set-ItResult -Skipped -Because 'Windows Authenticode API test requires Windows.'; return }
     (Get-InstallerSignatureObservation $Path).Presence | Should -Be 'Unsigned'
   }
   It 'recognizes a signed executable in an extensionless download cache file' {
+    if (-not $IsWindows) { Set-ItResult -Skipped -Because 'Windows Authenticode API test requires Windows.'; return }
     $Cached = Join-Path $TestDrive 'download'
     Copy-Item -LiteralPath (Join-Path $PSHOME 'pwsh.exe') -Destination $Cached
     (Get-InstallerSignatureObservation $Cached).Presence | Should -Be 'Signed'
   }
   It 'keeps extraction exceptions unknown' {
+    if (-not $IsWindows) { Set-ItResult -Skipped -Because 'Windows Authenticode API test requires Windows.'; return }
     Mock Get-AuthenticodeSignature -ModuleName InstallerSignature { throw 'read failure' }
     $Result = Get-InstallerSignatureObservation $Path
     $Result.Presence | Should -Be 'Unknown'
@@ -57,12 +69,14 @@ Describe 'Authenticode observation contract' {
   It 'keeps unsupported or failed verification without a signer unknown' -ForEach @(
     @{ Status = 'UnknownError' }, @{ Status = 'NotSupportedFileFormat' }, @{ Status = 'HashMismatch' }, @{ Status = 'Incompatible' }
   ) {
+    if (-not $IsWindows) { Set-ItResult -Skipped -Because 'Windows Authenticode API test requires Windows.'; return }
     Mock Get-AuthenticodeSignature -ModuleName InstallerSignature { [pscustomobject]@{ Status = $Status; SignatureType = 'None'; SignerCertificate = $null } }
     $Result = Get-InstallerSignatureObservation $Path
     $Result.Presence | Should -Be 'Unknown'
     $Result.VerificationStatus | Should -Be $Status
   }
   It 'records certificate identity independently of verification success' {
+    if (-not $IsWindows) { Set-ItResult -Skipped -Because 'Windows Authenticode API test requires Windows.'; return }
     Mock Get-AuthenticodeSignature -ModuleName InstallerSignature {
       [pscustomobject]@{ Status = 'NotTrusted'; SignatureType = 'Authenticode'; SignerCertificate = [pscustomobject]@{ RawData = [byte[]](1, 2); Subject = 'Publisher'; Issuer = 'CA' } }
     }
@@ -238,10 +252,19 @@ Describe 'PackageTask signer history and warnings' {
     $Global:DumplingsPreference.EnableWrite = $true
     Write-DumplingsTaskState -Context $Task
     $Before = Get-Content -LiteralPath $Task.WrittenStatePath -Raw
-    $Lock = [IO.File]::Open($Task.WrittenStatePath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
-    try {
+    if ($IsWindows) {
+      $Lock = [IO.File]::Open($Task.WrittenStatePath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+      try {
+        Register-PackageTaskInstallerSignature -Task $Task -Installer $Task.CurrentState.Installer[0] -Path $Path
+      } finally { $Lock.Dispose() }
+    } else {
+      Mock ConvertTo-Yaml -ModuleName InstallerSignature {
+        param($OutFile)
+        [IO.File]::WriteAllText($OutFile, 'partial-staging-output')
+        throw 'simulated write failure'
+      }
       Register-PackageTaskInstallerSignature -Task $Task -Installer $Task.CurrentState.Installer[0] -Path $Path
-    } finally { $Lock.Dispose() }
+    }
     (Get-Content -LiteralPath $Task.WrittenStatePath -Raw) | Should -BeExactly $Before
     @(Get-ChildItem -LiteralPath $Task.Path -File).Count | Should -Be 3
     $Task.Logs -join '\n' | Should -Match 'Could not save installer signature observations'
@@ -415,7 +438,7 @@ Describe 'Signer observations in manifest downloads and reuse' {
     Should -Invoke Invoke-WinGetInstallerDownload -ModuleName WinGetManifestUpdate -Times 1 -Exactly
     Should -Invoke Get-InstallerSignatureObservation -ModuleName InstallerSignature -Times 1 -Exactly
   }
-  It 'keeps a ZIP container and the selected nested payload separate and cleans extraction' {
+  It 'skips the outer ZIP container, observes the selected nested payload, and cleans extraction' {
     $OldInstaller.InstallerType = 'zip'
     $OldInstaller['NestedInstallerType'] = 'msi'
     $OldInstaller['NestedInstallerFiles'] = @([ordered]@{ RelativeFilePath = 'payload/setup.msi' })
@@ -424,18 +447,28 @@ Describe 'Signer observations in manifest downloads and reuse' {
     Mock Expand-TempArchive -ModuleName WinGetManifestUpdate {
       $Root = New-Item (Join-Path $TestDrive 'expanded') -ItemType Directory -Force
       $Payload = New-Item (Join-Path $Root 'payload') -ItemType Directory -Force
-      [IO.File]::WriteAllBytes((Join-Path $Payload 'setup.msi'), [byte[]](4, 5, 6))
-      $Root.FullName
+      $MsiFile = Join-Path $Payload 'setup.msi'
+      [IO.File]::WriteAllBytes($MsiFile, [byte[]](4, 5, 6))
+      [pscustomobject]@{
+        RootPath       = $Root.FullName
+        ExtractedPaths = [ordered]@{ 'payload/setup.msi' = $MsiFile }
+        Files          = @([IO.FileInfo]::new($MsiFile))
+        MissingPaths   = @()
+        ExpandedBytes  = 3L
+        EntryCount     = 1
+      }
     }
     Mock Get-WinGetKnownInstallerManifestInfo -ModuleName WinGetManifestUpdate {
       [pscustomobject]@{ DetectedInstallerType = 'msi'; ParserName = 'Test'; Diagnostics = @(); InputObject = [ordered]@{} }
     }
     $null = Update-WinGetManifest -Manifest $Manifest -PackageVersion '2.0' -InstallerEntries $Task.CurrentState.Installer -SignatureTask $Task -Logger (New-DumplingsTaskLogger -Context $Task)
-    $Task.InstallerSignatureRecords.Count | Should -Be 2
-    Should -Invoke Get-InstallerSignatureObservation -ModuleName InstallerSignature -Times 2 -Exactly
+    $Task.InstallerSignatureRecords.Count | Should -Be 1
+    $ExpectedKey = Get-InstallerSignatureVariantKey -Installer $OldInstaller -Role Nested
+    $Task.InstallerSignatureRecords.Contains($ExpectedKey) | Should -BeTrue
+    Should -Invoke Get-InstallerSignatureObservation -ModuleName InstallerSignature -Times 1 -Exactly
     Test-Path -LiteralPath (Join-Path $TestDrive 'expanded') | Should -BeFalse
   }
-  It 'leaves nested coverage unobserved when analysis is skipped' {
+  It 'leaves ZIP container and nested coverage unobserved when analysis is skipped' {
     $OldInstaller.InstallerType = 'zip'
     $OldInstaller['NestedInstallerType'] = 'msi'
     $OldInstaller['NestedInstallerFiles'] = @([ordered]@{ RelativeFilePath = 'payload/setup.msi' })
@@ -443,13 +476,521 @@ Describe 'Signer observations in manifest downloads and reuse' {
     $Task.CurrentState.Installer = @([ordered]@{ InstallerUrl = 'https://example.test/2/setup.zip' })
     Mock Expand-TempArchive -ModuleName WinGetManifestUpdate { throw 'must not extract' }
     $null = Update-WinGetManifest -Manifest $Manifest -PackageVersion '2.0' -InstallerEntries $Task.CurrentState.Installer -SignatureTask $Task -SkipInstallerAnalysis -Logger (New-DumplingsTaskLogger -Context $Task)
-    $Task.InstallerSignatureRecords.Count | Should -Be 1
+    $Task.InstallerSignatureRecords.Count | Should -Be 0
     Should -Invoke Expand-TempArchive -ModuleName WinGetManifestUpdate -Times 0 -Exactly
+    Should -Invoke Get-InstallerSignatureObservation -ModuleName InstallerSignature -Times 0 -Exactly
   }
   It 'does not download when a supplied hash has no local artifact' {
     $Task.CurrentState.Installer[0]['InstallerSha256'] = 'B' * 64
     $null = Update-WinGetManifest -Manifest $Manifest -PackageVersion '2.0' -InstallerEntries $Task.CurrentState.Installer -SignatureTask $Task -SkipInstallerAnalysis -Logger (New-DumplingsTaskLogger -Context $Task)
     $Task.InstallerSignatureRecords.Count | Should -Be 0
     Should -Invoke Invoke-WinGetInstallerDownload -ModuleName WinGetManifestUpdate -Times 0 -Exactly
+  }
+}
+
+Describe 'Exact ZIP extraction, portable multi-payload signatures, AppX aliases, and portable CMS safety' {
+  BeforeAll {
+    function New-TestZipArchive {
+      param ([string]$DestinationPath, [Collections.IDictionary]$Entries)
+      if (Test-Path -LiteralPath $DestinationPath) { Remove-Item -LiteralPath $DestinationPath -Force }
+      $Zip = [IO.Compression.ZipFile]::Open($DestinationPath, [IO.Compression.ZipArchiveMode]::Create)
+      try {
+        foreach ($Name in $Entries.Keys) {
+          $Entry = $Zip.CreateEntry($Name)
+          $Stream = $Entry.Open()
+          try {
+            $Bytes = $Entries[$Name]
+            if ($Bytes -is [string]) { $Bytes = [Text.Encoding]::UTF8.GetBytes($Bytes) }
+            $Stream.Write($Bytes, 0, $Bytes.Length)
+          } finally {
+            $Stream.Dispose()
+          }
+        }
+      } finally {
+        $Zip.Dispose()
+      }
+      return $DestinationPath
+    }
+  }
+
+  It 'extracts only exact relative paths (never basename matches), rejects duplicates/traversal, and enforces one aggregate byte budget' {
+    $ZipPath = Join-Path $TestDrive 'exact-select.zip'
+    $null = New-TestZipArchive -DestinationPath $ZipPath -Entries ([ordered]@{
+        'uv.exe'       = [byte[]]@(0x4D, 0x5A, 1, 2, 3, 4)
+        'other/uv.exe' = [byte[]]@(0x4D, 0x5A, 9, 9, 9, 9)
+        'uvx.exe'      = [byte[]]@(0x4D, 0x5A, 5, 6, 7, 8)
+      })
+
+    $Res = Expand-TempArchive -Path $ZipPath -ExactRelativePath @('uv.exe') -PassThru
+    try {
+      $Res.EntryCount | Should -Be 1
+      $Res.ExtractedPaths.Contains('uv.exe') | Should -BeTrue
+      Test-Path -LiteralPath $Res.ExtractedPaths['uv.exe'] | Should -BeTrue
+      Test-Path -LiteralPath (Join-Path $Res.RootPath 'other/uv.exe') | Should -BeFalse
+    } finally {
+      Remove-Item -LiteralPath $Res.RootPath -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    # Aggregate budget enforced across all selected members in one pass (6 + 6 = 12 > 10)
+    { Expand-TempArchive -Path $ZipPath -ExactRelativePath @('uv.exe', 'uvx.exe') -MaximumExpandedBytes 10 -PassThru } | Should -Throw '*output limit*'
+
+    # Traversal rejected
+    { Expand-TempArchive -Path $ZipPath -ExactRelativePath @('../uv.exe') -PassThru } | Should -Throw '*invalid segment*'
+
+    # Duplicate / case-colliding archive entries rejected
+    $DupZip = Join-Path $TestDrive 'dup-case.zip'
+    $DupEntries = [Collections.Specialized.OrderedDictionary]::new([StringComparer]::Ordinal)
+    $DupEntries['bin/App.exe'] = [byte[]]@(1, 2, 3)
+    $DupEntries['bin/app.exe'] = [byte[]]@(4, 5, 6)
+    $null = New-TestZipArchive -DestinationPath $DupZip -Entries $DupEntries
+    { Expand-TempArchive -Path $DupZip -ExactRelativePath @('bin/app.exe') -PassThru } | Should -Throw '*duplicate or case-colliding*'
+  }
+
+  It 'observes multiple portable ZIP executables with independent signers, stable reordered keys, and skips .cmd scripts' {
+    $Global:DumplingsPreference = [ordered]@{ EnableWrite = $false }
+    $ZipPath = Join-Path $TestDrive 'uv-bundle.zip'
+    $null = New-TestZipArchive -DestinationPath $ZipPath -Entries ([ordered]@{
+        'uv.exe'        = [byte[]]@(0x4D, 0x5A, 1, 1, 1, 1)
+        'uvx.exe'       = [byte[]]@(0x4D, 0x5A, 2, 2, 2, 2)
+        'uvw.exe'       = [byte[]]@(0x4D, 0x5A, 3, 3, 3, 3)
+        'other/uv.exe'  = [byte[]]@(0x4D, 0x5A, 9, 9, 9, 9)
+        'helper/run.cmd' = '@echo off'
+      })
+
+    $SignerByLeaf = @{
+      'uv.exe'  = [ordered]@{ Presence = 'Signed'; VerificationStatus = 'Valid'; SignatureType = 'Authenticode'; CertificateSha256 = '1' * 64; Subject = 'CN=Astral UV'; Issuer = 'CN=CA' }
+      'uvx.exe' = [ordered]@{ Presence = 'Signed'; VerificationStatus = 'Valid'; SignatureType = 'Authenticode'; CertificateSha256 = '2' * 64; Subject = 'CN=Astral UVX'; Issuer = 'CN=CA' }
+      'uvw.exe' = [ordered]@{ Presence = 'Unsigned'; VerificationStatus = 'NotSigned'; SignatureType = 'None' }
+    }
+    Mock Get-InstallerSignatureObservation -ModuleName InstallerSignature {
+      $Leaf = Split-Path $Path -Leaf
+      Copy-Object $SignerByLeaf[$Leaf]
+    }
+
+    $Task = New-SignatureTask -Name 'UvPortable'
+    $Url = 'https://example.test/0.13.15/uv-x64.zip'
+    $Task.CurrentState.Installer = @([ordered]@{ InstallerUrl = $Url })
+    $Manifest = New-WinGetManifestModel -PackageIdentifier 'Astral.Uv' -PackageVersion '0.13.14' -ManifestVersion '1.28.0' -InstallerDefaults ([ordered]@{}) -Installers @([ordered]@{
+          Architecture         = 'x64'
+          InstallerType        = 'zip'
+          NestedInstallerType  = 'portable'
+          NestedInstallerFiles = @(
+            [ordered]@{ RelativeFilePath = 'uvx.exe'; PortableCommandAlias = 'uvx' }
+            [ordered]@{ RelativeFilePath = 'uv.exe'; PortableCommandAlias = 'uv' }
+            [ordered]@{ RelativeFilePath = 'uvw.exe'; PortableCommandAlias = 'uvw' }
+            [ordered]@{ RelativeFilePath = 'helper/run.cmd'; PortableCommandAlias = 'run' }
+          )
+          InstallerUrl         = 'https://example.test/0.13.14/uv-x64.zip'
+        }) -DefaultLocalization ([ordered]@{ PackageLocale = 'en-US'; Publisher = 'Astral'; PackageName = 'uv'; License = 'MIT'; ShortDescription = 'uv' })
+
+    $null = Update-WinGetManifest -Manifest $Manifest -PackageVersion '0.13.15' -InstallerEntries $Task.CurrentState.Installer -InstallerFiles ([ordered]@{ $Url = $ZipPath }) -SignatureTask $Task -Logger (New-DumplingsTaskLogger -Context $Task)
+    $Task.InstallerSignatureRecords.Count | Should -Be 3
+    ($Task.Logs -join "`n") | Should -Not -Match 'signer changed|UnknownError'
+    Should -Invoke Get-InstallerSignatureObservation -ModuleName InstallerSignature -Times 3 -Exactly
+
+    # Reorder declarations in a subsequent run and verify identical keys + zero signer-change warnings.
+    $Task2 = New-SignatureTask -Name 'UvPortableReordered'
+    $Task2.LastState = [ordered]@{
+      Version             = '0.13.15'
+      Installer           = @([ordered]@{ InstallerUrl = $Url })
+      InstallerSignatures = [ordered]@{ SchemaVersion = 1; Variants = Copy-Object $Task.InstallerSignatureRecords }
+    }
+    $Url2 = 'https://example.test/0.13.16/uv-x64.zip'
+    $Task2.CurrentState.Installer = @([ordered]@{ InstallerUrl = $Url2 })
+    $Manifest2 = New-WinGetManifestModel -PackageIdentifier 'Astral.Uv' -PackageVersion '0.13.15' -ManifestVersion '1.28.0' -InstallerDefaults ([ordered]@{}) -Installers @([ordered]@{
+          Architecture         = 'x64'
+          InstallerType        = 'zip'
+          NestedInstallerType  = 'portable'
+          NestedInstallerFiles = @(
+            [ordered]@{ RelativeFilePath = 'uvw.exe'; PortableCommandAlias = 'uvw' }
+            [ordered]@{ RelativeFilePath = 'uv.exe'; PortableCommandAlias = 'uv' }
+            [ordered]@{ RelativeFilePath = 'uvx.exe'; PortableCommandAlias = 'uvx' }
+          )
+          InstallerUrl         = $Url
+        }) -DefaultLocalization ([ordered]@{ PackageLocale = 'en-US'; Publisher = 'Astral'; PackageName = 'uv'; License = 'MIT'; ShortDescription = 'uv' })
+    $null = Update-WinGetManifest -Manifest $Manifest2 -PackageVersion '0.13.16' -InstallerEntries $Task2.CurrentState.Installer -InstallerFiles ([ordered]@{ $Url2 = $ZipPath }) -SignatureTask $Task2 -Logger (New-DumplingsTaskLogger -Context $Task2)
+    $Task2.InstallerSignatureRecords.Count | Should -Be 3
+    ($Task2.InstallerSignatureRecords.Keys | Sort-Object) | Should -Be ($Task.InstallerSignatureRecords.Keys | Sort-Object)
+    ($Task2.Logs -join "`n") | Should -Not -Match 'signer changed|initializing signer baseline|UnknownError'
+  }
+
+  It 'handles Okular-style dual appx and zip/portable representations without cross-contaminating observations' {
+    $Global:DumplingsPreference = [ordered]@{ EnableWrite = $false }
+    $AppxPath = Join-Path $TestDrive 'okular-extensionless'
+    $null = New-TestZipArchive -DestinationPath $AppxPath -Entries ([ordered]@{
+        'AppxManifest.xml'    = '<Package />'
+        '[Content_Types].xml' = '<Types />'
+        'AppxBlockMap.xml'    = '<BlockMap />'
+        'bin/okular.exe'      = [byte[]]@(0x4D, 0x5A, 1, 2, 3)
+        'bin/kioworker.exe'   = [byte[]]@(0x4D, 0x5A, 4, 5, 6)
+      })
+
+    Mock Get-InstallerSignatureObservation -ModuleName InstallerSignature {
+      [ordered]@{ Presence = 'Signed'; VerificationStatus = 'Valid'; SignatureType = 'Authenticode'; CertificateSha256 = 'D' * 64; Subject = 'CN=KDE'; Issuer = 'CN=CA' }
+    }
+    Mock Get-WinGetKnownInstallerManifestInfo -ModuleName WinGetManifestUpdate {
+      [pscustomobject]@{ DetectedInstallerType = 'appx'; ParserName = 'Test'; Diagnostics = @(); InputObject = [ordered]@{} }
+    }
+
+    $Task = New-SignatureTask -Name 'OkularDual'
+    $AppxUrl = 'https://example.test/okular.appx'
+    $ZipUrl = 'https://example.test/okular.appx?_'
+    $Task.CurrentState.Installer = @(
+      [ordered]@{ Architecture = 'x64'; InstallerType = 'appx'; InstallerUrl = $AppxUrl }
+      [ordered]@{ Architecture = 'x64'; InstallerType = 'zip'; NestedInstallerType = 'portable'; InstallerUrl = $ZipUrl }
+    )
+    $Manifest = New-WinGetManifestModel -PackageIdentifier 'KDE.Okular.AppX' -PackageVersion '1.0' -ManifestVersion '1.28.0' -InstallerDefaults ([ordered]@{}) -Installers @(
+        [ordered]@{ Architecture = 'x64'; InstallerType = 'appx'; InstallerUrl = 'https://example.test/old.appx' }
+        [ordered]@{
+          Architecture         = 'x64'
+          InstallerType        = 'zip'
+          NestedInstallerType  = 'portable'
+          NestedInstallerFiles = @(
+            [ordered]@{ RelativeFilePath = 'bin\okular.exe' }
+            [ordered]@{ RelativeFilePath = 'bin\kioworker.exe' }
+          )
+          InstallerUrl         = 'https://example.test/old.appx?_'
+        }
+      ) -DefaultLocalization ([ordered]@{ PackageLocale = 'en-US'; Publisher = 'KDE'; PackageName = 'Okular'; License = 'GPL-2.0'; ShortDescription = 'Okular' })
+
+    $null = Update-WinGetManifest -Manifest $Manifest -PackageVersion '2.0' -InstallerEntries $Task.CurrentState.Installer -InstallerFiles ([ordered]@{ $AppxUrl = $AppxPath; $ZipUrl = $AppxPath }) -SignatureTask $Task -Logger (New-DumplingsTaskLogger -Context $Task)
+    $Task.InstallerSignatureRecords.Count | Should -Be 3
+    ($Task.Logs -join "`n") | Should -Not -Match 'UnknownError'
+  }
+
+  It 'suppresses cached plain ZIP downloads without extra warnings while preserving declared MSIX mismatch and cached EXE coverage' {
+    $Global:DumplingsPreference = [ordered]@{ EnableWrite = $false }
+    $PlainZip = Join-Path $TestDrive 'cached-plain-zip'
+    $null = New-TestZipArchive -DestinationPath $PlainZip -Entries ([ordered]@{ 'readme.txt' = 'plain zip' })
+    $ExeFile = Join-Path $TestDrive 'cached-app.exe'
+    [IO.File]::WriteAllBytes($ExeFile, [byte[]]@(0x4D, 0x5A, 0x90, 0x00))
+
+    Mock Get-InstallerSignatureObservation -ModuleName InstallerSignature {
+      [ordered]@{ Presence = 'Unknown'; VerificationStatus = 'UnknownError'; SignatureType = 'None' }
+    }
+
+    # Cached plain ZIP with broad selector (no InstallerType): suppressed cleanly
+    $TaskZip = New-SignatureTask -Name 'CachedZip'
+    $ZipUrl = 'https://example.test/cached.zip'
+    $TaskZip.CurrentState.Installer = @([ordered]@{ Architecture = 'x64'; InstallerUrl = $ZipUrl })
+    $TaskZip.InstallerFiles[$ZipUrl] = $PlainZip
+    Register-PackageTaskCachedInstallerSignature -Task $TaskZip
+    $TaskZip.InstallerSignatureRecords.Count | Should -Be 0
+    Should -Invoke Get-InstallerSignatureObservation -ModuleName InstallerSignature -Times 0 -Exactly
+
+    # Declared MSIX containing plain ZIP (MeetingOwl): NOT suppressed
+    $TaskMsix = New-SignatureTask -Name 'DeclaredMsixPlainZip'
+    $MsixUrl = 'https://example.test/latest/msix'
+    $TaskMsix.CurrentState.Installer = @([ordered]@{ Architecture = 'x64'; InstallerType = 'msix'; InstallerUrl = $MsixUrl })
+    $TaskMsix.InstallerFiles[$MsixUrl] = $PlainZip
+    Register-PackageTaskCachedInstallerSignature -Task $TaskMsix
+    $TaskMsix.InstallerSignatureRecords.Count | Should -Be 1
+    Should -Invoke Get-InstallerSignatureObservation -ModuleName InstallerSignature -Times 1 -Exactly
+
+    # Cached EXE without manifest update: retains existing coverage
+    $TaskExe = New-SignatureTask -Name 'CachedExe'
+    $ExeUrl = 'https://example.test/app.exe'
+    $TaskExe.CurrentState.Installer = @([ordered]@{ Architecture = 'x64'; InstallerUrl = $ExeUrl })
+    $TaskExe.InstallerFiles[$ExeUrl] = $ExeFile
+    Register-PackageTaskCachedInstallerSignature -Task $TaskExe
+    $TaskExe.InstallerSignatureRecords.Count | Should -Be 1
+    Should -Invoke Get-InstallerSignatureObservation -ModuleName InstallerSignature -Times 2 -Exactly
+  }
+
+  It 'surfaces sanitized signer subject, issuer, and short hash for Signed non-Valid observations without leaking control chars' {
+    $Global:DumplingsPreference = [ordered]@{ EnableWrite = $false }
+    $Task = New-SignatureTask -Name 'HydorDiagnostic'
+    $File = Join-Path $TestDrive 'hydor.exe'
+    [IO.File]::WriteAllBytes($File, [byte[]]@(0x4D, 0x5A, 1, 2))
+    Mock Get-InstallerSignatureObservation -ModuleName InstallerSignature {
+      [ordered]@{
+        Presence           = 'Signed'
+        VerificationStatus = 'UnknownError'
+        SignatureType      = 'Authenticode'
+        CertificateSha256  = '4DC1FAD9FD9D518247E88CB474BA4240771914917034163991C3D248FDC125D4'
+        Subject            = "CN=Developer ID Application: Christos`r`nSamarinas`t(TEST)"
+        Issuer             = "CN=Apple Developer ID`nCertification Authority"
+      }
+    }
+    Register-PackageTaskInstallerSignature -Task $Task -Installer $Task.CurrentState.Installer[0] -Path $File
+    $LogText = $Task.Logs -join "`n"
+    $LogText | Should -Match 'UnknownError \(presence Signed\)'
+    $LogText | Should -Match 'Developer ID Application: Christos Samarinas \(TEST\)'
+    $LogText | Should -Match 'Apple Developer ID Certification Authority'
+    $LogText | Should -Match '4DC1FAD9FD9D'
+    $LogText | Should -Not -Match "Christos`r`nSamarinas"
+    $Key = Get-InstallerSignatureVariantKey $Task.CurrentState.Installer[0]
+    $Task.InstallerSignatureRecords[$Key].Baseline | Should -BeNullOrEmpty
+  }
+
+  It 'keeps portable CMS failures non-unsigned and preserves Windows baselines in StateFormat 1 and 2' {
+    $BadFile = Join-Path $TestDrive 'corrupt-cms.exe'
+    [IO.File]::WriteAllBytes($BadFile, [byte[]]@(0x4D, 0x5A, 0x00, 0x01, 0x02))
+    $ObsBad = Get-InstallerSignatureObservation -Path $BadFile -PortableOnly
+    $ObsBad.Presence | Should -BeExactly 'Unknown'
+    $ObsBad.VerificationStatus | Should -BeExactly 'ExtractionError'
+
+    $BadAppx = Join-Path $TestDrive 'bad-p7x.msix'
+    $null = New-TestZipArchive -DestinationPath $BadAppx -Entries ([ordered]@{
+        'AppxManifest.xml'    = '<Package />'
+        '[Content_Types].xml' = '<Types />'
+        'AppxBlockMap.xml'    = '<BlockMap />'
+        'AppxSignature.p7x'   = 'NOTPKCXgarbage'
+      })
+    $ObsBadAppx = Get-InstallerSignatureObservation -Path $BadAppx -PortableOnly
+    $ObsBadAppx.Presence | Should -BeExactly 'Unknown'
+    $ObsBadAppx.VerificationStatus | Should -BeExactly 'ExtractionError'
+
+    # Signed Windows baseline followed by UnverifiedPortable observation preserves baseline in StateFormat 1 and 2
+    $ValidBaseline = [ordered]@{
+      Presence = 'Signed'; VerificationStatus = 'Valid'; SignatureType = 'Authenticode'
+      CertificateSha256 = 'A' * 64; Subject = 'CN=Trusted'; Issuer = 'CN=RootCA'
+    }
+    Mock Get-InstallerSignatureObservation -ModuleName InstallerSignature {
+      [ordered]@{
+        Presence = 'Signed'; VerificationStatus = 'UnverifiedPortable'; SignatureType = 'Authenticode'
+        CertificateSha256 = 'B' * 64; Subject = 'CN=PortableSigner'; Issuer = 'CN=RootCA'
+      }
+    }
+    foreach ($StateFormat in @(1, 2)) {
+      $Task = New-SignatureTask -Name "PortableState$StateFormat"
+      $Task.Config['StateFormat'] = $StateFormat
+      $Key = Get-InstallerSignatureVariantKey $Task.CurrentState.Installer[0]
+      $History = [ordered]@{ SchemaVersion = 1; Variants = [ordered]@{ $Key = [ordered]@{ Observation = $ValidBaseline; Baseline = $ValidBaseline } } }
+      if ($StateFormat -eq 2) {
+        $Task | Add-Member -NotePropertyName InstallerSignatureBaseline -NotePropertyValue $History -Force
+      } else {
+        $Task.LastState['InstallerSignatures'] = $History
+      }
+      Register-PackageTaskInstallerSignature -Task $Task -Installer $Task.CurrentState.Installer[0] -Path $BadFile
+      $Task.InstallerSignatureRecords[$Key].Baseline.CertificateSha256 | Should -BeExactly ('A' * 64)
+      $Task.InstallerSignatureRecords[$Key].Observation.VerificationStatus | Should -BeExactly 'UnverifiedPortable'
+    }
+  }
+
+  It 'creates and cleans an extension-bearing alias for extensionless AppX/MSIX packages on Windows, including hardlink copy fallback and failure cleanup' {
+    if (-not $IsWindows) { Set-ItResult -Skipped -Because 'Windows Authenticode SIP alias test only applies on Windows.'; return }
+    $SyntheticAppx = Join-Path $TestDrive 'extensionless-appx'
+    $null = New-TestZipArchive -DestinationPath $SyntheticAppx -Entries ([ordered]@{
+        'AppxManifest.xml'    = '<Package />'
+        '[Content_Types].xml' = '<Types />'
+        'AppxBlockMap.xml'    = '<BlockMap />'
+      })
+    $Script:CapturedVerifyPath = $null
+    Mock New-Item -ModuleName InstallerSignature -ParameterFilter { $ItemType -eq 'HardLink' } { throw 'HardLink unavailable' }
+    Mock Get-AuthenticodeSignature -ModuleName InstallerSignature {
+      $Script:CapturedVerifyPath = $LiteralPath
+      [pscustomobject]@{ Status = 'NotSigned'; SignatureType = 'None'; SignerCertificate = $null }
+    }
+    $Obs = Get-InstallerSignatureObservation -Path $SyntheticAppx -InstallerType 'msix' -SourceUri 'https://example.test/app.msix'
+    $Obs.Presence | Should -BeExactly 'Unsigned'
+    $Script:CapturedVerifyPath | Should -Match '\.msix$'
+    Test-Path -LiteralPath $Script:CapturedVerifyPath | Should -BeFalse
+    Test-Path -LiteralPath $SyntheticAppx | Should -BeTrue
+
+    # Failure during alias verification must still clean the alias directory and retain original file.
+    $Script:FailedAliasPath = $null
+    Mock Get-AuthenticodeSignature -ModuleName InstallerSignature {
+      $Script:FailedAliasPath = $LiteralPath
+      throw 'simulated verify failure'
+    }
+    $ObsFail = Get-InstallerSignatureObservation -Path $SyntheticAppx -InstallerType 'msix' -SourceUri 'https://example.test/app.msix'
+    $ObsFail.Presence | Should -BeExactly 'Unknown'
+    $ObsFail.VerificationStatus | Should -BeExactly 'ExtractionError'
+    $Script:FailedAliasPath | Should -Match '\.msix$'
+    Test-Path -LiteralPath $Script:FailedAliasPath | Should -BeFalse
+    Test-Path -LiteralPath $SyntheticAppx | Should -BeTrue
+  }
+
+  It 'supports ducaale.xh style dual aliases with dot-slash prefixes using one extracted file and two alias variant keys' {
+    $Global:DumplingsPreference = [ordered]@{ EnableWrite = $false }
+    $ZipPath = Join-Path $TestDrive 'xh-bundle.zip'
+    $null = New-TestZipArchive -DestinationPath $ZipPath -Entries ([ordered]@{
+        'xh-v0.25/xh.exe' = [byte[]]@(0x4D, 0x5A, 1, 2, 3, 4)
+      })
+    Mock Get-InstallerSignatureObservation -ModuleName InstallerSignature {
+      [ordered]@{ Presence = 'Signed'; VerificationStatus = 'Valid'; SignatureType = 'Authenticode'; CertificateSha256 = 'E' * 64; Subject = 'CN=Xh'; Issuer = 'CN=CA' }
+    }
+    $Task = New-SignatureTask -Name 'XhDualAlias'
+    $Url = 'https://example.test/v0.25/xh.zip'
+    $Task.CurrentState.Installer = @([ordered]@{ InstallerUrl = $Url })
+    $Manifest = New-WinGetManifestModel -PackageIdentifier 'ducaale.xh' -PackageVersion '0.24' -ManifestVersion '1.28.0' -InstallerDefaults ([ordered]@{}) -Installers @([ordered]@{
+          Architecture         = 'x64'
+          InstallerType        = 'zip'
+          NestedInstallerType  = 'portable'
+          NestedInstallerFiles = @(
+            [ordered]@{ RelativeFilePath = 'xh-v0.25\xh.exe'; PortableCommandAlias = 'xh' }
+            [ordered]@{ RelativeFilePath = '.\xh-v0.25\xh.exe'; PortableCommandAlias = 'xhs' }
+          )
+          InstallerUrl         = 'https://example.test/v0.24/xh.zip'
+        }) -DefaultLocalization ([ordered]@{ PackageLocale = 'en-US'; Publisher = 'ducaale'; PackageName = 'xh'; License = 'MIT'; ShortDescription = 'xh' })
+    $null = Update-WinGetManifest -Manifest $Manifest -PackageVersion '0.25' -InstallerEntries $Task.CurrentState.Installer -InstallerFiles ([ordered]@{ $Url = $ZipPath }) -SignatureTask $Task -Logger (New-DumplingsTaskLogger -Context $Task)
+    $Task.InstallerSignatureRecords.Count | Should -Be 2
+    Should -Invoke Get-InstallerSignatureObservation -ModuleName InstallerSignature -Times 1 -Exactly
+    ($Task.Logs -join "`n") | Should -Not -Match 'skipped|invalid|UnknownError'
+  }
+
+  It 'enforces one cumulative per-artifact expansion budget across shared ZIP variants and reuses overlapping extracted members' {
+    $Global:DumplingsPreference = [ordered]@{ EnableWrite = $false }
+    $ZipPath = Join-Path $TestDrive 'shared-multi-arch.zip'
+    $null = New-TestZipArchive -DestinationPath $ZipPath -Entries ([ordered]@{
+        'x64/app.exe'   = [byte[]]::new(8)
+        'arm64/app.exe' = [byte[]]::new(8)
+      })
+    Mock Get-InstallerSignatureObservation -ModuleName InstallerSignature {
+      [ordered]@{ Presence = 'Unsigned'; VerificationStatus = 'NotSigned'; SignatureType = 'None' }
+    }
+    # Cap toolkit archive expanded bytes to 12 so two 8-byte disjoint selections exceed budget (8 + 8 = 16 > 12).
+    Mock Get-InstallerToolkitLimits -ModuleName WinGetManifestUpdate {
+      [pscustomobject]@{ ArchiveMaximumExpandedBytes = 12L; ArchiveMaximumEntries = 100 }
+    }
+    $Task = New-SignatureTask -Name 'SharedBudget'
+    $Url = 'https://example.test/shared.zip'
+    $Task.CurrentState.Installer = @([ordered]@{ InstallerUrl = $Url })
+    $Manifest = New-WinGetManifestModel -PackageIdentifier 'Example.SharedZip' -PackageVersion '1.0' -ManifestVersion '1.28.0' -InstallerDefaults ([ordered]@{}) -Installers @(
+      [ordered]@{
+        Architecture         = 'x64'
+        InstallerType        = 'zip'
+        NestedInstallerType  = 'portable'
+        NestedInstallerFiles = @([ordered]@{ RelativeFilePath = 'x64/app.exe'; PortableCommandAlias = 'app' })
+        InstallerUrl         = 'https://example.test/old.zip'
+      }
+      [ordered]@{
+        Architecture         = 'arm64'
+        InstallerType        = 'zip'
+        NestedInstallerType  = 'portable'
+        NestedInstallerFiles = @([ordered]@{ RelativeFilePath = 'arm64/app.exe'; PortableCommandAlias = 'app' })
+        InstallerUrl         = 'https://example.test/old.zip'
+      }
+    ) -DefaultLocalization ([ordered]@{ PackageLocale = 'en-US'; Publisher = 'Example'; PackageName = 'Shared'; License = 'MIT'; ShortDescription = 'Shared' })
+    $null = Update-WinGetManifest -Manifest $Manifest -PackageVersion '2.0' -InstallerEntries $Task.CurrentState.Installer -InstallerFiles ([ordered]@{ $Url = $ZipPath }) -SignatureTask $Task -Logger (New-DumplingsTaskLogger -Context $Task)
+    # First variant (8 bytes <= 12) succeeds; second variant (8 + 8 > 12) is rejected non-fatally.
+    $Task.InstallerSignatureRecords.Count | Should -Be 1
+    ($Task.Logs -join "`n") | Should -Match 'Nested portable signature extraction skipped'
+
+    # Overlapping member across two variants reuses the already-extracted physical file (8 bytes total <= 12).
+    $TaskOverlap = New-SignatureTask -Name 'OverlapReuse'
+    $TaskOverlap.CurrentState.Installer = @([ordered]@{ InstallerUrl = $Url })
+    $ManifestOverlap = New-WinGetManifestModel -PackageIdentifier 'Example.Overlap' -PackageVersion '1.0' -ManifestVersion '1.28.0' -InstallerDefaults ([ordered]@{}) -Installers @(
+      [ordered]@{
+        Architecture         = 'x64'; Scope = 'user'
+        InstallerType        = 'zip'; NestedInstallerType = 'portable'
+        NestedInstallerFiles = @([ordered]@{ RelativeFilePath = 'x64/app.exe'; PortableCommandAlias = 'app' })
+        InstallerUrl         = 'https://example.test/old.zip'
+      }
+      [ordered]@{
+        Architecture         = 'x64'; Scope = 'machine'
+        InstallerType        = 'zip'; NestedInstallerType = 'portable'
+        NestedInstallerFiles = @([ordered]@{ RelativeFilePath = 'x64/app.exe'; PortableCommandAlias = 'app' })
+        InstallerUrl         = 'https://example.test/old.zip'
+      }
+    ) -DefaultLocalization ([ordered]@{ PackageLocale = 'en-US'; Publisher = 'Example'; PackageName = 'Overlap'; License = 'MIT'; ShortDescription = 'Overlap' })
+    $null = Update-WinGetManifest -Manifest $ManifestOverlap -PackageVersion '2.0' -InstallerEntries $TaskOverlap.CurrentState.Installer -InstallerFiles ([ordered]@{ $Url = $ZipPath }) -SignatureTask $TaskOverlap -Logger (New-DumplingsTaskLogger -Context $TaskOverlap)
+    $TaskOverlap.InstallerSignatureRecords.Count | Should -Be 2
+    ($TaskOverlap.Logs -join "`n") | Should -Not -Match 'Nested portable signature extraction skipped'
+  }
+
+  It 'rejects trailing-whitespace substitution, alternate data streams, reserved device names, missing required MSI declarations, and isolates malformed portable declarations' {
+    $SpaceZip = Join-Path $TestDrive 'space-name.zip'
+    $null = New-TestZipArchive -DestinationPath $SpaceZip -Entries ([ordered]@{ 'app.exe ' = [byte[]]@(1, 2, 3) })
+    { Expand-TempArchive -Path $SpaceZip -ExactRelativePath @('app.exe') -PassThru } | Should -Throw '*does not contain*'
+    { ConvertTo-NormalizedArchiveRelativePath -RelativePath 'bin/file:extra.exe' } | Should -Throw '*colon*'
+    { ConvertTo-NormalizedArchiveRelativePath -RelativePath 'bin/aux.exe' } | Should -Throw '*reserved Windows device name*'
+    { ConvertTo-NormalizedArchiveRelativePath -RelativePath 'app.exe ' } | Should -Throw '*whitespace*'
+
+    # Missing required nested MSI declaration must NOT invoke the MSI parser on the outer ZIP.
+    $Global:DumplingsPreference = [ordered]@{ EnableWrite = $false }
+    $ZipPath = Join-Path $TestDrive 'missing-msi-decl.zip'
+    $null = New-TestZipArchive -DestinationPath $ZipPath -Entries ([ordered]@{ 'uv.exe' = [byte[]]@(0x4D, 0x5A, 1, 2) })
+    Mock Get-WinGetKnownInstallerManifestInfo -ModuleName WinGetManifestUpdate { throw 'MSI parser must not run against outer ZIP' }
+    $TaskMissing = New-SignatureTask -Name 'MissingMsiDecl'
+    $Url = 'https://example.test/bad.zip'
+    $TaskMissing.CurrentState.Installer = @([ordered]@{ InstallerUrl = $Url })
+    $ManifestMissing = New-WinGetManifestModel -PackageIdentifier 'Example.BadZip' -PackageVersion '1.0' -ManifestVersion '1.28.0' -InstallerDefaults ([ordered]@{}) -Installers @([ordered]@{
+          Architecture = 'x64'; InstallerType = 'zip'; NestedInstallerType = 'msi'; NestedInstallerFiles = @(); InstallerUrl = 'https://example.test/old.zip'
+        }) -DefaultLocalization ([ordered]@{ PackageLocale = 'en-US'; Publisher = 'Example'; PackageName = 'Bad'; License = 'MIT'; ShortDescription = 'Bad' })
+    { Update-WinGetManifest -Manifest $ManifestMissing -PackageVersion '2.0' -InstallerEntries $TaskMissing.CurrentState.Installer -InstallerFiles ([ordered]@{ $Url = $ZipPath }) -SignatureTask $TaskMissing -Logger (New-DumplingsTaskLogger -Context $TaskMissing) } | Should -Throw '*missing a declared NestedInstallerFiles*'
+    Should -Invoke Get-WinGetKnownInstallerManifestInfo -ModuleName WinGetManifestUpdate -Times 0 -Exactly
+
+    # One malformed portable declaration + one missing member + one valid member: valid member is still observed, logs sanitized.
+    Mock Get-InstallerSignatureObservation -ModuleName InstallerSignature {
+      [ordered]@{ Presence = 'Signed'; VerificationStatus = 'Valid'; SignatureType = 'Authenticode'; CertificateSha256 = 'C' * 64; Subject = 'CN=Valid'; Issuer = 'CN=CA' }
+    }
+    $TaskPartialBad = New-SignatureTask -Name 'IsolatedMalformed'
+    $TaskPartialBad.CurrentState.Installer = @([ordered]@{ InstallerUrl = $Url })
+    $ManifestMixed = New-WinGetManifestModel -PackageIdentifier 'Example.MixedPortable' -PackageVersion '1.0' -ManifestVersion '1.28.0' -InstallerDefaults ([ordered]@{}) -Installers @([ordered]@{
+          Architecture         = 'x64'; InstallerType = 'zip'; NestedInstallerType = 'portable'
+          NestedInstallerFiles = @(
+            [ordered]@{ RelativeFilePath = "../bad`r`n.exe"; PortableCommandAlias = 'bad' }
+            [ordered]@{ RelativeFilePath = 'missing.exe'; PortableCommandAlias = 'miss' }
+            [ordered]@{ RelativeFilePath = 'uv.exe'; PortableCommandAlias = "uv`u{202E}`n" }
+          )
+          InstallerUrl         = 'https://example.test/old.zip'
+        }) -DefaultLocalization ([ordered]@{ PackageLocale = 'en-US'; Publisher = 'Example'; PackageName = 'Mixed'; License = 'MIT'; ShortDescription = 'Mixed' })
+    $null = Update-WinGetManifest -Manifest $ManifestMixed -PackageVersion '2.0' -InstallerEntries $TaskPartialBad.CurrentState.Installer -InstallerFiles ([ordered]@{ $Url = $ZipPath }) -SignatureTask $TaskPartialBad -Logger (New-DumplingsTaskLogger -Context $TaskPartialBad)
+    $TaskPartialBad.InstallerSignatureRecords.Count | Should -Be 1
+    $Joined = $TaskPartialBad.Logs -join ' | '
+    $Joined | Should -Match 'invalid'
+    $Joined | Should -Match 'was not found in the archive'
+    $Joined | Should -Not -Match "[\r\n\u202E]"
+
+    # Partial analysis mode must not extract portable ZIPs.
+    Mock Expand-TempArchive -ModuleName WinGetManifestUpdate { throw 'must not extract in Partial mode' }
+    $TaskPartialMode = New-SignatureTask -Name 'PartialModePortable'
+    $TaskPartialMode.CurrentState.Installer = @([ordered]@{ InstallerUrl = $Url })
+    $PartialStub = {
+      [pscustomobject]@{
+        Status = 'Incomplete'; EvidenceOnly = $true; WholeFileVerified = $false
+        AvailableFields = @(); Metadata = $null; Reason = 'Unsupported'
+      }
+    }
+    $null = Update-WinGetManifest -Manifest $ManifestMixed -PackageVersion '2.0' -InstallerEntries $TaskPartialMode.CurrentState.Installer -InstallerFiles ([ordered]@{ $Url = $ZipPath }) -SignatureTask $TaskPartialMode -InstallerAnalysisMode Partial -Services @{ 'WinGet.Update.Partial' = @{ InspectPartial = $PartialStub } } -Logger (New-DumplingsTaskLogger -Context $TaskPartialMode)
+    $TaskPartialMode.InstallerSignatureRecords.Count | Should -Be 0
+    Should -Invoke Expand-TempArchive -ModuleName WinGetManifestUpdate -Times 0 -Exactly
+  }
+
+  It 'reports UnsupportedFormat on portable MSI and PowerShell scripts, rejects duplicate AppxSignature.p7x, preserves golden nested keys, and falls back to path on duplicate aliases' {
+    # OLE Compound File (MSI) and .ps1 under -PortableOnly -> UnsupportedFormat (not ExtractionError)
+    $MsiFile = Join-Path $TestDrive 'sample.msi'
+    [IO.File]::WriteAllBytes($MsiFile, [byte[]]@(0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1, 0, 0, 0, 0))
+    $ObsMsi = Get-InstallerSignatureObservation -Path $MsiFile -PortableOnly
+    $ObsMsi.Presence | Should -BeExactly 'Unknown'
+    $ObsMsi.VerificationStatus | Should -BeExactly 'UnsupportedFormat'
+
+    $Ps1File = Join-Path $TestDrive 'sample.ps1'
+    Set-Content -LiteralPath $Ps1File -Value 'Write-Output "hi"'
+    $ObsPs1 = Get-InstallerSignatureObservation -Path $Ps1File -PortableOnly
+    $ObsPs1.Presence | Should -BeExactly 'Unknown'
+    $ObsPs1.VerificationStatus | Should -BeExactly 'UnsupportedFormat'
+
+    # AppX bundle with duplicate AppxSignature.p7x -> inconclusive ExtractionError
+    $DupSigBundle = Join-Path $TestDrive 'dup-sig.msixbundle'
+    $Zip = [IO.Compression.ZipFile]::Open($DupSigBundle, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+      foreach ($Pair in @(
+          @('AppxMetadata/AppxBundleManifest.xml', '<Bundle />'),
+          @('[Content_Types].xml', '<Types />'),
+          @('AppxBlockMap.xml', '<BlockMap />'),
+          @('AppxSignature.p7x', 'PKCX1111'),
+          @('AppxSignature.p7x', 'PKCX2222')
+        )) {
+        $e = $Zip.CreateEntry($Pair[0]); $s = $e.Open()
+        try { $b = [Text.Encoding]::UTF8.GetBytes($Pair[1]); $s.Write($b, 0, $b.Length) } finally { $s.Dispose() }
+      }
+    } finally { $Zip.Dispose() }
+    $ObsDup = Get-InstallerSignatureObservation -Path $DupSigBundle -PortableOnly
+    $ObsDup.Presence | Should -BeExactly 'Unknown'
+    $ObsDup.VerificationStatus | Should -BeExactly 'ExtractionError'
+
+    # Duplicate PortableCommandAlias falls back deterministically to path: identity
+    $Dups = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $null = $Dups.Add('tool')
+    (Resolve-InstallerSignatureNestedIdentity -NestedFile ([ordered]@{ RelativeFilePath = 'a\tool.exe'; PortableCommandAlias = 'tool' }) -DuplicateAliases $Dups) | Should -BeExactly 'path:a/tool.exe'
+    (Resolve-InstallerSignatureNestedIdentity -NestedFile ([ordered]@{ RelativeFilePath = 'b\tool.exe'; PortableCommandAlias = 'tool' }) -DuplicateAliases $Dups) | Should -BeExactly 'path:b/tool.exe'
+
+    # Golden previously persisted single non-portable Nested key stability check
+    $GoldenInstaller = [ordered]@{ Architecture = 'x64'; InstallerType = 'zip'; NestedInstallerType = 'msi'; Scope = 'machine' }
+    $ExpectedGolden = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes('{"Role":"Nested","InstallerLocale":"","Architecture":"x64","InstallerType":"zip","NestedInstallerType":"msi","Scope":"machine"}')))
+    (Get-InstallerSignatureVariantKey -Installer $GoldenInstaller -Role Nested) | Should -BeExactly $ExpectedGolden
   }
 }

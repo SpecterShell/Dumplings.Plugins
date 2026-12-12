@@ -65,7 +65,7 @@ function New-WinGetManifestUpdateContext {
     HeaderReader      = $null
     Parser            = $null
     SignatureTask     = $null
-    NestedPaths       = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+    ArchiveExtractions  = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
     ParserResults     = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
     OwnedFiles        = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     OwnedDirectories  = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -1502,6 +1502,150 @@ function Get-WinGetArtifactObservationValue {
   }
 }
 
+function Resolve-WinGetZipExtractedMember {
+  param (
+    [Parameter(Mandatory)]$Operation,
+    [Parameter(Mandatory)][string]$ArtifactKey,
+    [Parameter(Mandatory)][string]$InstallerPath,
+    [Parameter(Mandatory)][string[]]$RelativePaths,
+    [switch]$AllowMissing,
+    [long]$MaximumExpandedBytes = [long](Get-InstallerToolkitLimits).ArchiveMaximumExpandedBytes
+  )
+
+  $State = $null
+  if (-not $Operation.ArchiveExtractions.TryGetValue($ArtifactKey, [ref]$State)) {
+    $State = [pscustomobject]@{
+      ExpandedBytes  = 0L
+      ExtractedPaths = [Collections.Specialized.OrderedDictionary]::new([StringComparer]::OrdinalIgnoreCase)
+      MissingPaths   = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+      OwnedRoots     = [Collections.Generic.List[string]]::new()
+    }
+    $Operation.ArchiveExtractions[$ArtifactKey] = $State
+  }
+
+  $NormalizedByRaw = [Collections.Specialized.OrderedDictionary]::new([StringComparer]::OrdinalIgnoreCase)
+  $ToExtract = [Collections.Generic.List[string]]::new()
+  $SeenToExtract = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+  foreach ($RawPath in $RelativePaths) {
+    $Normalized = ConvertTo-NormalizedArchiveRelativePath -RelativePath $RawPath
+    $NormalizedByRaw[$RawPath] = $Normalized
+    if (-not $State.ExtractedPaths.Contains($Normalized) -and -not $State.MissingPaths.Contains($Normalized)) {
+      if ($SeenToExtract.Add($Normalized)) { $ToExtract.Add($Normalized) }
+    }
+  }
+
+  if ($ToExtract.Count -gt 0) {
+    $RemainingBudget = $MaximumExpandedBytes - $State.ExpandedBytes
+    if ($RemainingBudget -le 0) {
+      throw "The archive selection exceeds the $MaximumExpandedBytes-byte output limit."
+    }
+    $Extracted = Expand-TempArchive -Path $InstallerPath -ExactRelativePath $ToExtract.ToArray() `
+      -CollisionAction Error -MaximumExpandedBytes $RemainingBudget -AllowMissing:$AllowMissing -PassThru
+    if ($null -eq $Extracted -or -not $Extracted.PSObject.Properties['ExtractedPaths']) {
+      throw 'Expand-TempArchive -PassThru did not return a structured extraction result.'
+    }
+    if ($Extracted.RootPath) {
+      $null = $Operation.OwnedDirectories.Add($Extracted.RootPath)
+      $State.OwnedRoots.Add($Extracted.RootPath)
+    }
+    $AddedBytes = if ($Extracted.PSObject.Properties['ExpandedBytes']) { [long]$Extracted.ExpandedBytes } else { 0L }
+    $State.ExpandedBytes += $AddedBytes
+    foreach ($Pair in $Extracted.ExtractedPaths.GetEnumerator()) {
+      $NormKey = ConvertTo-NormalizedArchiveRelativePath -RelativePath ([string]$Pair.Key)
+      $State.ExtractedPaths[$NormKey] = [string]$Pair.Value
+    }
+    if ($Extracted.PSObject.Properties['MissingPaths']) {
+      foreach ($MissingKey in @($Extracted.MissingPaths)) {
+        $NormMissing = ConvertTo-NormalizedArchiveRelativePath -RelativePath ([string]$MissingKey)
+        $null = $State.MissingPaths.Add($NormMissing)
+      }
+    }
+  }
+
+  $ResolvedPaths = [Collections.Specialized.OrderedDictionary]::new([StringComparer]::OrdinalIgnoreCase)
+  $Missing = [Collections.Generic.List[string]]::new()
+  foreach ($RawPath in $RelativePaths) {
+    $Normalized = $NormalizedByRaw[$RawPath]
+    if ($State.ExtractedPaths.Contains($Normalized)) {
+      $ResolvedPaths[$RawPath] = $State.ExtractedPaths[$Normalized]
+    } else {
+      $Missing.Add($RawPath)
+    }
+  }
+  if ($Missing.Count -gt 0 -and -not $AllowMissing) {
+    throw "The archive does not contain the declared entry: $($Missing[0])"
+  }
+  return [pscustomobject]@{
+    ExtractedPaths = $ResolvedPaths
+    MissingPaths   = @($Missing)
+  }
+}
+
+function Invoke-WinGetPortableZipSignatureRegistration {
+  param (
+    [Parameter(Mandatory)]$Operation,
+    [Parameter(Mandatory)][string]$ArtifactKey,
+    [Parameter(Mandatory)][Collections.IDictionary]$Installer,
+    [Parameter(Mandatory)][string]$InstallerPath,
+    [Parameter(Mandatory)][object[]]$DeclaredNested,
+    [Parameter(Mandatory)]$Logger
+  )
+
+  $AliasCounts = [Collections.Generic.Dictionary[string, int]]::new([StringComparer]::OrdinalIgnoreCase)
+  foreach ($NestedEntry in $DeclaredNested) {
+    $RawAlias = if ($NestedEntry.Contains('PortableCommandAlias')) { [string]$NestedEntry['PortableCommandAlias'] } else { '' }
+    if (-not [string]::IsNullOrWhiteSpace($RawAlias)) {
+      $NormAlias = $RawAlias.Trim().ToLowerInvariant()
+      $AliasCounts[$NormAlias] = ($AliasCounts.ContainsKey($NormAlias) ? $AliasCounts[$NormAlias] : 0) + 1
+    }
+  }
+  $DuplicateAliases = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+  foreach ($Pair in $AliasCounts.GetEnumerator()) {
+    if ($Pair.Value -gt 1) { $null = $DuplicateAliases.Add($Pair.Key) }
+  }
+
+  # Validate each declaration individually so one malformed entry does not discard
+  # unrelated valid nested executables in the same archive.
+  $EligibleEntries = [Collections.Generic.List[object]]::new()
+  $EligibleNormalizedPaths = [Collections.Generic.List[string]]::new()
+  $SeenNormalized = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+  foreach ($NestedEntry in $DeclaredNested) {
+    $RawPath = if ($NestedEntry.Contains('RelativeFilePath')) { [string]$NestedEntry['RelativeFilePath'] } else { '' }
+    if ([string]::IsNullOrWhiteSpace($RawPath)) { continue }
+    $NormalizedPath = $null
+    try {
+      $NormalizedPath = ConvertTo-NormalizedArchiveRelativePath -RelativePath $RawPath
+    } catch {
+      $SafeDecl = Format-InstallerSignatureDisplayText -Value $RawPath -MaxLength 80
+      $Logger.Invoke("Nested portable declaration '${SafeDecl}' is invalid ($($_.Exception.GetType().Name)); skipping entry.", 'Warning')
+      continue
+    }
+    if (-not (Test-InstallerSignatureNestedFileEligible -RelativeFilePath $NormalizedPath)) { continue }
+    $EligibleEntries.Add([pscustomobject]@{ Entry = $NestedEntry; NormalizedPath = $NormalizedPath })
+    if ($SeenNormalized.Add($NormalizedPath)) { $EligibleNormalizedPaths.Add($NormalizedPath) }
+  }
+  if ($EligibleNormalizedPaths.Count -eq 0) { return }
+
+  try {
+    $PortableResult = Resolve-WinGetZipExtractedMember -Operation $Operation -ArtifactKey $ArtifactKey `
+      -InstallerPath $InstallerPath -RelativePaths $EligibleNormalizedPaths.ToArray() -AllowMissing
+    foreach ($MissingPath in @($PortableResult.MissingPaths)) {
+      $SafeMissing = Format-InstallerSignatureDisplayText -Value $MissingPath -MaxLength 80
+      $Logger.Invoke("Nested portable payload '${SafeMissing}' was not found in the archive; signer baseline unchanged.", 'Warning')
+    }
+    $ObservedIdentities = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($Item in $EligibleEntries) {
+      if (-not $PortableResult.ExtractedPaths.Contains($Item.NormalizedPath)) { continue }
+      $NestedId = Resolve-InstallerSignatureNestedIdentity -NestedFile $Item.Entry -DuplicateAliases $DuplicateAliases
+      if (-not $ObservedIdentities.Add($NestedId)) { continue }
+      Register-PackageTaskInstallerSignature -Task $Operation.SignatureTask -Installer $Installer `
+        -Path $PortableResult.ExtractedPaths[$Item.NormalizedPath] -Role Nested -NestedIdentity $NestedId -Logger $Logger
+    }
+  } catch {
+    $Logger.Invoke("Nested portable signature extraction skipped ($($_.Exception.GetType().Name)); signer baseline unchanged.", 'Warning')
+  }
+}
+
 function Update-WinGetInstallerManifestInstallerMetadata {
   <#
   .SYNOPSIS
@@ -1640,30 +1784,34 @@ function Update-WinGetInstallerManifestInstallerMetadata {
       $Installer.InstallerSha256 = $ObservedHash
       Register-PackageTaskInstallerSignature -Task $Operation.SignatureTask -Installer $Installer -Path $InstallerPath -Logger $Logger
 
-      # Extract only the selected nested installer to bound ZIP expansion.
-      # This extraction exists solely for static analysis and is omitted when the caller opts out.
+      # Extract only declared nested files using exact literal paths and one shared per-artifact budget.
+      # This extraction exists solely for static analysis and signature verification, and is omitted when the caller opts out.
       $EffectiveInstallerType = $Installer.Contains('NestedInstallerType') ? $Installer.NestedInstallerType : $Installer.InstallerType
-      $EffectiveInstallerPath = if ($SkipInstallerAnalysis -or $Operation.AnalysisMode -ceq 'Partial') {
-        $InstallerPath
-      } elseif ($Installer.InstallerType -cin @('zip') -and $Installer.NestedInstallerType -cne 'portable') {
-        $NestedInstallerRelativePath = $Installer.NestedInstallerFiles[0].RelativeFilePath
-        # NestedInstallerFiles contains literal archive paths. Escape wildcard
-        # metacharacters such as architecture tags written as [x64] before
-        # passing the path to the archive selection API.
-        $NestedInstallerPattern = [WildcardPattern]::Escape($NestedInstallerRelativePath)
-        $NestedKey = "$ArtifactKey|$NestedInstallerRelativePath"
-        if (-not $Operation.NestedPaths.ContainsKey($NestedKey)) {
-          $NestedRoot = Expand-TempArchive -Path $InstallerPath -Name $NestedInstallerPattern -CollisionAction Rename
-          $null = $Operation.OwnedDirectories.Add($NestedRoot)
-          $Operation.NestedPaths[$NestedKey] = Join-Path $NestedRoot $NestedInstallerRelativePath
+      $EffectiveInstallerPath = $InstallerPath
+      if (-not ($SkipInstallerAnalysis -or $Operation.AnalysisMode -ceq 'Partial') -and $Installer.InstallerType -ieq 'zip') {
+        $DeclaredNested = @(
+          if ($Installer.Contains('NestedInstallerFiles')) {
+            foreach ($Item in @($Installer.NestedInstallerFiles)) {
+              if ($Item -is [Collections.IDictionary]) { $Item }
+            }
+          }
+        )
+        if ($Installer.NestedInstallerType -ine 'portable') {
+          if ($DeclaredNested.Count -eq 0 -or [string]::IsNullOrWhiteSpace([string]$DeclaredNested[0]['RelativeFilePath'])) {
+            throw "The zip installer with NestedInstallerType '$($Installer.NestedInstallerType)' is missing a declared NestedInstallerFiles entry."
+          }
+          if ($DeclaredNested.Count -gt 1 -and $Installer.NestedInstallerType -ine 'font') {
+            throw "The zip installer with NestedInstallerType '$($Installer.NestedInstallerType)' declares $($DeclaredNested.Count) NestedInstallerFiles entries; only one primary nested installer is supported."
+          }
+          $NestedInstallerRelativePath = [string]$DeclaredNested[0]['RelativeFilePath']
+          $ExtractedPrimary = Resolve-WinGetZipExtractedMember -Operation $Operation -ArtifactKey $ArtifactKey -InstallerPath $InstallerPath -RelativePaths @($NestedInstallerRelativePath)
+          $EffectiveInstallerPath = $ExtractedPrimary.ExtractedPaths[$NestedInstallerRelativePath]
+          if ($EffectiveInstallerPath -and $EffectiveInstallerPath -cne $InstallerPath) {
+            Register-PackageTaskInstallerSignature -Task $Operation.SignatureTask -Installer $Installer -Path $EffectiveInstallerPath -Role Nested -Logger $Logger
+          }
+        } elseif ($DeclaredNested.Count -gt 0) {
+          Invoke-WinGetPortableZipSignatureRegistration -Operation $Operation -ArtifactKey $ArtifactKey -Installer $Installer -InstallerPath $InstallerPath -DeclaredNested $DeclaredNested -Logger $Logger
         }
-        $Operation.NestedPaths[$NestedKey]
-      } else {
-        $InstallerPath
-      }
-
-      if ($EffectiveInstallerPath -cne $InstallerPath) {
-        Register-PackageTaskInstallerSignature -Task $Operation.SignatureTask -Installer $Installer -Path $EffectiveInstallerPath -Role Nested -Logger $Logger
       }
 
       $KnownInstallerTypes = ($SkipInstallerAnalysis -or $Operation.AnalysisMode -ceq 'Partial') ? @() : @('msi', 'wix', 'burn', 'nullsoft', 'inno', 'msix', 'appx')

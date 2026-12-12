@@ -418,6 +418,125 @@ function Export-InstallerArchiveSelection {
   [pscustomobject]@{ Files = @($Files); ExpandedBytes = $ExpandedBytes; EntryCount = $EntryCount }
 }
 
+function Export-InstallerArchiveExactSelection {
+  <#
+  .SYNOPSIS
+    Extract exact literal archive-relative paths with one aggregate byte budget and strict collision checks.
+  .DESCRIPTION
+    Matches only full normalized archive paths (never basename wildcards), rejects duplicate
+    or case-colliding matching entries, links, and path traversal, and returns a mapping
+    from each declared relative path to its extracted file path.
+  #>
+  param (
+    [Parameter(Mandatory)]$Archive,
+    [Parameter(Mandatory)][string[]]$RelativePath,
+    [Parameter(Mandatory)][string]$DestinationPath,
+    [ValidateSet('Prompt', 'Error', 'Skip', 'Overwrite', 'Rename')]
+    [string]$CollisionAction = 'Error',
+    [ValidateRange(1, [long]::MaxValue)][long]$MaximumExpandedBytes = [long](Get-InstallerToolkitLimits).ArchiveMaximumExpandedBytes,
+    [ValidateRange(1, [int]::MaxValue)][int]$MaximumEntries = [int](Get-InstallerToolkitLimits).ArchiveMaximumEntries,
+    [ValidateRange(1, [int]::MaxValue)][int]$MaximumScannedEntries = [int](Get-InstallerToolkitLimits).ArchiveMaximumEntries,
+    [switch]$AllowMissing
+  )
+
+  Import-InstallerInfrastructure
+  if ($RelativePath.Count -eq 0) { throw 'At least one relative archive path is required.' }
+  $DestinationPath = Resolve-InstallerFileSystemPath -Path $DestinationPath -AllowNonexistent
+
+  $RequestedByNormalized = [Collections.Generic.Dictionary[string, Collections.Generic.List[string]]]::new([StringComparer]::OrdinalIgnoreCase)
+  $RequestedOrder = [Collections.Generic.List[string]]::new()
+  foreach ($RawPath in $RelativePath) {
+    $Normalized = ConvertTo-NormalizedArchiveRelativePath -RelativePath $RawPath
+    $Declarations = $null
+    if (-not $RequestedByNormalized.TryGetValue($Normalized, [ref]$Declarations)) {
+      $Declarations = [Collections.Generic.List[string]]::new()
+      $RequestedByNormalized[$Normalized] = $Declarations
+      $RequestedOrder.Add($Normalized)
+    }
+    if (-not $Declarations.Contains($RawPath)) { $Declarations.Add($RawPath) }
+  }
+
+  $ExtractedPaths = [Collections.Specialized.OrderedDictionary]::new([StringComparer]::OrdinalIgnoreCase)
+  $Files = [Collections.Generic.List[IO.FileInfo]]::new()
+  $ReservedPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+  $MatchedNormalized = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+  $ExpandedBytes = 0L
+  $EntryCount = 0
+  $ScannedEntries = 0
+  $Enumerator = $null
+  try {
+    $Enumerator = $Archive.Entries.GetEnumerator()
+    while ($Enumerator.MoveNext()) {
+      if (++$ScannedEntries -gt $MaximumScannedEntries) {
+        throw "The archive directory exceeds the $MaximumScannedEntries-entry scan limit."
+      }
+      $Entry = $Enumerator.Current
+      if ($Entry.IsDirectory -or [string]::IsNullOrWhiteSpace($Entry.Key)) { continue }
+      $NormalizedKey = $null
+      try { $NormalizedKey = ConvertTo-NormalizedArchiveRelativePath -RelativePath $Entry.Key }
+      catch { continue }
+      if (-not $RequestedByNormalized.ContainsKey($NormalizedKey)) { continue }
+      if (-not $MatchedNormalized.Add($NormalizedKey)) {
+        throw "The archive contains duplicate or case-colliding entries for '$NormalizedKey'."
+      }
+      if (++$EntryCount -gt $MaximumEntries) {
+        throw "The archive selection exceeds the $MaximumEntries-entry limit."
+      }
+      if ($Entry.PSObject.Properties.Name -contains 'LinkTarget' -and -not [string]::IsNullOrWhiteSpace($Entry.LinkTarget)) {
+        throw "Archive links are not extracted: $($Entry.Key)"
+      }
+      $Target = Resolve-InstallerExtractionTarget -DestinationPath $DestinationPath -RelativePath $NormalizedKey -CollisionAction $CollisionAction -ReservedPath $ReservedPaths
+      if (-not $Target.ShouldWrite) { continue }
+      $Remaining = $MaximumExpandedBytes - $ExpandedBytes
+      $ExpectedLength = [long]$Entry.Size
+      if ($Remaining -lt 0 -or $ExpectedLength -gt $Remaining) {
+        throw "The archive selection exceeds the $MaximumExpandedBytes-byte output limit."
+      }
+      $Parent = [IO.Path]::GetDirectoryName($Target.Path)
+      if ($Parent) { $null = [IO.Directory]::CreateDirectory($Parent) }
+      $EntryStream = $null
+      $Output = $null
+      try {
+        $EntryStream = Open-InstallerArchiveEntry -Entry $Entry
+        $Output = [IO.File]::Open($Target.Path, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        $null = [Dumplings.InstallerInfrastructure.BinaryIO]::CopyBounded($EntryStream, $Output, $Remaining, ($ExpectedLength -ge 0 ? $ExpectedLength : -1L))
+        if ($ExpectedLength -ge 0 -and $EntryStream.ReadByte() -ge 0) {
+          throw "The archive entry exceeds its declared $ExpectedLength-byte length."
+        }
+      } finally {
+        if ($Output) { $Output.Dispose() }
+        if ($EntryStream) { $EntryStream.Dispose() }
+      }
+      $File = [IO.FileInfo]::new($Target.Path)
+      $ExpandedBytes += $File.Length
+      $Files.Add($File)
+      foreach ($DeclaredPath in $RequestedByNormalized[$NormalizedKey]) {
+        $ExtractedPaths[$DeclaredPath] = $File.FullName
+      }
+    }
+  } finally {
+    if ($Enumerator -is [IDisposable]) { $Enumerator.Dispose() }
+  }
+
+  $MissingPaths = [Collections.Generic.List[string]]::new()
+  foreach ($Normalized in $RequestedOrder) {
+    if (-not $MatchedNormalized.Contains($Normalized)) {
+      foreach ($DeclaredPath in $RequestedByNormalized[$Normalized]) { $MissingPaths.Add($DeclaredPath) }
+    }
+  }
+  if ($MissingPaths.Count -gt 0 -and -not $AllowMissing) {
+    throw "The archive does not contain the declared entry: $($MissingPaths[0])"
+  }
+
+  [pscustomobject]@{
+    ExtractedPaths = $ExtractedPaths
+    Files          = @($Files)
+    MissingPaths   = @($MissingPaths)
+    ExpandedBytes  = $ExpandedBytes
+    EntryCount     = $EntryCount
+  }
+}
+
 function Export-InstallerArchiveRange {
   <#
   .SYNOPSIS
@@ -698,4 +817,4 @@ function Read-RarArchiveComment {
   }
 }
 
-Export-ModuleMember -Function New-InstallerDecompressionStream, Expand-InstallerCompressedStream, New-InstallerBcj2DecoderStream, Get-InstallerArchive, Open-InstallerArchiveRange, Close-InstallerArchiveRange, Get-InstallerArchiveEntry, Open-InstallerArchiveEntry, Read-InstallerArchiveEntryBytes, Read-InstallerArchiveEntryText, Export-InstallerArchiveEntry, Export-InstallerArchiveSelection, Export-InstallerArchiveRange, Get-EmbeddedZipArchiveRange, Get-EmbeddedSevenZipArchiveRange, Read-RarArchiveComment
+Export-ModuleMember -Function New-InstallerDecompressionStream, Expand-InstallerCompressedStream, New-InstallerBcj2DecoderStream, Get-InstallerArchive, Open-InstallerArchiveRange, Close-InstallerArchiveRange, Get-InstallerArchiveEntry, Open-InstallerArchiveEntry, Read-InstallerArchiveEntryBytes, Read-InstallerArchiveEntryText, Export-InstallerArchiveEntry, Export-InstallerArchiveSelection, Export-InstallerArchiveExactSelection, Export-InstallerArchiveRange, Get-EmbeddedZipArchiveRange, Get-EmbeddedSevenZipArchiveRange, Read-RarArchiveComment

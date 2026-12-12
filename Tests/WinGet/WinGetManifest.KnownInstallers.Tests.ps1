@@ -630,8 +630,16 @@ Describe 'WinGet known installer manifest updates' -Tag Unit {
     It 'Uses NestedInstallerType when deciding whether to materialize an AppsAndFeaturesEntries type' {
       Mock Expand-TempArchive {
         $Root = (New-Item -Path (Join-Path $TestDrive 'nested-extraction') -ItemType Directory -Force).FullName
-        [IO.File]::WriteAllBytes((Join-Path $Root 'nested.msi'), [byte[]](1, 2, 3, 4))
-        $Root
+        $NestedFile = Join-Path $Root 'nested.msi'
+        [IO.File]::WriteAllBytes($NestedFile, [byte[]](1, 2, 3, 4))
+        [pscustomobject]@{
+          RootPath       = $Root
+          ExtractedPaths = [ordered]@{ 'nested.msi' = $NestedFile }
+          Files          = @([IO.FileInfo]::new($NestedFile))
+          MissingPaths   = @()
+          ExpandedBytes  = 4L
+          EntryCount     = 1
+        }
       }
       Mock Get-MsiInstallerInfo {
         [pscustomobject]@{

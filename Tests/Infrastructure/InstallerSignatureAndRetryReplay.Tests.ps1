@@ -168,8 +168,8 @@ Describe 'Signature transition and inconclusive baseline replay' -Tag Unit {
   ) {
     if ($Format -eq 2) {
       $Global:DumplingsPreference = [ordered]@{ EnableWrite = $true }
-      Mock Get-DumplingsTaskData -ModuleName InstallerSignature { $Context.TaskData }
-      Mock Save-DumplingsTaskData -ModuleName InstallerSignature {}
+      Mock Get-DumplingsTaskData -ModuleName TaskEffects { $Context.TaskData }
+      Mock Save-DumplingsTaskData -ModuleName TaskEffects {}
     }
 
     $Task = New-ReplayTask -Name "InconclusiveV$Format" -StateFormat $Format
@@ -188,12 +188,16 @@ Describe 'Signature transition and inconclusive baseline replay' -Tag Unit {
       [ordered]@{ Presence = 'Unknown'; VerificationStatus = 'UnknownError'; SignatureType = 'None' }
       [ordered]@{ Presence = 'Unknown'; VerificationStatus = 'NotSupportedFileFormat'; SignatureType = 'None' }
       [ordered]@{ Presence = 'Unknown'; VerificationStatus = 'Incompatible'; SignatureType = 'None' }
+      [ordered]@{ Presence = 'Signed'; VerificationStatus = 'UnverifiedPortable'; SignatureType = 'Authenticode'; CertificateSha256 = 'F' * 64; Subject = 'CN=PortableSigner'; Issuer = 'CN=PortableCA' }
+      [ordered]@{ Presence = 'Unknown'; VerificationStatus = 'UnverifiedPortable'; SignatureType = 'None' }
     )
     $StepNum = 1
     foreach ($InvalidObs in $InconclusiveCases) {
       $StepNum++
       Step-ReplayRun -Task $Task -Version "1.$StepNum" -Url "https://example.test/1.$StepNum/app.exe" -ArtifactPath $File2 -Observation $InvalidObs
-      ($Task.Logs -join "`n") | Should -Match $InvalidObs.VerificationStatus
+      if ($InvalidObs.VerificationStatus -cne 'UnverifiedPortable' -or $InvalidObs.Presence -ceq 'Signed') {
+        ($Task.Logs -join "`n") | Should -Match $InvalidObs.VerificationStatus
+      }
       ($Task.Logs -join "`n") | Should -Not -Match 'signer changed|signature lost|initializing'
       $Store = if ($Format -eq 2) { $Task.TaskData.InstallerSignatures } else { $Task.CurrentState.InstallerSignatures }
       $Store.Variants[$Key].Observation.VerificationStatus | Should -BeExactly $InvalidObs.VerificationStatus

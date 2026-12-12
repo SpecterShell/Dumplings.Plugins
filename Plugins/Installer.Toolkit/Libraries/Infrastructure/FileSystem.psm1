@@ -63,8 +63,58 @@ function Resolve-SafeExtractionPath {
   $ResolvedDestinationPath = Resolve-InstallerFileSystemPath -Path $DestinationPath -AllowNonexistent
   $Root = $ResolvedDestinationPath.TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
   $Output = [IO.Path]::GetFullPath([IO.Path]::Combine($Root, $Normalized.TrimStart([IO.Path]::DirectorySeparatorChar)))
-  if (-not $Output.StartsWith($Root, [StringComparison]::OrdinalIgnoreCase)) { throw "The payload path escapes the destination: $RelativePath" }
+  $Comparison = $IsWindows ? [StringComparison]::OrdinalIgnoreCase : [StringComparison]::Ordinal
+  if (-not $Output.StartsWith($Root, $Comparison)) { throw "The payload path escapes the destination: $RelativePath" }
   return $Output
+}
+
+function ConvertTo-NormalizedArchiveRelativePath {
+  <#
+  .SYNOPSIS
+    Normalize and strictly validate a relative archive member path.
+  .DESCRIPTION
+    Allows harmless current-directory '.' segments (such as '.\bin\app.exe'), while
+    rejecting empty paths, leading/trailing whitespace, rooted or drive-qualified paths,
+    NUL characters, parent traversal ('..'), alternate data stream colons, and reserved
+    Windows device names. Returns a canonical forward-slash separated relative path.
+  #>
+  [OutputType([string])]
+  param (
+    [Parameter(Mandatory)][AllowEmptyString()][string]$RelativePath
+  )
+
+  if ([string]::IsNullOrWhiteSpace($RelativePath) -or $RelativePath.IndexOf([char]0) -ge 0) {
+    throw 'The archive relative path is empty or invalid.'
+  }
+  if ($RelativePath -cne $RelativePath.Trim()) {
+    throw "The archive relative path has leading or trailing whitespace: $RelativePath"
+  }
+  if ($RelativePath.StartsWith('/') -or $RelativePath.StartsWith('\') -or $RelativePath -match '^[A-Za-z]:') {
+    throw "The archive relative path must not be rooted: $RelativePath"
+  }
+  $Segments = $RelativePath.Replace('\', '/').Split('/')
+  $Normalized = [Collections.Generic.List[string]]::new($Segments.Length)
+  foreach ($Segment in $Segments) {
+    if ($Segment -ceq '.') { continue }
+    if ([string]::IsNullOrEmpty($Segment) -or $Segment -ceq '..') {
+      throw "The archive relative path contains an invalid segment: $RelativePath"
+    }
+    if ($Segment -cne $Segment.Trim() -or $Segment.EndsWith('.')) {
+      throw "The archive relative path contains an unsafe segment: $RelativePath"
+    }
+    if ($Segment.IndexOf(':') -ge 0) {
+      throw "The archive relative path contains a colon-qualified segment: $RelativePath"
+    }
+    $BaseName = $Segment.Split('.')[0]
+    if ($BaseName -imatch '^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$') {
+      throw "The archive relative path contains a reserved Windows device name: $RelativePath"
+    }
+    $Normalized.Add($Segment)
+  }
+  if ($Normalized.Count -eq 0) {
+    throw "The archive relative path is empty: $RelativePath"
+  }
+  return ($Normalized -join '/')
 }
 
 function New-TempFile {
@@ -119,21 +169,35 @@ function Expand-TempArchive {
     The path of the ZIP archive to be extracted
   .PARAMETER Name
     Optional wildcard selecting archive paths or file names. All entries are extracted when omitted.
+  .PARAMETER ExactRelativePath
+    One or more exact literal archive-relative paths to extract in a single bounded pass without basename wildcard matching.
+  .PARAMETER AllowMissing
+    When used with ExactRelativePath, return missing declarations in MissingPaths instead of throwing.
+  .PARAMETER PassThru
+    Return the structured extraction result (RootPath, ExtractedPaths, Files, MissingPaths, ExpandedBytes, EntryCount).
   .PARAMETER CollisionAction
     Behavior when an output path already exists or multiple entries resolve to the same path.
   .PARAMETER MaximumExpandedBytes
     Maximum aggregate number of bytes written from the archive.
   .OUTPUTS
-    The path of the destination folder
+    The path of the destination folder, or a structured extraction result when -PassThru is specified.
   #>
-  [OutputType([string])]
+  [CmdletBinding(DefaultParameterSetName = 'Wildcard')]
   param (
     [Parameter(Position = 0, ValueFromPipeline, Mandatory, HelpMessage = 'The path to the ZIP archive')]
     [string]$Path,
 
     [Alias('RelativeFilePath')]
-    [Parameter(HelpMessage = 'The wildcard selecting archive entries to extract')]
+    [Parameter(ParameterSetName = 'Wildcard', HelpMessage = 'The wildcard selecting archive entries to extract')]
     [string]$Name = '*',
+
+    [Parameter(ParameterSetName = 'Exact', Mandatory, HelpMessage = 'Exact literal archive-relative paths to extract')]
+    [string[]]$ExactRelativePath,
+
+    [Parameter(ParameterSetName = 'Exact')]
+    [switch]$AllowMissing,
+
+    [switch]$PassThru,
 
     [ValidateSet('Prompt', 'Error', 'Skip', 'Overwrite', 'Rename')]
     [string]$CollisionAction = 'Prompt',
@@ -151,13 +215,30 @@ function Expand-TempArchive {
         # Route ZIP extraction through the shared bounded archive layer so large
         # archives are streamed and every selected path receives the same
         # traversal, collision, and aggregate-output handling as installers.
-        $Result = Export-InstallerArchiveSelection -Archive $Archive -DestinationPath $TempFolderPath -Name $Name `
-          -CollisionAction $CollisionAction -MaximumExpandedBytes $MaximumExpandedBytes
-        if ($Name -ne '*' -and $Result.EntryCount -eq 0) {
-          throw "The ZIP archive does not contain an entry matching: $Name"
+        if ($PSCmdlet.ParameterSetName -ceq 'Exact') {
+          $EffectiveCollision = $PSBoundParameters.ContainsKey('CollisionAction') ? $CollisionAction : 'Error'
+          $Result = Export-InstallerArchiveExactSelection -Archive $Archive -DestinationPath $TempFolderPath `
+            -RelativePath $ExactRelativePath -CollisionAction $EffectiveCollision `
+            -MaximumExpandedBytes $MaximumExpandedBytes -AllowMissing:$AllowMissing
+        } else {
+          $Result = Export-InstallerArchiveSelection -Archive $Archive -DestinationPath $TempFolderPath -Name $Name `
+            -CollisionAction $CollisionAction -MaximumExpandedBytes $MaximumExpandedBytes
+          if ($Name -ne '*' -and $Result.EntryCount -eq 0) {
+            throw "The ZIP archive does not contain an entry matching: $Name"
+          }
         }
       } finally {
         $Archive.Dispose()
+      }
+      if ($PassThru) {
+        return [pscustomobject]@{
+          RootPath       = $TempFolderPath
+          ExtractedPaths = if ($Result.PSObject.Properties['ExtractedPaths']) { $Result.ExtractedPaths } else { [ordered]@{} }
+          Files          = @($Result.Files)
+          MissingPaths   = if ($Result.PSObject.Properties['MissingPaths']) { @($Result.MissingPaths) } else { @() }
+          ExpandedBytes  = [long]$Result.ExpandedBytes
+          EntryCount     = [int]$Result.EntryCount
+        }
       }
       return $TempFolderPath
     } catch {
@@ -167,4 +248,4 @@ function Expand-TempArchive {
   }
 }
 
-Export-ModuleMember -Function Resolve-InstallerFileSystemPath, Resolve-SafeExtractionPath, New-TempFile, New-TempFolder, Get-TempFile, Expand-TempArchive
+Export-ModuleMember -Function Resolve-InstallerFileSystemPath, Resolve-SafeExtractionPath, ConvertTo-NormalizedArchiveRelativePath, New-TempFile, New-TempFolder, Get-TempFile, Expand-TempArchive
