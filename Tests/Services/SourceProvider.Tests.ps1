@@ -296,7 +296,9 @@ Describe 'Source provider helpers' -Tag Unit {
   It 'Test-HasMeaningfulReleaseBody filters boilerplate and accepts real release notes' {
     Test-HasMeaningfulReleaseBody -Body $null | Should -BeFalse
     Test-HasMeaningfulReleaseBody -Body "   `r`n`t  " | Should -BeFalse
-    Test-HasMeaningfulReleaseBody -Body "## What's Changed`n`n**Full Changelog**: https://github.com/org/repo/compare/v1.0...v1.1" | Should -BeFalse
+    Test-HasMeaningfulReleaseBody -Body "## What's Changed`n`n**Full Changelog**: https://github.com/org/repo/compare/v1.0...v1.1" | Should -BeTrue
     Test-HasMeaningfulReleaseBody -Body "## What's Changed`n- Fix installer crash on Windows 11`n**Full Changelog**: https://github.com/org/repo/compare/v1.0...v1.1" | Should -BeTrue
+    Test-HasMeaningfulReleaseBody -Body "## Full Changelog: https://github.com/org/repo/compare/v1.0...v1.1" | Should -BeFalse
+    Test-HasMeaningfulReleaseBody -Body 'v1.1.59...v1.1.60' | Should -BeFalse
   }
 }

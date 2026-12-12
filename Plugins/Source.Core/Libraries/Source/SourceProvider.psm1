@@ -241,7 +241,7 @@ function Select-DumplingsAsset {
 function Test-HasMeaningfulReleaseBody {
   <#
   .SYNOPSIS
-    Return true when a release body contains substantive notes beyond boilerplate headers or a bare Full Changelog link.
+    Return true when a release body contains substantive notes or a usable Full Changelog link.
   #>
   [CmdletBinding()]
   [OutputType([bool])]
@@ -252,7 +252,8 @@ function Test-HasMeaningfulReleaseBody {
     $Line = $RawLine.Trim()
     if ([string]::IsNullOrEmpty($Line)) { continue }
     if ($Line -match '^#{1,6}\s*(?i:what''?s\s+changed|changelog|release\s+notes|changes)\s*:?\s*$') { continue }
-    if ($Line -match '^(?:\*{1,2}|_{1,2})?(?i:full\s+changelog)(?:\*{1,2}|_{1,2})?\s*:\s*https?://\S+\s*$') { continue }
+    if ($Line -match '^#{1,6}\s*(?:\*{1,2}|_{1,2})?(?i:full\s+changelog)\b') { continue }
+    if ($Line -match '^v?\d+(?:\.\d+)+\.\.\.v?\d+(?:\.\d+)+$') { continue }
     if ($Line -match '^[-*_]{3,}\s*$') { continue }
     return $true
   }

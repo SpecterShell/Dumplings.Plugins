@@ -5,7 +5,7 @@
 ## Helpers
 
 - `Select-DumplingsAsset`: selects the first matching release asset by `-NamePattern`, `-ExcludePattern`, and/or `-Predicate`, throwing a diagnostic error listing available asset names when none matches.
-- `Test-HasMeaningfulReleaseBody`: returns `$true` only when a release body contains substantive notes beyond blank lines, boilerplate changelog headings, horizontal rules, or a bare `Full Changelog: https://...` link.
+- `Test-HasMeaningfulReleaseBody`: returns `$true` when a release body contains substantive notes or a bare `Full Changelog: https://...` link. Boilerplate headings, horizontal rules, `Full Changelog` headings, and bare version-comparison strings are ignored.
 
 ## License
 
