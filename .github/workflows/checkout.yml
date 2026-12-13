@@ -6,14 +6,14 @@ jobs:
   smoke:
     runs-on: windows-2025
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
       with:
         persist-credentials: false
     - name: Test standalone parsers without task dependencies
       shell: pwsh
       run: ./Utilities/Test-PluginCheckout.ps1 -ParsersOnly
     - name: Check out the Core descriptor tools
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
       with:
         repository: SpecterShell/Dumplings.Core
         path: .core-checkout
