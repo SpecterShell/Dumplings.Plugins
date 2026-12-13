@@ -21,7 +21,7 @@ jobs:
     - name: Build the standalone Advanced Installer archive
       shell: pwsh
       run: ./Utilities/Export-InstallerPluginArchive.ps1 -Plugin Installer.AdvancedInstaller -Destination (Join-Path $env:RUNNER_TEMP 'AdvancedInstaller.zip') -CorePath (Join-Path $PWD '.core-checkout')
-    - uses: actions/upload-artifact@v4
+    - uses: actions/upload-artifact@v7
       with:
         name: AdvancedInstaller
         path: ${{ runner.temp }}/AdvancedInstaller.zip
