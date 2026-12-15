@@ -710,3 +710,158 @@ Describe 'Select-WinGetPullRequestForClosure' -Tag Unit {
     $Selected.number | Should -Be @(11)
   }
 }
+
+Describe 'Send-WinGetManifest local-first remote-fallback discovery' -Tag Unit {
+  BeforeEach {
+    $Script:LocalFallbackWork = (New-Item -Path (Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))) -ItemType Directory -Force).FullName
+    $Script:LocalRepoRoot = (New-Item -Path (Join-Path $Script:LocalFallbackWork 'winget-pkgs') -ItemType Directory -Force).FullName
+    $Script:LocalManifests = (New-Item -Path (Join-Path $Script:LocalRepoRoot 'manifests') -ItemType Directory -Force).FullName
+    $Script:LocalOutDir = (New-Item -Path (Join-Path $Script:LocalFallbackWork 'Outputs') -ItemType Directory -Force).FullName
+    $Script:SavedPrefLocal = Get-Variable -Name DumplingsPreference -Scope Global -ErrorAction Ignore
+    $Script:SavedOutLocal = Get-Variable -Name DumplingsOutput -Scope Global -ErrorAction Ignore
+    $Global:DumplingsPreference = @{ Dry = $true; EnableWrite = $false; EnableSubmit = $true; LocalRepoPath = $Script:LocalRepoRoot }
+    $Global:DumplingsOutput = $Script:LocalOutDir
+
+    $Script:FallbackTask = [pscustomobject]@{
+      Name         = 'Example.Fallback'
+      Config       = [ordered]@{
+        WinGetIdentifier            = 'Example.Fallback'
+        WinGetOriginRepoOwner       = 'DumplingsBot'
+        WinGetOriginRepoName        = 'winget-pkgs'
+        WinGetOriginRepoBranch      = 'master'
+        WinGetUpstreamRepoOwner     = 'microsoft'
+        WinGetUpstreamRepoName      = 'winget-pkgs'
+        WinGetUpstreamRepoBranch    = 'master'
+        WinGetPendingPackageFallback = $false
+      }
+      CurrentState = [ordered]@{
+        Version   = '2.0.0'
+        Installer = @([ordered]@{ Architecture = 'x64'; InstallerUrl = 'https://example.test/app-2.0.0.exe'; InstallerSha256 = 'B' * 64 })
+        Locale    = @()
+      }
+      LastState    = [ordered]@{}
+      Status       = [Collections.Generic.List[string]]::new()
+      Logs         = [Collections.Generic.List[object]]::new()
+      TaskData     = $null
+      SnapshotId   = $null
+    }
+    $Script:FallbackLogger = { param($Message, $Level) }
+
+    Mock Test-WinGetManifest -ModuleName WinGetSubmission {}
+    Mock New-WinGetPublicationManifest -ModuleName WinGetSubmission {
+      param($Task, $Manifest)
+      [ordered]@{ PackageIdentifier = 'Example.Fallback'; PackageVersion = '2.0.0'; SourceRef = $Manifest }
+    }
+    Mock ConvertTo-WinGetManifestYaml -ModuleName WinGetSubmission {
+      @{ Version = "PackageIdentifier: Example.Fallback`nPackageVersion: 2.0.0`nManifestType: version`nManifestVersion: 1.12.0`n"; Installer = ''; Locale = @{} }
+    }
+    Mock Add-WinGetLocalManifests -ModuleName WinGetSubmission {}
+  }
+
+  AfterEach {
+    if ($Script:SavedPrefLocal) { $Global:DumplingsPreference = $Script:SavedPrefLocal.Value }
+    else { Remove-Variable -Name DumplingsPreference -Scope Global -ErrorAction Ignore }
+    if ($Script:SavedOutLocal) { $Global:DumplingsOutput = $Script:SavedOutLocal.Value }
+    else { Remove-Variable -Name DumplingsOutput -Scope Global -ErrorAction Ignore }
+  }
+
+  It 'reads locally with zero GitHub discovery calls when the package exists in the local repo' {
+    $VerDir = (New-Item -Path (Join-Path $Script:LocalManifests 'e/Example/Fallback/1.0.0') -ItemType Directory -Force).FullName
+    "PackageIdentifier: Example.Fallback`nPackageVersion: 1.0.0`nManifestType: version`nManifestVersion: 1.12.0`n" | Set-Content -LiteralPath (Join-Path $VerDir 'Example.Fallback.yaml')
+
+    Mock Get-WinGetGitHubBranch -ModuleName WinGetSubmission { throw 'Should not call GitHub when local package exists.' }
+    Mock Read-WinGetLocalManifests -ModuleName WinGetSubmission { @{ Version = 'local-yaml' } }
+    Mock ConvertFrom-WinGetManifestYaml -ModuleName WinGetSubmission { @{ Source = 'Local' } }
+
+    { Send-WinGetManifest -Task $Script:FallbackTask -Logger $Script:FallbackLogger } | Should -Not -Throw
+    Should -Invoke Get-WinGetGitHubBranch -ModuleName WinGetSubmission -Exactly 0
+    Should -Invoke Read-WinGetLocalManifests -ModuleName WinGetSubmission -Exactly 1
+  }
+
+  It 'falls back to the pinned remote GitHub revision when the package is absent from the local repo' {
+    Mock Get-WinGetGitHubBranch -ModuleName WinGetSubmission { @{ object = @{ sha = ('9' * 40) } } }
+    Mock Get-WinGetGitHubPackageVersion -ModuleName WinGetSubmission { @('1.5.0') }
+    Mock Read-WinGetGitHubManifests -ModuleName WinGetSubmission { @{ Version = 'remote-yaml' } }
+    Mock Read-WinGetLocalManifests -ModuleName WinGetSubmission { throw 'Should not read local manifests after remote fallback.' }
+    Mock ConvertFrom-WinGetManifestYaml -ModuleName WinGetSubmission { @{ Source = 'GitHub' } }
+
+    { Send-WinGetManifest -Task $Script:FallbackTask -Logger $Script:FallbackLogger } | Should -Not -Throw
+    Should -Invoke Get-WinGetGitHubBranch -ModuleName WinGetSubmission -Exactly 1
+    Should -Invoke Read-WinGetGitHubManifests -ModuleName WinGetSubmission -Exactly 1 -ParameterFilter { $RepoBranch -ceq ('9' * 40) -and $PackageVersion -ceq '1.5.0' }
+    Should -Invoke Read-WinGetLocalManifests -ModuleName WinGetSubmission -Exactly 0
+  }
+
+  It 'throws without falling back to remote when the local package directory has an incomplete manifest set or is a regular file' {
+    Mock Get-WinGetGitHubBranch -ModuleName WinGetSubmission { throw 'Must not fall back on malformed local repo.' }
+
+    # 1. Incomplete local draft (installer.yaml without version.yaml)
+    $IncompleteDir = (New-Item -Path (Join-Path $Script:LocalManifests 'e/Example/Fallback/1.0.0') -ItemType Directory -Force).FullName
+    'ManifestType: installer' | Set-Content -LiteralPath (Join-Path $IncompleteDir 'Example.Fallback.installer.yaml')
+    { Send-WinGetManifest -Task $Script:FallbackTask -Logger $Script:FallbackLogger } | Should -Throw '*Incomplete local manifest set*'
+    Should -Invoke Get-WinGetGitHubBranch -ModuleName WinGetSubmission -Exactly 0
+
+    # 2. Regular file at package path
+    Remove-Item -LiteralPath (Join-Path $Script:LocalManifests 'e/Example/Fallback') -Recurse -Force
+    'not a dir' | Set-Content -LiteralPath (Join-Path $Script:LocalManifests 'e/Example/Fallback')
+    { Send-WinGetManifest -Task $Script:FallbackTask -Logger $Script:FallbackLogger } | Should -Throw '*not a directory*'
+    Should -Invoke Get-WinGetGitHubBranch -ModuleName WinGetSubmission -Exactly 0
+  }
+
+  It 'preserves per-task WinGetRootPath fonts override on local-first and remote-fallback' {
+    $FontsRoot = (New-Item -Path (Join-Path $Script:LocalRepoRoot 'fonts') -ItemType Directory -Force).FullName
+    $Script:FallbackTask.Config['WinGetRootPath'] = 'fonts'
+    Mock Get-WinGetGitHubBranch -ModuleName WinGetSubmission { @{ object = @{ sha = ('7' * 40) } } }
+    Mock Get-WinGetGitHubPackageVersion -ModuleName WinGetSubmission { @('1.0.0') }
+    Mock Read-WinGetGitHubManifests -ModuleName WinGetSubmission { @{ Version = 'font-yaml' } }
+    Mock ConvertFrom-WinGetManifestYaml -ModuleName WinGetSubmission { @{ Source = 'FontsRemote' } }
+
+    { Send-WinGetManifest -Task $Script:FallbackTask -Logger $Script:FallbackLogger } | Should -Not -Throw
+    Should -Invoke Get-WinGetGitHubPackageVersion -ModuleName WinGetSubmission -Exactly 1 -ParameterFilter { $RootPath -ceq 'fonts' }
+    Should -Invoke Read-WinGetGitHubManifests -ModuleName WinGetSubmission -Exactly 1 -ParameterFilter { $RootPath -ceq 'fonts' }
+  }
+
+  It 'ignores empty child namespace directories under StrictMode v3 and still finds valid sibling versions or falls back cleanly' {
+    # Empty child namespace directory (e.g., for longer package ID Example.Fallback.CLI) alongside a valid version
+    $null = New-Item -Path (Join-Path $Script:LocalManifests 'e/Example/Fallback/CLI') -ItemType Directory -Force
+    $VerDir = (New-Item -Path (Join-Path $Script:LocalManifests 'e/Example/Fallback/1.0.0') -ItemType Directory -Force).FullName
+    "PackageIdentifier: Example.Fallback`nPackageVersion: 1.0.0`nManifestType: version`nManifestVersion: 1.12.0`n" | Set-Content -LiteralPath (Join-Path $VerDir 'Example.Fallback.yaml')
+
+    Mock Get-WinGetGitHubBranch -ModuleName WinGetSubmission { throw 'Should not call GitHub when local version exists alongside child namespace.' }
+    Mock Read-WinGetLocalManifests -ModuleName WinGetSubmission { @{ Version = 'local-yaml' } }
+    Mock ConvertFrom-WinGetManifestYaml -ModuleName WinGetSubmission { @{ Source = 'Local' } }
+
+    { Send-WinGetManifest -Task $Script:FallbackTask -Logger $Script:FallbackLogger } | Should -Not -Throw
+    Should -Invoke Read-WinGetLocalManifests -ModuleName WinGetSubmission -Exactly 1
+
+    # When ONLY the empty child namespace directory exists (no version dir), fallback cleanly to remote without StrictMode error
+    Remove-Item -LiteralPath $VerDir -Recurse -Force
+    Mock Get-WinGetGitHubBranch -ModuleName WinGetSubmission { @{ object = @{ sha = ('8' * 40) } } }
+    Mock Get-WinGetGitHubPackageVersion -ModuleName WinGetSubmission { @('1.2.0') }
+    Mock Read-WinGetGitHubManifests -ModuleName WinGetSubmission { @{ Version = 'remote-yaml' } }
+    Mock ConvertFrom-WinGetManifestYaml -ModuleName WinGetSubmission { @{ Source = 'GitHub' } }
+
+    { Send-WinGetManifest -Task $Script:FallbackTask -Logger $Script:FallbackLogger } | Should -Not -Throw
+    Should -Invoke Get-WinGetGitHubBranch -ModuleName WinGetSubmission -Exactly 1
+  }
+
+  It 'rejects a symbolic-linked local manifest file without falling back to remote' {
+    $VerDir = (New-Item -Path (Join-Path $Script:LocalManifests 'e/Example/Fallback/1.0.0') -ItemType Directory -Force).FullName
+    $Target = Join-Path $Script:LocalFallbackWork 'outside.yaml'
+    "PackageIdentifier: Example.Fallback`nPackageVersion: 1.0.0`nManifestType: version`nManifestVersion: 1.12.0`n" | Set-Content -LiteralPath $Target
+    $LinkPath = Join-Path $VerDir 'Example.Fallback.yaml'
+    $CreatedLink = $false
+    try {
+      $null = New-Item -ItemType SymbolicLink -Path $LinkPath -Target $Target -ErrorAction Stop
+      $CreatedLink = $true
+    } catch {
+      $CreatedLink = $false
+    }
+    if (-not $CreatedLink) {
+      Set-ItResult -Skipped -Because 'Symbolic link creation is not permitted for this user.'
+      return
+    }
+    Mock Get-WinGetGitHubBranch -ModuleName WinGetSubmission { throw 'Must not fall back to GitHub on symlinked local manifest.' }
+    { Send-WinGetManifest -Task $Script:FallbackTask -Logger $Script:FallbackLogger } | Should -Throw '*must not be a symbolic link*'
+    Should -Invoke Get-WinGetGitHubBranch -ModuleName WinGetSubmission -Exactly 0
+  }
+}

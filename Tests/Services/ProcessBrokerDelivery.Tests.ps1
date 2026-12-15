@@ -12,7 +12,7 @@ BeforeAll {
 }
 
 Describe 'Process mode plugin integration via Coordinator IPC broker and providers:register' -Tag Unit {
-  It 'arbitrates WinGet.Submission claims, records Messaging.Core status.json with PassThru off, and registers Source.GitHubRelease in Process mode' {
+  It 'arbitrates WinGet.Submission claims, records Host.StatusReport status.json with PassThru off, and registers Source.GitHubRelease in Process mode' {
     $Root = (New-Item -ItemType Directory -Path (Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))) -Force).FullName
     $LocalStore = (New-Item -ItemType Directory -Path (Join-Path $Root 'LocalStore/Proc.PluginProbe') -Force).FullName
     Set-Content -LiteralPath (Join-Path $LocalStore 'README.md') '# Proc.PluginProbe'
@@ -91,11 +91,12 @@ $Claim | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Global:DumplingsO
 }
 '@
 
-    $null = Export-DumplingsPluginStore -StorePath @($Script:PluginsDir) -Plugin @('Messaging.Core', 'WinGet.Submission', 'Source.GitHubRelease') -Destination (Join-Path $Root 'ShippedBundle')
+    $null = Export-DumplingsPluginStore -StorePath @($Script:PluginsDir) -Plugin @('Host.StatusReport', 'Messaging.Core', 'WinGet.Submission', 'Source.GitHubRelease') -Destination (Join-Path $Root 'ShippedBundle')
     $Preset = Join-Path $Root 'Preset.yaml'
     Set-Content -LiteralPath $Preset @'
 - { id: shippedStore, name: 'core:plugin-store', config: { path: ShippedBundle/Plugins } }
 - { id: localStore, name: 'core:plugin-store', config: { path: LocalStore } }
+- { id: statusRep, name: Host.StatusReport }
 - { id: msgCore, name: Messaging.Core }
 - { id: wgSub, name: WinGet.Submission }
 - { id: ghSrc, name: Source.GitHubRelease }

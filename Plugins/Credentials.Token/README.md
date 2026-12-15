@@ -17,11 +17,11 @@ For standalone command use, import `Credentials.Token.psm1` directly. Import doe
 
 | Backend | Instance configuration |
 | --- | --- |
-| Environment | `Backend: Environment` and `EnvironmentVariable`, the exact process environment variable name |
+| Environment | `Backend: Environment`, `EnvironmentVariable` (exact process env var name), and optional `AllowMissing: true` (activates with null token when absent/empty; whitespace or control characters still fail) |
 | Local YAML | `Backend: LocalYaml`, `Path` to a dedicated absolute local YAML file (not a UNC path), and `Key` naming a top-level string in that file |
 | Anonymous | `Backend: Anonymous` with no other configuration |
 
-Missing or invalid credentials fail activation. The provider never consults Core's secret globals or falls back to another backend. A consumer calls `GetToken()` and disposes the returned `SecureString` copy; only an anonymous instance returns null.
+Missing or invalid credentials fail activation unless `Backend: Environment` enables `AllowMissing: true` and the environment variable is unset or empty. The provider never consults Core's secret globals or falls back to another backend. A consumer calls `GetToken()` and disposes the returned `SecureString` copy; `GetToken()` returns null for an anonymous instance or for an `Environment` instance with `AllowMissing: true` when unset or empty.
 
 Keep the dedicated YAML outside the checkout and restrict access to it. It is plaintext at rest. Use a quoted token value so YAML does not coerce it to another type. This module does not create, modify, or remove the file. The runtime and its catalog are trusted code and do not form a secret-isolation sandbox.
 

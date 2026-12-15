@@ -28,21 +28,6 @@
       "type": "integer",
       "minimum": 1,
       "maximum": 2147483647
-    },
-    "TaskStatusLogLimit": {
-      "type": "integer",
-      "minimum": 1,
-      "maximum": 10000
-    },
-    "TaskStatusTextLimit": {
-      "type": "integer",
-      "minimum": 1,
-      "maximum": 65536
-    },
-    "TaskStatusErrorLimit": {
-      "type": "integer",
-      "minimum": 1,
-      "maximum": 65536
     }
   }
 }

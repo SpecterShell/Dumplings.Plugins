@@ -567,24 +567,6 @@ function Split-HtmlMessage {
   }
 }
 
-function Get-PackageTaskIdentifier {
-  <#
-  .SYNOPSIS
-    Resolve the effective WinGet destination used for submission and notifications.
-  .PARAMETER Config
-    Task configuration with destination aliases in established precedence order.
-  .PARAMETER Fallback
-    Optional task name for notifications and reporting, never for submission.
-  #>
-  param ([Collections.IDictionary]$Config, [string]$Fallback)
-  if ($Config) {
-    foreach ($Key in 'WinGetNewPackageIdentifier', 'WinGetNewIdentifier', 'WinGetPackageIdentifier', 'WinGetIdentifier') {
-      if ($Config.Contains($Key) -and -not [string]::IsNullOrWhiteSpace([string]$Config[$Key])) { return [string]$Config[$Key] }
-    }
-  }
-  return $Fallback
-}
-
 function ConvertTo-PackageTaskMessage {
   <#
   .SYNOPSIS
@@ -708,4 +690,4 @@ function Get-MessageQueueTransportDescriptor {
   return $null
 }
 
-Export-ModuleMember -Function 'Get-MessageTextLength', 'Split-MessageText', 'ConvertTo-SanitizedMessageHtml', 'Split-HtmlMessage', 'Get-PackageTaskIdentifier', 'ConvertTo-PackageTaskMessage', 'Register-MessageQueueTransport', 'Get-MessageQueueTransportDescriptor'
+Export-ModuleMember -Function 'Get-MessageTextLength', 'Split-MessageText', 'ConvertTo-SanitizedMessageHtml', 'Split-HtmlMessage', 'ConvertTo-PackageTaskMessage', 'Register-MessageQueueTransport', 'Get-MessageQueueTransportDescriptor'

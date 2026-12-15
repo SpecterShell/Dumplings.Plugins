@@ -188,6 +188,61 @@ $GitHubTokenUsername = $null
 $IceMetadataPullRequestMarker = '<!-- dumplings:ice-metadata -->'
 $IceMetadataPullRequestSuffix = ' (deferred metadata)'
 
+function Get-WinGetLocalPackageVersionsStrict {
+  <#
+  .SYNOPSIS
+    Discover local package versions with typed absence and integrity validation.
+    Matches WinGetLocalManifestRepository semantics so malformed directories,
+    regular files, symlinks/junctions, or incomplete local manifest sets throw
+    instead of silently falling back to remote GitHub.
+  #>
+  param (
+    [Parameter(Mandatory)][string]$PackageIdentifier,
+    [Parameter(Mandatory)][string]$RootPath
+  )
+
+  $ResolvedRoot = [IO.Path]::GetFullPath($RootPath)
+  $RootItem = $null
+  try { $RootItem = Get-Item -LiteralPath $ResolvedRoot -Force -ErrorAction Stop }
+  catch [Management.Automation.ItemNotFoundException] { return @{ Status = 'MissingLocalRoot'; Versions = [string[]]@() } }
+  if ($RootItem -isnot [IO.DirectoryInfo]) { throw "Manifest repository path is not a directory: $ResolvedRoot" }
+
+  $Relative = Get-WinGetLocalPackagePath -PackageIdentifier $PackageIdentifier
+  $Current = $ResolvedRoot
+  $PackageItem = $null
+  foreach ($Part in ($Relative -split '[\\/]')) {
+    $Current = [IO.Path]::Combine($Current, $Part)
+    $Item = $null
+    try { $Item = Get-Item -LiteralPath $Current -Force -ErrorAction Stop }
+    catch [Management.Automation.ItemNotFoundException] { return @{ Status = 'PackageNotFound'; Versions = [string[]]@() } }
+    if ($Item -isnot [IO.DirectoryInfo]) { throw "Manifest repository path is not a directory: $Current" }
+    if ($Item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+      throw "A package directory must not be a symbolic link or junction: $Current"
+    }
+    $PackageItem = $Item
+  }
+
+  $Versions = @(foreach ($Entry in (Get-ChildItem -LiteralPath $PackageItem.FullName -Directory -Force -ErrorAction Stop)) {
+      if ($Entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "A package directory must not be a symbolic link or junction: $($Entry.FullName)"
+      }
+      $Files = @(Get-WinGetLocalManifests -PackageIdentifier $PackageIdentifier -Path $Entry.FullName)
+      if (-not $Files.Count) { continue }
+      $HasVersionManifest = $false
+      foreach ($File in $Files) {
+        if ($File.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+          throw "A manifest must not be a symbolic link: $($File.Name)"
+        }
+        if ($File.Name -ceq "${PackageIdentifier}.yaml") { $HasVersionManifest = $true }
+      }
+      if ($HasVersionManifest) { $Entry.Name }
+      else { throw "Incomplete local manifest set for '$PackageIdentifier' in '$($Entry.Name)'." }
+    })
+  if (-not $Versions.Count) { return @{ Status = 'PackageNotFound'; Versions = [string[]]@() } }
+  $SortedVersions = [string[]]@($Versions | Sort-Object -Property { [WinGetVersion]$_ } -Stable)
+  return @{ Status = 'Found'; Versions = $SortedVersions }
+}
+
 function Get-WinGetPullRequestConflictInfo {
   <#
   .SYNOPSIS
@@ -889,23 +944,37 @@ function Send-WinGetManifest {
     $MaxRollbackRemovalSetting = Get-WinGetSubmissionOption -Name 'MaxRollbackRemovalPullRequests' -TaskConfig $Task.Config
     [int]$MaxRollbackRemovalPullRequests = if ($null -ne $MaxRollbackRemovalSetting) { [int]$MaxRollbackRemovalSetting } else { 2 }
     if ($MaxRollbackRemovalPullRequests -lt 0) { throw 'MaxRollbackRemovalPullRequests must be greater than or equal to 0.' }
+    $LocalFallbackSetting = Get-WinGetSubmissionOption -Name 'LocalRepoFallbackToRemote' -TaskConfig $Task.Config
+    if ($null -ne $LocalFallbackSetting -and $LocalFallbackSetting -isnot [bool]) { throw 'LocalRepoFallbackToRemote must be a boolean.' }
+    $LocalFallbackEnabled = if ($null -ne $LocalFallbackSetting) { [bool]$LocalFallbackSetting } else { $true }
     $PendingReference = $null
     $PendingAction = $null
     # Version discovery, document reads, and branch creation must describe the
     # same source revision even when other tasks advance the origin branch.
     $ReferenceRevision = $null
+    $ReferenceSource = $null
     $HasLocalRepo = $LocalRepoPath -and (Test-Path -Path $LocalRepoPath)
-    if (-not $HasLocalRepo) {
-      $ReferenceRevision = (Get-WinGetGitHubBranch -RepoOwner $OriginRepoOwner -RepoName $OriginRepoName -RepoBranch $OriginRepoBranch).object.sha
-      if ([string]::IsNullOrWhiteSpace($ReferenceRevision)) { throw 'The reference branch did not return a commit SHA.' }
-    }
-    $ReferenceVersions = if ($HasLocalRepo) {
-      $PackagePath = Get-WinGetLocalPackagePath -PackageIdentifier $RefPackageIdentifier -RootPath $LocalRepoPath
-      if (-not $PendingFallbackEnabled -or (Test-Path -LiteralPath $PackagePath -PathType Container)) {
-        Get-WinGetLocalPackageVersion -PackageIdentifier $RefPackageIdentifier -RootPath $LocalRepoPath
+    $ReferenceVersions = $null
+    if ($HasLocalRepo) {
+      $LocalLookup = Get-WinGetLocalPackageVersionsStrict -PackageIdentifier $RefPackageIdentifier -RootPath $LocalRepoPath
+      if ($LocalLookup.Status -ceq 'Found') {
+        $ReferenceVersions = $LocalLookup.Versions
+        $ReferenceSource = 'Local'
+      } elseif ($LocalFallbackEnabled) {
+        $null = & $Logger "Package ${RefPackageIdentifier} was not found in local repo at ${LocalRepoPath} ($($LocalLookup.Status)); falling back to remote ${OriginRepoOwner}/${OriginRepoName}:${OriginRepoBranch}." 'Verbose'
+        $ReferenceRevision = (Get-WinGetGitHubBranch -RepoOwner $OriginRepoOwner -RepoName $OriginRepoName -RepoBranch $OriginRepoBranch).object.sha
+        if ([string]::IsNullOrWhiteSpace($ReferenceRevision)) { throw 'The reference branch did not return a commit SHA.' }
+        $ReferenceVersions = Get-WinGetGitHubPackageVersion -PackageIdentifier $RefPackageIdentifier -RepoOwner $OriginRepoOwner -RepoName $OriginRepoName -RepoBranch $ReferenceRevision -RootPath $RootPath -AllowMissing:$PendingFallbackEnabled
+        $ReferenceSource = 'GitHub'
+      } else {
+        $ReferenceVersions = [string[]]@()
+        $ReferenceSource = 'Local'
       }
     } else {
-      Get-WinGetGitHubPackageVersion -PackageIdentifier $RefPackageIdentifier -RepoOwner $OriginRepoOwner -RepoName $OriginRepoName -RepoBranch $ReferenceRevision -RootPath $RootPath -AllowMissing:$PendingFallbackEnabled
+      $ReferenceRevision = (Get-WinGetGitHubBranch -RepoOwner $OriginRepoOwner -RepoName $OriginRepoName -RepoBranch $OriginRepoBranch).object.sha
+      if ([string]::IsNullOrWhiteSpace($ReferenceRevision)) { throw 'The reference branch did not return a commit SHA.' }
+      $ReferenceVersions = Get-WinGetGitHubPackageVersion -PackageIdentifier $RefPackageIdentifier -RepoOwner $OriginRepoOwner -RepoName $OriginRepoName -RepoBranch $ReferenceRevision -RootPath $RootPath -AllowMissing:$PendingFallbackEnabled
+      $ReferenceSource = 'GitHub'
     }
     $RefPackageVersion = @($ReferenceVersions) | Select-Object -Last 1
     $PublishedPackageVersion = $RefPackageVersion
@@ -1050,7 +1119,7 @@ function Send-WinGetManifest {
       } else {
         $PublishedPackageVersion
       }
-      if ($HasLocalRepo) {
+      if ($ReferenceSource -ceq 'Local') {
         $null = & $Logger "Reading existing manifests from local repo at $LocalRepoPath" 'Verbose'
         $PublishedManifest = Read-WinGetLocalManifests -PackageIdentifier $RefPackageIdentifier -PackageVersion $ReadPublishedVersion -RootPath $LocalRepoPath | ConvertFrom-WinGetManifestYaml
         if ($TargetVersionExists -and -not $PendingReference) {

@@ -6,6 +6,13 @@
     "FallbackOn"
   ],
   "properties": {
+    "ListingMode": {
+      "type": "string",
+      "enum": [
+        "Union",
+        "FirstFound"
+      ]
+    },
     "FallbackOn": {
       "type": "array",
       "items": {

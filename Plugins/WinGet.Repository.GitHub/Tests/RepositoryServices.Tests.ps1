@@ -346,6 +346,79 @@ ManifestVersion: 1.12.0
     $Script:Chain.ReadManifests('ABC.ABC', '9.0', $Listing.Snapshot).Status | Should -Be 'VersionNotFound'
   }
 
+  It 'stops at the first found source in FirstFound ListingMode without querying GitHub and preserves snapshot provenance' {
+    $IsolatedLocal = Join-Path $TestDrive 'local-firstfound'
+    $VerDir = (New-Item -ItemType Directory -Path (Join-Path $IsolatedLocal 'a/ABC/ABC/2.0') -Force).FullName
+    New-BackendManifest '2.0' | Set-Content -LiteralPath (Join-Path $VerDir 'ABC.ABC.yaml') -NoNewline
+    $LocalDef = New-WinGetLocalRepositoryDefinition
+    $LocalDef.Id = 'local-ff'
+    $LocalDef.Config = @{ Path = $IsolatedLocal; ManifestPath = '' }
+    $GitHubDef = New-WinGetGitHubRepositoryDefinition
+    $GitHubDef.Id = 'remote-ff'
+    $GitHubDef.Config = @{ Owner = 'microsoft'; Repository = 'winget-pkgs'; Ref = 'master'; ManifestPath = 'fonts' }
+    $GitHubDef.Bind = @{ 'credential.token' = 'tok-ff' }
+    $CredDef = New-DumplingsTokenCredentialDefinition -Id 'tok-ff'
+    $CredDef.Config = @{ Backend = 'Environment'; EnvironmentVariable = 'DUMPLINGS_MISSING_FF_TOKEN_TEST'; AllowMissing = $true }
+    $ChainDef = New-WinGetRepositoryReadChainDefinition
+    $ChainDef.Id = 'chain-ff'
+    $ChainDef.Config = @{ ListingMode = 'FirstFound'; FallbackOn = @('MissingLocalRoot', 'PackageNotFound', 'VersionNotFound') }
+    $ChainDef.Bind = @{ sources = @('local-ff', 'remote-ff') }
+
+    $PrevEnv = [Environment]::GetEnvironmentVariable('DUMPLINGS_MISSING_FF_TOKEN_TEST', 'Process')
+    [Environment]::SetEnvironmentVariable('DUMPLINGS_MISSING_FF_TOKEN_TEST', $null, 'Process')
+    $Rt = Start-DumplingsPluginRuntime -Plugin @($CredDef, $LocalDef, $GitHubDef, $ChainDef) -Confirm:$false
+    try {
+      $FirstFound = $Rt.Registry.Resolve('winget.repository.read', 'chain-ff')
+      # Local hit succeeds even with NO token because remote GitHub is never queried!
+      $ListLocal = $FirstFound.GetVersions('ABC.ABC')
+      $ListLocal.Status | Should -BeExactly 'Found'
+      $ListLocal.Versions | Should -Be @('2.0')
+      Should -Invoke Invoke-GitHubApi -Times 0 -Exactly
+      $ReadLocal = $FirstFound.ReadManifests('ABC.ABC', '2.0', $ListLocal.Snapshot)
+      $ReadLocal.Provenance.Identity.Kind | Should -BeExactly 'Local'
+      Should -Invoke Invoke-GitHubApi -Times 0 -Exactly
+
+      # Missing local package attempts remote fallback, which fails closed due to null token!
+      { $FirstFound.GetVersions('Missing.Pkg') } | Should -Throw '*does not supply a token*'
+    } finally {
+      $Rt.Dispose()
+      [Environment]::SetEnvironmentVariable('DUMPLINGS_MISSING_FF_TOKEN_TEST', $PrevEnv, 'Process')
+    }
+  }
+
+  It 'enforces Credentials.Token AllowMissing strictly on Environment only and still rejects whitespace or control characters' {
+    $VarName = 'DUMPLINGS_ALLOWMISSING_UNIT_TEST'
+    $Prev = [Environment]::GetEnvironmentVariable($VarName, 'Process')
+    try {
+      # Absent -> null token
+      [Environment]::SetEnvironmentVariable($VarName, $null, 'Process')
+      $Def1 = New-DumplingsTokenCredentialDefinition -Id 'tok-absent'
+      $Def1.Config = @{ Backend = 'Environment'; EnvironmentVariable = $VarName; AllowMissing = $true }
+      $Rt1 = Start-DumplingsPluginRuntime -Plugin @($Def1) -Confirm:$false
+      try { $Rt1.Registry.Resolve('credential.token', 'tok-absent').GetToken() | Should -BeNullOrEmpty } finally { $Rt1.Dispose() }
+
+      # Empty string -> null token
+      [Environment]::SetEnvironmentVariable($VarName, '', 'Process')
+      $Rt2 = Start-DumplingsPluginRuntime -Plugin @($Def1) -Confirm:$false
+      try { $Rt2.Registry.Resolve('credential.token', 'tok-absent').GetToken() | Should -BeNullOrEmpty } finally { $Rt2.Dispose() }
+
+      # Whitespace -> STILL fails closed
+      [Environment]::SetEnvironmentVariable($VarName, '   ', 'Process')
+      { Start-DumplingsPluginRuntime -Plugin @($Def1) -Confirm:$false } | Should -Throw '*nonempty token string*'
+
+      # Control character -> STILL fails closed
+      [Environment]::SetEnvironmentVariable($VarName, "tok`nline", 'Process')
+      { Start-DumplingsPluginRuntime -Plugin @($Def1) -Confirm:$false } | Should -Throw '*nonempty token string*'
+
+      # Anonymous rejects AllowMissing
+      $DefAnon = New-DumplingsTokenCredentialDefinition -Id 'tok-anon-bad'
+      $DefAnon.Config = @{ Backend = 'Anonymous'; AllowMissing = $true }
+      { Start-DumplingsPluginRuntime -Plugin @($DefAnon) -Confirm:$false } | Should -Throw '*does not accept other fields*'
+    } finally {
+      [Environment]::SetEnvironmentVariable($VarName, $Prev, 'Process')
+    }
+  }
+
   It 'does not fail over when the locally listed version disappears before the pinned read' {
     $Listing = $Script:Chain.GetVersions('ABC.ABC')
     $Path = Join-Path $TestDrive 'local/a/ABC/ABC'
@@ -575,7 +648,7 @@ ManifestVersion: 1.12.0
     $Pull.number | Should -Be 42
     $Script:Server.Posts | Should -Be 1
     Should -Invoke -ModuleName WinGetGitHubRepo Invoke-GitHubApi -Times 1 -Exactly -ParameterFilter {
-      $Method -eq 'Post' -and $Body.head -eq 'fork-owner:topic' -and $Body.base -eq 'main' -and $null -eq $MaximumRetryCount
+      $Method -eq 'Post' -and $Body.head -eq 'fork-owner:topic' -and $Body.base -eq 'main' -and $MaximumRetryCount -eq 0
     }
   }
 

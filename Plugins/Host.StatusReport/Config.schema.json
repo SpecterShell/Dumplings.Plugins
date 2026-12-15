@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "TaskStatusLogLimit",
+    "TaskStatusTextLimit",
+    "TaskStatusErrorLimit",
+    "TaskStatusMaxRecordBytes",
+    "HistoryFullRuns",
+    "HistoryCompactRuns",
+    "HistoryMaxAgeDays",
+    "HistoryMaxTotalBytes",
+    "OutputSubdirectory"
+  ],
+  "properties": {
+    "TaskStatusLogLimit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 10000
+    },
+    "TaskStatusTextLimit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65536
+    },
+    "TaskStatusErrorLimit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65536
+    },
+    "TaskStatusMaxRecordBytes": {
+      "type": "integer",
+      "minimum": 1024,
+      "maximum": 1048576
+    },
+    "HistoryFullRuns": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000
+    },
+    "HistoryCompactRuns": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 5000
+    },
+    "HistoryMaxAgeDays": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 365
+    },
+    "HistoryMaxTotalBytes": {
+      "type": "integer",
+      "minimum": 65536,
+      "maximum": 1073741824
+    },
+    "OutputSubdirectory": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^(?![./\\\\])(?!.*(?:^|[\\\\/])\\.\\.(?:$|[\\\\/]))[A-Za-z0-9._-]+(?:[/\\\\][A-Za-z0-9._-]+)*$"
+    }
+  }
+}

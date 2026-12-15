@@ -99,4 +99,24 @@ function New-DumplingsTaskContextData {
   return $result
 }
 
-Export-ModuleMember -Function Read-DumplingsTaskDictionary, New-DumplingsTaskContextData
+function Get-PackageTaskIdentifier {
+  <#
+  .SYNOPSIS
+    Resolve the effective WinGet destination used for submission and notifications.
+  .PARAMETER Config
+    Task configuration with destination aliases in established precedence order.
+  .PARAMETER Fallback
+    Optional task name for notifications and reporting, never for submission.
+  #>
+  [CmdletBinding()]
+  [OutputType([string])]
+  param ([Collections.IDictionary]$Config, [string]$Fallback)
+  if ($Config) {
+    foreach ($Key in 'WinGetNewPackageIdentifier', 'WinGetNewIdentifier', 'WinGetPackageIdentifier', 'WinGetIdentifier') {
+      if ($Config.Contains($Key) -and -not [string]::IsNullOrWhiteSpace([string]$Config[$Key])) { return [string]$Config[$Key] }
+    }
+  }
+  return $Fallback
+}
+
+Export-ModuleMember -Function Read-DumplingsTaskDictionary, New-DumplingsTaskContextData, Get-PackageTaskIdentifier

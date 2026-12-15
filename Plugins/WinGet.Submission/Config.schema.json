@@ -78,6 +78,10 @@
       "type": "integer",
       "minimum": 0,
       "description": "Maximum number of standalone 'Remove version' pull requests permitted during a rollback or multi-version removal."
+    },
+    "LocalRepoFallbackToRemote": {
+      "type": "boolean",
+      "description": "When a local winget-pkgs checkout exists but does not contain the package, fall back to reading versions and manifests from the pinned remote GitHub repository."
     }
   }
 }

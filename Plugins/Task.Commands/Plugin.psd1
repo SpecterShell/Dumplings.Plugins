@@ -8,7 +8,7 @@
   Dependencies      = @(
     'Content.Format', 'Content.Html', 'Data.Conversion'
     'Installer.Toolkit', 'Messaging.Core', 'Network.GitHub'
-    'Network.InstallerTracking', 'Network.SourceIdentity'
+    'Network.InstallerTracking', 'Network.SourceIdentity', 'Task.Base'
   )
   Modules           = @(
     'Libraries/Tasks/TaskStateStore.psm1', 'Libraries/Tasks/TaskEffects.psm1', 'Libraries/Tasks/TaskUpdate.psm1'

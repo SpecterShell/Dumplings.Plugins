@@ -5,11 +5,19 @@
 class WinGetRepositoryReadChain : IDisposable {
   hidden [object[]]$Sources
   hidden [Collections.Generic.HashSet[string]]$Fallback
+  hidden [string]$ListingMode = 'Union'
   hidden [guid]$SnapshotOwner = [guid]::NewGuid()
 
   WinGetRepositoryReadChain([object[]]$Sources, [Collections.IDictionary]$Config) {
     foreach ($Key in $Config.get_Keys()) {
-      if ($Key -cne 'FallbackOn') { throw "Unknown repository read chain setting '$Key'." }
+      if ($Key -cnotin 'FallbackOn', 'ListingMode') { throw "Unknown repository read chain setting '$Key'." }
+    }
+    if ($Config.get_Keys() -ccontains 'ListingMode') {
+      $Mode = $Config['ListingMode']
+      if ($Mode -isnot [string] -or $Mode -cnotin 'Union', 'FirstFound') {
+        throw "Invalid repository read chain ListingMode '$Mode'. Use 'Union' or 'FirstFound'."
+      }
+      $this.ListingMode = $Mode
     }
     $Allowed = $Config['FallbackOn']
     $this.Fallback = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -53,7 +61,9 @@ class WinGetRepositoryReadChain : IDisposable {
     $Provenance = [Collections.Generic.List[object]]::new()
     $Listings = [Collections.Generic.List[hashtable]]::new()
     $Missing = $null
-    foreach ($Reader in $this.GetSources()) {
+    $Readers = $this.GetSources()
+    for ($Index = 0; $Index -lt $Readers.Count; $Index++) {
+      $Reader = $Readers[$Index]
       $Result = $Reader.GetVersions($PackageIdentifier)
       if ($Result.Status -ceq 'Found') {
         foreach ($Version in $Result.Versions) {
@@ -61,6 +71,12 @@ class WinGetRepositoryReadChain : IDisposable {
         }
         $Listings.Add(@{ Status = 'Found'; Versions = [string[]]@($Result.Versions); Snapshot = $Result.Snapshot })
         $Provenance.Add($Result.Provenance)
+        if ($this.ListingMode -ceq 'FirstFound') {
+          for ($Rest = $Index + 1; $Rest -lt $Readers.Count; $Rest++) {
+            $Listings.Add(@{ Status = 'NotQueried' })
+          }
+          break
+        }
       } else {
         if (!$this.CanFallback($Result)) { return @{ Status = $Result.Status; Versions = [string[]]@(); Provenance = $null } }
         if ($this.IsBetterAbsence($Missing, $Result)) { $Missing = $Result }

@@ -12,4 +12,5 @@
   UseExactPublishedVersionAsReference       = $false
   AllowLowerVersionPendingPullRequestUpdate = $false
   MaxRollbackRemovalPullRequests            = 2
+  LocalRepoFallbackToRemote                 = $true
 }

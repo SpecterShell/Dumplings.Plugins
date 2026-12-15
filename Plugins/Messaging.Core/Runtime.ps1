@@ -8,7 +8,6 @@ $Definition.Apply = {
   param($Context, $Config)
   & $BaseApply $Context $Config
   $ImportQueueScript = Join-Path $PluginRoot 'Libraries/Messaging/Import-MessageQueue.ps1'
-  $StatusReportModule = Join-Path $PluginRoot 'Libraries/Messaging/StatusReport.psm1'
 
   $Context.On('runner:starting', {
       param($EventContext)
@@ -20,7 +19,6 @@ $Definition.Apply = {
 
       if ($EventContext.Contains('CoordinatorRpc') -and $null -ne $EventContext.CoordinatorRpc -and (Get-Command -Name Register-DumplingsCoordinatorRpcHandler -ErrorAction Ignore)) {
         $CoordinatorStorage = $EventContext.Storage
-        $LocalStatusReportModule = $StatusReportModule
         $RemoteTickets = [Collections.Concurrent.ConcurrentDictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
 
         Register-DumplingsCoordinatorRpcHandler -Broker $EventContext.CoordinatorRpc -Method 'messaging.enqueue' -Handler {
@@ -66,42 +64,6 @@ $Definition.Apply = {
             SupersededByRequestId = if ($null -ne $Ticket.SupersededByRequestId) { $Ticket.SupersededByRequestId.ToString() } else { $null }
           }
         }.GetNewClosure()
-
-        Register-DumplingsCoordinatorRpcHandler -Broker $EventContext.CoordinatorRpc -Method 'messaging.record-status' -Handler {
-          param($Params)
-          $Name = [string]$Params['TaskName']
-          $Incoming = $Params['Record']
-          if ([string]::IsNullOrWhiteSpace($Name) -or $Incoming -isnot [Collections.IDictionary]) {
-            throw 'messaging.record-status requires TaskName and Record.'
-          }
-          $StatusModule = Import-Module $LocalStatusReportModule -Scope Local -PassThru -ErrorAction Stop
-          $Bounded = [ordered]@{
-            Identifier     = $Incoming['Identifier']
-            Version        = $Incoming['Version']
-            RealVersion    = $Incoming['RealVersion']
-            PackageVersion = $Incoming['PackageVersion']
-            Statuses       = [string[]]@($Incoming['Statuses'] | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ })
-            Logs           = [string[]]@($Incoming['Logs'] | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ })
-            Error          = $Incoming['Error']
-            ErrorCategory  = $Incoming['ErrorCategory']
-          }
-          & $StatusModule {
-            param($Storage, $TaskName, $Record)
-            (Get-DumplingsTaskStatusStore -Storage $Storage)[$TaskName] = $Record
-          } $CoordinatorStorage $Name $Bounded
-          return @{ Recorded = $true }
-        }.GetNewClosure()
-      }
-    }.GetNewClosure())
-
-  $Context.On('task:completed', {
-      param($EventContext)
-      # Capture the settled outcome, including errors from other plugins' cleanup.
-      try {
-        Import-Module $StatusReportModule -Scope Local -ErrorAction Stop
-        Register-DumplingsTaskStatus -Storage $EventContext.Storage -TaskName $EventContext.TaskName -Task $EventContext.Task -InvocationError $EventContext.InvocationError
-      } catch {
-        Write-Warning "Failed to record the status of task '$($EventContext.TaskName)': $($_.Exception.Message)"
       }
     }.GetNewClosure())
 
@@ -122,15 +84,6 @@ $Definition.Apply = {
         Stop-MessageQueue -Storage $EventContext.Storage
       } catch {
         Write-Warning "Message queue cleanup failed: $_"
-      }
-
-      if ($EventContext.Contains('TaskStates') -and $null -ne $EventContext.TaskStates) {
-        try {
-          Import-Module $StatusReportModule -Scope Local -ErrorAction Stop
-          $null = Export-DumplingsTaskStatusReport -TaskStates $EventContext.TaskStates -Storage $EventContext.Storage -OutputPath $EventContext.OutputPath -StopReason ([string]$EventContext.StopReason)
-        } catch {
-          Write-Warning "Failed to export the task status report: $($_.Exception.Message)"
-        }
       }
     }.GetNewClosure())
 }.GetNewClosure()

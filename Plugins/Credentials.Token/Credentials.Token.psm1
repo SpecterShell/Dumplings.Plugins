@@ -45,10 +45,12 @@ function New-DumplingsTokenCredentialDefinition {
   .SYNOPSIS
     Define a standalone credential.token provider without reading credentials.
   .DESCRIPTION
-    Configure Backend as Environment (EnvironmentVariable), LocalYaml (absolute
-    Path and top-level Key), or Anonymous (no other fields). Activation reads
-    the configured source once. GetToken() returns a caller-owned SecureString
-    copy, or null only for Anonymous. Dispose each copy after use.
+    Configure Backend as Environment (EnvironmentVariable and optional boolean
+    AllowMissing), LocalYaml (absolute Path and top-level Key), or Anonymous
+    (no other fields). Activation reads the configured source once. GetToken()
+    returns a caller-owned SecureString copy, or null for Anonymous or an
+    Environment instance with AllowMissing enabled when unset/empty. Dispose
+    each copy after use.
   .PARAMETER Id
     Catalog identity for hosts composing definitions directly. The store factory
     leaves identity to Plugin.psd1 and instance selection to the preset.
@@ -65,11 +67,21 @@ function New-DumplingsTokenCredentialDefinition {
       $Token = $null
       $Backend = $Config['Backend']
       if ($Backend -isnot [string]) { throw 'Credentials.Token requires a Backend.' }
+      $AllowMissing = $false
       switch -CaseSensitive ($Backend) {
         'Environment' {
           $Name = $Config['EnvironmentVariable']
-          if ($Config.get_Count() -ne 2 -or $Name -isnot [string] -or $Name -cnotmatch '\A[A-Za-z_][A-Za-z0-9_]*\z') {
-            throw 'The Environment backend requires only Backend and EnvironmentVariable.'
+          $AllowedKeys = @('Backend', 'EnvironmentVariable', 'AllowMissing')
+          $UnknownKeys = @($Config.get_Keys() | Where-Object { $_ -cnotin $AllowedKeys })
+          $HasAllowMissing = $Config.get_Keys() -ccontains 'AllowMissing'
+          if ($UnknownKeys.Count -gt 0 -or $Name -isnot [string] -or $Name -cnotmatch '\A[A-Za-z_][A-Za-z0-9_]*\z') {
+            throw 'The Environment backend requires Backend, EnvironmentVariable, and optional boolean AllowMissing.'
+          }
+          if ($HasAllowMissing) {
+            if ($Config['AllowMissing'] -isnot [bool]) {
+              throw 'The Environment backend AllowMissing setting must be a boolean.'
+            }
+            $AllowMissing = [bool]$Config['AllowMissing']
           }
           $Value = [Environment]::GetEnvironmentVariable($Name, 'Process')
         }
@@ -102,13 +114,17 @@ function New-DumplingsTokenCredentialDefinition {
         default { throw 'Unknown credential backend. Use Environment, LocalYaml or Anonymous.' }
       }
       if ($Backend -cne 'Anonymous') {
-        if ($Value -isnot [string] -or !$Value.Length -or $Value -match '[\s\p{Cc}]') {
-          throw 'The configured credential must be a nonempty token string without whitespace or control characters.'
+        if ($AllowMissing -and ($null -eq $Value -or ($Value -is [string] -and $Value.Length -eq 0))) {
+          $Token = $null
+        } else {
+          if ($Value -isnot [string] -or !$Value.Length -or $Value -match '[\s\p{Cc}]') {
+            throw 'The configured credential must be a nonempty token string without whitespace or control characters.'
+          }
+          $Token = [securestring]::new()
+          foreach ($Character in $Value.GetEnumerator()) { $Token.AppendChar($Character) }
+          $Token.MakeReadOnly()
+          $Value = $null
         }
-        $Token = [securestring]::new()
-        foreach ($Character in $Value.GetEnumerator()) { $Token.AppendChar($Character) }
-        $Token.MakeReadOnly()
-        $Value = $null
       }
       $Credential = New-DumplingsTokenCredential -Token $Token
       $Context.Scope.Own($Credential)

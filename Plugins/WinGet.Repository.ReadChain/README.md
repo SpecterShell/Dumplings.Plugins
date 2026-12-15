@@ -13,7 +13,7 @@ Publish a `winget.repository.read` service over an ordered list of borrowed read
 
 The referenced instances must already provide `winget.repository.read` in the same service group. `GetVersions` combines their version names, deduplicates them, and sorts with WinGet ordering. `ReadManifests` selects the first complete set for the exact version and retains its provenance. The chain does not own its readers or select a publication destination.
 
-`FallbackOn` in [Defaults.psd1](Defaults.psd1) permits `PackageNotFound`, `VersionNotFound`, and `MissingLocalRoot`. Only configured typed absence permits fallback. API, authorization, malformed-document, and other errors stop the operation.
+`FallbackOn` in [Defaults.psd1](Defaults.psd1) permits `PackageNotFound`, `VersionNotFound`, and `MissingLocalRoot`. Only configured typed absence permits fallback. API, authorization, malformed-document, and other errors stop the operation. `ListingMode` defaults to `Union` (queries all sources and merges versions); set `ListingMode: FirstFound` to stop at the first source that finds the package without querying later sources.
 
 ```powershell
 $Listing = $Reader.GetVersions($PackageIdentifier)
