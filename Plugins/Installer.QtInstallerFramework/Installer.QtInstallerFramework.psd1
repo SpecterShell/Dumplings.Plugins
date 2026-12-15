@@ -3,7 +3,7 @@
   RootModule           = 'Installer.QtInstallerFramework.psm1'
   ModuleVersion        = '0.1.0'
   GUID                 = 'ff072b8b-b743-4c1c-8ae6-71dec41ee17b'
-  PowerShellVersion    = '7.4'
+  PowerShellVersion    = '7.6'
   CompatiblePSEditions = @('Core')
   FunctionsToExport    = @('New-QtInstallerFrameworkFamilyPlugin')
   CmdletsToExport      = @()

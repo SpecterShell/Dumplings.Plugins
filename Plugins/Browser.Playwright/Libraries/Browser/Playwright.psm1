@@ -223,7 +223,7 @@ function Import-PlaywrightRuntime {
   if (-not ([Management.Automation.PSTypeName]'Dumplings.Playwright.PlaywrightSession').Type) {
     # Supplying ReferencedAssemblies replaces Add-Type's default references.
     # Use PowerShell's matching reference set plus its async-interfaces
-    # runtime so the wrapper compiles consistently on supported PS 7.4+ hosts.
+    # runtime so the wrapper compiles consistently on supported PS 7.6+ hosts.
     $SessionSource = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..' '..' 'Source' 'Managed' 'Playwright' 'PlaywrightSession.cs') -ErrorAction Stop).FullName
     $References = [string[]]@(
       Get-ChildItem -LiteralPath (Join-Path $PSHOME 'ref') -Filter '*.dll' -File | Select-Object -ExpandProperty FullName

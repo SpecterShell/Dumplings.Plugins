@@ -1,6 +1,6 @@
 # Standalone Dumplings installer parser
 
-Keep the selected owner and its transitive `Plugin.psd1` dependencies as siblings under `Plugins`. See the [store layout and export guide](../../../../docs/plugin-layout.md). For this Wise example, run from the store root on Windows with PowerShell 7.4 or later and set `$InstallerPath` to a local Wise installer. Pass the family's native module manifest (avoiding its store descriptor).
+Keep the selected owner and its transitive `Plugin.psd1` dependencies as siblings under `Plugins`. See the [store layout and export guide](../../../../docs/plugin-layout.md). For this Wise example, run from the store root on Windows with PowerShell 7.6 or later and set `$InstallerPath` to a local Wise installer. Pass the family's native module manifest (avoiding its store descriptor).
 
 ```powershell
 Import-Module ./Plugins/Installer.Toolkit/Libraries/Infrastructure/InstallerFamilyRegistry.psm1

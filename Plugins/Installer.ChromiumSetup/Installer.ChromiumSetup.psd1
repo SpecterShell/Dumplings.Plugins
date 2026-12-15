@@ -3,7 +3,7 @@
   RootModule           = 'Installer.ChromiumSetup.psm1'
   ModuleVersion        = '0.1.0'
   GUID                 = '0337f27a-8178-4b80-af7b-a51706d154b1'
-  PowerShellVersion    = '7.4'
+  PowerShellVersion    = '7.6'
   CompatiblePSEditions = @('Core')
   FunctionsToExport    = @('New-NativeInstallerFamilyPlugin')
   CmdletsToExport      = @()

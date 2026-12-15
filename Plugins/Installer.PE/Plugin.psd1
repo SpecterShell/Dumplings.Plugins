@@ -4,7 +4,7 @@
   Version           = '0.1.0'
   Description       = 'Portable executable dependency and runtime analysis.'
   License           = 'Apache-2.0'
-  PowerShellVersion = '7.4'
+  PowerShellVersion = '7.6'
   Dependencies      = @('Installer.Toolkit')
   Modules           = @('Libraries/Infrastructure/PEDependency.psm1')
   Defaults          = 'Defaults.psd1'

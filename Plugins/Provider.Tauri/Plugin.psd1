@@ -4,7 +4,7 @@
   Version           = '1.0.0'
   Description       = 'Inspect Tauri application executables and embedded web assets.'
   License           = 'Apache-2.0'
-  PowerShellVersion = '7.4'
+  PowerShellVersion = '7.6'
   Dependencies      = @('Installer.Toolkit')
   Modules           = @('Libraries/Installers/Tauri.psm1')
 }

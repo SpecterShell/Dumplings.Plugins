@@ -3,7 +3,7 @@
   RootModule           = 'Installer.IExpress.psm1'
   ModuleVersion        = '0.1.0'
   GUID                 = '9dc17871-dce5-4f5a-a92e-3f82597190b0'
-  PowerShellVersion    = '7.4'
+  PowerShellVersion    = '7.6'
   CompatiblePSEditions = @('Core')
   FunctionsToExport    = @('New-NativeInstallerFamilyPlugin')
   CmdletsToExport      = @()

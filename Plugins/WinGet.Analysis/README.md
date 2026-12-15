@@ -1,6 +1,6 @@
 # WinGet.Analysis
 
-Analyze local installer evidence and project WinGet suggestions without executing the file. Select the owner through the [plugin store](../../README.md#loading) on PowerShell 7.4 or later.
+Analyze local installer evidence and project WinGet suggestions without executing the file. Select the owner through the [plugin store](../../README.md#loading) on PowerShell 7.6 or later.
 
 ```powershell
 $Analysis = Get-WinGetInstallerAnalysis -Path $InstallerPath

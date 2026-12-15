@@ -1,6 +1,6 @@
 # WinGet publication
 
-Use PowerShell 7.4 or later and select a configured instance through the [plugin store](../../README.md#loading). This owner generates and validates manifests through a bound reader, writer, and optional PR target. Activation borrows those services without making repository writes.
+Use PowerShell 7.6 or later and select a configured instance through the [plugin store](../../README.md#loading). This owner generates and validates manifests through a bound reader, writer, and optional PR target. Activation borrows those services without making repository writes.
 
 ```yaml
 - id: publication

@@ -1,4 +1,4 @@
-#Requires -Version 7.4
+#Requires -Version 7.6
 # SPDX-License-Identifier: Apache-2.0
 # Trusted references to unmerged package versions. The complete PR delta must
 # prove one added version, optionally removing one older published version.

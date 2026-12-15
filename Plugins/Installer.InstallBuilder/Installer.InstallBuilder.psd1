@@ -5,7 +5,7 @@
   GUID                 = '93269c40-5713-423b-b46c-99158b0fcd23'
   Author               = 'Dumplings contributors'
   Description          = 'Standalone native InstallBuilder installer family for Dumplings.'
-  PowerShellVersion    = '7.4'
+  PowerShellVersion    = '7.6'
   CompatiblePSEditions = @('Core')
   FunctionsToExport    = @('New-NativeInstallerFamilyPlugin')
   CmdletsToExport      = @()

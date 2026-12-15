@@ -1,6 +1,6 @@
 # WinGet.Repository.ReadChain
 
-Publish a `winget.repository.read` service over an ordered list of borrowed readers. Use PowerShell 7.4 or later and select a configured instance through the [plugin store](../../README.md#loading).
+Publish a `winget.repository.read` service over an ordered list of borrowed readers. Use PowerShell 7.6 or later and select a configured instance through the [plugin store](../../README.md#loading).
 
 ```yaml
 - id: local-first

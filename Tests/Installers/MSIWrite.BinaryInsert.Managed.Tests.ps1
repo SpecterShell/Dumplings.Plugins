@@ -1,4 +1,4 @@
-#Requires -Version 7.4
+#Requires -Version 7.6
 # SPDX-License-Identifier: Apache-2.0
 
 Describe 'Managed MSI binary row insertion' -Tag Unit, WindowsOnly, NativeOracle -Skip:(-not $IsWindows) {

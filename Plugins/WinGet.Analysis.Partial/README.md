@@ -1,6 +1,6 @@
 # WinGet.Analysis.Partial
 
-On PowerShell 7.4 or later, select this command owner through the [plugin store](../../README.md#loading). It has no preset runtime factory. The opt-in consumer uses a supplied installer-family registry and bounded stream factory. It does not enable a family or download a complete installer. MSI/WiX projection contains base ProductCode and UpgradeCode. MSIX/AppX projection contains the outer signature-part hash. Final ARP identity, applied transforms and whole-file verification require separate evidence.
+On PowerShell 7.6 or later, select this command owner through the [plugin store](../../README.md#loading). It has no preset runtime factory. The opt-in consumer uses a supplied installer-family registry and bounded stream factory. It does not enable a family or download a complete installer. MSI/WiX projection contains base ProductCode and UpgradeCode. MSIX/AppX projection contains the outer signature-part hash. Final ARP identity, applied transforms and whole-file verification require separate evidence.
 
 Create the command-map service after selecting the families and a transport budget. The HTTP example also needs [WinGet.Download](../WinGet.Download/README.md), which is not a dependency of this owner.
 

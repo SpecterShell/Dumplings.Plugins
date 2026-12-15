@@ -1,6 +1,6 @@
 # WinGet.Repository
 
-Read and write raw WinGet manifest content on disk or GitHub. Select this command owner through the [plugin store](../../README.md#loading) on PowerShell 7.4 or later.
+Read and write raw WinGet manifest content on disk or GitHub. Select this command owner through the [plugin store](../../README.md#loading) on PowerShell 7.6 or later.
 
 ```powershell
 $Content = Read-WinGetLocalManifests -PackageIdentifier $PackageIdentifier -PackageVersion $Version -RootPath $ManifestRoot

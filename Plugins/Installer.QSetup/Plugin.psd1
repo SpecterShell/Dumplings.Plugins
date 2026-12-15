@@ -4,7 +4,7 @@
   Version           = '0.1.0'
   Description       = 'Reads QSetup setup metadata and payloads.'
   License           = 'Apache-2.0'
-  PowerShellVersion = '7.4'
+  PowerShellVersion = '7.6'
   Activation        = 'Lazy'
   Dependencies      = @('Installer.PE', 'Installer.Toolkit')
   Modules           = @('Libraries/Installers/QSetup.psm1')

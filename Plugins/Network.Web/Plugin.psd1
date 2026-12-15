@@ -4,7 +4,7 @@
   Version           = '0.1.0'
   Description       = 'Inspect HTTP responses and work with URIs and redirects.'
   License           = 'Apache-2.0'
-  PowerShellVersion = '7.4'
+  PowerShellVersion = '7.6'
   Dependencies      = @('Network.Http')
   Modules           = @('Libraries/Networking/Web.psm1')
 }

@@ -2,7 +2,7 @@
   RootModule           = 'Installer.TigerSetup.psm1'
   ModuleVersion        = '0.1.0'
   GUID                 = '0a594738-05a1-4ad7-b8ae-19bb91f6d820'
-  PowerShellVersion    = '7.4'
+  PowerShellVersion    = '7.6'
   CompatiblePSEditions = @('Core')
   FunctionsToExport    = @('New-NativeInstallerFamilyPlugin')
   CmdletsToExport      = @()

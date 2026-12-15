@@ -5,7 +5,7 @@
   GUID                 = '3bfdc740-c45a-4a12-a8ec-24906cd3edbd'
   Author               = 'Dumplings contributors'
   Description          = 'Standalone native InstallMate installer family for Dumplings.'
-  PowerShellVersion    = '7.4'
+  PowerShellVersion    = '7.6'
   CompatiblePSEditions = @('Core')
   FunctionsToExport    = @('New-NativeInstallerFamilyPlugin')
   CmdletsToExport      = @()

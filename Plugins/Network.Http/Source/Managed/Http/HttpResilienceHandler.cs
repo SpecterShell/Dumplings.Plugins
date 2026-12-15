@@ -880,6 +880,10 @@ namespace Dumplings.Networking
                 throw CreateBufferOverflowException(maxBufferSize);
             }
 
+            // Read explicitly through ReadAsStreamAsync rather than HttpContent.LoadIntoBufferAsync so:
+            // (1) previously buffered content cannot bypass maxBufferSize,
+            // (2) custom HttpContent overriding only 2-arg SerializeToStreamAsync still aborts on cancellation, and
+            // (3) responses whose stream was already opened by an inner handler remain readable.
             using (Stream stream = await original.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false))
             using (cancellationToken.Register(() => { try { stream.Dispose(); } catch { } }))
             using (MemoryStream buffer = new MemoryStream())
@@ -891,7 +895,7 @@ namespace Dumplings.Networking
                     int read;
                     try
                     {
-                        read = await stream.ReadAsync(chunk, 0, chunk.Length, cancellationToken).ConfigureAwait(false);
+                        read = await stream.ReadAsync(chunk.AsMemory(), cancellationToken).ConfigureAwait(false);
                     }
                     catch (ObjectDisposedException) when (cancellationToken.IsCancellationRequested)
                     {

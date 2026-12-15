@@ -3,7 +3,7 @@
   RootModule           = 'Installer.InstallAnywhere.psm1'
   ModuleVersion        = '0.1.0'
   GUID                 = '6b8e87aa-0e07-4b58-ad6d-36c7da9d875a'
-  PowerShellVersion    = '7.4'
+  PowerShellVersion    = '7.6'
   CompatiblePSEditions = @('Core')
   FunctionsToExport    = @('New-NativeInstallerFamilyPlugin')
   CmdletsToExport      = @()

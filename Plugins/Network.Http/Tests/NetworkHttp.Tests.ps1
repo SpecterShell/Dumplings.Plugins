@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-#Requires -Version 7.4
+#Requires -Version 7.6
 
 BeforeAll {
   $Script:HttpModulePath = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../Libraries/Networking/Http.psm1')).ProviderPath
@@ -871,11 +871,19 @@ public sealed class DumplingsTestStubHttpHandler : HttpMessageHandler
       $Stub.AsyncSendCalls | Should -Be 2
       $Limiter.GetBucketSnapshot('http:host:stream.example.test').ActiveLeases | Should -Be 0
 
-      # Oversized response (>64 bytes) fails immediately on attempt 1 without retrying.
+      # Oversized response (>64 bytes) fails immediately on attempt 1 without retrying (including pre-buffered content).
       $Stub.EnqueueResponse(200, ('x' * 200), $null, $null, $null)
       { $Client.SendAsync([Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::Get, 'https://stream.example.test/huge')).GetAwaiter().GetResult() } |
         Should -Throw '*maximum buffer size*'
       $Stub.AsyncSendCalls | Should -Be 3
+      $Limiter.GetBucketSnapshot('http:host:stream.example.test').ActiveLeases | Should -Be 0
+
+      $PreBuffered = [Net.Http.StringContent]::new('y' * 200)
+      $PreBuffered.LoadIntoBufferAsync().GetAwaiter().GetResult()
+      $Stub.EnqueueResponse(200, $null, $null, $null, $PreBuffered)
+      { $Client.SendAsync([Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::Get, 'https://stream.example.test/prebuffered-huge')).GetAwaiter().GetResult() } |
+        Should -Throw '*maximum buffer size*'
+      $Stub.AsyncSendCalls | Should -Be 4
       $Limiter.GetBucketSnapshot('http:host:stream.example.test').ActiveLeases | Should -Be 0
 
       # Mid-flight async cancellation releases the lease cleanly.
@@ -993,7 +1001,7 @@ public sealed class DumplingsTestStubHttpHandler : HttpMessageHandler
       try {
         [int]$NotModResp.StatusCode | Should -Be 304
         $NotModResp.Headers.ETag.Tag | Should -BeExactly '"e304"'
-        # .NET 9+ preserves 4000000 on 304 Content.Headers while .NET 8 exposes 0/$null on EmptyContent.
+        # SocketsHttpHandler Content-Length on 304 EmptyContent varies across .NET runtimes (4000000, 0, or $null).
         $NotModResp.Content.Headers.ContentLength | Should -BeIn @($null, 0L, 4000000L)
       } finally { $NotModResp.Dispose() }
 

@@ -3,7 +3,7 @@
   RootModule           = 'Installer.Wise.psm1'
   ModuleVersion        = '0.1.0'
   GUID                 = 'ae5439aa-4507-4f7a-8182-2588821fd033'
-  PowerShellVersion    = '7.4'
+  PowerShellVersion    = '7.6'
   CompatiblePSEditions = @('Core')
   FunctionsToExport    = @('New-NativeInstallerFamilyPlugin')
   CmdletsToExport      = @()

@@ -3,7 +3,7 @@
   RootModule           = 'Installer.WinRarSfx.psm1'
   ModuleVersion        = '1.0.0'
   GUID                 = '28450c5b-38e6-4bc7-9e0a-9fb31901250f'
-  PowerShellVersion    = '7.4'
+  PowerShellVersion    = '7.6'
   CompatiblePSEditions = @('Core')
   FunctionsToExport    = @('New-NativeInstallerFamilyPlugin')
   CmdletsToExport      = @()

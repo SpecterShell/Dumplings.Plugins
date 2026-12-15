@@ -4,7 +4,7 @@
   Version           = '0.1.0'
   Description       = 'Apply installer changes to WinGet manifest models.'
   License           = 'Apache-2.0'
-  PowerShellVersion = '7.4'
+  PowerShellVersion = '7.6'
   Dependencies      = @(
     'Installer.Burn', 'Installer.DotNetInstaller', 'Installer.InstallShield'
     'Installer.MSIX', 'Network.InstallerTracking', 'Network.Web'

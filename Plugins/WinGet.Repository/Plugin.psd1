@@ -4,7 +4,7 @@
   Version           = '0.1.0'
   Description       = 'Read and write local and GitHub WinGet manifests.'
   License           = 'Apache-2.0'
-  PowerShellVersion = '7.4'
+  PowerShellVersion = '7.6'
   Dependencies      = @(
     'Content.Text', 'Data.Versioning', 'Network.GitHub', 'Network.Http'
     'WinGet.Manifest'

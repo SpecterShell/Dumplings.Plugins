@@ -3,7 +3,7 @@
   RootModule           = 'Installer.Squirrel.psm1'
   ModuleVersion        = '0.1.0'
   GUID                 = 'd234d9af-2873-4eb0-9edc-5eaae0890162'
-  PowerShellVersion    = '7.4'
+  PowerShellVersion    = '7.6'
   CompatiblePSEditions = @('Core')
   FunctionsToExport    = @('New-NativeInstallerFamilyPlugin')
   CmdletsToExport      = @()

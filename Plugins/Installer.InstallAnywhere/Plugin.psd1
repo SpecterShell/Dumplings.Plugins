@@ -4,7 +4,7 @@
   Version           = '0.1.0'
   Description       = 'Reads InstallAnywhere setup files.'
   License           = 'Apache-2.0'
-  PowerShellVersion = '7.4'
+  PowerShellVersion = '7.6'
   Activation        = 'Lazy'
   Dependencies      = @('Installer.Toolkit')
   Modules           = @('Libraries/Installers/InstallAnywhere.psm1')

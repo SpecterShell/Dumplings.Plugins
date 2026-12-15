@@ -4,7 +4,7 @@
   Version           = '1.0.0'
   Description       = 'Reads DeployMaster setup files.'
   License           = 'Apache-2.0'
-  PowerShellVersion = '7.4'
+  PowerShellVersion = '7.6'
   Activation        = 'Lazy'
   Dependencies      = @('Installer.Toolkit')
   Modules           = @('Libraries/Installers/DeployMaster.psm1')

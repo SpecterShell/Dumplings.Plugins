@@ -4,7 +4,7 @@
   Version           = '0.1.0'
   Description       = 'Read, normalize, serialize and validate WinGet manifests.'
   License           = 'Apache-2.0'
-  PowerShellVersion = '7.4'
+  PowerShellVersion = '7.6'
   Dependencies      = @(
     'Data.Conversion', 'Data.Versioning', 'Data.YamlSchema'
     'Installer.Toolkit'

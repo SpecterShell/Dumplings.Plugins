@@ -1,6 +1,6 @@
 # WinGet.Manifest
 
-Read, normalize, serialize, and validate WinGet manifests with PowerShell 7.4 or later. Select this command owner through the [plugin store](../../README.md#loading). It has no configured runtime instance.
+Read, normalize, serialize, and validate WinGet manifests with PowerShell 7.6 or later. Select this command owner through the [plugin store](../../README.md#loading). It has no configured runtime instance.
 
 ## Usage
 

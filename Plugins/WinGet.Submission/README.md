@@ -1,6 +1,6 @@
 # WinGet.Submission
 
-Generate and submit manifests through Dumplings' ordinary package submission path. Select this command owner through the [plugin store](../../README.md#loading) on PowerShell 7.4 or later.
+Generate and submit manifests through Dumplings' ordinary package submission path. Select this command owner through the [plugin store](../../README.md#loading) on PowerShell 7.6 or later.
 
 Task scripts normally call `Submit-DumplingsTaskManifest -Context $Context` from [Task.Commands](../Task.Commands/README.md), or complete an accepted task update. That layer applies the submission gate and package claim. The lower-level `Send-WinGetManifest -Task $Task` expects a package context with configuration, current state, and installer files. It is not a generic YAML upload command.
 

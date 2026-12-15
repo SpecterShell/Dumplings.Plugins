@@ -1,6 +1,6 @@
 using module Microsoft.PowerShell.Utility
 
-#Requires -Version 7.4
+#Requires -Version 7.6
 
 # SPDX-License-Identifier: Apache-2.0
 # This module contains a checked-in ProxyCommand generated from

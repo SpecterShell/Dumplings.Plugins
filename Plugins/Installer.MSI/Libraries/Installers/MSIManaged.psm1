@@ -1,4 +1,4 @@
-#Requires -Version 7.4
+#Requires -Version 7.6
 # SPDX-License-Identifier: MIT
 
 Import-Module (Join-Path $PSScriptRoot 'MSIPartial.psm1') -Scope Local -ErrorAction Stop

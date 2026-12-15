@@ -5,7 +5,7 @@
   GUID                 = 'c0c50196-e7e2-4582-a38e-cfb96720aab5'
   Author               = 'Dumplings contributors'
   Description          = 'Standalone native AKInstaller installer family for Dumplings.'
-  PowerShellVersion    = '7.4'
+  PowerShellVersion    = '7.6'
   CompatiblePSEditions = @('Core')
   FunctionsToExport    = @('New-NativeInstallerFamilyPlugin')
   CmdletsToExport      = @()

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-#Requires -Version 7.4
+#Requires -Version 7.6
 
 . (Join-Path $PSScriptRoot '../Support/TestBootstrap.ps1')
 

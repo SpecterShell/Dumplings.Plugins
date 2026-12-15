@@ -3,7 +3,7 @@
   RootModule           = 'Installer.ZeroInstall.psm1'
   ModuleVersion        = '0.1.0'
   GUID                 = '64dd21d8-550c-43f2-b388-bcde85a1b64d'
-  PowerShellVersion    = '7.4'
+  PowerShellVersion    = '7.6'
   CompatiblePSEditions = @('Core')
   FunctionsToExport    = @('New-NativeInstallerFamilyPlugin')
   CmdletsToExport      = @()

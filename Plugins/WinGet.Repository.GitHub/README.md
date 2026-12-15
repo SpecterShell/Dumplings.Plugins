@@ -1,6 +1,6 @@
 # WinGet.Repository.GitHub
 
-Publish `winget.repository.read`, `winget.repository.write`, and `winget.repository.pull-request` over one configured GitHub client. Use PowerShell 7.4 or later. Activation creates the client without making requests.
+Publish `winget.repository.read`, `winget.repository.write`, and `winget.repository.pull-request` over one configured GitHub client. Use PowerShell 7.6 or later. Activation creates the client without making requests.
 
 Load this owner through Core or run `. ./Import-Plugins.ps1 -Plugin WinGet.Repository.GitHub` from a standalone export. `Plugin.psd1` loads the Git transport and repository dependencies. Importing `WinGet.Repository.GitHub.psm1` directly only exposes the definition factory after its dependencies are loaded. It does not load the transport.
 

@@ -1,6 +1,6 @@
 # WinGet.Authoring
 
-Create and edit logical WinGet manifest models and save validated multi-file sets. Select this command owner through the [plugin store](../../README.md#loading) on PowerShell 7.4 or later. Its analysis and download dependencies supply commands without providing an implicit publication service.
+Create and edit logical WinGet manifest models and save validated multi-file sets. Select this command owner through the [plugin store](../../README.md#loading) on PowerShell 7.6 or later. Its analysis and download dependencies supply commands without providing an implicit publication service.
 
 ## Usage
 

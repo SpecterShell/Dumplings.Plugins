@@ -4,7 +4,7 @@ Dumplings.Plugins provides the task providers, WinGet tools, and static installe
 
 ## Loading
 
-Use PowerShell 7.4 or later. Windows-specific commands and external dependencies are documented by their plugins. For a Dumplings host, register the checkout as a `core:plugin-store` in `Preset.yaml` and select the owners you need. Store paths are relative to the preset. Use `config` and `bind` for runtime instances that declare those options. A dependency loads code but does not activate an instance.
+Use PowerShell 7.6 or later. Windows-specific commands and external dependencies are documented by their plugins. For a Dumplings host, register the checkout as a `core:plugin-store` in `Preset.yaml` and select the owners you need. Store paths are relative to the preset. Use `config` and `bind` for runtime instances that declare those options. A dependency loads code but does not activate an instance.
 
 To load a trusted preset without starting tasks, use a local [Dumplings.Core checkout](https://github.com/SpecterShell/Dumplings.Core) and the host's pinned [PowerShell modules](https://github.com/SpecterShell/Dumplings/blob/HEAD/PowerShellModules.psd1). From this repository:
 

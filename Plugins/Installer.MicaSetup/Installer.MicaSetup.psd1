@@ -5,7 +5,7 @@
   GUID                 = 'aa36b655-8622-4d08-b7dd-e07ac9cae58b'
   Author               = 'Dumplings contributors'
   Description          = 'Standalone native MicaSetup installer family for Dumplings.'
-  PowerShellVersion    = '7.4'
+  PowerShellVersion    = '7.6'
   CompatiblePSEditions = @('Core')
   FunctionsToExport    = @('New-NativeInstallerFamilyPlugin')
   CmdletsToExport      = @()

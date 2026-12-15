@@ -1,4 +1,4 @@
-#Requires -Version 7.4
+#Requires -Version 7.6
 # SPDX-License-Identifier: Apache-2.0
 
 $SetDefaultsCmd = Get-Command -Name Set-InstallerPEDefaults -ErrorAction Stop

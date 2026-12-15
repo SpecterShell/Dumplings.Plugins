@@ -1,6 +1,6 @@
 # Credentials.Token
 
-`Credentials.Token` provides `credential.token` to an explicitly bound consumer in Core's plugin runtime. Use PowerShell 7.4 or later. The preset contains only a backend and its lookup settings, never the token. Each instance reads once on activation and owns its copy until runtime disposal. Rebuild the runtime to pick up changes.
+`Credentials.Token` provides `credential.token` to an explicitly bound consumer in Core's plugin runtime. Use PowerShell 7.6 or later. The preset contains only a backend and its lookup settings, never the token. Each instance reads once on activation and owns its copy until runtime disposal. Rebuild the runtime to pick up changes.
 
 Use the [plugin store loading workflow](../../README.md#loading) and select the provider in the application's `Preset.yaml`. An instance without configuration uses the anonymous backend from `Defaults.psd1`. A code dependency imports the credential commands without activating an instance.
 

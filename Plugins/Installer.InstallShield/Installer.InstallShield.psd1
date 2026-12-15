@@ -3,7 +3,7 @@
   RootModule           = 'Installer.InstallShield.psm1'
   ModuleVersion        = '0.1.0'
   GUID                 = 'ae5d9211-0027-44fa-aaea-a8d8f3ea1e57'
-  PowerShellVersion    = '7.4'
+  PowerShellVersion    = '7.6'
   CompatiblePSEditions = @('Core')
   FunctionsToExport    = @('New-InstallShieldFamilyPlugin')
   CmdletsToExport      = @()

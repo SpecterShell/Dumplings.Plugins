@@ -1,4 +1,4 @@
-#Requires -Version 7.4
+#Requires -Version 7.6
 
 # SPDX-License-Identifier: Apache-2.0
 # Schema-less Protocol Buffers wire-format decoding for package metadata feeds.

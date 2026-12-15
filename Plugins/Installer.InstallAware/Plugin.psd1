@@ -4,7 +4,7 @@
   Version           = '1.0.0'
   Description       = 'Reads InstallAware setup metadata and payloads.'
   License           = 'Apache-2.0'
-  PowerShellVersion = '7.4'
+  PowerShellVersion = '7.6'
   Activation        = 'Lazy'
   Dependencies      = @('Installer.Toolkit')
   Modules           = @('Libraries/Installers/InstallAware.psm1')

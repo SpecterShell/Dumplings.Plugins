@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-#Requires -Version 7.4
+#Requires -Version 7.6
 
 Describe 'Task preset to local-first publication dry replay' -Tag Unit, Offline {
   BeforeAll {
@@ -16,7 +16,7 @@ Describe 'Task preset to local-first publication dry replay' -Tag Unit, Offline 
     $Fixture = New-Item (Join-Path $Root 'Fixture.Writer') -ItemType Directory
     Set-Content (Join-Path $Fixture 'README.md') 'Offline publication writer fixture.'
     Set-Content (Join-Path $Fixture 'LICENSE') 'SPDX-License-Identifier: Apache-2.0'
-    Set-Content (Join-Path $Fixture 'Plugin.psd1') "@{ Id = 'Fixture.Writer'; Version = '1.0.0'; Description = 'Offline writer'; License = 'Apache-2.0'; PowerShellVersion = '7.4'; Dependencies = @(); Modules = @(); Runtime = 'Runtime.ps1' }"
+    Set-Content (Join-Path $Fixture 'Plugin.psd1') "@{ Id = 'Fixture.Writer'; Version = '1.0.0'; Description = 'Offline writer'; License = 'Apache-2.0'; PowerShellVersion = '7.6'; Dependencies = @(); Modules = @(); Runtime = 'Runtime.ps1' }"
     Set-Content (Join-Path $Fixture 'Runtime.ps1') @'
 @{
   Provides = @('winget.repository.write')

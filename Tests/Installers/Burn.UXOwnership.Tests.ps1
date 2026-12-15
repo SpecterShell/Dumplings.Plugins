@@ -1,4 +1,4 @@
-#Requires -Version 7.4
+#Requires -Version 7.6
 # SPDX-License-Identifier: Apache-2.0
 
 Describe 'Burn UX cabinet ownership' -Tag WindowsOnly -Skip:(-not $IsWindows) {

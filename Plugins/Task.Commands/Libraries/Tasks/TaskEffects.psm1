@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-#Requires -Version 7.4
+#Requires -Version 7.6
 
 # Keep delivery provider scriptblocks strictly runspace-local so module-bound
 # scriptblocks from one worker runspace are never invoked concurrently or after

@@ -5,7 +5,7 @@
   GUID                 = 'b34f61fc-654c-4413-85d5-26afdf597ac6'
   Author               = 'Dumplings contributors'
   Description          = 'Standalone native Kachina installer family for Dumplings.'
-  PowerShellVersion    = '7.4'
+  PowerShellVersion    = '7.6'
   CompatiblePSEditions = @('Core')
   FunctionsToExport    = @('New-NativeInstallerFamilyPlugin')
   CmdletsToExport      = @()

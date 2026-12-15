@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-#Requires -Version 7.4
+#Requires -Version 7.6
 <#
 .SYNOPSIS
   Rebuild and verify the pinned IFPSLib runtime assets.

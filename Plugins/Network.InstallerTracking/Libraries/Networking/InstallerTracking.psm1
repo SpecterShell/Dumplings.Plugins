@@ -2,7 +2,7 @@
 # Versionless installer tracking. HTTP validators are bandwidth-saving hints;
 # accepted version evidence belongs to SHA256-confirmed bytes, never to a probe.
 # No installer or extracted payload is executed by this module.
-#Requires -Version 7.4
+#Requires -Version 7.6
 
 function Get-InstallerTrackingValue {
   param ($Object, [string]$Name)

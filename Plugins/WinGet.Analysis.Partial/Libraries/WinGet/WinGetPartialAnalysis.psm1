@@ -1,4 +1,4 @@
-#Requires -Version 7.4
+#Requires -Version 7.6
 # SPDX-License-Identifier: Apache-2.0
 # This consumer projects qualified base identity fields, not final installed-state
 # evidence. Families and source acquisition are injected and remain independently owned.

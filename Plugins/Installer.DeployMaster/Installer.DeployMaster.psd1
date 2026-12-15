@@ -3,7 +3,7 @@
   RootModule           = 'Installer.DeployMaster.psm1'
   ModuleVersion        = '1.0.0'
   GUID                 = '45812725-38be-4902-8584-c22f0c740bde'
-  PowerShellVersion    = '7.4'
+  PowerShellVersion    = '7.6'
   CompatiblePSEditions = @('Core')
   FunctionsToExport    = @('New-NativeInstallerFamilyPlugin')
   CmdletsToExport      = @()

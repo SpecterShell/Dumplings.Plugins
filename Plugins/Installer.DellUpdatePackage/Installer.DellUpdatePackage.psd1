@@ -3,7 +3,7 @@
   RootModule           = 'Installer.DellUpdatePackage.psm1'
   ModuleVersion        = '0.1.0'
   GUID                 = '625b2111-af3d-445b-9bde-101a34575a1d'
-  PowerShellVersion    = '7.4'
+  PowerShellVersion    = '7.6'
   CompatiblePSEditions = @('Core')
   FunctionsToExport    = @('New-NativeInstallerFamilyPlugin')
   CmdletsToExport      = @()

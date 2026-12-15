@@ -2116,7 +2116,7 @@ function Get-NSISEntries {
     Whether this NSISBI ABI inserted its two external-file opcodes after the
     ordinary extraction command. NSISBI 3.03 predates those commands.
   .NOTES
-    Batch decoding uses the NSIS plugin's PowerShell 7.4+ managed loader.
+    Batch decoding uses the NSIS plugin's PowerShell 7.6+ managed loader.
     Only nonempty tables without an explicit profile use the batch route.
     The existing loop handles opcodes outside the shifted NSISBI lookup or
     the signed conversion range, preserving normalization and error behavior.

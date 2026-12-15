@@ -4,7 +4,7 @@
   Version           = '0.1.0'
   Description       = 'Register the package task context and its lifecycle hooks.'
   License           = 'Apache-2.0'
-  PowerShellVersion = '7.4'
+  PowerShellVersion = '7.6'
   TaskType          = 'PackageTask'
   Dependencies      = @('Task.Base', 'Task.Commands', 'WinGet.Submission')
   Modules           = @('Task.Package.psm1')

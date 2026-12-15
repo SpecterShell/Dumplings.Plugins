@@ -5,7 +5,7 @@
   GUID                 = '9c9d2bf8-a690-448c-8d2a-b153a6a8bcdb'
   Author               = 'Dumplings contributors'
   Description          = 'Standalone native install4j installer family for Dumplings.'
-  PowerShellVersion    = '7.4'
+  PowerShellVersion    = '7.6'
   CompatiblePSEditions = @('Core')
   FunctionsToExport    = @('New-NativeInstallerFamilyPlugin')
   CmdletsToExport      = @()

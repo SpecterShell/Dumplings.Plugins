@@ -5,7 +5,7 @@
   GUID                 = 'd6f4d327-3410-47be-8f8d-e017a2085391'
   Author               = 'Dumplings contributors'
   Description          = 'Standalone native InstallForge installer family for Dumplings.'
-  PowerShellVersion    = '7.4'
+  PowerShellVersion    = '7.6'
   CompatiblePSEditions = @('Core')
   FunctionsToExport    = @('New-NativeInstallerFamilyPlugin')
   CmdletsToExport      = @()

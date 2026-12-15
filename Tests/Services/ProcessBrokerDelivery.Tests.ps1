@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-#Requires -Version 7.4
+#Requires -Version 7.6
 
 BeforeAll {
   $Script:PluginsRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
@@ -23,7 +23,7 @@ Describe 'Process mode plugin integration via Coordinator IPC broker and provide
   Version           = '1.0.0'
   Description       = 'Probe task provider for Process-mode plugin broker integration.'
   License           = 'Apache-2.0'
-  PowerShellVersion = '7.4'
+  PowerShellVersion = '7.6'
   Dependencies      = @()
   Modules           = @()
   Initialize        = 'Initialize.ps1'
@@ -69,7 +69,7 @@ $Claim | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Global:DumplingsO
   Version           = '1.0.0'
   Description       = 'Checks ProviderRegistry has github-release registered in ProcessWorker.'
   License           = 'Apache-2.0'
-  PowerShellVersion = '7.4'
+  PowerShellVersion = '7.6'
   Dependencies      = @()
   Modules           = @()
   Runtime           = 'Runtime.ps1'
@@ -149,7 +149,7 @@ Import-Module '$(Join-Path $Script:CoreRoot 'Libraries/TaskLoop.psm1')' -Force -
     Set-Content -LiteralPath (Join-Path $MockTransport 'Plugin.psd1') @'
 @{
   Id = 'Proc.MockTelegram'; Version = '1.0.0'; Description = 'Offline Telegram transport sink'
-  License = 'Apache-2.0'; PowerShellVersion = '7.4'; Dependencies = @('Messaging.Telegram'); Modules = @('MockTransport.psm1'); Runtime = 'Runtime.ps1'
+  License = 'Apache-2.0'; PowerShellVersion = '7.6'; Dependencies = @('Messaging.Telegram'); Modules = @('MockTransport.psm1'); Runtime = 'Runtime.ps1'
 }
 '@
     Set-Content -LiteralPath (Join-Path $MockTransport 'MockTransport.psm1') @'
@@ -180,7 +180,7 @@ $ModPath = Join-Path $PSScriptRoot 'MockTransport.psm1'
     Set-Content -LiteralPath (Join-Path $MsgTaskPlugin 'Plugin.psd1') @'
 @{
   Id = 'Proc.MsgTasks'; Version = '1.0.0'; Description = 'Task provider for queued messaging test'
-  License = 'Apache-2.0'; PowerShellVersion = '7.4'; Dependencies = @(); Modules = @(); Initialize = 'Initialize.ps1'
+  License = 'Apache-2.0'; PowerShellVersion = '7.6'; Dependencies = @(); Modules = @(); Initialize = 'Initialize.ps1'
 }
 '@
     Set-Content -LiteralPath (Join-Path $MsgTaskPlugin 'Initialize.ps1') @'
@@ -251,7 +251,7 @@ Import-Module '$(Join-Path $Script:CoreRoot 'Libraries/TaskLoop.psm1')' -Force -
     Set-Content -LiteralPath (Join-Path $ProbeDir 'Plugin.psd1') @'
 @{
   Id = 'Proc.PubOnly'; Version = '1.0.0'; Description = 'Pub-only claim probe'
-  License = 'Apache-2.0'; PowerShellVersion = '7.4'; Dependencies = @('WinGet.Publication'); Modules = @(); Initialize = 'Initialize.ps1'
+  License = 'Apache-2.0'; PowerShellVersion = '7.6'; Dependencies = @('WinGet.Publication'); Modules = @(); Initialize = 'Initialize.ps1'
 }
 '@
     Set-Content -LiteralPath (Join-Path $ProbeDir 'Initialize.ps1') @'

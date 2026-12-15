@@ -56,7 +56,7 @@ Use `Internal`-suffixed modules for private module APIs when needed. Supporting 
   Version = '0.1.0'
   Description = 'GitHub REST and GraphQL request commands.'
   License = 'Apache-2.0'
-  PowerShellVersion = '7.4'
+  PowerShellVersion = '7.6'
   Dependencies = @()
   Modules = @('Network.GitHub.psm1')
 }
@@ -70,7 +70,7 @@ Use this property order for every descriptor. Optional fields follow `Modules` i
 | `Version` | Required package version. It is independent of descriptor, service and installer-format versions. |
 | `Description` | Required short description of the owned capability. |
 | `License` | Required SPDX expression for project-authored code. File-specific and third-party terms remain authoritative. |
-| `PowerShellVersion` | Required minimum PowerShell version, at least 7.4. It does not imply Windows-only support. |
+| `PowerShellVersion` | Required minimum PowerShell version, at least 7.6. It does not imply Windows-only support. |
 | `Dependencies` | Required array of plugin IDs whose code must be available. An empty array is valid. |
 | `Modules` | Required ordered array of owner-relative implementation module paths. An empty array is valid. |
 | `Initialize` | Optional literal path, always `Initialize.ps1`, for runspace setup that imports alone cannot express. |

@@ -4,7 +4,7 @@
   Version           = '0.1.0'
   Description       = 'Manage task state, artifacts, effects and metadata.'
   License           = 'Apache-2.0'
-  PowerShellVersion = '7.4'
+  PowerShellVersion = '7.6'
   Dependencies      = @(
     'Content.Format', 'Content.Html', 'Data.Conversion'
     'Installer.Toolkit', 'Messaging.Core', 'Network.GitHub'

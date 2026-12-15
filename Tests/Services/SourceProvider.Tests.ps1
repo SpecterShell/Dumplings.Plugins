@@ -200,7 +200,7 @@ Describe 'Source.Core Cordis lifecycle integration' {
   Version           = '0.1.0'
   Description       = 'Fixture source provider plugin.'
   License           = 'Apache-2.0'
-  PowerShellVersion = '7.4'
+  PowerShellVersion = '7.6'
   Dependencies      = @('Source.Core')
   Modules           = @()
   Initialize        = 'Initialize.ps1'

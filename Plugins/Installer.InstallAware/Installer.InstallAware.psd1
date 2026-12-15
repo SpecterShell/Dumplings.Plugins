@@ -3,7 +3,7 @@
   RootModule           = 'Installer.InstallAware.psm1'
   ModuleVersion        = '1.0.0'
   GUID                 = 'd83b9493-2f53-4fd7-8458-a896b4d1626b'
-  PowerShellVersion    = '7.4'
+  PowerShellVersion    = '7.6'
   CompatiblePSEditions = @('Core')
   FunctionsToExport    = @('New-NativeInstallerFamilyPlugin')
   CmdletsToExport      = @()

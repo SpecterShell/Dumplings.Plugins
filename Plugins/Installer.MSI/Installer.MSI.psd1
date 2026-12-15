@@ -3,7 +3,7 @@
   RootModule           = 'Installer.MSI.psm1'
   ModuleVersion        = '1.0.0'
   GUID                 = '93d1f861-d29d-48c8-a66f-9e08077468a6'
-  PowerShellVersion    = '7.4'
+  PowerShellVersion    = '7.6'
   CompatiblePSEditions = @('Core')
   FunctionsToExport    = @('New-MsiInProcessFamilyPlugin', 'New-MsiFamilyPlugin')
   CmdletsToExport      = @()

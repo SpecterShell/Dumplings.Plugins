@@ -1,6 +1,6 @@
 . (Join-Path $PSScriptRoot '..\Support\TestBootstrap.ps1')
 
-#Requires -Version 7.4
+#Requires -Version 7.6
 
 BeforeAll {
   . (Join-Path $PSScriptRoot '../Support/TestBootstrap.ps1')

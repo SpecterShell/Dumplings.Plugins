@@ -4,7 +4,7 @@
   Version           = '0.2.0'
   Description       = 'Collect unified sanitized host performance, memory, CPU, GC, and thread-pool telemetry with crash-resilient heartbeats and performance.json export.'
   License           = 'Apache-2.0'
-  PowerShellVersion = '7.4'
+  PowerShellVersion = '7.6'
   Activation        = 'Host'
   Dependencies      = @()
   Modules           = @()

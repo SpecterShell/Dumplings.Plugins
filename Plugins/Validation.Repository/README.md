@@ -1,6 +1,6 @@
 # Validation.Repository
 
-Classify a proposed winget-pkgs change from two local Git trees. Select this command owner through the [plugin store](../../README.md#loading) on PowerShell 7.4 or later. It requires `git`.
+Classify a proposed winget-pkgs change from two local Git trees. Select this command owner through the [plugin store](../../README.md#loading) on PowerShell 7.6 or later. It requires `git`.
 
 ```powershell
 $Change = Get-WinGetRepositoryChange -Repository $RepositoryPath -Base $MergeBase -Head $ProposedHead

@@ -1,6 +1,6 @@
 # WinGet.Update
 
-Project task installer and locale entries onto an existing logical manifest model. Select this command owner through the [plugin store](../../README.md#loading) on PowerShell 7.4 or later.
+Project task installer and locale entries onto an existing logical manifest model. Select this command owner through the [plugin store](../../README.md#loading) on PowerShell 7.6 or later.
 
 ```powershell
 $Updated = Update-WinGetManifest -Manifest $Manifest -PackageVersion $Version -InstallerEntries $InstallerEntries -LocaleEntries $LocaleEntries -InstallerFiles $InstallerFiles

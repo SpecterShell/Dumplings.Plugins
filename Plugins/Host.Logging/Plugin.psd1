@@ -4,7 +4,7 @@
   Version           = '0.1.0'
   Description       = 'Configure structured host logging sink and default log identifier for the Cordis host.'
   License           = 'Apache-2.0'
-  PowerShellVersion = '7.4'
+  PowerShellVersion = '7.6'
   Activation        = 'Host'
   Dependencies      = @()
   Modules           = @()

@@ -3,7 +3,7 @@
   RootModule           = 'Installer.SevenZipSfx.psm1'
   ModuleVersion        = '1.0.0'
   GUID                 = 'e3ee5880-bc9e-4ea7-be4a-c0bb4b8e9691'
-  PowerShellVersion    = '7.4'
+  PowerShellVersion    = '7.6'
   CompatiblePSEditions = @('Core')
   FunctionsToExport    = @('New-NativeInstallerFamilyPlugin')
   CmdletsToExport      = @()

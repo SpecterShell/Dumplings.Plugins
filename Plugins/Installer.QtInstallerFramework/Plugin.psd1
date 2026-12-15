@@ -4,7 +4,7 @@
   Version           = '0.1.0'
   Description       = 'Inspect and extract Qt Installer Framework packages.'
   License           = 'GPL-3.0-or-later'
-  PowerShellVersion = '7.4'
+  PowerShellVersion = '7.6'
   Activation        = 'Lazy'
   Dependencies      = @('Installer.Toolkit')
   Modules           = @('Libraries/Installers/QtInstallerFramework.psm1')

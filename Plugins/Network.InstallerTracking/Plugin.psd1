@@ -4,7 +4,7 @@
   Version           = '0.1.0'
   Description       = 'Track installer validators and file signatures.'
   License           = 'Apache-2.0'
-  PowerShellVersion = '7.4'
+  PowerShellVersion = '7.6'
   Dependencies      = @(
     'Data.Conversion', 'Data.Versioning', 'Installer.Toolkit'
     'Network.Web'

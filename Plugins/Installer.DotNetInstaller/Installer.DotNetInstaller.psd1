@@ -3,7 +3,7 @@
   RootModule           = 'Installer.DotNetInstaller.psm1'
   ModuleVersion        = '0.1.0'
   GUID                 = 'a3147f9e-5c61-466d-a4c1-c820e133b8a5'
-  PowerShellVersion    = '7.4'
+  PowerShellVersion    = '7.6'
   CompatiblePSEditions = @('Core')
   FunctionsToExport    = @('New-NativeInstallerFamilyPlugin')
   CmdletsToExport      = @()

@@ -3,7 +3,7 @@
   RootModule           = 'Installer.Burn.psm1'
   ModuleVersion        = '0.1.0'
   GUID                 = 'b9c2231a-ea30-4b2d-97ee-518c30cbea49'
-  PowerShellVersion    = '7.4'
+  PowerShellVersion    = '7.6'
   CompatiblePSEditions = @('Core')
   FunctionsToExport    = @('New-NativeInstallerFamilyPlugin')
   CmdletsToExport      = @()

@@ -1,6 +1,6 @@
 # WinGet.Download
 
-Provide Windows native installer downloads, response probes, and bounded HTTP range streams on PowerShell 7.4 or later. Select the owner through the [plugin store](../../README.md#loading).
+Provide Windows native installer downloads, response probes, and bounded HTTP range streams on PowerShell 7.6 or later. Select the owner through the [plugin store](../../README.md#loading).
 
 ## Native downloads
 

@@ -3,7 +3,7 @@
   RootModule           = 'Installer.QSetup.psm1'
   ModuleVersion        = '0.1.0'
   GUID                 = 'b8e213ce-565e-483b-8ee3-b0820c3dc022'
-  PowerShellVersion    = '7.4'
+  PowerShellVersion    = '7.6'
   CompatiblePSEditions = @('Core')
   FunctionsToExport    = @('New-NativeInstallerFamilyPlugin')
   CmdletsToExport      = @()

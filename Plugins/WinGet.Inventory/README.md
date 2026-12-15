@@ -1,6 +1,6 @@
 # WinGet.Inventory
 
-Read Windows ARP and AppX registrations and compare them with logical WinGet manifests. Select the owner through the [plugin store](../../README.md#loading) on PowerShell 7.4 or later.
+Read Windows ARP and AppX registrations and compare them with logical WinGet manifests. Select the owner through the [plugin store](../../README.md#loading) on PowerShell 7.6 or later.
 
 ```powershell
 $Installed = @(Get-WinGetInstalledEntry)

@@ -1,6 +1,6 @@
 # WinGet.Repository.Local
 
-Publish a read-only `winget.repository.read` service for a local working tree. Use PowerShell 7.4 or later and select a configured instance through the [plugin store](../../README.md#loading).
+Publish a read-only `winget.repository.read` service for a local working tree. Use PowerShell 7.6 or later and select a configured instance through the [plugin store](../../README.md#loading).
 
 ```yaml
 - id: local-drafts
