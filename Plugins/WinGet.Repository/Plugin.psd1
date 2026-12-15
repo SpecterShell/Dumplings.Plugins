@@ -6,7 +6,7 @@
   License           = 'Apache-2.0'
   PowerShellVersion = '7.4'
   Dependencies      = @(
-    'Content.Text', 'Data.Versioning', 'Network.GitHub'
+    'Content.Text', 'Data.Versioning', 'Network.GitHub', 'Network.Http'
     'WinGet.Manifest'
   )
   Modules           = @('Libraries/WinGet/WinGetLocalRepo.psm1', 'Libraries/WinGet/WinGetGitHubRepo.psm1')

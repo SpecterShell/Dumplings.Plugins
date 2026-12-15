@@ -14,4 +14,7 @@
     'Libraries/Tasks/TaskStateStore.psm1', 'Libraries/Tasks/TaskEffects.psm1', 'Libraries/Tasks/TaskUpdate.psm1'
     'Libraries/Tasks/TaskIce.psm1'
   )
+  Runtime           = 'Runtime.ps1'
+  Defaults          = 'Defaults.psd1'
+  ConfigSchema      = 'Config.schema.json'
 }

@@ -5,6 +5,6 @@
   Description       = 'Authenticated GitHub REST and GraphQL requests.'
   License           = 'Apache-2.0'
   PowerShellVersion = '7.4'
-  Dependencies      = @()
+  Dependencies      = @('Network.Http')
   Modules           = @('Network.GitHub.psm1')
 }

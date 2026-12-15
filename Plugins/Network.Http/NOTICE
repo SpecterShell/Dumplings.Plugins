@@ -1,0 +1,15 @@
+Dumplings.PackageModule
+Copyright 2025 SpecterShell
+
+This product includes separately licensed components. See
+THIRD-PARTY-NOTICES.md and the license headers accompanying those files.
+The separately licensed installer family plugins retain their file-level
+licenses and are available only through explicit preset selection or
+standalone import. The legacy parser CLI is not bundled with this product.
+
+InstallerDiagnostics.psm1 is available under Apache-2.0 OR MIT. The MIT
+option applies to that module only. See THIRD-PARTY-NOTICES.md for the texts.
+
+This product includes Selenium WebDriver:
+Copyright 2011-2021 Software Freedom Conservancy
+Copyright 2004-2011 Selenium committers

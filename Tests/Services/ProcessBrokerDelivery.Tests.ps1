@@ -227,7 +227,7 @@ Import-Module '$(Join-Path $Script:CoreRoot 'Libraries/Host.psm1')' -Force -Erro
 Import-Module '$(Join-Path $Script:CoreRoot 'Libraries/TaskLoop.psm1')' -Force -ErrorAction Stop
 `$null = Start-DumplingsHost -PresetPath '$($Preset.Replace("'", "''"))' -FallbackEntrypoint {
   param(`$HostContext)
-  TaskLoop\Invoke-DumplingsTaskLoop -HostContext `$HostContext -Path (Join-Path `$HostContext.RootPath 'Tasks') -ThrottleLimit 1 -Timeout 4 -WorkerIsolation Process
+  TaskLoop\Invoke-DumplingsTaskLoop -HostContext `$HostContext -Path (Join-Path `$HostContext.RootPath 'Tasks') -ThrottleLimit 1 -Timeout 8 -WorkerIsolation Process
 }
 "@
     $LogPath = Join-Path $Root 'run-msg.log'

@@ -202,6 +202,8 @@ function Get-WinGetPendingPackageReference {
           }
         }
       } catch {
+        if ((Get-Command -Name 'Get-NetworkConfirmedRejectionKind' -ErrorAction Ignore) -and $null -ne (Get-NetworkConfirmedRejectionKind -ErrorObject $_)) { throw }
+        if ((Get-Command -Name 'Test-NetworkRateLimitException' -ErrorAction Ignore) -and (Test-NetworkRateLimitException -ErrorObject $_)) { throw }
         $null = & $Logger "Skipping PR reference #$($Item.number): $_" 'Warning'
       }
     }

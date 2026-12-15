@@ -386,6 +386,9 @@ function Test-RetryDelayBudget {
   #>
   [OutputType([bool])]
   param ([double]$DelaySeconds, [double]$UsedSeconds, [double]$MaximumSeconds, [double]$MaximumTotalSeconds)
+  if (([System.Management.Automation.PSTypeName]'Dumplings.Networking.RetryAfterParser').Type) {
+    return [Dumplings.Networking.RetryAfterParser]::TestRetryDelayBudget($DelaySeconds, $UsedSeconds, $MaximumSeconds, $MaximumTotalSeconds)
+  }
   return [double]::IsFinite($DelaySeconds) -and $DelaySeconds -ge 0 -and $UsedSeconds -ge 0 -and
   $DelaySeconds -le $MaximumSeconds -and $DelaySeconds -le ($MaximumTotalSeconds - $UsedSeconds)
 }

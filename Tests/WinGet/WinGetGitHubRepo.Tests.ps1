@@ -9,6 +9,7 @@ BeforeAll {
   $Script:DumplingsRepositoryRoot = [IO.Path]::GetFullPath((Join-Path $Script:DumplingsModulesRoot '..'))
   . (Join-Path $Script:DumplingsTestRoot 'Support\TestFixture.ps1')
   . (Resolve-DumplingsTestModulePath 'Tests\Support\Import-DataInfrastructure.ps1')
+  Import-Module (Join-Path $Script:DumplingsModuleRoot 'Plugins\Network.Http\Libraries\Networking\Http.psm1') -Force
   Import-Module (Join-Path $Script:DumplingsModuleRoot 'Plugins\Network.GitHub\Network.GitHub.psm1') -Force
   Import-Module (Join-Path $Script:DumplingsModuleRoot 'Plugins\WinGet.Repository\Libraries\WinGet\WinGetGitHubRepo.psm1') -Force
 }
@@ -156,6 +157,105 @@ Describe 'Invoke-WinGetGitHubCommitMutation' -Tag Unit {
     }
     { Invoke-WinGetGitHubCommitMutation -RepoOwner Bot -RepoName winget-pkgs -RepoBranch pending -ExpectedHeadOid $Script:OldHead -CommitMessage Test -FileChanges @{ additions = @() } -Operation Test -RequireUnchangedHead } | Should -Throw '*Refusing to overwrite concurrent changes*'
     Should -Invoke Invoke-GitHubApi -ModuleName WinGetGitHubRepo -Exactly 1 -ParameterFilter { $Uri.AbsolutePath -eq '/graphql' }
+  }
+
+  It 'aborts immediately without branch reconciliation or retries on a confirmed GitHub rate-limit 403' {
+    Mock Get-WinGetGitHubBranch -ModuleName WinGetGitHubRepo {
+      throw 'Get-WinGetGitHubBranch should not be called on confirmed rate-limit rejection'
+    }
+    Mock Invoke-GitHubApi -ModuleName WinGetGitHubRepo {
+      $Ex = [System.InvalidOperationException]::new('GitHub API request POST https://api.github.com/graphql failed: HTTP 403 Forbidden | You have exceeded a secondary rate limit. | retry after: 300 seconds')
+      $Ex.Data['GitHubError'] = @{ StatusCode = 403; IsRateLimited = $true; IsSecondaryRateLimit = $true; IsPermissionDenied = $false; CooldownSeconds = 300.0 }
+      throw $Ex
+    }
+
+    { Invoke-WinGetGitHubCommitMutation `
+        -RepoOwner DumplingsBot `
+        -RepoName winget-pkgs `
+        -RepoBranch test-branch `
+        -ExpectedHeadOid $Script:OldHead `
+        -CommitMessage 'Test commit' `
+        -FileChanges ([ordered]@{ additions = @([ordered]@{ path = 'manifest.yaml'; contents = 'YQ==' }) }) `
+        -Operation 'the test commit' } | Should -Throw '*secondary rate limit*'
+
+    Should -Invoke Invoke-GitHubApi -ModuleName WinGetGitHubRepo -Times 1 -Exactly
+    Should -Invoke Get-WinGetGitHubBranch -ModuleName WinGetGitHubRepo -Times 0 -Exactly
+    Should -Invoke Start-Sleep -ModuleName WinGetGitHubRepo -Times 0 -Exactly
+  }
+
+  It 'aborts immediately without reconciliation on an ordinary permission 403' {
+    Mock Get-WinGetGitHubBranch -ModuleName WinGetGitHubRepo {
+      throw 'Get-WinGetGitHubBranch should not be called on permission denial'
+    }
+    Mock Invoke-GitHubApi -ModuleName WinGetGitHubRepo {
+      $Ex = [System.InvalidOperationException]::new('GitHub API request POST https://api.github.com/graphql failed: HTTP 403 Forbidden | Resource not accessible by integration')
+      $Ex.Data['GitHubError'] = @{ StatusCode = 403; IsRateLimited = $false; IsSecondaryRateLimit = $false; IsPermissionDenied = $true }
+      throw $Ex
+    }
+
+    { Invoke-WinGetGitHubCommitMutation `
+        -RepoOwner DumplingsBot `
+        -RepoName winget-pkgs `
+        -RepoBranch test-branch `
+        -ExpectedHeadOid $Script:OldHead `
+        -CommitMessage 'Test commit' `
+        -FileChanges ([ordered]@{ additions = @([ordered]@{ path = 'manifest.yaml'; contents = 'YQ==' }) }) `
+        -Operation 'the test commit' } | Should -Throw '*Resource not accessible by integration*'
+
+    Should -Invoke Invoke-GitHubApi -ModuleName WinGetGitHubRepo -Times 1 -Exactly
+    Should -Invoke Get-WinGetGitHubBranch -ModuleName WinGetGitHubRepo -Times 0 -Exactly
+  }
+
+  It 'rethrows confirmed rate-limit errors occurring during branch reconciliation instead of wrapping into a plain string' {
+    Mock Get-WinGetGitHubBranch -ModuleName WinGetGitHubRepo {
+      $Ex = [System.InvalidOperationException]::new('GitHub API request GET branch failed: HTTP 403 Forbidden | secondary rate limit')
+      $Ex.Data['GitHubError'] = @{ StatusCode = 403; IsRateLimited = $true; IsSecondaryRateLimit = $true; IsPermissionDenied = $false; CooldownSeconds = 300.0 }
+      throw $Ex
+    }
+    Mock Invoke-GitHubApi -ModuleName WinGetGitHubRepo {
+      throw [TimeoutException]::new('Ambiguous transport timeout')
+    }
+
+    $Caught = $null
+    try {
+      Invoke-WinGetGitHubCommitMutation `
+        -RepoOwner DumplingsBot `
+        -RepoName winget-pkgs `
+        -RepoBranch test-branch `
+        -ExpectedHeadOid $Script:OldHead `
+        -CommitMessage 'Test commit' `
+        -FileChanges ([ordered]@{ additions = @([ordered]@{ path = 'manifest.yaml'; contents = 'YQ==' }) }) `
+        -Operation 'the test commit'
+    } catch {
+      $Caught = $_
+    }
+    $Caught | Should -Not -BeNullOrEmpty
+    Test-NetworkRateLimitException -ErrorObject $Caught | Should -BeTrue
+  }
+
+  It 'paginates Get-WinGetGitHubPullRequestFile across 0, 1, 100 (empty second page), and 101 files' {
+    # 0 files (empty page)
+    Mock Invoke-GitHubApi -ModuleName WinGetGitHubRepo { }
+    @(Get-WinGetGitHubPullRequestFile -PullRequestNumber 1 -RepoOwner o -RepoName r).Count | Should -Be 0
+
+    # 1 file (scalar object)
+    Mock Invoke-GitHubApi -ModuleName WinGetGitHubRepo { [pscustomobject]@{ filename = 'a.yaml' } }
+    @(Get-WinGetGitHubPullRequestFile -PullRequestNumber 2 -RepoOwner o -RepoName r).Count | Should -Be 1
+
+    # Exactly 100 files -> page 2 returns empty (no Count property crash)
+    Mock Invoke-GitHubApi -ModuleName WinGetGitHubRepo {
+      param($Uri)
+      if ($Uri -match 'page=1$') { 1..100 | ForEach-Object { [pscustomobject]@{ filename = "f$_.yaml" } } }
+    }
+    @(Get-WinGetGitHubPullRequestFile -PullRequestNumber 3 -RepoOwner o -RepoName r).Count | Should -Be 100
+
+    # 101 files -> page 2 returns 1 scalar file
+    Mock Invoke-GitHubApi -ModuleName WinGetGitHubRepo {
+      param($Uri)
+      if ($Uri -match 'page=1$') { 1..100 | ForEach-Object { [pscustomobject]@{ filename = "f$_.yaml" } } }
+      else { [pscustomobject]@{ filename = 'f101.yaml' } }
+    }
+    @(Get-WinGetGitHubPullRequestFile -PullRequestNumber 4 -RepoOwner o -RepoName r).Count | Should -Be 101
   }
 }
 

@@ -308,6 +308,93 @@ Describe 'Explicit task effects without class methods' -Tag Unit, Offline {
     }
   }
 
+  It 'updates followed Telegram notifications on uncaught errors, redacts secrets including Values-shadowed keys and URI-encoded values, and honors FollowedOnly, Always, and Never' {
+    $Global:DumplingsPreference = @{ EnableMessage = $true }
+    $HadPrevSecret = $null -ne (Get-Variable -Name DumplingsSecret -Scope Global -ErrorAction Ignore)
+    $PrevSecretValue = if ($HadPrevSecret) { $Global:DumplingsSecret } else { $null }
+    $Global:DumplingsSecret = @{
+      Values       = 'not-a-method'
+      CustomApiKey = 'super+secret/value=999'
+      ShortApiKey  = 'k9z'
+      NumericPin   = 654321
+      Password     = 'pass word+1'
+      Host         = 'example'
+    }
+    $Sent = [Collections.Generic.List[object]]::new()
+    Mock Send-QueuedTelegramMessage -ModuleName TaskEffects {
+      param($Message, $QueueKey, $SessionKey, [switch]$AsMarkdown)
+      $Sent.Add([pscustomobject]@{ Message = $Message; QueueKey = $QueueKey; SessionKey = $SessionKey; AsMarkdown = [bool]$AsMarkdown })
+      [pscustomobject]@{ State = 'Queued' }
+    }
+
+    try {
+      # 1. Followed task receives sanitized ❌ error edit redacting raw, lowercase percent-encoded, form-encoded (+), short 3-char key, numeric PIN, while preserving unrelated hostname 'example.com'.
+      Send-DumplingsTaskMessage -Context $Task -FollowLog
+      $Sent.Count | Should -Be 1
+      $LowerEncoded = [regex]::Replace([Uri]::EscapeDataString('super+secret/value=999'), '%[0-9A-F]{2}', { param($m) $m.Value.ToLowerInvariant() })
+      $FormEncoded = [Net.WebUtility]::UrlEncode('pass word+1')
+      $Err = [Management.Automation.ErrorRecord]::new(
+        [InvalidOperationException]::new("Commit to https://example.com failed with Bearer secret-bearer-tok, ${LowerEncoded}, ${FormEncoded}, key=k9z, pin=654321, and ghp_1234567890abcdef123456"),
+        'SubFail',
+        [Management.Automation.ErrorCategory]::InvalidOperation,
+        $null
+      )
+      Invoke-DumplingsTaskUncaughtErrorNotification -Task $Task -TaskName 'Effects' -InvocationError $Err -Policy 'FollowedOnly'
+      $Sent.Count | Should -Be 2
+      $Sent[1].SessionKey | Should -BeExactly $Sent[0].SessionKey
+      $Sent[1].Message | Should -Match 'Task failed'
+      $Sent[1].Message | Should -Match 'example'
+      $Sent[1].Message | Should -Not -Match 'super\+secret'
+      $Sent[1].Message | Should -Not -Match ([regex]::Escape($LowerEncoded))
+      $Sent[1].Message | Should -Not -Match ([regex]::Escape($FormEncoded))
+      $Sent[1].Message | Should -Not -Match 'k9z'
+      $Sent[1].Message | Should -Not -Match '654321'
+      $Sent[1].Message | Should -Not -Match 'secret-bearer-tok'
+      $Sent[1].Message | Should -Not -Match 'ghp_1234567890abcdef123456'
+
+      # 2. Policy Never suppresses notification even on a followed task.
+      $NeverTask = [pscustomobject]@{
+        Name = 'NeverTask'; Config = @{ WinGetIdentifier = 'Example.Never' }
+        CurrentState = $Candidate; LastState = [ordered]@{ Version = '1.0'; Installer = @(); Locale = @() }
+        Status = [Collections.Generic.List[string]]::new(); Logs = [Collections.Generic.List[string]]::new()
+        MessageEnabled = $true; MessageSessionGeneration = 0L; LastQueuedSessionKey = $null; LastQueuedMessage = $null; LastQueuedTicket = $null
+      }
+      Invoke-DumplingsTaskUncaughtErrorNotification -Task $NeverTask -TaskName 'NeverTask' -InvocationError $Err -Policy 'Never'
+      $Sent.Count | Should -Be 2
+
+      # 3. Unfollowed task (or SimpleTask) is skipped under FollowedOnly and notified under Always (sanitizing prefix/label too).
+      $Simple = [pscustomobject]@{ Type = 'SimpleTask'; Name = 'SimpleCrash-654321'; Config = @{} }
+      Invoke-DumplingsTaskUncaughtErrorNotification -Task $Simple -TaskName 'SimpleCrash-654321' -InvocationError $Err -Policy 'FollowedOnly'
+      $Sent.Count | Should -Be 2
+
+      Invoke-DumplingsTaskUncaughtErrorNotification -Task $Simple -TaskName 'SimpleCrash-654321' -InvocationError $Err -Policy 'Always'
+      $Sent.Count | Should -Be 3
+      $Sent[2].QueueKey | Should -BeExactly 'TaskError:SimpleCrash-654321'
+      $Sent[2].Message | Should -Not -Match '654321'
+
+      # 4. Publication AggregateException refreshes followed message without duplicate generic line when warning already logged.
+      $PubTask = [pscustomobject]@{
+        Name = 'PubTask'; Config = @{ WinGetIdentifier = 'Example.Pub' }
+        CurrentState = $Candidate; LastState = [ordered]@{ Version = '1.0'; Installer = @(); Locale = @() }
+        Status = [Collections.Generic.List[string]]::new(); Logs = [Collections.Generic.List[string]]::new()
+        MessageEnabled = $true; MessageSessionGeneration = 0L; LastQueuedSessionKey = $null; LastQueuedMessage = $null; LastQueuedTicket = $null
+      }
+      $PubTask.Logs.Add("⚠️ Publication 'github' failed: HTTP 403")
+      $AggErr = [Management.Automation.ErrorRecord]::new(
+        [AggregateException]::new('One or more manifest publications failed; successful target receipts were retained.', @([InvalidOperationException]::new('HTTP 403'))),
+        'PubAgg',
+        [Management.Automation.ErrorCategory]::InvalidOperation,
+        $null
+      )
+      Invoke-DumplingsTaskUncaughtErrorNotification -Task $PubTask -TaskName 'PubTask' -InvocationError $AggErr -Policy 'FollowedOnly'
+      $Sent.Count | Should -Be 4
+      @($PubTask.Logs).Count | Should -Be 1
+    } finally {
+      if ($HadPrevSecret) { $Global:DumplingsSecret = $PrevSecretValue }
+      else { Remove-Variable -Name DumplingsSecret -Scope Global -ErrorAction Ignore }
+    }
+  }
+
   AfterAll {
     Remove-Item -Path Function:\Write-Log -ErrorAction Ignore
   }

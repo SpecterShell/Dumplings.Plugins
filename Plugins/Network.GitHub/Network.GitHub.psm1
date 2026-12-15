@@ -109,6 +109,325 @@ function Initialize-GitHubApiRequest {
   if ($BoundParameters['Body'] -is [System.Collections.IDictionary]) {
     $BoundParameters['Body'] = ConvertTo-Json -InputObject $BoundParameters['Body'] -Depth 100 -Compress -EscapeHandling EscapeNonAscii
   }
+
+  # Always disable PowerShell's native uncapped Retry-After retry loop.
+  # Reused WebRequestSession instances also retain positive MaximumRetryCount
+  # when only -MaximumRetryCount 0 is bound, so clear the session count explicitly.
+  $BoundParameters['MaximumRetryCount'] = 0
+  $CallerWebSession = $BoundParameters['WebSession']
+  if ($null -ne $CallerWebSession) {
+    if (Get-Command -Name 'Disable-WebSessionNativeRetry' -ErrorAction Ignore) {
+      Disable-WebSessionNativeRetry -WebSession $CallerWebSession
+    } elseif ($CallerWebSession -is [Microsoft.PowerShell.Commands.WebRequestSession] -and $CallerWebSession.MaximumRetryCount -gt 0) {
+      $CallerWebSession.MaximumRetryCount = 0
+    }
+  }
+}
+
+$Script:GitHubTransportCommandOverride = $null
+$Script:GitHubLimiterOverride = $null
+
+function Get-GitHubTokenFingerprint {
+  param ([Parameter(Mandatory)][securestring]$Token)
+
+  $Bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($Token)
+  try {
+    $Plain = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($Bstr)
+    $Bytes = [Text.Encoding]::UTF8.GetBytes($Plain)
+    try {
+      $Hash = [Security.Cryptography.SHA256]::HashData($Bytes)
+      return [Convert]::ToHexString($Hash).ToLowerInvariant()
+    } finally {
+      [Array]::Clear($Bytes, 0, $Bytes.Length)
+    }
+  } finally {
+    [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($Bstr)
+  }
+}
+
+function Get-GitHubRequestClassification {
+  param (
+    [Parameter(Mandatory)][uri]$Uri,
+    [Parameter(Mandatory)][string]$Method,
+    [AllowNull()]$Body,
+    [bool]$ExpectingPipelineInput = $false
+  )
+
+  $NormalizedPath = $Uri.AbsolutePath.TrimEnd('/')
+  $Resource = if ($NormalizedPath -ceq '/graphql') {
+    'graphql'
+  } elseif ($NormalizedPath -cmatch '^/search/code(?:/|$)') {
+    'code_search'
+  } elseif ($NormalizedPath -cmatch '^/search(?:/|$)') {
+    'search'
+  } else {
+    'core'
+  }
+
+  $IsMutation = $false
+  if ($Resource -ceq 'graphql') {
+    $QueryText = $null
+    $OperationName = $null
+    if ($Body -is [Collections.IDictionary]) {
+      if ($null -ne $Body['query']) { $QueryText = [string]$Body['query'] }
+      if ($null -ne $Body['operationName']) { $OperationName = [string]$Body['operationName'] }
+    } elseif ($Body -is [string] -and -not [string]::IsNullOrWhiteSpace($Body)) {
+      try {
+        $Parsed = $Body | ConvertFrom-Json -Depth 16 -ErrorAction Stop
+        if ($Parsed) {
+          if ($Parsed.PSObject.Properties['query']) { $QueryText = [string]$Parsed.query }
+          if ($Parsed.PSObject.Properties['operationName']) { $OperationName = [string]$Parsed.operationName }
+        }
+      } catch {}
+    }
+
+    if (-not $ExpectingPipelineInput -and -not [string]::IsNullOrWhiteSpace($QueryText)) {
+      # Strip GraphQL block strings, quoted strings, and line comments before inspecting operation keywords.
+      $Sanitized = [regex]::Replace($QueryText, '"""(?:\\"""|[\s\S])*?"""|"(?:\\.|[^"\\])*"|#[^\r\n]*', ' ')
+      # Any document containing mutation or subscription anywhere is conservatively classified as a mutation,
+      # preventing multi-operation documents (e.g. `query Read {...} mutation Write {...}` with operationName='Write')
+      # from ever being auto-replayed.
+      if ($Sanitized -cmatch '\b(?:mutation|subscription)\b') {
+        $IsMutation = $true
+      } else {
+        $Trimmed = $Sanitized.TrimStart()
+        $IsMutation = -not ($Trimmed -cmatch '\A(?:query\b|fragment\b|\{)')
+      }
+    } else {
+      $IsMutation = $true
+    }
+  } else {
+    $IsMutation = $Method -notin @('Get', 'Head', 'Options')
+  }
+
+  return @{
+    Resource   = $Resource
+    IsMutation = $IsMutation
+    Lane       = if ($IsMutation) { 'mutation' } else { 'read' }
+  }
+}
+
+function Get-GitHubRateLimitBucketPlan {
+  param (
+    [Parameter(Mandatory)][string]$TokenFingerprint,
+    [Parameter(Mandatory)][Collections.IDictionary]$Classification
+  )
+
+  if (-not (Get-Command -Name 'Get-NetworkHttpPolicy' -ErrorAction Ignore)) { return $null }
+
+  $GlobalPolicy = Get-NetworkHttpPolicy -Name 'github.global'
+  $ResourceName = [string]$Classification['Resource']
+  $ResourcePolicy = Get-NetworkHttpPolicy -Name "github.${ResourceName}"
+  $LaneName = [string]$Classification['Lane']
+  $LanePolicy = Get-NetworkHttpPolicy -Name "github.${LaneName}"
+
+  $GlobalBucketId = "github:cred:${TokenFingerprint}:global"
+  $ResourceBucketId = "github:cred:${TokenFingerprint}:resource:${ResourceName}"
+  $LaneBucketId = "github:cred:${TokenFingerprint}:lane:${LaneName}"
+
+  $Buckets = @(
+    @{
+      BucketId               = $GlobalBucketId
+      MaxConcurrency         = $GlobalPolicy.MaxConcurrency
+      MinimumIntervalSeconds = $GlobalPolicy.MinimumIntervalSeconds
+      SpacingMode            = $GlobalPolicy.SpacingMode
+      MaxRequestsPerWindow   = $GlobalPolicy.MaxRequestsPerWindow
+      WindowSeconds          = $GlobalPolicy.WindowSeconds
+    }
+    @{
+      BucketId               = $ResourceBucketId
+      MaxConcurrency         = $ResourcePolicy.MaxConcurrency
+      MinimumIntervalSeconds = $ResourcePolicy.MinimumIntervalSeconds
+      SpacingMode            = $ResourcePolicy.SpacingMode
+      MaxRequestsPerWindow   = $ResourcePolicy.MaxRequestsPerWindow
+      WindowSeconds          = $ResourcePolicy.WindowSeconds
+    }
+    @{
+      BucketId               = $LaneBucketId
+      MaxConcurrency         = $LanePolicy.MaxConcurrency
+      MinimumIntervalSeconds = $LanePolicy.MinimumIntervalSeconds
+      SpacingMode            = $LanePolicy.SpacingMode
+      MaxRequestsPerWindow   = $LanePolicy.MaxRequestsPerWindow
+      WindowSeconds          = $LanePolicy.WindowSeconds
+    }
+  )
+
+  # Lane policy defines the baseline wait budget; any explicit stricter override on resource or global policy is honored.
+  $EffectiveMaxDelay = [int]$LanePolicy.MaximumRetryDelaySeconds
+  $EffectiveMaxTotal = [int]$LanePolicy.MaximumTotalRetryDelaySeconds
+  foreach ($OtherPolicy in @($ResourcePolicy, $GlobalPolicy)) {
+    if ($null -ne $OtherPolicy['ExplicitMaximumRetryDelaySeconds']) {
+      $EffectiveMaxDelay = [Math]::Min($EffectiveMaxDelay, [int]$OtherPolicy['ExplicitMaximumRetryDelaySeconds'])
+    }
+    if ($null -ne $OtherPolicy['ExplicitMaximumTotalRetryDelay']) {
+      $EffectiveMaxTotal = [Math]::Min($EffectiveMaxTotal, [int]$OtherPolicy['ExplicitMaximumTotalRetryDelay'])
+    }
+  }
+
+  return @{
+    TokenFingerprint              = $TokenFingerprint
+    GlobalBucketId                = $GlobalBucketId
+    ResourceBucketId              = $ResourceBucketId
+    LaneBucketId                  = $LaneBucketId
+    Buckets                       = $Buckets
+    MaximumRetryDelaySeconds      = $EffectiveMaxDelay
+    MaximumTotalRetryDelaySeconds = $EffectiveMaxTotal
+  }
+}
+
+function Get-GitHubHeaderFirstValue {
+  param (
+    [AllowNull()]$Headers,
+    [Parameter(Mandatory)][string]$Name
+  )
+
+  if ($null -eq $Headers) { return $null }
+  if ($Headers -is [Collections.IDictionary]) {
+    foreach ($Key in $Headers.Keys) {
+      if ([string]::Equals([string]$Key, $Name, [StringComparison]::OrdinalIgnoreCase)) {
+        $Val = $Headers[$Key]
+        if ($Val -is [Collections.IEnumerable] -and $Val -isnot [string]) {
+          foreach ($Item in $Val) { if ($null -ne $Item) { return [string]$Item } }
+          return $null
+        }
+        if ($null -ne $Val) { return [string]$Val }
+        return $null
+      }
+    }
+    return $null
+  }
+  try {
+    return ($Headers.GetValues($Name) | Select-Object -First 1)
+  } catch {
+    return $null
+  }
+}
+
+function Resolve-GitHubHeaderRateLimitSeconds {
+  param (
+    [AllowNull()][string]$RetryAfter,
+    [AllowNull()][string]$RateLimitRemaining,
+    [AllowNull()][string]$RateLimitReset,
+    [bool]$IsSecondaryRateLimit = $false,
+    [datetimeoffset]$NowUtc = [datetimeoffset]::UtcNow
+  )
+
+  $ParsedRetryAfter = $null
+  if (-not [string]::IsNullOrWhiteSpace($RetryAfter)) {
+    if (Get-Command -Name 'Resolve-HttpRetryAfterSeconds' -ErrorAction Ignore) {
+      $ParsedRetryAfter = Resolve-HttpRetryAfterSeconds -HeaderValue $RetryAfter -UtcNow $NowUtc
+    } else {
+      $ParsedVal = 0.0
+      if ([double]::TryParse($RetryAfter.Trim(), [Globalization.NumberStyles]::AllowDecimalPoint, [Globalization.CultureInfo]::InvariantCulture, [ref]$ParsedVal) -and $ParsedVal -ge 0) {
+        $ParsedRetryAfter = $ParsedVal
+      }
+    }
+  }
+
+  $ParsedResetSeconds = $null
+  $ResetUtc = $null
+  if (-not [string]::IsNullOrWhiteSpace($RateLimitReset)) {
+    $Epoch = 0L
+    if ([long]::TryParse($RateLimitReset.Trim(), [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$Epoch)) {
+      try { $ResetUtc = [DateTimeOffset]::FromUnixTimeSeconds($Epoch) } catch {}
+    }
+    if (Get-Command -Name 'Resolve-HttpRateLimitResetSeconds' -ErrorAction Ignore) {
+      $ParsedResetSeconds = Resolve-HttpRateLimitResetSeconds -HeaderValue $RateLimitReset -UtcNow $NowUtc
+    } elseif ($null -ne $ResetUtc) {
+      $ParsedResetSeconds = [Math]::Max(0.0, [Math]::Ceiling(($ResetUtc - $NowUtc).TotalSeconds))
+    }
+  }
+
+  # Honor the later applicable server deadline when both Retry-After and exhausted-quota reset are present.
+  $CooldownSeconds = 0.0
+  if ($null -ne $ParsedRetryAfter -and $ParsedRetryAfter -gt 0) {
+    $CooldownSeconds = [Math]::Max($CooldownSeconds, [double]$ParsedRetryAfter)
+  }
+  if (($RateLimitRemaining -ceq '0' -or -not $IsSecondaryRateLimit) -and $null -ne $ParsedResetSeconds -and $ParsedResetSeconds -gt 0) {
+    $CooldownSeconds = [Math]::Max($CooldownSeconds, [double]$ParsedResetSeconds)
+  }
+  if ($CooldownSeconds -le 0.0) {
+    $CooldownSeconds = 60.0
+  }
+
+  return @{
+    ParsedRetryAfter   = $ParsedRetryAfter
+    ParsedResetSeconds = $ParsedResetSeconds
+    ResetUtc           = $ResetUtc
+    CooldownSeconds    = $CooldownSeconds
+  }
+}
+
+function Resolve-GitHubCooldownMetadata {
+  param (
+    [AllowNull()][Collections.IDictionary]$ErrorMeta,
+    [AllowNull()][Collections.IDictionary]$BucketPlan
+  )
+
+  if ($null -eq $ErrorMeta -or -not [bool]$ErrorMeta['IsRateLimited'] -or $null -eq $BucketPlan) {
+    return @{ BucketIds = @(); CooldownSeconds = $null }
+  }
+
+  $CooldownSec = $ErrorMeta['CooldownSeconds']
+  if ($null -eq $CooldownSec -or [double]$CooldownSec -le 0) {
+    $CooldownSec = 60.0
+  }
+
+  $TargetBuckets = [Collections.Generic.List[string]]::new()
+  if ([bool]$ErrorMeta['IsSecondaryRateLimit']) {
+    # GitHub shares secondary rate limits across REST and GraphQL on a credential.
+    $TargetBuckets.Add([string]$BucketPlan['GlobalBucketId'])
+  } else {
+    # Always include the rejecting request's own resource bucket so subsequent retries observe the cooldown,
+    # plus any distinct resource bucket reported by GitHub's x-ratelimit-resource header.
+    $RequestResourceBucket = [string]$BucketPlan['ResourceBucketId']
+    if (-not [string]::IsNullOrWhiteSpace($RequestResourceBucket)) {
+      $TargetBuckets.Add($RequestResourceBucket)
+    }
+    $ResName = [string]$ErrorMeta['Resource']
+    if (-not [string]::IsNullOrWhiteSpace($ResName)) {
+      $NormRes = switch ($ResName.ToLowerInvariant()) {
+        'graphql' { 'graphql' }
+        'code_search' { 'code_search' }
+        'search' { 'search' }
+        default { 'core' }
+      }
+      $HeaderBucket = "github:cred:$($BucketPlan['TokenFingerprint']):resource:${NormRes}"
+      if ($HeaderBucket -cne $RequestResourceBucket) {
+        $TargetBuckets.Add($HeaderBucket)
+      }
+    }
+  }
+
+  return @{
+    BucketIds       = $TargetBuckets.ToArray()
+    CooldownSeconds = [double]$CooldownSec
+  }
+}
+
+function Test-GitHubTransientReadFailure {
+  param (
+    [Parameter(Mandatory)][System.Management.Automation.ErrorRecord]$ErrorRecord,
+    [AllowNull()][Collections.IDictionary]$ErrorMeta
+  )
+
+  if ($ErrorMeta) {
+    if ([bool]$ErrorMeta['IsRateLimited']) { return 'RateLimited' }
+    $Status = $ErrorMeta['StatusCode']
+    if ($null -ne $Status) {
+      $Code = [int]$Status
+      if ($Code -eq 408 -or ($Code -ge 500 -and $Code -lt 600)) { return 'Transient' }
+      return $null
+    }
+  }
+
+  for ($Cause = $ErrorRecord.Exception; $null -ne $Cause; $Cause = $Cause.InnerException) {
+    if ($Cause -is [TimeoutException] -or $Cause -is [System.Threading.Tasks.TaskCanceledException] -or
+      $Cause -is [System.Net.Http.HttpRequestException]) {
+      return 'Transient'
+    }
+  }
+  return $null
 }
 
 function ConvertTo-GitHubApiException {
@@ -181,17 +500,21 @@ function ConvertTo-GitHubApiException {
     if ($Fields) { $Details.Add(($Fields -join ', ')) }
   }
 
+  $StatusCode = if ($Response -and $null -ne $Response.StatusCode) { [int]$Response.StatusCode } else { $null }
   $RequestId = $null
   $RateLimitRemaining = $null
   $RateLimitReset = $null
+  $RateLimitResource = $null
   $RetryAfter = $null
   if ($Response -and $Response.Headers) {
     try { $RequestId = ($Response.Headers.GetValues('x-github-request-id') | Select-Object -First 1) } catch {}
     try { $RateLimitRemaining = ($Response.Headers.GetValues('x-ratelimit-remaining') | Select-Object -First 1) } catch {}
     try { $RateLimitReset = ($Response.Headers.GetValues('x-ratelimit-reset') | Select-Object -First 1) } catch {}
+    try { $RateLimitResource = ($Response.Headers.GetValues('x-ratelimit-resource') | Select-Object -First 1) } catch {}
     try { $RetryAfter = ($Response.Headers.GetValues('retry-after') | Select-Object -First 1) } catch {}
   }
 
+  $ResetUtc = $null
   $Segments = [System.Collections.Generic.List[string]]::new()
   if ($Status) { $Segments.Add($Status) }
   if (-not [string]::IsNullOrWhiteSpace($Message)) { $Segments.Add($Message) }
@@ -203,7 +526,10 @@ function ConvertTo-GitHubApiException {
     $ResetSeconds = 0L
     $ResetDescription = [string]$RateLimitReset
     if ([long]::TryParse([string]$RateLimitReset, [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$ResetSeconds)) {
-      try { $ResetDescription = [DateTimeOffset]::FromUnixTimeSeconds($ResetSeconds).UtcDateTime.ToString('yyyy-MM-dd HH:mm:ss ''UTC''', [Globalization.CultureInfo]::InvariantCulture) } catch {}
+      try {
+        $ResetUtc = [DateTimeOffset]::FromUnixTimeSeconds($ResetSeconds)
+        $ResetDescription = $ResetUtc.UtcDateTime.ToString('yyyy-MM-dd HH:mm:ss ''UTC''', [Globalization.CultureInfo]::InvariantCulture)
+      } catch {}
     }
     $Segments.Add("rate limit resets: ${ResetDescription}")
   }
@@ -211,7 +537,64 @@ function ConvertTo-GitHubApiException {
 
   $Diagnostic = "GitHub API request $($Method.ToUpperInvariant()) $Uri failed"
   if ($Segments.Count -gt 0) { $Diagnostic += ": $($Segments -join ' | ')" }
-  return [System.InvalidOperationException]::new($Diagnostic, $ErrorRecord.Exception)
+
+  $NowUtc = [DateTimeOffset]::UtcNow
+  $Timing = Resolve-GitHubHeaderRateLimitSeconds -RetryAfter ([string]$RetryAfter) -RateLimitRemaining ([string]$RateLimitRemaining) -RateLimitReset ([string]$RateLimitReset) -IsSecondaryRateLimit:$false -NowUtc $NowUtc
+  $ParsedRetryAfter = $Timing.ParsedRetryAfter
+
+  $IsSecondaryRateLimit = ($StatusCode -in @(403, 429)) -and (
+    ($Message -imatch 'secondary rate limit|abuse detection') -or
+    ($DocumentationUrl -imatch 'secondary-rate-limits') -or
+    ($StatusCode -eq 403 -and $null -ne $ParsedRetryAfter)
+  )
+  $IsPrimaryRateLimit = ($StatusCode -in @(403, 429)) -and (-not $IsSecondaryRateLimit) -and (
+    ($RateLimitRemaining -ceq '0') -or
+    ($StatusCode -eq 429) -or
+    ($Message -imatch 'API rate limit exceeded')
+  )
+  $IsRateLimited = $IsSecondaryRateLimit -or $IsPrimaryRateLimit
+  $IsPermissionDenied = ($StatusCode -in @(401, 403)) -and (-not $IsRateLimited)
+
+  $DefaultResource = if ($Uri.AbsolutePath.TrimEnd('/') -ceq '/graphql') { 'graphql' } elseif ($Uri.AbsolutePath -cmatch '^/search/code(?:/|$)') { 'code_search' } elseif ($Uri.AbsolutePath -cmatch '^/search(?:/|$)') { 'search' } else { 'core' }
+  $EffectiveResource = if (-not [string]::IsNullOrWhiteSpace([string]$RateLimitResource)) { [string]$RateLimitResource } else { $DefaultResource }
+
+  $CooldownSeconds = $null
+  if ($IsRateLimited) {
+    $FinalTiming = Resolve-GitHubHeaderRateLimitSeconds -RetryAfter ([string]$RetryAfter) -RateLimitRemaining ([string]$RateLimitRemaining) -RateLimitReset ([string]$RateLimitReset) -IsSecondaryRateLimit:$IsSecondaryRateLimit -NowUtc $NowUtc
+    $CooldownSeconds = $FinalTiming.CooldownSeconds
+    if ($null -eq $ResetUtc) { $ResetUtc = $FinalTiming.ResetUtc }
+  }
+
+  $Exception = if ($IsRateLimited -and ([System.Management.Automation.PSTypeName]'Dumplings.Networking.NetworkRateLimitException').Type) {
+    [Dumplings.Networking.NetworkRateLimitException]::new(
+      $Diagnostic,
+      $ErrorRecord.Exception,
+      $StatusCode,
+      $CooldownSeconds,
+      $ResetUtc,
+      $EffectiveResource,
+      $null,
+      $IsSecondaryRateLimit,
+      $false,
+      $(if ($IsSecondaryRateLimit) { 'SecondaryRateLimit' } else { 'PrimaryRateLimit' })
+    )
+  } else {
+    [System.InvalidOperationException]::new($Diagnostic, $ErrorRecord.Exception)
+  }
+
+  $Exception.Data['GitHubError'] = @{
+    StatusCode           = $StatusCode
+    IsRateLimited        = $IsRateLimited
+    IsSecondaryRateLimit = $IsSecondaryRateLimit
+    IsPrimaryRateLimit   = $IsPrimaryRateLimit
+    IsPermissionDenied   = $IsPermissionDenied
+    CooldownSeconds      = $CooldownSeconds
+    RetryAfterSeconds    = $ParsedRetryAfter
+    ResetUtc             = $ResetUtc
+    Resource             = $EffectiveResource
+    RequestId            = $RequestId
+  }
+  return $Exception
 }
 
 function Write-GitHubApiResponse {
@@ -233,7 +616,10 @@ function Write-GitHubApiResponse {
     $InputObject,
 
     [Parameter(Mandatory, HelpMessage = 'The GitHub API endpoint')]
-    [uri]$Uri
+    [uri]$Uri,
+
+    [AllowNull()]
+    $ResponseHeaders
   )
 
   process {
@@ -245,20 +631,157 @@ function Write-GitHubApiResponse {
     if ($Uri.AbsolutePath.TrimEnd('/') -eq '/graphql') {
       $ErrorsProperty = $InputObject.PSObject.Properties['errors']
       if ($ErrorsProperty -and @($ErrorsProperty.Value).Count -gt 0) {
+        $IsRateLimited = $false
+        $IsSecondary = $false
+        $IsPermissionDenied = $false
         $Messages = foreach ($Item in @($ErrorsProperty.Value)) {
           if ($null -eq $Item) { continue }
+          $TypeProperty = $Item.PSObject.Properties['type']
           $MessageProperty = $Item.PSObject.Properties['message']
           $PathProperty = $Item.PSObject.Properties['path']
+          $Type = $TypeProperty ? [string]$TypeProperty.Value : ''
           $Message = $MessageProperty ? [string]$MessageProperty.Value : [string]$Item
+          if ($Type -ieq 'RATE_LIMITED' -or $Message -imatch 'rate limit exceeded|secondary rate limit') {
+            $IsRateLimited = $true
+            if ($Message -imatch 'secondary rate limit') { $IsSecondary = $true }
+          } elseif ($Type -ieq 'FORBIDDEN' -or $Message -imatch 'Resource not accessible|Must have .* permission') {
+            $IsPermissionDenied = $true
+          }
           $Path = $PathProperty ? (@($PathProperty.Value) -join '.') : $null
           if (-not [string]::IsNullOrWhiteSpace($Path)) { "${Message} (path: ${Path})" } else { $Message }
         }
-        throw [System.InvalidOperationException]::new("GitHub GraphQL API request $Uri failed: $($Messages -join '; ')")
+        $Diagnostic = "GitHub GraphQL API request $Uri failed: $($Messages -join '; ')"
+        if ($IsRateLimited) {
+          $RetryAfterHdr = Get-GitHubHeaderFirstValue -Headers $ResponseHeaders -Name 'retry-after'
+          $RemainingHdr = Get-GitHubHeaderFirstValue -Headers $ResponseHeaders -Name 'x-ratelimit-remaining'
+          $ResetHdr = Get-GitHubHeaderFirstValue -Headers $ResponseHeaders -Name 'x-ratelimit-reset'
+          $ResourceHdr = Get-GitHubHeaderFirstValue -Headers $ResponseHeaders -Name 'x-ratelimit-resource'
+          $RequestIdHdr = Get-GitHubHeaderFirstValue -Headers $ResponseHeaders -Name 'x-github-request-id'
+          $Timing = Resolve-GitHubHeaderRateLimitSeconds -RetryAfter $RetryAfterHdr -RateLimitRemaining $RemainingHdr -RateLimitReset $ResetHdr -IsSecondaryRateLimit:$IsSecondary
+          $EffectiveResource = if (-not [string]::IsNullOrWhiteSpace($ResourceHdr)) { $ResourceHdr } else { 'graphql' }
+
+          $Exception = if (([System.Management.Automation.PSTypeName]'Dumplings.Networking.NetworkRateLimitException').Type) {
+            [Dumplings.Networking.NetworkRateLimitException]::new(
+              $Diagnostic,
+              $null,
+              200,
+              $Timing.CooldownSeconds,
+              $Timing.ResetUtc,
+              $EffectiveResource,
+              $null,
+              $IsSecondary,
+              $false,
+              'GraphQLRateLimited'
+            )
+          } else {
+            [System.InvalidOperationException]::new($Diagnostic)
+          }
+          $Exception.Data['GitHubError'] = @{
+            StatusCode           = 200
+            IsRateLimited        = $true
+            IsSecondaryRateLimit = $IsSecondary
+            IsPrimaryRateLimit   = (-not $IsSecondary)
+            IsPermissionDenied   = $false
+            CooldownSeconds      = $Timing.CooldownSeconds
+            RetryAfterSeconds    = $Timing.ParsedRetryAfter
+            ResetUtc             = $Timing.ResetUtc
+            Resource             = $EffectiveResource
+            RequestId            = $RequestIdHdr
+          }
+          throw $Exception
+        }
+        $Exception = [System.InvalidOperationException]::new($Diagnostic)
+        if ($IsPermissionDenied) {
+          $Exception.Data['GitHubError'] = @{
+            StatusCode           = 200
+            IsRateLimited        = $false
+            IsSecondaryRateLimit = $false
+            IsPrimaryRateLimit   = $false
+            IsPermissionDenied   = $true
+            CooldownSeconds      = $null
+            RetryAfterSeconds    = $null
+            ResetUtc             = $null
+            Resource             = 'graphql'
+            RequestId            = (Get-GitHubHeaderFirstValue -Headers $ResponseHeaders -Name 'x-github-request-id')
+          }
+        }
+        throw $Exception
       }
     }
 
     return $InputObject
   }
+}
+
+function Complete-GitHubAttemptLease {
+  [OutputType([bool])]
+  param (
+    [AllowNull()]$Lease,
+    [AllowNull()][Collections.IDictionary]$CooldownInfo,
+    [bool]$PreserveOriginalError = $false
+  )
+
+  $CooldownBuckets = if ($CooldownInfo) { [string[]]@($CooldownInfo['BucketIds']) } else { @() }
+  $CooldownSec = if ($CooldownInfo) { $CooldownInfo['CooldownSeconds'] } else { $null }
+  if ($null -eq $Lease -and $CooldownBuckets.Count -eq 0) { return $true }
+  if (-not (Get-Command -Name 'Complete-NetworkRateLimitLease' -ErrorAction Ignore)) { return $false }
+
+  if ($PreserveOriginalError) {
+    try {
+      Complete-NetworkRateLimitLease -Lease $Lease -CooldownBucketIds $CooldownBuckets -CooldownSeconds $CooldownSec
+      return $true
+    } catch {
+      Write-Warning "Failed to complete GitHub rate-limit lease after request error: $($_.Exception.Message)"
+      return $false
+    }
+  }
+
+  Complete-NetworkRateLimitLease -Lease $Lease -CooldownBucketIds $CooldownBuckets -CooldownSeconds $CooldownSec
+  return $true
+}
+
+function Resolve-GitHubSuppressedHttpCooldown {
+  param (
+    [AllowNull()]$StatusCode,
+    [AllowNull()]$ResponseHeaders,
+    [AllowNull()]$ResponseItems,
+    [Parameter(Mandatory)][uri]$Uri,
+    [AllowNull()][Collections.IDictionary]$BucketPlan
+  )
+
+  if ($null -eq $BucketPlan -or $null -eq $StatusCode) { return @{ BucketIds = @(); CooldownSeconds = $null } }
+  $Code = [int]$StatusCode
+  if ($Code -notin @(403, 429)) { return @{ BucketIds = @(); CooldownSeconds = $null } }
+
+  $RetryAfterHdr = Get-GitHubHeaderFirstValue -Headers $ResponseHeaders -Name 'retry-after'
+  $RemainingHdr = Get-GitHubHeaderFirstValue -Headers $ResponseHeaders -Name 'x-ratelimit-remaining'
+  $ResetHdr = Get-GitHubHeaderFirstValue -Headers $ResponseHeaders -Name 'x-ratelimit-reset'
+  $ResourceHdr = Get-GitHubHeaderFirstValue -Headers $ResponseHeaders -Name 'x-ratelimit-resource'
+  $Msg = ''
+  $DocUrl = ''
+  foreach ($Item in @($ResponseItems)) {
+    if ($null -eq $Item) { continue }
+    if ($Item.PSObject.Properties['message']) { $Msg = [string]$Item.message }
+    if ($Item.PSObject.Properties['documentation_url']) { $DocUrl = [string]$Item.documentation_url }
+    if ($Msg -or $DocUrl) { break }
+  }
+
+  $Timing = Resolve-GitHubHeaderRateLimitSeconds -RetryAfter $RetryAfterHdr -RateLimitRemaining $RemainingHdr -RateLimitReset $ResetHdr -IsSecondaryRateLimit:$false
+  $IsSecondary = ($Msg -imatch 'secondary rate limit|abuse detection') -or
+    ($DocUrl -imatch 'secondary-rate-limits') -or
+    ($Code -eq 403 -and $null -ne $Timing.ParsedRetryAfter)
+  $IsPrimary = (-not $IsSecondary) -and (($RemainingHdr -ceq '0') -or ($Code -eq 429) -or ($Msg -imatch 'API rate limit exceeded'))
+  if (-not ($IsSecondary -or $IsPrimary)) { return @{ BucketIds = @(); CooldownSeconds = $null } }
+
+  $FinalTiming = Resolve-GitHubHeaderRateLimitSeconds -RetryAfter $RetryAfterHdr -RateLimitRemaining $RemainingHdr -RateLimitReset $ResetHdr -IsSecondaryRateLimit:$IsSecondary
+  $DefaultRes = if ($Uri.AbsolutePath.TrimEnd('/') -ceq '/graphql') { 'graphql' } elseif ($Uri.AbsolutePath -cmatch '^/search/code(?:/|$)') { 'code_search' } elseif ($Uri.AbsolutePath -cmatch '^/search(?:/|$)') { 'search' } else { 'core' }
+  $Meta = @{
+    IsRateLimited        = $true
+    IsSecondaryRateLimit = $IsSecondary
+    CooldownSeconds      = $FinalTiming.CooldownSeconds
+    Resource             = if (-not [string]::IsNullOrWhiteSpace($ResourceHdr)) { $ResourceHdr } else { $DefaultRes }
+  }
+  return Resolve-GitHubCooldownMetadata -ErrorMeta $Meta -BucketPlan $BucketPlan
 }
 
 function Invoke-GitHubApi {
@@ -417,6 +940,14 @@ function Invoke-GitHubApi {
   )
 
   begin {
+    $ExplicitRetryCount = if ($PSBoundParameters.ContainsKey('MaximumRetryCount')) { [int]$PSBoundParameters['MaximumRetryCount'] } else { $null }
+    $CallerRetryInterval = if ($PSBoundParameters.ContainsKey('RetryIntervalSec')) { [int]$PSBoundParameters['RetryIntervalSec'] } else { 2 }
+    $CallerRhv = if ($PSBoundParameters.ContainsKey('ResponseHeadersVariable')) { [string]$PSBoundParameters['ResponseHeadersVariable'] } else { $null }
+    $CallerScv = if ($PSBoundParameters.ContainsKey('StatusCodeVariable')) { [string]$PSBoundParameters['StatusCodeVariable'] } else { $null }
+    $CallerSv = if ($PSBoundParameters.ContainsKey('SessionVariable')) { [string]$PSBoundParameters['SessionVariable'] } else { $null }
+    $RawBody = if ($PSBoundParameters.ContainsKey('Body')) { $PSBoundParameters['Body'] } else { $null }
+    $ExpectingInput = [bool]$MyInvocation.ExpectingInput
+
     Initialize-GitHubApiRequest -BoundParameters $PSBoundParameters
     $RequestMethod = if ($PSBoundParameters['CustomMethod']) {
       [string]$PSBoundParameters['CustomMethod']
@@ -426,46 +957,238 @@ function Invoke-GitHubApi {
       'Get'
     }
 
-    # This block follows ProxyCommand.Create output. OutBuffer is normalized to
-    # preserve streaming behavior before constructing the wrapped pipeline.
+    $TokenFingerprint = Get-GitHubTokenFingerprint -Token $PSBoundParameters['Token']
+
+    # Normalize OutBuffer per ProxyCommand convention.
     $OutBufferValue = $null
     if ($PSBoundParameters.TryGetValue('OutBuffer', [ref]$OutBufferValue)) {
       $PSBoundParameters['OutBuffer'] = 1
     }
 
-    $WrappedCommand = $ExecutionContext.InvokeCommand.GetCommand(
-      'Microsoft.PowerShell.Utility\Invoke-RestMethod',
-      [System.Management.Automation.CommandTypes]::Cmdlet
-    )
-    $CommandScript = { & $WrappedCommand @PSBoundParameters }
-    $SteppablePipeline = $CommandScript.GetSteppablePipeline($MyInvocation.CommandOrigin)
-    try {
-      $SteppablePipeline.Begin($PSCmdlet)
-    } catch {
-      throw (ConvertTo-GitHubApiException -ErrorRecord $_ -Uri $Uri -Method $RequestMethod)
+    $WrappedCommand = if ($null -ne $Script:GitHubTransportCommandOverride) {
+      $Script:GitHubTransportCommandOverride
+    } else {
+      $ExecutionContext.InvokeCommand.GetCommand(
+        'Microsoft.PowerShell.Utility\Invoke-RestMethod',
+        [System.Management.Automation.CommandTypes]::Cmdlet
+      )
     }
+    $SupportsCaptureVars = ($WrappedCommand -is [Management.Automation.CommandInfo]) -and
+      $WrappedCommand.Parameters.ContainsKey('ResponseHeadersVariable') -and
+      $WrappedCommand.Parameters.ContainsKey('StatusCodeVariable')
+
+    # Snapshot base bound parameters into a plain hashtable for per-attempt invocation.
+    $BaseParams = @{}
+    foreach ($Entry in $PSBoundParameters.GetEnumerator()) {
+      $BaseParams[$Entry.Key] = $Entry.Value
+    }
+    if ($SupportsCaptureVars) {
+      $BaseParams['ResponseHeadersVariable'] = '__GitHubRespHeaders'
+      $BaseParams['StatusCodeVariable'] = '__GitHubStatusCode'
+      if (-not [string]::IsNullOrWhiteSpace($CallerSv)) {
+        $BaseParams['SessionVariable'] = '__GitHubSession'
+      }
+    }
+    $IsSkipHttpErrorCheck = [bool]$BaseParams['SkipHttpErrorCheck']
   }
 
   process {
-    try {
-      $Result = $SteppablePipeline.Process($_)
-    } catch {
-      throw (ConvertTo-GitHubApiException -ErrorRecord $_ -Uri $Uri -Method $RequestMethod)
+    if (-not $ExpectingInput) { return }
+
+    # Each piped Body item executes as its own rate-limited request so spacing,
+    # rolling windows, and early pipeline termination are enforced per request.
+    $ItemBody = $_
+    $ItemParams = @{}
+    foreach ($Entry in $BaseParams.GetEnumerator()) { $ItemParams[$Entry.Key] = $Entry.Value }
+    $ItemParams['Body'] = if ($ItemBody -is [Collections.IDictionary]) {
+      ConvertTo-Json -InputObject $ItemBody -Depth 100 -Compress -EscapeHandling EscapeNonAscii
+    } else {
+      $ItemBody
     }
-    if ($null -ne $Result) { Write-GitHubApiResponse -InputObject $Result -Uri $Uri }
+
+    $ItemClassification = Get-GitHubRequestClassification -Uri $Uri -Method $RequestMethod -Body $ItemBody -ExpectingPipelineInput:$false
+    $ItemBucketPlan = Get-GitHubRateLimitBucketPlan -TokenFingerprint $TokenFingerprint -Classification $ItemClassification
+    $Lease = $null
+    $CooldownInfo = @{ BucketIds = @(); CooldownSeconds = $null }
+    try {
+      if ($null -ne $ItemBucketPlan) {
+        $Lease = Request-NetworkRateLimitLease `
+          -Buckets $ItemBucketPlan.Buckets `
+          -MaximumRetryDelaySeconds $ItemBucketPlan.MaximumRetryDelaySeconds `
+          -MaximumTotalRetryDelaySeconds $ItemBucketPlan.MaximumTotalRetryDelaySeconds `
+          -Limiter $Script:GitHubLimiterOverride
+      }
+      $__GitHubRespHeaders = $null
+      $__GitHubStatusCode = $null
+      $__GitHubSession = $null
+      $RawItems = @(& $WrappedCommand @ItemParams)
+      if ($SupportsCaptureVars) {
+        if (-not [string]::IsNullOrWhiteSpace($CallerRhv)) { $PSCmdlet.SessionState.PSVariable.Set($CallerRhv, $__GitHubRespHeaders) }
+        if (-not [string]::IsNullOrWhiteSpace($CallerScv)) { $PSCmdlet.SessionState.PSVariable.Set($CallerScv, $__GitHubStatusCode) }
+        if (-not [string]::IsNullOrWhiteSpace($CallerSv)) { $PSCmdlet.SessionState.PSVariable.Set($CallerSv, $__GitHubSession) }
+      }
+      if ($IsSkipHttpErrorCheck) {
+        $CooldownInfo = Resolve-GitHubSuppressedHttpCooldown -StatusCode $__GitHubStatusCode -ResponseHeaders $__GitHubRespHeaders -ResponseItems $RawItems -Uri $Uri -BucketPlan $ItemBucketPlan
+      }
+      foreach ($Item in $RawItems) {
+        if ($null -ne $Item) {
+          Write-GitHubApiResponse -InputObject $Item -Uri $Uri -ResponseHeaders $__GitHubRespHeaders
+        }
+      }
+      $DoneLease = $Lease
+      $Lease = $null
+      $null = Complete-GitHubAttemptLease -Lease $DoneLease -CooldownInfo $CooldownInfo -PreserveOriginalError:$false
+    } catch [OperationCanceledException] {
+      throw
+    } catch {
+      if ($_.Exception.GetType().FullName -ceq 'Dumplings.Networking.NetworkRateLimitException' -and $_.Exception.ExceededWaitCap) {
+        throw
+      }
+      $Ex = if ($_.Exception.Data -and $_.Exception.Data.Contains('GitHubError')) {
+        $_.Exception
+      } else {
+        ConvertTo-GitHubApiException -ErrorRecord $_ -Uri $Uri -Method $RequestMethod
+      }
+      $Meta = if ($Ex.Data -and $Ex.Data.Contains('GitHubError')) { $Ex.Data['GitHubError'] } else { $null }
+      $CooldownInfo = Resolve-GitHubCooldownMetadata -ErrorMeta $Meta -BucketPlan $ItemBucketPlan
+      $DoneLease = $Lease
+      $Lease = $null
+      $null = Complete-GitHubAttemptLease -Lease $DoneLease -CooldownInfo $CooldownInfo -PreserveOriginalError:$true
+      throw $Ex
+    } finally {
+      if ($null -ne $Lease) {
+        $DoneLease = $Lease
+        $Lease = $null
+        $null = Complete-GitHubAttemptLease -Lease $DoneLease -CooldownInfo $CooldownInfo -PreserveOriginalError:$true
+      }
+    }
   }
 
   end {
-    try {
-      $Result = $SteppablePipeline.End()
-    } catch {
-      throw (ConvertTo-GitHubApiException -ErrorRecord $_ -Uri $Uri -Method $RequestMethod)
+    if ($ExpectingInput) { return }
+
+    $Classification = Get-GitHubRequestClassification -Uri $Uri -Method $RequestMethod -Body $RawBody -ExpectingPipelineInput:$false
+    $BucketPlan = Get-GitHubRateLimitBucketPlan -TokenFingerprint $TokenFingerprint -Classification $Classification
+
+    $CanRetryRead = (-not $Classification.IsMutation) -and
+      (-not $PSBoundParameters.ContainsKey('OutFile')) -and
+      (-not $PSBoundParameters.ContainsKey('Resume')) -and
+      (-not $PSBoundParameters.ContainsKey('SkipHttpErrorCheck')) -and
+      (-not $PSBoundParameters.ContainsKey('FollowRelLink')) -and
+      ($null -eq $ExplicitRetryCount -or $ExplicitRetryCount -gt 0)
+    $MaxReadRetries = if ($CanRetryRead) {
+      if ($null -ne $ExplicitRetryCount) { [Math]::Min($ExplicitRetryCount, 3) } else { 2 }
+    } else {
+      0
     }
-    if ($null -ne $Result) { Write-GitHubApiResponse -InputObject $Result -Uri $Uri }
+    $MaxReadDelaySec = if ($null -ne $BucketPlan) { [int]$BucketPlan.MaximumRetryDelaySeconds } else { 60 }
+    $MaxReadTotalSec = if ($null -ne $BucketPlan) { [int]$BucketPlan.MaximumTotalRetryDelaySeconds } else { 120 }
+    $UsedBudgetSec = 0.0
+
+    for ($Attempt = 0; $Attempt -le $MaxReadRetries; $Attempt++) {
+      $Lease = $null
+      $CooldownInfo = @{ BucketIds = @(); CooldownSeconds = $null }
+      try {
+        if ($null -ne $BucketPlan) {
+          $Lease = Request-NetworkRateLimitLease `
+            -Buckets $BucketPlan.Buckets `
+            -MaximumRetryDelaySeconds $BucketPlan.MaximumRetryDelaySeconds `
+            -MaximumTotalRetryDelaySeconds $BucketPlan.MaximumTotalRetryDelaySeconds `
+            -UsedCooldownSeconds $UsedBudgetSec `
+            -Limiter $Script:GitHubLimiterOverride
+          $UsedBudgetSec = [double]$Lease.TotalCooldownWaitedSec
+        }
+        $__GitHubRespHeaders = $null
+        $__GitHubStatusCode = $null
+        $__GitHubSession = $null
+        $RawItems = @(& $WrappedCommand @BaseParams)
+        if ($SupportsCaptureVars) {
+          if (-not [string]::IsNullOrWhiteSpace($CallerRhv)) { $PSCmdlet.SessionState.PSVariable.Set($CallerRhv, $__GitHubRespHeaders) }
+          if (-not [string]::IsNullOrWhiteSpace($CallerScv)) { $PSCmdlet.SessionState.PSVariable.Set($CallerScv, $__GitHubStatusCode) }
+          if (-not [string]::IsNullOrWhiteSpace($CallerSv)) { $PSCmdlet.SessionState.PSVariable.Set($CallerSv, $__GitHubSession) }
+        }
+        if ($IsSkipHttpErrorCheck) {
+          $CooldownInfo = Resolve-GitHubSuppressedHttpCooldown -StatusCode $__GitHubStatusCode -ResponseHeaders $__GitHubRespHeaders -ResponseItems $RawItems -Uri $Uri -BucketPlan $BucketPlan
+        }
+        $Validated = [Collections.Generic.List[object]]::new($RawItems.Count)
+        foreach ($Item in $RawItems) {
+          if ($null -ne $Item) {
+            foreach ($Emitted in @(Write-GitHubApiResponse -InputObject $Item -Uri $Uri -ResponseHeaders $__GitHubRespHeaders)) {
+              if ($null -ne $Emitted) { $Validated.Add($Emitted) }
+            }
+          }
+        }
+        $DoneLease = $Lease
+        $Lease = $null
+        $null = Complete-GitHubAttemptLease -Lease $DoneLease -CooldownInfo $CooldownInfo -PreserveOriginalError:$false
+        foreach ($OutItem in $Validated) {
+          Write-Output -InputObject $OutItem
+        }
+        return
+      } catch [OperationCanceledException] {
+        throw
+      } catch {
+        if ($_.Exception.GetType().FullName -ceq 'Dumplings.Networking.NetworkRateLimitException' -and $_.Exception.ExceededWaitCap) {
+          throw
+        }
+        $Ex = if ($_.Exception.Data -and $_.Exception.Data.Contains('GitHubError')) {
+          $_.Exception
+        } else {
+          ConvertTo-GitHubApiException -ErrorRecord $_ -Uri $Uri -Method $RequestMethod
+        }
+        $Meta = if ($Ex.Data -and $Ex.Data.Contains('GitHubError')) { $Ex.Data['GitHubError'] } else { $null }
+        $CooldownInfo = Resolve-GitHubCooldownMetadata -ErrorMeta $Meta -BucketPlan $BucketPlan
+
+        $DoneLease = $Lease
+        $Lease = $null
+        $CompletionSucceeded = Complete-GitHubAttemptLease -Lease $DoneLease -CooldownInfo $CooldownInfo -PreserveOriginalError:$true
+
+        if (-not $CanRetryRead -or $Attempt -ge $MaxReadRetries) {
+          throw $Ex
+        }
+
+        $RetryKind = Test-GitHubTransientReadFailure -ErrorRecord $_ -ErrorMeta $Meta
+        if ($RetryKind -ceq 'RateLimited' -and $null -ne $BucketPlan) {
+          # Never loop into another rate-limit retry if cooldown publication failed.
+          if (-not $CompletionSucceeded) { throw $Ex }
+          $RequestedSec = if ($null -ne $CooldownInfo.CooldownSeconds) { [double]$CooldownInfo.CooldownSeconds } else { 60.0 }
+          $BudgetOk = if (Get-Command -Name 'Test-NetworkRetryDelayBudget' -ErrorAction Ignore) {
+            Test-NetworkRetryDelayBudget -DelaySeconds $RequestedSec -UsedSeconds $UsedBudgetSec -MaximumSeconds $MaxReadDelaySec -MaximumTotalSeconds $MaxReadTotalSec
+          } else {
+            $RequestedSec -le $MaxReadDelaySec -and ($UsedBudgetSec + $RequestedSec) -le $MaxReadTotalSec
+          }
+          if (-not $BudgetOk) { throw $Ex }
+          # Next iteration's Request-NetworkRateLimitLease waits out the shared cooldown and charges $UsedBudgetSec once.
+          continue
+        }
+        if ($RetryKind -ceq 'Transient') {
+          $BackoffSec = [double]([Math]::Max(1, $CallerRetryInterval) * ($Attempt + 1))
+          $BudgetOk = if (Get-Command -Name 'Test-NetworkRetryDelayBudget' -ErrorAction Ignore) {
+            Test-NetworkRetryDelayBudget -DelaySeconds $BackoffSec -UsedSeconds $UsedBudgetSec -MaximumSeconds $MaxReadDelaySec -MaximumTotalSeconds $MaxReadTotalSec
+          } else {
+            $BackoffSec -le $MaxReadDelaySec -and ($UsedBudgetSec + $BackoffSec) -le $MaxReadTotalSec
+          }
+          if (-not $BudgetOk) { throw $Ex }
+          if ($null -ne $Script:GitHubLimiterOverride) {
+            $Script:GitHubLimiterOverride.Clock.Wait([timespan]::FromSeconds($BackoffSec), [Threading.CancellationToken]::None)
+          } else {
+            Start-Sleep -Seconds $BackoffSec
+          }
+          $UsedBudgetSec += $BackoffSec
+          continue
+        }
+        throw $Ex
+      } finally {
+        if ($null -ne $Lease) {
+          $DoneLease = $Lease
+          $Lease = $null
+          $null = Complete-GitHubAttemptLease -Lease $DoneLease -CooldownInfo $CooldownInfo -PreserveOriginalError:$true
+        }
+      }
+    }
   }
 
   clean {
-    if ($null -ne $SteppablePipeline) { $SteppablePipeline.Clean() }
   }
 }
 

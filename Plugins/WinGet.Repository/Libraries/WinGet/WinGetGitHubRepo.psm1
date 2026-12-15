@@ -665,6 +665,10 @@ mutation CreateCommitOnBranch($input: CreateCommitOnBranchInput!) {
       return Assert-WinGetGitHubGraphQLCommit -Response $Response -Operation $Operation
     } catch {
       $MutationError = $_
+      $FailureKind = Get-PullRequestFailureKind $MutationError
+      if ($FailureKind -in 'RateLimited', 'PermissionDenied') {
+        throw $MutationError.Exception
+      }
     }
 
     try {
@@ -697,7 +701,11 @@ mutation CreateCommitOnBranch($input: CreateCommitOnBranchInput!) {
         $AttemptHeadOid = $CurrentHeadOid
       }
     } catch {
-      throw "Failed to reconcile ${Operation} after an ambiguous GitHub response. Mutation error: $MutationError Reconciliation error: $_"
+      $ReconKind = Get-PullRequestFailureKind $_
+      if ($ReconKind -in 'RateLimited', 'PermissionDenied') {
+        throw $_.Exception
+      }
+      throw [System.InvalidOperationException]::new("Failed to reconcile ${Operation} after an ambiguous GitHub response. Mutation error: $MutationError Reconciliation error: $_", $_.Exception)
     }
 
     if ($Attempt -eq $MaximumAttempts) {
@@ -910,6 +918,22 @@ function Remove-WinGetGitHubManifests {
 function Get-PullRequestFailureKind {
   param ([System.Management.Automation.ErrorRecord]$Failure)
 
+  if (Get-Command -Name 'Get-NetworkConfirmedRejectionKind' -ErrorAction Ignore) {
+    $ConfirmedKind = Get-NetworkConfirmedRejectionKind -ErrorObject $Failure
+    if ($ConfirmedKind) { return $ConfirmedKind }
+  } elseif ((Get-Command -Name 'Test-NetworkRateLimitException' -ErrorAction Ignore) -and (Test-NetworkRateLimitException -ErrorObject $Failure)) {
+    return 'RateLimited'
+  }
+  for ($Cause = $Failure.Exception; $null -ne $Cause; $Cause = $Cause.InnerException) {
+    if ($Cause.Data -and $Cause.Data.Contains('GitHubError')) {
+      $Meta = $Cause.Data['GitHubError']
+      if ($Meta -is [Collections.IDictionary]) {
+        if ([bool]$Meta['IsRateLimited']) { return 'RateLimited' }
+        if ([bool]$Meta['IsPermissionDenied']) { return 'PermissionDenied' }
+      }
+    }
+  }
+
   # The GitHub proxy wraps the transport exception and includes GitHub's
   # validation details in its diagnostic. Keep the status and message separate.
   $Status = $null
@@ -923,6 +947,8 @@ function Get-PullRequestFailureKind {
       $Cause -is [System.Net.Http.HttpRequestException]) { $TransportFailure = $true }
   }
 
+  if ($Status -eq 429 -or ($Status -eq 403 -and $Failure.Exception.Message -imatch 'rate limit|secondary rate limit|retry after:')) { return 'RateLimited' }
+  if ($Status -in @(401, 403)) { return 'PermissionDenied' }
   if ($Status -eq 422 -and ($Failure.Exception.Message -match '\bpull request already exists\b' -or
       ($Failure.ErrorDetails -and $Failure.ErrorDetails.Message -match '\bpull request already exists\b'))) { return 'Duplicate' }
   if ($Status -eq 408 -or ($Status -ge 500 -and $Status -lt 600) -or ($null -eq $Status -and $TransportFailure)) { return 'Ambiguous' }
@@ -1074,8 +1100,8 @@ function New-WinGetGitHubPullRequest {
   if ($WriterOwner -ieq $RepoOwner -and $HeadRepoName -ine $RepoName) { $RequestBody.head_repo = $HeadRepoName }
 
   try {
-    # Leave transport retries to the configured GitHub proxy defaults.
-    $PullRequest = Invoke-GitHubApi -Uri $Endpoint -Method Post -Body $RequestBody @TokenArguments
+    # Never let native retries replay a non-idempotent PR creation POST.
+    $PullRequest = Invoke-GitHubApi -Uri $Endpoint -Method Post -MaximumRetryCount 0 -Body $RequestBody @TokenArguments
   } catch {
     if ((Get-PullRequestFailureKind $_) -notin 'Duplicate', 'Ambiguous') { throw }
     $CreationError = $_.Exception
@@ -1222,9 +1248,15 @@ function Get-WinGetGitHubPullRequestFile {
     # properties. Assignment preserves the JSON array itself, which foreach
     # can enumerate exactly once for both one-file and multi-file responses.
     $Response = Invoke-GitHubApi -Uri "https://api.github.com/repos/${RepoOwner}/${RepoName}/pulls/${PullRequestNumber}/files?per_page=100&page=${Page}"
-    foreach ($File in $Response) { $Files.Add($File) }
+    $PageCount = 0
+    foreach ($File in $Response) {
+      if ($null -ne $File) {
+        $Files.Add($File)
+        $PageCount++
+      }
+    }
 
-    if ($Response.Count -lt 100) { return $Files.ToArray() }
+    if ($PageCount -lt 100) { return $Files.ToArray() }
   }
 
   throw "Pull request #${PullRequestNumber} contains at least 3,000 changed files; GitHub cannot return a complete file list for exact comparison."

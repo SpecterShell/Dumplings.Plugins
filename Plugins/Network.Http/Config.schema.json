@@ -1,0 +1,79 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "MaximumRetryDelaySeconds",
+    "MaximumTotalRetryDelaySeconds",
+    "LeaseDurationSeconds",
+    "DefaultPollIntervalMs"
+  ],
+  "properties": {
+    "MaximumRetryDelaySeconds": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 86400
+    },
+    "MaximumTotalRetryDelaySeconds": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 86400
+    },
+    "LeaseDurationSeconds": {
+      "type": "integer",
+      "minimum": 30,
+      "maximum": 3600
+    },
+    "DefaultPollIntervalMs": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 60000
+    },
+    "Policies": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "MaxConcurrency": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000
+          },
+          "MinimumIntervalSeconds": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 86400
+          },
+          "SpacingMode": {
+            "type": "string",
+            "enum": [
+              "CompletionToStart",
+              "StartToStart"
+            ]
+          },
+          "MaxRequestsPerWindow": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000000
+          },
+          "WindowSeconds": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 86400
+          },
+          "MaximumRetryDelaySeconds": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 86400
+          },
+          "MaximumTotalRetryDelaySeconds": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 86400
+          }
+        }
+      }
+    }
+  }
+}

@@ -5,6 +5,132 @@
 # scriptblocks from one worker runspace are never invoked concurrently or after
 # teardown from another ThreadJob runspace.
 $Script:TaskDeliveryProviderRegistry = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+$Script:DumplingsPluginConfiguration = Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot '../../Defaults.psd1')
+
+function Add-DumplingsSecretVariants {
+  param (
+    [Parameter(Mandatory)][string]$Value,
+    [Parameter(Mandatory)][AllowEmptyCollection()][Collections.Generic.HashSet[string]]$Collected
+  )
+
+  $null = $Collected.Add($Value)
+  $UriEscaped = [Uri]::EscapeDataString($Value)
+  if ($UriEscaped -cne $Value) {
+    $null = $Collected.Add($UriEscaped)
+    $UriEscapedLower = [regex]::Replace($UriEscaped, '%[0-9A-F]{2}', { param($m) $m.Value.ToLowerInvariant() })
+    if ($UriEscapedLower -cne $UriEscaped) { $null = $Collected.Add($UriEscapedLower) }
+  }
+  $FormEncoded = [Net.WebUtility]::UrlEncode($Value)
+  if ($FormEncoded -cne $Value) {
+    $null = $Collected.Add($FormEncoded)
+    $FormEncodedLower = [regex]::Replace($FormEncoded, '%[0-9A-F]{2}', { param($m) $m.Value.ToLowerInvariant() })
+    if ($FormEncodedLower -cne $FormEncoded) { $null = $Collected.Add($FormEncodedLower) }
+  }
+}
+
+function Get-DumplingsSecretStrings {
+  param (
+    $Node,
+    [Collections.Generic.HashSet[string]]$Collected,
+    [string]$KeyName = '',
+    [bool]$UnderCredentialKey = $false
+  )
+
+  if ($null -eq $Node) { return }
+  $IsCredKey = $UnderCredentialKey -or ($KeyName -imatch 'secret|token|key|pass|pwd|auth|cookie|cred|bearer|private|webhook|pin')
+  if ($Node -is [string]) {
+    $Trimmed = $Node.Trim()
+    if ([string]::IsNullOrEmpty($Trimmed)) { return }
+    if ($Trimmed -iin @('true', 'false', 'null', 'none')) { return }
+    $MinLen = if ($IsCredKey) { 3 } else { 12 }
+    if ($Trimmed.Length -ge $MinLen) {
+      Add-DumplingsSecretVariants -Value $Trimmed -Collected $Collected
+    }
+    return
+  }
+  if ($IsCredKey -and ($Node -is [int] -or $Node -is [long] -or $Node -is [decimal] -or $Node -is [double] -or $Node -is [uint32] -or $Node -is [uint64])) {
+    $NumText = [Convert]::ToString($Node, [Globalization.CultureInfo]::InvariantCulture)
+    if (-not [string]::IsNullOrWhiteSpace($NumText) -and $NumText.Length -ge 3) {
+      Add-DumplingsSecretVariants -Value $NumText -Collected $Collected
+    }
+    return
+  }
+  if ($Node -is [Collections.IDictionary]) {
+    # Use GetEnumerator() rather than .Values so a key literally named 'Values' cannot shadow enumeration.
+    foreach ($Entry in $Node.GetEnumerator()) {
+      $ChildKey = [string]$Entry.Key
+      $ChildCred = $UnderCredentialKey -or ($ChildKey -imatch 'secret|token|key|pass|pwd|auth|cookie|cred|bearer|private|webhook|pin')
+      Get-DumplingsSecretStrings -Node $Entry.Value -Collected $Collected -KeyName $ChildKey -UnderCredentialKey $ChildCred
+    }
+    return
+  }
+  if ($Node -is [Collections.IEnumerable]) {
+    foreach ($Item in $Node) {
+      Get-DumplingsSecretStrings -Node $Item -Collected $Collected -KeyName $KeyName -UnderCredentialKey $UnderCredentialKey
+    }
+  }
+}
+
+function Protect-DumplingsNotificationText {
+  [OutputType([string])]
+  param (
+    [AllowNull()][AllowEmptyString()][string]$Text,
+    [int]$MaximumLength = 500
+  )
+
+  if ([string]::IsNullOrEmpty($Text)) { return '' }
+  $Sanitized = $Text
+
+  $Secrets = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  $SecretVar = Get-Variable -Name DumplingsSecret -Scope Global -ErrorAction Ignore
+  if ($SecretVar -and $null -ne $SecretVar.Value) {
+    Get-DumplingsSecretStrings -Node $SecretVar.Value -Collected $Secrets
+  }
+  foreach ($EnvName in 'GH_DUMPLINGS_TOKEN', 'GITHUB_TOKEN', 'TG_BOT_TOKEN', 'MT_BOT_TOKEN') {
+    $Val = [Environment]::GetEnvironmentVariable($EnvName)
+    if (-not [string]::IsNullOrWhiteSpace($Val) -and $Val.Length -ge 3) {
+      Add-DumplingsSecretVariants -Value $Val -Collected $Secrets
+    }
+  }
+  foreach ($Secret in @($Secrets | Sort-Object Length -Descending)) {
+    if ($Sanitized.Contains($Secret, [StringComparison]::Ordinal)) {
+      $Sanitized = $Sanitized.Replace($Secret, '<redacted>')
+    }
+  }
+
+  $Sanitized = [regex]::Replace($Sanitized, '\bbot\d+:[A-Za-z0-9_-]{16,}\b', 'bot<redacted>')
+  $Sanitized = [regex]::Replace($Sanitized, '\b(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,})\b', '<redacted>')
+  $Sanitized = [regex]::Replace($Sanitized, '(?i)\b(Bearer\s+)\S+', '$1<redacted>')
+
+  if ($MaximumLength -gt 0 -and $Sanitized.Length -gt $MaximumLength) {
+    $Sanitized = $Sanitized.Substring(0, $MaximumLength) + '...[truncated]'
+  }
+  return $Sanitized
+}
+
+function Format-DumplingsNotificationErrorLine {
+  [OutputType([string])]
+  param (
+    [Parameter(Mandatory)][System.Management.Automation.ErrorRecord]$ErrorRecord,
+    [string]$Prefix
+  )
+
+  $Detail = $ErrorRecord.ToString()
+  if ($Detail -match '[\r\n]') {
+    $ExceptionMsg = if ($ErrorRecord.Exception -and -not [string]::IsNullOrWhiteSpace($ErrorRecord.Exception.Message)) {
+      $ErrorRecord.Exception.Message.Trim()
+    } else {
+      $Detail.Trim()
+    }
+    $Detail = ($ExceptionMsg -split '\r\n|\r|\n', 2)[0]
+  }
+  $Combined = if (-not [string]::IsNullOrWhiteSpace($Prefix)) {
+    "${Prefix}: ${Detail}"
+  } else {
+    $Detail
+  }
+  return Protect-DumplingsNotificationText -Text $Combined
+}
 
 function Register-DumplingsTaskDeliveryProvider {
   <#
@@ -149,10 +275,7 @@ function Write-DumplingsTaskLog {
     [switch]$NoNotify
   )
   if ($PSCmdlet.ParameterSetName -eq 'Caught') {
-    $Detail = $ErrorRecord.ToString()
-    # A web error may format an entire response body. Keep that out of the task notification.
-    if ($Detail -match '[\r\n]') { $Detail = ($ErrorRecord.Exception.Message.Trim() -split '\r\n|\r|\n', 2)[0] }
-    $Message = if ($Message) { "${Message}: $Detail" } else { $Detail }
+    $Message = Format-DumplingsNotificationErrorLine -ErrorRecord $ErrorRecord -Prefix $Message
   }
   Write-TaskEffectConsole $Message $Level
   if ($PSCmdlet.ParameterSetName -eq 'Caught') { $ErrorRecord | Out-Host }
@@ -528,6 +651,91 @@ function Resume-DumplingsTaskSubmission {
   return $true
 }
 
+function Invoke-DumplingsTaskUncaughtErrorNotification {
+  <#
+  .SYNOPSIS
+    Deliver a sanitized last-resort notification for an uncaught task error during task:after.
+  #>
+  [CmdletBinding()]
+  param (
+    [AllowNull()]$Task,
+    [string]$TaskName,
+    [AllowNull()]$InvocationError,
+    [ValidateSet('', 'FollowedOnly', 'Always', 'Never')][string]$Policy
+  )
+
+  if ($null -eq $InvocationError) { return }
+  $PrefVar = Get-Variable -Name DumplingsPreference -Scope Global -ErrorAction Ignore
+  if (-not ($PrefVar -and $PrefVar.Value -and [bool]$PrefVar.Value['EnableMessage'])) { return }
+
+  $EffectivePolicy = if (-not [string]::IsNullOrWhiteSpace($Policy)) {
+    $Policy
+  } elseif ($Script:DumplingsPluginConfiguration -and -not [string]::IsNullOrWhiteSpace([string]$Script:DumplingsPluginConfiguration['UncaughtErrorNotificationPolicy'])) {
+    [string]$Script:DumplingsPluginConfiguration['UncaughtErrorNotificationPolicy']
+  } else {
+    'FollowedOnly'
+  }
+  if ($EffectivePolicy -ceq 'Never') { return }
+
+  $ErrorRecord = if ($InvocationError -is [System.Management.Automation.ErrorRecord]) {
+    $InvocationError
+  } elseif ($InvocationError -is [Exception]) {
+    [System.Management.Automation.ErrorRecord]::new($InvocationError, 'UncaughtTaskError', [System.Management.Automation.ErrorCategory]::NotSpecified, $null)
+  } else {
+    [System.Management.Automation.ErrorRecord]::new([InvalidOperationException]::new([string]$InvocationError), 'UncaughtTaskError', [System.Management.Automation.ErrorCategory]::NotSpecified, $null)
+  }
+
+  $Logs = if ($null -ne $Task) { Get-TaskEffectField $Task Logs } else { $null }
+  $IsFollowed = ($null -ne $Task) -and [bool](Get-TaskEffectField $Task MessageEnabled) -and ($null -ne $Logs)
+
+  if ($IsFollowed) {
+    $IsPublicationAggregate = ($ErrorRecord.Exception -is [AggregateException]) -and
+      ($ErrorRecord.Exception.Message -like 'One or more manifest publications failed*')
+    if ($IsPublicationAggregate) {
+      $HasPublicationWarning = $false
+      foreach ($Entry in @($Logs)) {
+        if ([string]$Entry -like "*Publication '*' failed*") {
+          $HasPublicationWarning = $true
+          break
+        }
+      }
+      if ($HasPublicationWarning) {
+        Send-DumplingsTaskMessage -Context $Task
+        return
+      }
+    }
+
+    $Formatted = Format-DumplingsNotificationErrorLine -ErrorRecord $ErrorRecord -Prefix 'Task failed'
+    $ExpectedEntry = "`u{274C} ${Formatted}"
+    if ($Logs.Count -gt 0 -and [string]$Logs[$Logs.Count - 1] -ceq $ExpectedEntry) {
+      Send-DumplingsTaskMessage -Context $Task
+      return
+    }
+    Write-DumplingsTaskLog -Context $Task -Message $Formatted -Level Error
+    return
+  }
+
+  if ($EffectivePolicy -cne 'Always') { return }
+
+  $Label = $TaskName
+  if ($null -ne $Task) {
+    $Config = Get-TaskEffectField $Task Config
+    if ($Config -is [Collections.IDictionary]) {
+      $Label = Get-PackageTaskIdentifier -Config $Config -Fallback ($TaskName ?? (Get-TaskEffectField $Task Name))
+    } elseif ([string]::IsNullOrWhiteSpace($Label)) {
+      $Label = [string](Get-TaskEffectField $Task Name)
+    }
+  }
+  if ([string]::IsNullOrWhiteSpace($Label)) { $Label = 'UnknownTask' }
+  $SafeKey = if (-not [string]::IsNullOrWhiteSpace($TaskName)) { $TaskName } else { $Label }
+  $Line = Format-DumplingsNotificationErrorLine -ErrorRecord $ErrorRecord -Prefix $Label
+  try {
+    $null = Send-QueuedTelegramMessage -Message "`u{274C} ${Line}" -QueueKey "TaskError:${SafeKey}"
+  } catch {
+    Write-TaskEffectConsole "Failed to send uncaught-error notification for '${SafeKey}': ${_}" 'Warning'
+  }
+}
+
 if (Get-Command -Name Register-InstallerSignatureHostAdapter -ErrorAction Ignore) {
   Register-InstallerSignatureHostAdapter `
     -LoggerFactory { param($Task) New-DumplingsTaskLogger -Context $Task } `
@@ -535,4 +743,4 @@ if (Get-Command -Name Register-InstallerSignatureHostAdapter -ErrorAction Ignore
     -SaveTaskData { param($Task) Save-DumplingsTaskData -Context $Task }
 }
 
-Export-ModuleMember -Function Register-DumplingsTaskDeliveryProvider, Get-DumplingsTaskDeliveryProvider, Write-DumplingsTaskLog, Write-DumplingsTaskWarning, New-DumplingsTaskLogger, Show-DumplingsTaskState, Write-DumplingsTaskState, Send-DumplingsTaskMessage, Reset-DumplingsTaskMessage, Submit-DumplingsTaskManifest, Resume-DumplingsTaskSubmission
+Export-ModuleMember -Function Register-DumplingsTaskDeliveryProvider, Get-DumplingsTaskDeliveryProvider, Write-DumplingsTaskLog, Write-DumplingsTaskWarning, New-DumplingsTaskLogger, Show-DumplingsTaskState, Write-DumplingsTaskState, Send-DumplingsTaskMessage, Reset-DumplingsTaskMessage, Submit-DumplingsTaskManifest, Resume-DumplingsTaskSubmission, Invoke-DumplingsTaskUncaughtErrorNotification

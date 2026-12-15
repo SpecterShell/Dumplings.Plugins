@@ -336,6 +336,18 @@ function ConvertTo-WinGetGitHubFileChangeFingerprint {
   }
 }
 
+function Test-WinGetSubmissionConfirmedRejection {
+  param ([Parameter(Mandatory)]$ErrorObject)
+
+  if (Get-Command -Name 'Get-NetworkConfirmedRejectionKind' -ErrorAction Ignore) {
+    return $null -ne (Get-NetworkConfirmedRejectionKind -ErrorObject $ErrorObject)
+  }
+  if (Get-Command -Name 'Test-NetworkRateLimitException' -ErrorAction Ignore) {
+    return [bool](Test-NetworkRateLimitException -ErrorObject $ErrorObject)
+  }
+  return $false
+}
+
 function Get-WinGetSubmissionCandidateChange {
   <#
   .SYNOPSIS
@@ -383,6 +395,9 @@ function Get-WinGetSubmissionCandidateChange {
       $Changes = @($Comparison.files)
       if ($Changes.Count -gt 0 -or $Attempt -eq $MaxAttempts) { return $Changes }
     } catch {
+      if (Test-WinGetSubmissionConfirmedRejection -ErrorObject $_) {
+        throw
+      }
       $LastError = $_
     }
     if ($Attempt -lt $MaxAttempts) { Start-Sleep -Seconds ([Math]::Min($MaxRetryDelaySeconds, $Attempt)) }
@@ -608,7 +623,7 @@ function Invoke-WinGetSubmissionManifestRemoval {
       ErrorMessage = $null
     }
   } catch {
-    if (-not $WarnOnFailure) { throw }
+    if (-not $WarnOnFailure -or (Test-WinGetSubmissionConfirmedRejection -ErrorObject $_)) { throw }
 
     $ErrorMessage = [string]$_.Exception.Message
     $null = & $Logger "Failed to remove the manifests of version ${PackageVersion}: ${ErrorMessage}. Continuing with the new-version commit only." 'Warning'
@@ -978,7 +993,7 @@ function Send-WinGetManifest {
         }
         $PullRequests = $Search.items | Where-Object -FilterScript { $_.title -match "(\s|^)$([regex]::Escape($NewPackageIdentifier))(\s|$)" -and $_.title -match "(\s|^)$([regex]::Escape($NewPackageVersion))(\s|$)" -and (-not $PendingReference -or $_.number -ne $PendingReference.PullRequest.number) }
       } catch {
-        if ($FullIntent) { throw }
+        if ($FullIntent -or (Test-WinGetSubmissionConfirmedRejection -ErrorObject $_)) { throw }
         $null = & $Logger "Failed to check existing pull requests in the upstream repo: ${_}" 'Warning'
       }
       if ($PullRequests) {
@@ -1209,7 +1224,7 @@ function Send-WinGetManifest {
         $CandidateChanges = @(Get-WinGetSubmissionCandidateChange -Base "${UpstreamRepoOwner}:${UpstreamRepoBranch}" -Head $NewCommitSha -RepoOwner $UpstreamRepoOwner -RepoName $UpstreamRepoName)
         $CandidateComparisonSucceeded = $true
       } catch {
-        if ($FullIntent) { throw }
+        if ($FullIntent -or (Test-WinGetSubmissionConfirmedRejection -ErrorObject $_)) { throw }
         # A failed comparison cannot establish an empty or identical diff. Keep
         # the uploaded branch and let normal pull-request creation proceed.
         $null = & $Logger "Failed to check the candidate branch for effective changes. Submission will continue without empty-change or exact duplicate pull-request checks: ${_}" 'Warning'
@@ -1234,7 +1249,7 @@ function Send-WinGetManifest {
                 $ExistingChanges = @(Get-WinGetGitHubPullRequestFile -PullRequestNumber $ExistingPullRequest.number -RepoOwner $UpstreamRepoOwner -RepoName $UpstreamRepoName)
                 $ChangesAreIdentical = Test-WinGetGitHubFileChangeEquality -ReferenceChange $ExistingChanges -DifferenceChange $CandidateChanges
               } catch {
-                if ($FullIntent) { throw }
+                if ($FullIntent -or (Test-WinGetSubmissionConfirmedRejection -ErrorObject $_)) { throw }
                 $null = & $Logger "Unable to compare candidate changes exactly with existing pull request #$($ExistingPullRequest.number). Normal replacement submission will continue: ${_}" 'Warning'
                 continue
               }
@@ -1278,6 +1293,10 @@ function Send-WinGetManifest {
         }
       }
     } catch {
+      if ((Get-Command -Name 'Test-NetworkRateLimitException' -ErrorAction Ignore) -and (Test-NetworkRateLimitException -ErrorObject $_)) {
+        $null = & $Logger "Retaining branch ${OriginRepoOwner}/${OriginRepoName}:${NewBranchName} because GitHub rate limiting interrupted submission." 'Warning'
+        throw
+      }
       Invoke-WinGetSubmissionFailureBranchCleanup -Logger $Logger -BranchName $NewBranchName -OriginRepoOwner $OriginRepoOwner -OriginRepoName $OriginRepoName -UpstreamRepoOwner $UpstreamRepoOwner -UpstreamRepoName $UpstreamRepoName
       throw
     }
@@ -1317,6 +1336,10 @@ function Send-WinGetManifest {
           $null = & $Logger "Removal pull request created: $($RemovalPr.title) - $($RemovalPr.html_url)" 'Info'
         }
       } catch {
+        if ((Get-Command -Name 'Test-NetworkRateLimitException' -ErrorAction Ignore) -and (Test-NetworkRateLimitException -ErrorObject $_)) {
+          $null = & $Logger "Retaining branch ${OriginRepoOwner}/${OriginRepoName}:${RemovalBranchName} because GitHub rate limiting interrupted removal submission." 'Warning'
+          throw
+        }
         Invoke-WinGetSubmissionFailureBranchCleanup -Logger $Logger -BranchName $RemovalBranchName -OriginRepoOwner $OriginRepoOwner -OriginRepoName $OriginRepoName -UpstreamRepoOwner $UpstreamRepoOwner -UpstreamRepoName $UpstreamRepoName
         throw
       }

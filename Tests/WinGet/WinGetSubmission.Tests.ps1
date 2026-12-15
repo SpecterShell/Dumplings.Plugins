@@ -657,6 +657,37 @@ Describe 'Send-WinGetManifest comparison failure policy' -Tag Unit {
     Should -Invoke Close-WinGetGitHubPullRequest -ModuleName WinGetSubmission -Exactly 0
   }
 
+  It 'retains the candidate branch and skips failure branch cleanup on a confirmed rate-limit rejection' {
+    Mock Find-WinGetGitHubPullRequest -ModuleName WinGetSubmission { @{ items = @() } }
+    Mock Get-WinGetGitHubComparison -ModuleName WinGetSubmission {
+      [pscustomobject]@{ files = @([pscustomobject]@{ filename = 'manifests/e/Example/Package/2.0.0/Example.Package.yaml'; status = 'added'; sha = 'abc' }) }
+    }
+    Mock Remove-WinGetGitHubBranch -ModuleName WinGetSubmission
+    Mock New-WinGetGitHubPullRequest -ModuleName WinGetSubmission {
+      $Ex = [System.InvalidOperationException]::new('HTTP 403 Forbidden | secondary rate limit')
+      $Ex.Data['GitHubError'] = @{ StatusCode = 403; IsRateLimited = $true; IsSecondaryRateLimit = $true; IsPermissionDenied = $false; CooldownSeconds = 300.0 }
+      throw $Ex
+    }
+
+    { Send-WinGetManifest -Task $Script:SubmissionTask -Logger $Script:SubmissionLogger } | Should -Throw '*secondary rate limit*'
+
+    Should -Invoke Remove-WinGetGitHubBranch -ModuleName WinGetSubmission -Exactly 0
+    $Script:SubmissionTask.Logs.Where({ $_.Level -eq 'Warning' }).Message | Should -BeLike '*Retaining branch*rate limiting*'
+  }
+
+  It 'rethrows confirmed rate-limit errors during inferred manifest removal even with -WarnOnFailure' {
+    Mock Remove-WinGetGitHubManifests -ModuleName WinGetSubmission {
+      $Ex = [System.InvalidOperationException]::new('HTTP 403 Forbidden | secondary rate limit')
+      $Ex.Data['GitHubError'] = @{ StatusCode = 403; IsRateLimited = $true; IsSecondaryRateLimit = $true; IsPermissionDenied = $false; CooldownSeconds = 300.0 }
+      throw $Ex
+    }
+
+    { & (Get-Module WinGetSubmission) {
+        param($Logger)
+        Invoke-WinGetSubmissionManifestRemoval -Logger $Logger -PackageIdentifier 'Example.Package' -PackageVersion '1.0.0' -RepoOwner 'DumplingsBot' -RepoName 'winget-pkgs' -RepoBranch 'test-branch' -RepoSha ('a' * 40) -RootPath 'manifests' -CommitMessage 'Remove version' -WarnOnFailure
+      } $Script:SubmissionLogger } | Should -Throw '*secondary rate limit*'
+  }
+
   AfterAll {
     if ($Script:SavedPreference) { $Global:DumplingsPreference = $Script:SavedPreference.Value }
     else { Remove-Variable -Name DumplingsPreference -Scope Global -ErrorAction Ignore }
