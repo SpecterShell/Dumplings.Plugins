@@ -20,8 +20,7 @@ $PluginRoot = $PSScriptRoot
         # Standalone hosts can supply a client; either way the runner scope owns it.
         $HttpClient = $EventContext['HttpClient']
         if ($null -eq $HttpClient) {
-          $HttpClient = [Net.Http.HttpClient]::new()
-          $HttpClient.MaxResponseContentBufferSize = 1MB
+          $HttpClient = New-DumplingsHttpClient -MaxResponseContentBufferSize 1MB
         }
         $Scope.Own($HttpClient)
         $Registry.Register('http', $Source.Requires['http'], $HttpClient)

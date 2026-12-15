@@ -16,10 +16,22 @@ $ErrorActionPreference = 'Stop'
 try {
   $LibraryPath = Split-Path -Parent $ModulePath
   Import-Module (Join-Path $LibraryPath 'Messaging.psm1') -Global
+  if ($Runtime.HttpModulePath -and (Test-Path -LiteralPath $Runtime.HttpModulePath)) {
+    $HttpMod = Import-Module $Runtime.HttpModulePath -Global -PassThru
+    if ($Runtime.HttpConfig -is [Collections.IDictionary]) {
+      & $HttpMod { param($Cfg) $Script:DumplingsPluginConfiguration = $Cfg } $Runtime.HttpConfig
+    }
+  }
   if ($TransportDescriptor -and $TransportDescriptor.ModulePaths) {
     foreach ($Path in @($TransportDescriptor.ModulePaths)) {
       if (-not [string]::IsNullOrWhiteSpace([string]$Path) -and (Test-Path -LiteralPath $Path)) {
-        Import-Module $Path -Global
+        $TMod = Import-Module $Path -Global -PassThru
+        if ($Runtime.TransportConfigs -is [Collections.IDictionary] -and $Runtime.TransportConfigs.Contains($TMod.Name)) {
+          $TCfg = $Runtime.TransportConfigs[$TMod.Name]
+          if ($TCfg -is [Collections.IDictionary]) {
+            & $TMod { param($Cfg) $Script:DumplingsPluginConfiguration = $Cfg } $TCfg
+          }
+        }
       }
     }
   }
@@ -42,10 +54,10 @@ function Import-MessageQueueBroker {
   #>
   param ()
 
-  if (([System.Management.Automation.PSTypeName]'Dumplings.Messaging.MessageQueueBroker').Type) { return }
+  if (([System.Management.Automation.PSTypeName]'Dumplings.Messaging.MessageQueueDeferredReaper').Type) { return }
   $SourcePath = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..' '..' 'Source' 'Managed' 'Messaging' 'MessageQueueBroker.cs') -ErrorAction Stop).FullName
   if (Get-Command -Name 'Import-DumplingsManagedAssembly' -ErrorAction Ignore) {
-    $null = Import-DumplingsManagedAssembly -Name 'Dumplings.MessageQueueBroker' -Path @($SourcePath) -RequiredType @('Dumplings.Messaging.MessageQueueBroker')
+    $null = Import-DumplingsManagedAssembly -Name 'Dumplings.MessageQueueBroker' -Path @($SourcePath) -RequiredType @('Dumplings.Messaging.MessageQueueBroker', 'Dumplings.Messaging.MessageQueueDeferredReaper')
     return
   }
 
@@ -54,7 +66,7 @@ function Import-MessageQueueBroker {
   try {
     try { $HasLock = $Mutex.WaitOne([timespan]::FromMinutes(2)) } catch [Threading.AbandonedMutexException] { $HasLock = $true }
     if (-not $HasLock) { throw 'Timed out while loading the message queue broker' }
-    if (-not ([System.Management.Automation.PSTypeName]'Dumplings.Messaging.MessageQueueBroker').Type) {
+    if (-not ([System.Management.Automation.PSTypeName]'Dumplings.Messaging.MessageQueueDeferredReaper').Type) {
       Add-Type -LiteralPath $SourcePath -ErrorAction Stop
     }
   } finally {
@@ -65,15 +77,63 @@ function Import-MessageQueueBroker {
 
 Import-MessageQueueBroker
 
+function Copy-MessageQueueConfigDictionary {
+  param ([AllowNull()]$Source)
+
+  if ($Source -isnot [Collections.IDictionary]) { return $null }
+  $Copy = @{}
+  foreach ($Entry in $Source.GetEnumerator()) {
+    $Val = $Entry.Value
+    $Copy[[string]$Entry.Key] = if ($Val -is [Collections.IDictionary]) {
+      Copy-MessageQueueConfigDictionary -Source $Val
+    } elseif ($Val -is [array]) {
+      @($Val)
+    } else {
+      $Val
+    }
+  }
+  return $Copy
+}
+
+function Get-MessageQueueModuleConfigSnapshot {
+  param ([Parameter(Mandatory)][string]$ModuleName)
+
+  $Mod = Get-Module -Name $ModuleName -ErrorAction Ignore | Select-Object -First 1
+  if (-not $Mod) { return $null }
+  $Raw = & $Mod { $Script:DumplingsPluginConfiguration }
+  return Copy-MessageQueueConfigDictionary -Source $Raw
+}
+
 function New-MessageQueueRuntime {
   [OutputType([pscustomobject])]
-  param ()
+  param ([System.Collections.IDictionary]$Storage)
+
+  $HttpMod = Get-Module -Name Http -ErrorAction Ignore | Select-Object -First 1
+  $HttpPath = if ($HttpMod -and $HttpMod.Path) { $HttpMod.Path } else { $null }
+  $HttpConfig = Get-MessageQueueModuleConfigSnapshot -ModuleName 'Http'
+  $TransportConfigs = @{}
+  foreach ($TModName in @('Telegram', 'Matrix')) {
+    $Snap = Get-MessageQueueModuleConfigSnapshot -ModuleName $TModName
+    if ($null -ne $Snap) { $TransportConfigs[$TModName] = $Snap }
+  }
+  $Policies = @{}
+  if (Get-Command -Name 'Get-NetworkHttpPolicy' -ErrorAction Ignore) {
+    foreach ($PName in @('telegram.account', 'telegram.chat', 'telegram.group', 'matrix.account', 'matrix.target')) {
+      $Policies[$PName] = Get-NetworkHttpPolicy -Name $PName
+    }
+  }
 
   return [pscustomobject]@{
     Broker                     = [Dumplings.Messaging.MessageQueueBroker]::new()
     Workers                    = [System.Collections.Concurrent.ConcurrentDictionary[string, object]]::new([StringComparer]::Ordinal)
     WorkerSyncRoot             = [object]::new()
     Cancellation               = [Threading.CancellationTokenSource]::new()
+    Storage                    = $Storage
+    NetworkLimiter             = $null
+    HttpModulePath             = $HttpPath
+    HttpConfig                 = $HttpConfig
+    TransportConfigs           = $TransportConfigs
+    NetworkPolicies            = $Policies
     IntervalSeconds            = $Script:DumplingsPluginConfiguration.IntervalSeconds
     MaximumRetryDelaySeconds   = $Script:DumplingsPluginConfiguration.MaximumRetryDelaySeconds
     MaximumTotalDelaySeconds   = $Script:DumplingsPluginConfiguration.MaximumTotalRetryDelaySeconds
@@ -103,7 +163,7 @@ function Get-MessageQueueRuntime {
     try {
       if (-not $Storage.ContainsKey($Script:MessageQueueRuntimeStorageKey)) {
         if ($ExistingOnly) { return $null }
-        $Storage[$Script:MessageQueueRuntimeStorageKey] = New-MessageQueueRuntime
+        $Storage[$Script:MessageQueueRuntimeStorageKey] = New-MessageQueueRuntime -Storage $Storage
       }
       return $Storage[$Script:MessageQueueRuntimeStorageKey]
     } finally {
@@ -163,6 +223,17 @@ function Start-MessageQueueTargetWorker {
   try {
     if ($Runtime.Workers.ContainsKey($TargetId)) { return }
     if ($Runtime.Stopped -or -not $Runtime.Broker.IsAccepting) { throw 'The message queue is stopping' }
+    if ($null -eq $Runtime.NetworkLimiter -and (Get-Command -Name 'Get-NetworkRateLimiter' -ErrorAction Ignore)) {
+      $Runtime.NetworkLimiter = if ($null -ne $Runtime.Storage) {
+        Get-NetworkRateLimiter -Storage $Runtime.Storage
+      } else {
+        Get-NetworkRateLimiter
+      }
+      if (-not $Runtime.HttpModulePath) {
+        $HttpMod = Get-Module -Name Http -ErrorAction Ignore | Select-Object -First 1
+        if ($HttpMod -and $HttpMod.Path) { $Runtime.HttpModulePath = $HttpMod.Path }
+      }
+    }
 
     $Transport = $TargetId.Split(':', 2)[0]
     $TransportDescriptor = Get-LocalMessageQueueTransportDescriptor -Transport $Transport
@@ -235,6 +306,12 @@ function Invoke-MessageQueueTargetWorker {
     [int]$Runtime.MaximumTotalDelaySeconds,
     $Runtime.Cancellation.Token
   )
+  if ($null -ne $Runtime.NetworkLimiter) {
+    $RateLimitContext | Add-Member -MemberType NoteProperty -Name NetworkLimiter -Value $Runtime.NetworkLimiter -Force
+    $RateLimitContext | Add-Member -MemberType NoteProperty -Name NetworkPolicies -Value $Runtime.NetworkPolicies -Force
+    $RateLimitContext | Add-Member -MemberType NoteProperty -Name CancellationToken -Value $Runtime.Cancellation.Token -Force
+    $RateLimitContext | Add-Member -MemberType NoteProperty -Name IntervalSeconds -Value ([double]$Runtime.IntervalSeconds) -Force
+  }
 
   while ($true) {
     try {
@@ -260,6 +337,8 @@ function Invoke-MessageQueueTargetWorker {
 
       $null = & $Descriptor.SendCommand @Parameters
       $Runtime.Broker.Complete($WorkItem, $true, $null)
+    } catch [OperationCanceledException] {
+      $Runtime.Broker.CancelWorkItem($WorkItem, 'The message queue was cancelled before the request completed.')
     } catch {
       $ErrorMessage = [string]$_.Exception.Message
       if ($Payload.Contains('Token') -and -not [string]::IsNullOrEmpty([string]$Payload.Token)) {
@@ -476,22 +555,38 @@ function Stop-MessageQueue {
   $Deadline = [DateTime]::UtcNow.AddSeconds($DrainTimeoutSeconds)
   $Drained = $Runtime.Broker.WaitForIdle([timespan]::FromSeconds($DrainTimeoutSeconds))
   if (-not $Drained) {
-    $Runtime.Broker.CancelPending("The message queue did not drain within ${DrainTimeoutSeconds} seconds.")
+    # Immediately complete all pending and active tickets as Cancelled so callers unblock at the deadline.
+    $Runtime.Broker.CancelAllUnfinished("The message queue did not drain within ${DrainTimeoutSeconds} seconds.")
     $Runtime.Cancellation.Cancel()
+    foreach ($Worker in $Runtime.Workers.Values) {
+      if (-not $Worker.AsyncResult.IsCompleted) {
+        try { $null = $Worker.PowerShell.BeginStop($null, $null) } catch {}
+      }
+    }
   }
 
   $WorkerErrors = [System.Collections.Generic.List[string]]::new()
+  $UnfinishedWorkers = 0
+  $Reaper = [Dumplings.Messaging.MessageQueueDeferredReaper]::new($Runtime.Cancellation)
+  # Use ONE shared absolute deadline across all workers (never adding per-worker floors past the deadline).
+  # When already timed out, allow at most one shared 50 ms grace window for cooperatively cancelled workers.
+  $JoinDeadline = if ($Drained) { $Deadline } else { [DateTime]::UtcNow.AddMilliseconds(50) }
   foreach ($Worker in $Runtime.Workers.Values) {
-    $Remaining = $Deadline - [DateTime]::UtcNow
+    $Remaining = $JoinDeadline - [DateTime]::UtcNow
     if ($Remaining -lt [timespan]::Zero) { $Remaining = [timespan]::Zero }
-    if (-not $Worker.AsyncResult.AsyncWaitHandle.WaitOne($Remaining)) {
-      try { $Worker.PowerShell.Stop() } catch {}
+    if (-not $Worker.AsyncResult.IsCompleted -and -not $Worker.AsyncResult.AsyncWaitHandle.WaitOne($Remaining)) {
+      $UnfinishedWorkers++
+      try { $null = $Worker.PowerShell.BeginStop($null, $null) } catch {}
+      $Reaper.Register($Worker.AsyncResult, $Worker.PowerShell, $Worker.Runspace)
       $WorkerErrors.Add("Worker '$($Worker.TargetId)' did not stop before the drain timeout.")
+      continue
     }
     try { $null = $Worker.PowerShell.EndInvoke($Worker.AsyncResult) } catch { $WorkerErrors.Add("Worker '$($Worker.TargetId)' failed: $($_.Exception.Message)") }
-    $Worker.PowerShell.Dispose()
-    $Worker.Runspace.Dispose()
+    try { $Worker.PowerShell.Dispose() } catch {}
+    try { $Worker.Runspace.Dispose() } catch {}
   }
+
+  $Runtime.Broker.CancelAllUnfinished("The message queue did not drain within ${DrainTimeoutSeconds} seconds.")
 
   $ProblemTickets = @($Runtime.Broker.GetTickets() | Where-Object State -In @('Failed', 'Cancelled'))
   if ($ProblemTickets.Count -gt 0 -or $WorkerErrors.Count -gt 0) {
@@ -501,7 +596,8 @@ function Stop-MessageQueue {
   }
 
   $Runtime.Cancellation.Cancel()
-  $Runtime.Cancellation.Dispose()
+  # Seal disposes CancellationTokenSource immediately when $UnfinishedWorkers -eq 0, or once the last detached worker exits.
+  $Reaper.Seal()
   $Runtime.Broker.Dispose()
   $Runtime.Workers.Clear()
 

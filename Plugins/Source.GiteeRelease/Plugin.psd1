@@ -6,7 +6,7 @@
   License           = 'Apache-2.0'
   PowerShellVersion = '7.4'
   Activation        = 'Lazy'
-  Dependencies      = @('Source.Core', 'Credentials.Token')
+  Dependencies      = @('Source.Core', 'Credentials.Token', 'Network.Http')
   Modules           = @()
   Runtime           = 'Runtime.ps1'
 }

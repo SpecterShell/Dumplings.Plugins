@@ -19,8 +19,7 @@ $PluginRoot = $PSScriptRoot
 
         $HttpClient = $EventContext['HttpClient']
         if ($null -eq $HttpClient) {
-          $HttpClient = [Net.Http.HttpClient]::new()
-          $HttpClient.MaxResponseContentBufferSize = 1MB
+          $HttpClient = New-DumplingsHttpClient -MaxResponseContentBufferSize 1MB
         }
         $Scope.Own($HttpClient)
         $Registry.Register('http', $Source.Requires['http'], $HttpClient)

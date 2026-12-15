@@ -40,11 +40,7 @@ $PluginRoot = $PSScriptRoot
         $HttpClient = $EventContext['HttpClient']
         if ($null -eq $HttpClient) {
           # Do not follow a redirect from the authenticated API or share a cookie session between tasks.
-          $Handler = [Net.Http.HttpClientHandler]::new()
-          $Handler.AllowAutoRedirect = $false
-          $Handler.UseCookies = $false
-          $HttpClient = [Net.Http.HttpClient]::new($Handler)
-          $HttpClient.MaxResponseContentBufferSize = 1MB
+          $HttpClient = New-DumplingsHttpClient -AllowAutoRedirect $false -UseCookies $false -MaxResponseContentBufferSize 1MB
         }
         $Scope.Own($HttpClient)
         $Registry.Register('http', $Source.Requires['http'], $HttpClient)

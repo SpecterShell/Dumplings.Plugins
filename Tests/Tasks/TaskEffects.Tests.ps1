@@ -395,6 +395,156 @@ Describe 'Explicit task effects without class methods' -Tag Unit, Offline {
     }
   }
 
+  It 'delivers multi-transport Telegram and Matrix task messages with independent dedup, failure isolation, reset, and uncaught error fan-out' {
+    $Global:DumplingsPreference = @{ EnableMessage = $true }
+    $TaskEffectsMod = Get-Module -Name TaskEffects
+    $PrevConfig = & $TaskEffectsMod { $Script:DumplingsPluginConfiguration }
+    $TestConfig = @{}
+    foreach ($K in $PrevConfig.Keys) { $TestConfig[$K] = $PrevConfig[$K] }
+    $TestConfig['Transports'] = @('Telegram', 'Matrix')
+
+    $TgSent = [Collections.Generic.List[object]]::new()
+    $MtSent = [Collections.Generic.List[object]]::new()
+    $script:FailTelegram = $false
+
+    Mock Send-QueuedTelegramMessage -ModuleName TaskEffects {
+      param($Message, $QueueKey, $SessionKey, [switch]$AsMarkdown)
+      if ($script:FailTelegram) { throw 'Simulated Telegram failure' }
+      $Ticket = [pscustomobject]@{ State = 'Queued' }
+      $TgSent.Add([pscustomobject]@{ Message = $Message; QueueKey = $QueueKey; SessionKey = $SessionKey; AsMarkdown = [bool]$AsMarkdown; Ticket = $Ticket })
+      return $Ticket
+    }
+    Mock Send-QueuedMatrixMessage -ModuleName TaskEffects {
+      param($Message, $QueueKey, $SessionKey, [switch]$AsMarkdown)
+      $Ticket = [pscustomobject]@{ State = 'Queued' }
+      $MtSent.Add([pscustomobject]@{ Message = $Message; QueueKey = $QueueKey; SessionKey = $SessionKey; AsMarkdown = [bool]$AsMarkdown; Ticket = $Ticket })
+      return $Ticket
+    }
+
+    & $TaskEffectsMod { param($Cfg) $Script:DumplingsPluginConfiguration = $Cfg } $TestConfig
+    try {
+      # 1. Both Telegram (MarkdownV2) and Matrix (Markdown) receive the release message once (duplicate transport entry deduped).
+      Send-DumplingsTaskMessage -Context $Task -FollowLog
+      $TgSent.Count | Should -Be 1
+      $MtSent.Count | Should -Be 1
+      $TgSent[0].AsMarkdown | Should -BeTrue
+      $MtSent[0].AsMarkdown | Should -BeTrue
+      $TgSent[0].SessionKey | Should -BeExactly 'PackageState:Example.Effects:0'
+      $MtSent[0].SessionKey | Should -BeExactly 'PackageState:Example.Effects:0'
+
+      # 2. Identical state suppresses both transports independently.
+      Send-DumplingsTaskMessage -Context $Task -FollowLog
+      $TgSent.Count | Should -Be 1
+      $MtSent.Count | Should -Be 1
+
+      # 3. Failing only Telegram ticket causes re-send to retry Telegram ONLY without duplicating Matrix!
+      $TgSent[0].Ticket.State = 'Failed'
+      Send-DumplingsTaskMessage -Context $Task -FollowLog
+      $TgSent.Count | Should -Be 2
+      $MtSent.Count | Should -Be 1
+
+      # 4. Reset advances generation across both transports and clears per-transport dedup state.
+      Reset-DumplingsTaskMessage -Context $Task
+      Send-DumplingsTaskMessage -Context $Task -FollowLog
+      $TgSent.Count | Should -Be 3
+      $MtSent.Count | Should -Be 2
+      $TgSent[2].SessionKey | Should -BeExactly 'PackageState:Example.Effects:1'
+      $MtSent[1].SessionKey | Should -BeExactly 'PackageState:Example.Effects:1'
+
+      # 5. Single-transport failure isolation: Telegram throws, Matrix still delivers!
+      Reset-DumplingsTaskMessage -Context $Task
+      $script:FailTelegram = $true
+      Send-DumplingsTaskMessage -Context $Task -FollowLog
+      $TgSent.Count | Should -Be 3
+      $MtSent.Count | Should -Be 3
+      $MtSent[2].SessionKey | Should -BeExactly 'PackageState:Example.Effects:2'
+      $script:FailTelegram = $false
+
+      # 6. Always uncaught error policy fans out to both Telegram and Matrix.
+      $Simple = [pscustomobject]@{ Type = 'SimpleTask'; Name = 'DualCrash'; Config = @{} }
+      $Err = [Management.Automation.ErrorRecord]::new(
+        [InvalidOperationException]::new('Dual transport crash'),
+        'DualFail',
+        [Management.Automation.ErrorCategory]::InvalidOperation,
+        $null
+      )
+      Invoke-DumplingsTaskUncaughtErrorNotification -Task $Simple -TaskName 'DualCrash' -InvocationError $Err -Policy 'Always'
+      $TgSent.Count | Should -Be 4
+      $MtSent.Count | Should -Be 4
+      $TgSent[3].QueueKey | Should -BeExactly 'TaskError:DualCrash'
+      $MtSent[3].QueueKey | Should -BeExactly 'TaskError:DualCrash'
+
+      # 7. Matrix-only configuration populates legacy primary-ticket fields (LastQueuedTicket/SessionKey/Message) and resets cleanly.
+      $MatrixOnlyCfg = @{}
+      foreach ($K in $PrevConfig.Keys) { $MatrixOnlyCfg[$K] = $PrevConfig[$K] }
+      $MatrixOnlyCfg['Transports'] = @('Matrix')
+      & $TaskEffectsMod { param($Cfg) $Script:DumplingsPluginConfiguration = $Cfg } $MatrixOnlyCfg
+
+      $MatrixOnlyTask = [pscustomobject]@{
+        Name = 'MatrixOnly'; Config = @{ WinGetIdentifier = 'Example.MatrixOnly' }
+        CurrentState = $Candidate; LastState = [ordered]@{ Version = '1.0'; Installer = @(); Locale = @() }
+        Status = [Collections.Generic.List[string]]::new(); Logs = [Collections.Generic.List[string]]::new()
+        MessageEnabled = $false; MessageSessionGeneration = 0L; LastQueuedSessionKey = $null; LastQueuedMessage = $null; LastQueuedTicket = $null
+      }
+      Send-DumplingsTaskMessage -Context $MatrixOnlyTask -FollowLog
+      $TgSent.Count | Should -Be 4
+      $MtSent.Count | Should -Be 5
+      $MatrixOnlyTask.LastQueuedSessionKey | Should -BeExactly 'PackageState:Example.MatrixOnly:0'
+      $MatrixOnlyTask.LastQueuedMessage | Should -Not -BeNullOrEmpty
+      $MatrixOnlyTask.LastQueuedTicket | Should -Be $MtSent[4].Ticket
+      $MatrixOnlyTask.LastQueuedByTransport['Matrix'].Ticket | Should -Be $MtSent[4].Ticket
+
+      # Identical resend is suppressed; Reset advances generation and re-enqueues Matrix.
+      Send-DumplingsTaskMessage -Context $MatrixOnlyTask -FollowLog
+      $MtSent.Count | Should -Be 5
+      Reset-DumplingsTaskMessage -Context $MatrixOnlyTask
+      Send-DumplingsTaskMessage -Context $MatrixOnlyTask -FollowLog
+      $MtSent.Count | Should -Be 6
+      $MatrixOnlyTask.LastQueuedSessionKey | Should -BeExactly 'PackageState:Example.MatrixOnly:1'
+
+      # 8. Remote ticket failure in ProcessWorker mode is detected via coordinator ticket-state refresh before suppressing dedup!
+      Import-Module (Join-Path $PSScriptRoot '../../../../Core/Libraries/CoordinatorRpc.psm1') -Force -ErrorAction Stop
+      $RemoteReqId = [guid]::NewGuid()
+      $RemoteTicket = [Dumplings.Messaging.MessageQueueTicket]::CreateRemote($RemoteReqId, 'Matrix', 'target', 'PackageState:Example.Remote:0', 'PackageState:Example.Remote:0')
+      $RemoteTask = [pscustomobject]@{
+        Name = 'RemoteFail'; Config = @{ WinGetIdentifier = 'Example.Remote' }
+        CurrentState = $Candidate; LastState = [ordered]@{ Version = '1.0'; Installer = @(); Locale = @() }
+        Status = [Collections.Generic.List[string]]::new(); Logs = [Collections.Generic.List[string]]::new()
+        MessageEnabled = $false; MessageSessionGeneration = 0L; LastQueuedSessionKey = $null; LastQueuedMessage = $null; LastQueuedTicket = $null
+      }
+      $script:ReturnRemoteOnce = $true
+      Mock Send-QueuedMatrixMessage -ModuleName TaskEffects {
+        param($Message, $QueueKey, $SessionKey, [switch]$AsMarkdown)
+        if ($script:ReturnRemoteOnce) {
+          $script:ReturnRemoteOnce = $false
+          $MtSent.Add([pscustomobject]@{ Message = $Message; QueueKey = $QueueKey; SessionKey = $SessionKey; AsMarkdown = [bool]$AsMarkdown; Ticket = $RemoteTicket })
+          return $RemoteTicket
+        }
+        $T = [pscustomobject]@{ State = 'Queued' }
+        $MtSent.Add([pscustomobject]@{ Message = $Message; QueueKey = $QueueKey; SessionKey = $SessionKey; AsMarkdown = [bool]$AsMarkdown; Ticket = $T })
+        return $T
+      }
+      Mock Test-DumplingsCoordinatorRpc -ModuleName TaskEffects { $true }
+      Mock Invoke-DumplingsCoordinatorRpc -ModuleName TaskEffects {
+        param($Method, $Params)
+        if ($Method -ceq 'messaging.ticket-state' -and $Params['RequestId'] -ceq $RemoteReqId.ToString()) {
+          return @{ Found = $true; State = 'Failed'; ErrorMessage = 'async delivery failure' }
+        }
+        throw "Unexpected RPC call: $Method"
+      }
+
+      Send-DumplingsTaskMessage -Context $RemoteTask -FollowLog
+      $MtSent.Count | Should -Be 7
+      $RemoteTicket.State | Should -Be 'Pending'
+      # Second identical send refreshes the remote ticket via coordinator RPC, sees Failed, and re-enqueues!
+      Send-DumplingsTaskMessage -Context $RemoteTask -FollowLog
+      $MtSent.Count | Should -Be 8
+      $RemoteTicket.State | Should -Be 'Failed'
+    } finally {
+      & $TaskEffectsMod { param($Cfg) $Script:DumplingsPluginConfiguration = $Cfg } $PrevConfig
+    }
+  }
+
   AfterAll {
     Remove-Item -Path Function:\Write-Log -ErrorAction Ignore
   }

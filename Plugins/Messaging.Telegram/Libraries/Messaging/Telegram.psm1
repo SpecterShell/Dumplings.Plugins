@@ -129,69 +129,254 @@ function Invoke-TelegramApi {
     [ValidateRange(0, [int]::MaxValue)]
     [int]$MaximumTotalRetryDelaySeconds = $Script:DumplingsPluginConfiguration.MaximumTotalRetryDelaySeconds,
 
+    [ValidateSet('Auto', 'Chat', 'Group')]
+    [string]$TargetPolicy = 'Auto',
+
     [Parameter(DontShow)]
     [AllowNull()]
     [object]$RateLimitContext
   )
 
   process {
+    # Always honor the strictest applicable retry budget across transport config, explicit arguments, queue context, and Network.Http policies.
+    if ($Script:DumplingsPluginConfiguration -and $null -ne $Script:DumplingsPluginConfiguration.MaximumRetryDelaySeconds) {
+      $MaximumRetryDelaySeconds = [Math]::Min($MaximumRetryDelaySeconds, [int]$Script:DumplingsPluginConfiguration.MaximumRetryDelaySeconds)
+    }
+    if ($Script:DumplingsPluginConfiguration -and $null -ne $Script:DumplingsPluginConfiguration.MaximumTotalRetryDelaySeconds) {
+      $MaximumTotalRetryDelaySeconds = [Math]::Min($MaximumTotalRetryDelaySeconds, [int]$Script:DumplingsPluginConfiguration.MaximumTotalRetryDelaySeconds)
+    }
     if ($RateLimitContext) {
-      $MaximumRetryDelaySeconds = $RateLimitContext.MaximumRetryDelaySeconds
-      $MaximumTotalRetryDelaySeconds = $RateLimitContext.MaximumTotalRetryDelaySeconds
+      $MaximumRetryDelaySeconds = [Math]::Min($MaximumRetryDelaySeconds, [int]$RateLimitContext.MaximumRetryDelaySeconds)
+      $MaximumTotalRetryDelaySeconds = [Math]::Min($MaximumTotalRetryDelaySeconds, [int]$RateLimitContext.MaximumTotalRetryDelaySeconds)
     }
     $Uri = "https://api.telegram.org/bot${Token}/${Method}"
     $Attempt = 0
-    $TotalDelay = 0
+    $TotalDelay = 0.0
+
+    $ExplicitNetworkLimiter = if ($RateLimitContext -and $RateLimitContext.PSObject.Properties['NetworkLimiter']) { $RateLimitContext.NetworkLimiter } else { $null }
+    $UseNetworkLimiter = ($null -ne (Get-Command -Name 'Request-NetworkRateLimitLease' -ErrorAction Ignore)) -and
+      ($null -ne $ExplicitNetworkLimiter -or $null -eq $RateLimitContext)
+
+    $CancellationToken = if ($RateLimitContext -and $RateLimitContext.PSObject.Properties['CancellationToken'] -and $null -ne $RateLimitContext.CancellationToken) {
+      $RateLimitContext.CancellationToken
+    } else {
+      [Threading.CancellationToken]::None
+    }
+
+    $Buckets = $null
+    $CooldownBucketId = $null
+    if ($UseNetworkLimiter) {
+      $Policies = if ($RateLimitContext -and $RateLimitContext.PSObject.Properties['NetworkPolicies'] -and $RateLimitContext.NetworkPolicies -is [Collections.IDictionary]) {
+        $RateLimitContext.NetworkPolicies
+      } else {
+        @{}
+      }
+      $AccountPolicy = if ($Policies.Contains('telegram.account')) { $Policies['telegram.account'] } else { Get-NetworkHttpPolicy -Name 'telegram.account' }
+      if ($null -ne $AccountPolicy.MaximumRetryDelaySeconds) {
+        $MaximumRetryDelaySeconds = [Math]::Min($MaximumRetryDelaySeconds, [int]$AccountPolicy.MaximumRetryDelaySeconds)
+      }
+      if ($null -ne $AccountPolicy.MaximumTotalRetryDelaySeconds) {
+        $MaximumTotalRetryDelaySeconds = [Math]::Min($MaximumTotalRetryDelaySeconds, [int]$AccountPolicy.MaximumTotalRetryDelaySeconds)
+      }
+      $AccountBucketId = Get-NetworkRateLimitBucketId -Scope 'telegram' -Component @($Token) -Suffix 'account'
+      $BucketList = [Collections.Generic.List[hashtable]]::new()
+      $BucketList.Add(@{
+          BucketId               = $AccountBucketId
+          MaxConcurrency         = $AccountPolicy.MaxConcurrency
+          MinimumIntervalSeconds = $AccountPolicy.MinimumIntervalSeconds
+          SpacingMode            = $AccountPolicy.SpacingMode
+          MaxRequestsPerWindow   = $AccountPolicy.MaxRequestsPerWindow
+          WindowSeconds          = $AccountPolicy.WindowSeconds
+        })
+      $CooldownBucketId = $AccountBucketId
+
+      $ChatIdValue = if ($Body.Contains('chat_id') -and -not [string]::IsNullOrWhiteSpace([string]$Body['chat_id'])) { [string]$Body['chat_id'] } else { $null }
+      if (-not [string]::IsNullOrWhiteSpace($ChatIdValue)) {
+        $EffectivePolicyName = switch ($TargetPolicy) {
+          'Group' { 'telegram.group' }
+          'Chat' { 'telegram.chat' }
+          default { if ($ChatIdValue -match '^(-|@)') { 'telegram.group' } else { 'telegram.chat' } }
+        }
+        $TargetPol = if ($Policies.Contains($EffectivePolicyName)) { $Policies[$EffectivePolicyName] } else { Get-NetworkHttpPolicy -Name $EffectivePolicyName }
+        if ($null -ne $TargetPol.MaximumRetryDelaySeconds) {
+          $MaximumRetryDelaySeconds = [Math]::Min($MaximumRetryDelaySeconds, [int]$TargetPol.MaximumRetryDelaySeconds)
+        }
+        if ($null -ne $TargetPol.MaximumTotalRetryDelaySeconds) {
+          $MaximumTotalRetryDelaySeconds = [Math]::Min($MaximumTotalRetryDelaySeconds, [int]$TargetPol.MaximumTotalRetryDelaySeconds)
+        }
+        $TargetInterval = if ($RateLimitContext -and $RateLimitContext.PSObject.Properties['IntervalSeconds'] -and $null -ne $RateLimitContext.IntervalSeconds) {
+          [Math]::Max([double]$RateLimitContext.IntervalSeconds, [double]$TargetPol.MinimumIntervalSeconds)
+        } else {
+          [double]$TargetPol.MinimumIntervalSeconds
+        }
+        $TargetBucketId = Get-NetworkRateLimitBucketId -Scope 'telegram' -Component @($Token, $ChatIdValue) -Suffix 'target'
+        $BucketList.Add(@{
+            BucketId               = $TargetBucketId
+            MaxConcurrency         = [Math]::Max(1, [int]$TargetPol.MaxConcurrency)
+            MinimumIntervalSeconds = $TargetInterval
+            SpacingMode            = $TargetPol.SpacingMode
+            MaxRequestsPerWindow   = $TargetPol.MaxRequestsPerWindow
+            WindowSeconds          = $TargetPol.WindowSeconds
+          })
+        $CooldownBucketId = $TargetBucketId
+      }
+      $Buckets = $BucketList.ToArray()
+    }
 
     while ($true) {
       $Attempt++
+      $Lease = $null
+      $StatusCode = 0
+      $__TgRespHeaders = $null
+      $Response = $null
+      $TransportError = $null
       try {
-        if ($RateLimitContext) { $RateLimitContext.Wait() }
         try {
-          # Disable PowerShell's generic retry behavior. Retrying sendMessage after an ambiguous
-          # transport failure can create duplicate messages.
-          $Response = Invoke-RestMethod -Uri $Uri -Method Post `
-            -Body ([System.Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $Body -Compress -EscapeHandling EscapeNonAscii))) `
-            -ContentType 'application/json' -SkipHttpErrorCheck -MaximumRetryCount 0 `
-            -ConnectionTimeoutSeconds $ConnectionTimeoutSeconds -OperationTimeoutSeconds $OperationTimeoutSeconds
-        } finally {
-          if ($RateLimitContext) { $RateLimitContext.MarkAttemptCompleted() }
+          if ($UseNetworkLimiter) {
+            $Lease = Request-NetworkRateLimitLease `
+              -Buckets $Buckets `
+              -MaximumRetryDelaySeconds $MaximumRetryDelaySeconds `
+              -MaximumTotalRetryDelaySeconds $MaximumTotalRetryDelaySeconds `
+              -UsedCooldownSeconds $TotalDelay `
+              -Limiter $ExplicitNetworkLimiter `
+              -CancellationToken $CancellationToken
+            $TotalDelay = [double]$Lease.TotalCooldownWaitedSec
+          } elseif ($RateLimitContext) {
+            $RateLimitContext.Wait()
+          }
+          try {
+            # Disable PowerShell's generic retry behavior. Retrying sendMessage after an ambiguous
+            # transport failure can create duplicate messages.
+            $Response = Invoke-RestMethod -Uri $Uri -Method Post `
+              -Body ([System.Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $Body -Compress -EscapeHandling EscapeNonAscii))) `
+              -ContentType 'application/json' -SkipHttpErrorCheck -MaximumRetryCount 0 `
+              -StatusCodeVariable 'StatusCode' -ResponseHeadersVariable '__TgRespHeaders' `
+              -ConnectionTimeoutSeconds $ConnectionTimeoutSeconds -OperationTimeoutSeconds $OperationTimeoutSeconds
+          } finally {
+            if (-not $UseNetworkLimiter -and $RateLimitContext) { $RateLimitContext.MarkAttemptCompleted() }
+          }
+        } catch [OperationCanceledException] {
+          throw
+        } catch {
+          $TransportError = $_
         }
-      } catch [OperationCanceledException] {
-        throw
-      } catch {
-        $SanitizedMessage = $_.Exception.Message.Replace($Token, '<redacted>')
-        if (-not $Idempotent -or $Attempt -gt $MaximumRetryCount) {
-          throw [System.InvalidOperationException]::new("Telegram ${Method} transport failure: ${SanitizedMessage}")
+
+        if ($null -ne $TransportError) {
+          if ($null -ne $Lease) { Complete-NetworkRateLimitLease -Lease $Lease; $Lease = $null }
+          if ($TransportError.Exception.GetType().FullName -ceq 'Dumplings.Networking.NetworkRateLimitException' -and $TransportError.Exception.ExceededWaitCap) {
+            throw (Get-TelegramApiException -ErrorCode 429 -Description $TransportError.Exception.Message)
+          }
+          $SanitizedMessage = $TransportError.Exception.Message.Replace($Token, '<redacted>')
+          if (-not $Idempotent -or $Attempt -gt $MaximumRetryCount) {
+            throw [System.InvalidOperationException]::new("Telegram ${Method} transport failure: ${SanitizedMessage}")
+          }
+
+          [double]$Delay = [double]$RetryIntervalSec
+          if (-not (Test-RetryDelayBudget -DelaySeconds $Delay -UsedSeconds $TotalDelay -MaximumSeconds $MaximumRetryDelaySeconds -MaximumTotalSeconds $MaximumTotalRetryDelaySeconds)) {
+            throw [System.InvalidOperationException]::new("Telegram ${Method} transport failure exceeded the retry-delay limit: ${SanitizedMessage}")
+          }
+          if ($UseNetworkLimiter) {
+            Publish-NetworkRateLimitCooldown -BucketIds @($CooldownBucketId) -CooldownSeconds $Delay -Limiter $ExplicitNetworkLimiter
+          } elseif ($RateLimitContext) {
+            $RateLimitContext.SetRetryAfter([timespan]::FromSeconds($Delay))
+            $TotalDelay += $Delay
+          } else {
+            Start-Sleep -Seconds ([int][Math]::Ceiling($Delay))
+            $TotalDelay += $Delay
+          }
+          continue
         }
 
-        $Delay = $RetryIntervalSec
-        if (-not (Test-RetryDelayBudget -DelaySeconds $Delay -UsedSeconds $TotalDelay -MaximumSeconds $MaximumRetryDelaySeconds -MaximumTotalSeconds $MaximumTotalRetryDelaySeconds)) {
-          throw [System.InvalidOperationException]::new("Telegram ${Method} transport failure exceeded the retry-delay limit: ${SanitizedMessage}")
+        $IsStructuredJson = ($null -ne $Response) -and ($Response -isnot [string]) -and ($null -ne $Response.PSObject.Properties['ok']) -and ($Response.ok -is [bool])
+        if ($StatusCode -lt 400 -and $IsStructuredJson -and ($Response.ok -eq $true)) {
+          if ($null -ne $Lease) { Complete-NetworkRateLimitLease -Lease $Lease; $Lease = $null }
+          return $Response
         }
-        if ($RateLimitContext) { $RateLimitContext.SetRetryAfter([timespan]::FromSeconds($Delay)) } else { Start-Sleep -Seconds $Delay }
-        $TotalDelay += $Delay
-        continue
+
+        $HasExplicitJsonErrorCode = $false
+        $ParsedJsonErrorCode = 0
+        if ($IsStructuredJson -and $null -ne $Response.PSObject.Properties['error_code'] -and $null -ne $Response.error_code) {
+          if ([int]::TryParse([string]$Response.error_code, [ref]$ParsedJsonErrorCode)) {
+            $HasExplicitJsonErrorCode = $true
+          }
+        }
+        $ErrorCode = if ($HasExplicitJsonErrorCode) {
+          $ParsedJsonErrorCode
+        } elseif ($StatusCode -gt 0) {
+          $StatusCode
+        } else {
+          502
+        }
+
+        $Description = if ($IsStructuredJson -and $null -ne $Response.PSObject.Properties['description'] -and -not [string]::IsNullOrWhiteSpace([string]$Response.description)) {
+          ([string]$Response.description).Replace($Token, '<redacted>')
+        } else {
+          "Unexpected non-JSON HTTP ${ErrorCode} response from Telegram API"
+        }
+
+        $HasServerRetryAfter = $false
+        $RequestedDelay = [double]$RetryIntervalSec
+        if ($ErrorCode -eq 429 -or $ErrorCode -eq 503) {
+          $RawBodyRetry = if ($IsStructuredJson -and $Response.PSObject.Properties['parameters'] -and $Response.parameters -and $Response.parameters.PSObject.Properties['retry_after']) {
+            $Response.parameters.retry_after
+          } else {
+            $null
+          }
+          $ParsedBodyRetry = 0.0
+          if ($null -ne $RawBodyRetry -and [double]::TryParse([string]$RawBodyRetry, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$ParsedBodyRetry) -and [double]::IsFinite($ParsedBodyRetry) -and $ParsedBodyRetry -ge 0.0) {
+            $RequestedDelay = [double][Math]::Ceiling($ParsedBodyRetry)
+            $HasServerRetryAfter = $true
+          } elseif ($__TgRespHeaders -and $__TgRespHeaders['Retry-After']) {
+            $RawHdr = @($__TgRespHeaders['Retry-After'])[0]
+            if (Get-Command -Name 'Resolve-HttpRetryAfterSeconds' -ErrorAction Ignore) {
+              $NowUtc = if ($null -ne $ExplicitNetworkLimiter) { $ExplicitNetworkLimiter.Clock.UtcNow } else { [datetimeoffset]::UtcNow }
+              $ParsedHdr = Resolve-HttpRetryAfterSeconds -HeaderValue ([string]$RawHdr) -UtcNow $NowUtc
+              if ($null -ne $ParsedHdr -and [double]::IsFinite($ParsedHdr) -and $ParsedHdr -ge 0.0) {
+                $RequestedDelay = [double][Math]::Ceiling($ParsedHdr)
+                $HasServerRetryAfter = $true
+              }
+            }
+          }
+        }
+
+        $ShouldPublishCooldown = ($ErrorCode -eq 429 -and $RequestedDelay -gt 0.0) -or ($ErrorCode -eq 503 -and $HasServerRetryAfter -and $RequestedDelay -gt 0.0)
+        if ($null -ne $Lease) {
+          if ($ShouldPublishCooldown) {
+            Complete-NetworkRateLimitLease -Lease $Lease -CooldownBucketIds @($CooldownBucketId) -CooldownSeconds $RequestedDelay
+          } else {
+            Complete-NetworkRateLimitLease -Lease $Lease
+          }
+          $Lease = $null
+        }
+
+        # Only replay non-idempotent operations on a confirmed Telegram JSON rejection with explicit error_code == 429
+        # (never an ambiguous proxy or generic gateway JSON response lacking Telegram's error_code).
+        $IsConfirmedTelegram429 = $IsStructuredJson -and ($Response.ok -eq $false) -and $HasExplicitJsonErrorCode -and ($ParsedJsonErrorCode -eq 429)
+        $CanRetry = $Attempt -le $MaximumRetryCount -and ($IsConfirmedTelegram429 -or ($Idempotent -and ($ErrorCode -eq 429 -or $ErrorCode -ge 500)))
+        if (-not $CanRetry) { throw (Get-TelegramApiException -ErrorCode $ErrorCode -Description $Description) }
+
+        if (-not (Test-RetryDelayBudget -DelaySeconds $RequestedDelay -UsedSeconds $TotalDelay -MaximumSeconds $MaximumRetryDelaySeconds -MaximumTotalSeconds $MaximumTotalRetryDelaySeconds)) {
+          throw (Get-TelegramApiException -ErrorCode $ErrorCode -Description "${Description} (requested retry delay ${RequestedDelay}s exceeds the configured limit)")
+        }
+
+        if ($UseNetworkLimiter) {
+          if (-not $ShouldPublishCooldown -and $RequestedDelay -gt 0.0) {
+            Publish-NetworkRateLimitCooldown -BucketIds @($CooldownBucketId) -CooldownSeconds $RequestedDelay -Limiter $ExplicitNetworkLimiter
+          }
+          # Next iteration's Request-NetworkRateLimitLease waits out the shared cooldown and charges $TotalDelay once.
+        } elseif ($RateLimitContext) {
+          $RateLimitContext.SetRetryAfter([timespan]::FromSeconds($RequestedDelay))
+          $TotalDelay += $RequestedDelay
+        } else {
+          Start-Sleep -Seconds ([int][Math]::Ceiling($RequestedDelay))
+          $TotalDelay += $RequestedDelay
+        }
+      } finally {
+        if ($null -ne $Lease) {
+          Complete-NetworkRateLimitLease -Lease $Lease
+          $Lease = $null
+        }
       }
-
-      if ($Response.ok -ne $false) { return $Response }
-
-      $ErrorCode = [int]$Response.error_code
-      $Description = [string]$Response.description
-      $CanRetry = $Attempt -le $MaximumRetryCount -and ($ErrorCode -eq 429 -or ($Idempotent -and $ErrorCode -ge 500))
-      if (-not $CanRetry) { throw (Get-TelegramApiException -ErrorCode $ErrorCode -Description $Description) }
-
-      $RequestedDelay = if ($ErrorCode -eq 429 -and $Response.parameters.retry_after) {
-        [int][Math]::Ceiling([double]$Response.parameters.retry_after)
-      } else {
-        $RetryIntervalSec
-      }
-      if (-not (Test-RetryDelayBudget -DelaySeconds $RequestedDelay -UsedSeconds $TotalDelay -MaximumSeconds $MaximumRetryDelaySeconds -MaximumTotalSeconds $MaximumTotalRetryDelaySeconds)) {
-        throw (Get-TelegramApiException -ErrorCode $ErrorCode -Description "${Description} (requested retry delay ${RequestedDelay}s exceeds the configured limit)")
-      }
-
-      if ($RateLimitContext) { $RateLimitContext.SetRetryAfter([timespan]::FromSeconds($RequestedDelay)) } else { Start-Sleep -Seconds $RequestedDelay }
-      $TotalDelay += $RequestedDelay
     }
   }
 }
@@ -454,7 +639,16 @@ function Send-TelegramMessage {
     for ($Index = $CommonCount; $Index -lt $Messages.Count; $Index++) {
       $WriteResult = Invoke-TelegramMessageWrite -Operation New -Message $Messages[$Index] `
         -AsHtml:$AsHtml -AsMarkdown:$AsMarkdown -ChatID $ChatID -Token $Token -RateLimitContext $RateLimitContext
-      $Session.Add([System.Tuple]::Create([string]$WriteResult.SentText, [long]$WriteResult.Response.result.message_id))
+      [long]$MessageId = 0
+      $RawMessageId = if ($WriteResult.Response -and $WriteResult.Response.PSObject.Properties['result'] -and $WriteResult.Response.result -and $WriteResult.Response.result.PSObject.Properties['message_id']) {
+        $WriteResult.Response.result.message_id
+      } else {
+        $null
+      }
+      if ($null -eq $RawMessageId -or -not [long]::TryParse([string]$RawMessageId, [ref]$MessageId) -or $MessageId -le 0) {
+        throw [System.InvalidOperationException]::new('Telegram sendMessage did not return a valid positive message_id.')
+      }
+      $Session.Add([System.Tuple]::Create([string]$WriteResult.SentText, $MessageId))
     }
 
     for ($Index = $Session.Count - 1; $Index -ge $Messages.Count; $Index--) {

@@ -5,7 +5,7 @@
   Description       = 'Send Telegram messages and handle transport retries.'
   License           = 'Apache-2.0'
   PowerShellVersion = '7.4'
-  Dependencies      = @('Messaging.Core', 'Network.Web')
+  Dependencies      = @('Messaging.Core', 'Network.Http', 'Network.Web')
   Modules           = @('Libraries/Messaging/Telegram.psm1')
   Runtime           = 'Runtime.ps1'
   Defaults          = 'Defaults.psd1'

@@ -4,6 +4,6 @@
   OperationTimeoutSeconds       = 15
   MaximumRetryCount             = 3
   RetryIntervalSec              = 3
-  MaximumRetryDelaySeconds      = 30
-  MaximumTotalRetryDelaySeconds = 60
+  MaximumRetryDelaySeconds      = 60
+  MaximumTotalRetryDelaySeconds = 120
 }

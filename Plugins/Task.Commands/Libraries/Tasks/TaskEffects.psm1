@@ -426,6 +426,122 @@ function Write-DumplingsTaskState {
   $Task.WrittenStatePath = $LogPath
 }
 
+function Get-DumplingsTaskMessageTransports {
+  [OutputType([string[]])]
+  param ()
+
+  $Result = [Collections.Generic.List[string]]::new()
+  $Seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  $Configured = if ($Script:DumplingsPluginConfiguration -and $null -ne $Script:DumplingsPluginConfiguration['Transports']) {
+    @($Script:DumplingsPluginConfiguration['Transports'])
+  } else {
+    @('Telegram')
+  }
+  foreach ($Entry in $Configured) {
+    $Name = [string]$Entry
+    if ([string]::IsNullOrWhiteSpace($Name)) { continue }
+    if ($Seen.Add($Name)) {
+      $Result.Add($Name)
+    }
+  }
+  if ($Result.Count -eq 0) {
+    return [string[]]@('Telegram')
+  }
+  return [string[]]$Result.ToArray()
+}
+
+function Sync-DumplingsRemoteTicketState {
+  param ([AllowNull()]$Ticket)
+
+  if ($null -eq $Ticket) { return }
+  if (-not ($Ticket.PSObject.Properties['IsRemote'] -and [bool]$Ticket.IsRemote)) { return }
+  if ($Ticket.PSObject.Properties['IsCompleted'] -and [bool]$Ticket.IsCompleted) { return }
+  if (-not ((Get-Command -Name 'Test-DumplingsCoordinatorRpc' -ErrorAction Ignore) -and (Test-DumplingsCoordinatorRpc))) { return }
+  try {
+    $StateRes = Invoke-DumplingsCoordinatorRpc -Method 'messaging.ticket-state' -Params @{ RequestId = $Ticket.RequestId.ToString() } -TimeoutMilliseconds 2000
+    if ($null -eq $StateRes) {
+      Write-TaskEffectConsole "Coordinator ticket-state lookup returned empty response for '$($Ticket.RequestId)'; retaining prior deduplication state to avoid duplicate sends." 'Warning'
+      return
+    }
+    if (-not [bool]$StateRes['Found']) {
+      Write-TaskEffectConsole "Coordinator ticket-state lookup reported ticket '$($Ticket.RequestId)' not found; retaining prior deduplication state to avoid replaying uncertain delivery." 'Warning'
+      return
+    }
+    if (-not [string]::IsNullOrWhiteSpace([string]$StateRes['State'])) {
+      $ParsedState = [Dumplings.Messaging.MessageQueueRequestState]$StateRes['State']
+      [Nullable[guid]]$SupersededBy = if ($StateRes.ContainsKey('SupersededByRequestId') -and -not [string]::IsNullOrWhiteSpace([string]$StateRes['SupersededByRequestId'])) {
+        [guid]$StateRes['SupersededByRequestId']
+      } else { $null }
+      $Ticket.SyncRemoteState($ParsedState, $StateRes['ErrorMessage'], $SupersededBy)
+    }
+  } catch {
+    $Msg = [string]$_.Exception.Message
+    if ($Msg.Length -gt 160) { $Msg = $Msg.Substring(0, 160) + '...' }
+    Write-TaskEffectConsole "Coordinator ticket-state lookup failed for '$($Ticket.RequestId)' (${Msg}); retaining prior deduplication state to avoid replaying uncertain delivery." 'Warning'
+  }
+}
+
+function Get-DumplingsTaskTransportDedupState {
+  param (
+    [Parameter(Mandatory)]$Context,
+    [Parameter(Mandatory)][string]$Transport,
+    [Parameter(Mandatory)][bool]$IsPrimary
+  )
+
+  $Map = Get-TaskEffectField $Context LastQueuedByTransport
+  if ($Map -is [Collections.IDictionary] -and $Map.Contains($Transport)) {
+    return $Map[$Transport]
+  }
+  if ($IsPrimary) {
+    return [pscustomobject]@{
+      SessionKey = Get-TaskEffectField $Context LastQueuedSessionKey
+      Message    = Get-TaskEffectField $Context LastQueuedMessage
+      Ticket     = Get-TaskEffectField $Context LastQueuedTicket
+    }
+  }
+  return $null
+}
+
+function Set-DumplingsTaskTransportDedupState {
+  param (
+    [Parameter(Mandatory)]$Context,
+    [Parameter(Mandatory)][string]$Transport,
+    [Parameter(Mandatory)][bool]$IsPrimary,
+    [Parameter(Mandatory)][string]$SessionKey,
+    [Parameter(Mandatory)][string]$Message,
+    [Parameter(Mandatory)]$Ticket
+  )
+
+  $Entry = [pscustomobject]@{
+    SessionKey = $SessionKey
+    Message    = $Message
+    Ticket     = $Ticket
+  }
+  $Map = Get-TaskEffectField $Context LastQueuedByTransport
+  if ($Map -isnot [Collections.IDictionary]) {
+    $Map = [ordered]@{}
+    if ($Context -is [Collections.IDictionary]) {
+      $Context['LastQueuedByTransport'] = $Map
+    } elseif ($Context.PSObject.Properties['LastQueuedByTransport']) {
+      $Context.LastQueuedByTransport = $Map
+    } else {
+      Add-Member -InputObject $Context -MemberType NoteProperty -Name LastQueuedByTransport -Value $Map -Force
+    }
+  }
+  $Map[$Transport] = $Entry
+  if ($IsPrimary) {
+    if ($Context.PSObject.Properties['LastQueuedTicket'] -or ($Context -is [Collections.IDictionary] -and $Context.Contains('LastQueuedTicket'))) {
+      $Context.LastQueuedTicket = $Ticket
+    }
+    if ($Context.PSObject.Properties['LastQueuedSessionKey'] -or ($Context -is [Collections.IDictionary] -and $Context.Contains('LastQueuedSessionKey'))) {
+      $Context.LastQueuedSessionKey = $SessionKey
+    }
+    if ($Context.PSObject.Properties['LastQueuedMessage'] -or ($Context -is [Collections.IDictionary] -and $Context.Contains('LastQueuedMessage'))) {
+      $Context.LastQueuedMessage = $Message
+    }
+  }
+}
+
 function Send-DumplingsTaskMessage {
   <#
   .SYNOPSIS
@@ -463,22 +579,53 @@ function Send-DumplingsTaskMessage {
   }
   if (-not $Global:DumplingsPreference.EnableMessage) { return }
   $Custom = $PSCmdlet.ParameterSetName -eq 'Custom'
-  try {
-    if ($Custom) {
-      $null = Send-QueuedTelegramMessage -Message $Message
-      return
+  $Transports = @(Get-DumplingsTaskMessageTransports)
+  $PrimaryTransport = if ($Transports -ccontains 'Telegram') { 'Telegram' } else { $Transports[0] }
+
+  if ($Custom) {
+    foreach ($Transport in $Transports) {
+      try {
+        if ($Transport -ceq 'Matrix') {
+          $null = Send-QueuedMatrixMessage -Message $Message
+        } else {
+          $null = Send-QueuedTelegramMessage -Message $Message
+        }
+      } catch {
+        Write-DumplingsTaskLog -Context $Context -Message "Failed to send custom ${Transport} message: ${_}" -Level Error -NoNotify
+      }
     }
-    $Identifier = Get-PackageTaskIdentifier -Config $Context.Config -Fallback $Context.Name
-    $SessionKey = "PackageState:${Identifier}:$($Context.MessageSessionGeneration)"
-    $View = Get-TaskEffectRenderView -Context $Context -CurrentState $CurrentState -LastState $LastState -Status $Status -Logs $Logs
-    # Only the immutable rendered text crosses the queue boundary.
-    $Text = ConvertTo-PackageTaskMessage -Task $View -Format Telegram
-    if ($Context.LastQueuedSessionKey -ceq $SessionKey -and $Context.LastQueuedMessage -ceq $Text -and $Context.LastQueuedTicket -and $Context.LastQueuedTicket.State -notin @('Failed', 'Cancelled', 'Superseded')) { return }
-    $Context.LastQueuedTicket = Send-QueuedTelegramMessage -Message $Text -AsMarkdown -QueueKey $SessionKey -SessionKey $SessionKey
-    $Context.LastQueuedSessionKey = $SessionKey
-    $Context.LastQueuedMessage = $Text
-  } catch {
-    Write-DumplingsTaskLog -Context $Context -Message "Failed to send $($Custom ? 'custom' : 'default') message: ${_}" -Level Error -NoNotify
+    return
+  }
+
+  $Identifier = Get-PackageTaskIdentifier -Config $Context.Config -Fallback $Context.Name
+  $SessionKey = "PackageState:${Identifier}:$($Context.MessageSessionGeneration)"
+  $View = Get-TaskEffectRenderView -Context $Context -CurrentState $CurrentState -LastState $LastState -Status $Status -Logs $Logs
+
+  foreach ($Transport in $Transports) {
+    $IsPrimary = $Transport -ceq $PrimaryTransport
+    try {
+      # Only the immutable rendered text crosses the queue boundary.
+      $Text = if ($Transport -ceq 'Matrix') {
+        ConvertTo-PackageTaskMessage -Task $View -Format Markdown
+      } else {
+        ConvertTo-PackageTaskMessage -Task $View -Format Telegram
+      }
+      $Prior = Get-DumplingsTaskTransportDedupState -Context $Context -Transport $Transport -IsPrimary $IsPrimary
+      if ($Prior -and $Prior.SessionKey -ceq $SessionKey -and $Prior.Message -ceq $Text -and $Prior.Ticket) {
+        Sync-DumplingsRemoteTicketState -Ticket $Prior.Ticket
+        if ($Prior.Ticket.State -notin @('Failed', 'Cancelled', 'Superseded')) {
+          continue
+        }
+      }
+      $Ticket = if ($Transport -ceq 'Matrix') {
+        Send-QueuedMatrixMessage -Message $Text -AsMarkdown -QueueKey $SessionKey -SessionKey $SessionKey
+      } else {
+        Send-QueuedTelegramMessage -Message $Text -AsMarkdown -QueueKey $SessionKey -SessionKey $SessionKey
+      }
+      Set-DumplingsTaskTransportDedupState -Context $Context -Transport $Transport -IsPrimary $IsPrimary -SessionKey $SessionKey -Message $Text -Ticket $Ticket
+    } catch {
+      Write-DumplingsTaskLog -Context $Context -Message "Failed to send default ${Transport} message: ${_}" -Level Error -NoNotify
+    }
   }
 }
 
@@ -495,6 +642,10 @@ function Reset-DumplingsTaskMessage {
   $Context.MessageSessionGeneration++
   if ($Context.PSObject.Properties['MessageSession'] -or ($Context -is [Collections.IDictionary] -and $Context.Contains('MessageSession'))) {
     $Context.MessageSession = [Collections.Generic.List[Tuple[string, long]]]::new()
+  }
+  $Map = Get-TaskEffectField $Context LastQueuedByTransport
+  if ($Map -is [Collections.IDictionary]) {
+    $Map.Clear()
   }
 }
 
@@ -729,10 +880,17 @@ function Invoke-DumplingsTaskUncaughtErrorNotification {
   if ([string]::IsNullOrWhiteSpace($Label)) { $Label = 'UnknownTask' }
   $SafeKey = if (-not [string]::IsNullOrWhiteSpace($TaskName)) { $TaskName } else { $Label }
   $Line = Format-DumplingsNotificationErrorLine -ErrorRecord $ErrorRecord -Prefix $Label
-  try {
-    $null = Send-QueuedTelegramMessage -Message "`u{274C} ${Line}" -QueueKey "TaskError:${SafeKey}"
-  } catch {
-    Write-TaskEffectConsole "Failed to send uncaught-error notification for '${SafeKey}': ${_}" 'Warning'
+  $Transports = @(Get-DumplingsTaskMessageTransports)
+  foreach ($Transport in $Transports) {
+    try {
+      if ($Transport -ceq 'Matrix') {
+        $null = Send-QueuedMatrixMessage -Message "`u{274C} ${Line}" -QueueKey "TaskError:${SafeKey}"
+      } else {
+        $null = Send-QueuedTelegramMessage -Message "`u{274C} ${Line}" -QueueKey "TaskError:${SafeKey}"
+      }
+    } catch {
+      Write-TaskEffectConsole "Failed to send uncaught-error ${Transport} notification for '${SafeKey}': ${_}" 'Warning'
+    }
   }
 }
 

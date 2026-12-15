@@ -74,6 +74,7 @@ function New-DumplingsPackageTaskContext {
       LastQueuedMessage          = $null
       LastQueuedSessionKey       = $null
       LastQueuedTicket           = $null
+      LastQueuedByTransport      = [ordered]@{}
     })
   try {
     if ($hasDiskScript -and $task.Config.StateFormat -eq 2) { Initialize-DumplingsTaskState -Context $task }

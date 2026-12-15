@@ -5,7 +5,7 @@
   Description       = 'Send Matrix messages and handle transport retries.'
   License           = 'Apache-2.0'
   PowerShellVersion = '7.4'
-  Dependencies      = @('Content.Html', 'Messaging.Core', 'Network.Web')
+  Dependencies      = @('Content.Html', 'Messaging.Core', 'Network.Http', 'Network.Web')
   Modules           = @('Libraries/Messaging/Matrix.psm1')
   Runtime           = 'Runtime.ps1'
   Defaults          = 'Defaults.psd1'

@@ -6,6 +6,6 @@
 
 The run owns the queue and its target workers. Before forced worker stop, the hook stops accepting requests. At shutdown, it drains or cancels remaining work and disposes the workers. The shutdown hook also exports the status report when task states are available. A standalone caller without runner hooks should close its queue with `Stop-MessageQueue`.
 
-Set the queue timings on the preset row's `config`: `IntervalSeconds` (1), `MaximumRetryDelaySeconds` (30), `MaximumTotalRetryDelaySeconds` (60), and `DrainTimeoutSeconds` (300). These are the [package defaults](Defaults.psd1), captured when a queue is created.
+Set the queue timings on the preset row's `config`: `IntervalSeconds` (1), `MaximumRetryDelaySeconds` (60), `MaximumTotalRetryDelaySeconds` (120), and `DrainTimeoutSeconds` (300). These are the [package defaults](Defaults.psd1), captured when a queue is created.
 
 Licensed under [Apache-2.0](LICENSE). See [NOTICE](NOTICE).

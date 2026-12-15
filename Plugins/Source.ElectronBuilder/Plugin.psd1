@@ -6,7 +6,7 @@
   License           = 'Apache-2.0'
   PowerShellVersion = '7.4'
   Activation        = 'Lazy'
-  Dependencies      = @('Source.Core', 'Content.ElectronBuilderFeed')
+  Dependencies      = @('Source.Core', 'Content.ElectronBuilderFeed', 'Network.Http')
   Modules           = @()
   Runtime           = 'Runtime.ps1'
 }

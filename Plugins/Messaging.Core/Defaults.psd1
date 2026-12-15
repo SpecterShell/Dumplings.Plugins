@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 @{
   IntervalSeconds               = 1
-  MaximumRetryDelaySeconds      = 30
-  MaximumTotalRetryDelaySeconds = 60
+  MaximumRetryDelaySeconds      = 60
+  MaximumTotalRetryDelaySeconds = 120
   DrainTimeoutSeconds           = 300
   TaskStatusLogLimit            = 20
   TaskStatusTextLimit           = 500

@@ -26,10 +26,35 @@
       MaximumRetryDelaySeconds      = 360
       MaximumTotalRetryDelaySeconds = 360
     }
-    'github.read'     = @{
+    'github.read'        = @{
       MaxConcurrency                = 3
       MaximumRetryDelaySeconds      = 60
       MaximumTotalRetryDelaySeconds = 120
+    }
+    'telegram.account'   = @{
+      MinimumIntervalSeconds = 0.05
+      SpacingMode            = 'StartToStart'
+    }
+    'telegram.chat'      = @{
+      MaxConcurrency         = 1
+      MinimumIntervalSeconds = 1
+      SpacingMode            = 'CompletionToStart'
+    }
+    'telegram.group'     = @{
+      MaxConcurrency         = 1
+      MinimumIntervalSeconds = 1
+      SpacingMode            = 'CompletionToStart'
+      MaxRequestsPerWindow   = 18
+      WindowSeconds          = 60
+    }
+    'matrix.account'     = @{
+      MinimumIntervalSeconds = 0.1
+      SpacingMode            = 'StartToStart'
+    }
+    'matrix.target'      = @{
+      MaxConcurrency         = 1
+      MinimumIntervalSeconds = 1
+      SpacingMode            = 'CompletionToStart'
     }
   }
 }

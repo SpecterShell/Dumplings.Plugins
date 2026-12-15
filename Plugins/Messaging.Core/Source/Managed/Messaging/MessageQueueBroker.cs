@@ -145,13 +145,14 @@ namespace Dumplings.Messaging
         private readonly LinkedList<MessageQueueWorkItem> _pending = new LinkedList<MessageQueueWorkItem>();
         private readonly Dictionary<string, LinkedListNode<MessageQueueWorkItem>> _coalesced =
             new Dictionary<string, LinkedListNode<MessageQueueWorkItem>>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<Guid, MessageQueueWorkItem> _activeItems =
+            new Dictionary<Guid, MessageQueueWorkItem>();
         private bool _accepting = true;
-        private int _activeCount;
 
         public int PendingCount { get { lock (_sync) return _pending.Count; } }
-        public int ActiveCount { get { lock (_sync) return _activeCount; } }
+        public int ActiveCount { get { lock (_sync) return _activeItems.Count; } }
         public bool IsAccepting { get { lock (_sync) return _accepting; } }
-        public bool IsCompleted { get { lock (_sync) return !_accepting && _pending.Count == 0 && _activeCount == 0; } }
+        public bool IsCompleted { get { lock (_sync) return !_accepting && _pending.Count == 0 && _activeItems.Count == 0; } }
 
         public void Enqueue(MessageQueueWorkItem workItem)
         {
@@ -188,7 +189,7 @@ namespace Dumplings.Messaging
                         string queueKey = node.Value.Ticket.QueueKey;
                         if (!string.IsNullOrWhiteSpace(queueKey)) _coalesced.Remove(queueKey);
                         if (!node.Value.Ticket.TryActivate()) continue;
-                        _activeCount++;
+                        _activeItems[node.Value.Ticket.RequestId] = node.Value;
                         return node.Value;
                     }
                     if (!_accepting) return null;
@@ -202,7 +203,7 @@ namespace Dumplings.Messaging
             lock (_sync)
             {
                 workItem.Ticket.Complete(state, errorMessage);
-                if (_activeCount > 0) _activeCount--;
+                _activeItems.Remove(workItem.Ticket.RequestId);
                 Monitor.PulseAll(_sync);
             }
         }
@@ -226,6 +227,26 @@ namespace Dumplings.Messaging
                 }
                 _pending.Clear();
                 _coalesced.Clear();
+                _accepting = false;
+                Monitor.PulseAll(_sync);
+            }
+        }
+
+        public void CancelAllUnfinished(string reason)
+        {
+            lock (_sync)
+            {
+                foreach (MessageQueueWorkItem workItem in _pending)
+                {
+                    workItem.Ticket.Complete(MessageQueueRequestState.Cancelled, reason);
+                }
+                _pending.Clear();
+                _coalesced.Clear();
+                foreach (MessageQueueWorkItem active in _activeItems.Values)
+                {
+                    active.Ticket.Complete(MessageQueueRequestState.Cancelled, reason);
+                }
+                _activeItems.Clear();
                 _accepting = false;
                 Monitor.PulseAll(_sync);
             }
@@ -292,6 +313,17 @@ namespace Dumplings.Messaging
             target.Complete(workItem, succeeded ? MessageQueueRequestState.Succeeded : MessageQueueRequestState.Failed, errorMessage);
         }
 
+        public void CancelWorkItem(MessageQueueWorkItem workItem, string reason)
+        {
+            if (workItem == null) throw new ArgumentNullException("workItem");
+            MessageTargetQueue target;
+            lock (_sync)
+            {
+                if (!_targets.TryGetValue(workItem.Ticket.TargetId, out target)) return;
+            }
+            target.Complete(workItem, MessageQueueRequestState.Cancelled, reason);
+        }
+
         public MessageQueueTicket GetTicket(Guid requestId)
         {
             MessageQueueTicket ticket;
@@ -354,6 +386,24 @@ namespace Dumplings.Messaging
             foreach (MessageTargetQueue target in targets) target.CancelPending(reason);
         }
 
+        public void CancelAllUnfinished(string reason)
+        {
+            MessageTargetQueue[] targets;
+            lock (_sync)
+            {
+                _accepting = false;
+                targets = _targets.Values.ToArray();
+            }
+            foreach (MessageTargetQueue target in targets) target.CancelAllUnfinished(reason);
+            foreach (MessageQueueTicket ticket in _tickets.Values)
+            {
+                if (!ticket.IsCompleted)
+                {
+                    ticket.Complete(MessageQueueRequestState.Cancelled, reason);
+                }
+            }
+        }
+
         public void CancelTarget(string targetId, string reason)
         {
             MessageTargetQueue target;
@@ -368,7 +418,7 @@ namespace Dumplings.Messaging
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
             CompleteAdding();
-            CancelPending("The message queue was disposed before the request could be sent.");
+            CancelAllUnfinished("The message queue was disposed before the request could be sent.");
         }
 
         private void ThrowIfDisposed()
@@ -492,6 +542,103 @@ namespace Dumplings.Messaging
                 DateTime candidate = _clock.UtcNow.Add(retryAfter);
                 if (candidate > _nextAllowedUtc) _nextAllowedUtc = candidate;
             }
+        }
+    }
+
+    public sealed class MessageQueueDeferredReaper
+    {
+        private readonly IDisposable _cancellationSource;
+        private int _remaining;
+        private int _sealed;
+
+        public MessageQueueDeferredReaper(IDisposable cancellationSource)
+        {
+            _cancellationSource = cancellationSource;
+        }
+
+        public void Register(IAsyncResult asyncResult, IDisposable powerShell, IDisposable runspace)
+        {
+            if (asyncResult == null)
+            {
+                DisposeSafe(powerShell);
+                DisposeSafe(runspace);
+                return;
+            }
+
+            Interlocked.Increment(ref _remaining);
+            if (asyncResult.IsCompleted)
+            {
+                CompleteOne(powerShell, runspace);
+                return;
+            }
+
+            object regLock = new object();
+            RegisteredWaitHandle registered = null;
+            bool callbackRan = false;
+            RegisteredWaitHandle localReg = ThreadPool.RegisterWaitForSingleObject(
+                asyncResult.AsyncWaitHandle,
+                (state, timedOut) =>
+                {
+                    RegisteredWaitHandle toUnregister;
+                    lock (regLock)
+                    {
+                        callbackRan = true;
+                        toUnregister = registered;
+                        registered = null;
+                    }
+                    if (toUnregister != null)
+                    {
+                        try { toUnregister.Unregister(null); } catch { }
+                    }
+                    CompleteOne(powerShell, runspace);
+                },
+                null,
+                Timeout.InfiniteTimeSpan,
+                executeOnlyOnce: true);
+
+            bool shouldUnregisterNow;
+            lock (regLock)
+            {
+                shouldUnregisterNow = callbackRan;
+                if (!callbackRan) { registered = localReg; }
+            }
+            if (shouldUnregisterNow && localReg != null)
+            {
+                try { localReg.Unregister(null); } catch { }
+            }
+        }
+
+        public void Seal()
+        {
+            if (Interlocked.Exchange(ref _sealed, 1) == 0)
+            {
+                TryDisposeCancellation();
+            }
+        }
+
+        private void CompleteOne(IDisposable powerShell, IDisposable runspace)
+        {
+            DisposeSafe(powerShell);
+            DisposeSafe(runspace);
+            Interlocked.Decrement(ref _remaining);
+            TryDisposeCancellation();
+        }
+
+        private void TryDisposeCancellation()
+        {
+            if (Volatile.Read(ref _sealed) != 0 && Volatile.Read(ref _remaining) <= 0)
+            {
+                if (Interlocked.Exchange(ref _sealed, 2) == 1)
+                {
+                    DisposeSafe(_cancellationSource);
+                }
+            }
+        }
+
+        private static void DisposeSafe(IDisposable target)
+        {
+            if (target == null) return;
+            try { target.Dispose(); } catch { }
         }
     }
 }

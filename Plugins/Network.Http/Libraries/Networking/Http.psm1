@@ -30,6 +30,11 @@ function Import-NetworkHttpAssembly {
     'Dumplings.Networking.NetworkRateLimitException'
     'Dumplings.Networking.RetryAfterParser'
     'Dumplings.Networking.NetworkRateLimiter'
+    'Dumplings.Networking.INetworkAdmissionBackend'
+    'Dumplings.Networking.LocalNetworkAdmissionBackend'
+    'Dumplings.Networking.CoordinatorPipeAdmissionBackend'
+    'Dumplings.Networking.HttpResilienceOptions'
+    'Dumplings.Networking.HttpResilienceHandler'
   )
 
   $AllLoaded = $true
@@ -44,9 +49,12 @@ function Import-NetworkHttpAssembly {
     return
   }
 
-  $SourcePath = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '../../Source/Managed/Http/NetworkRateLimiter.cs') -ErrorAction Stop).FullName
+  $SourcePaths = @(
+    (Get-Item -LiteralPath (Join-Path $PSScriptRoot '../../Source/Managed/Http/NetworkRateLimiter.cs') -ErrorAction Stop).FullName
+    (Get-Item -LiteralPath (Join-Path $PSScriptRoot '../../Source/Managed/Http/HttpResilienceHandler.cs') -ErrorAction Stop).FullName
+  )
   if (Get-Command -Name 'Import-DumplingsManagedAssembly' -ErrorAction Ignore) {
-    $null = Import-DumplingsManagedAssembly -Name 'Dumplings.NetworkHttp' -Path @($SourcePath) -RequiredType $RequiredTypes
+    $null = Import-DumplingsManagedAssembly -Name 'Dumplings.NetworkHttp' -Path $SourcePaths -RequiredType $RequiredTypes
     $Script:NetworkHttpAssemblyLoaded = $true
     return
   }
@@ -56,8 +64,8 @@ function Import-NetworkHttpAssembly {
   try {
     try { $HasLock = $Mutex.WaitOne([timespan]::FromMinutes(2)) } catch [Threading.AbandonedMutexException] { $HasLock = $true }
     if (-not $HasLock) { throw 'Timed out while loading the Dumplings.Networking managed assembly.' }
-    if (-not ([System.Management.Automation.PSTypeName]'Dumplings.Networking.NetworkRateLimiter').Type) {
-      Add-Type -LiteralPath $SourcePath -ErrorAction Stop
+    if (-not ([System.Management.Automation.PSTypeName]'Dumplings.Networking.HttpResilienceHandler').Type) {
+      Add-Type -LiteralPath $SourcePaths -ErrorAction Stop
     }
     $Script:NetworkHttpAssemblyLoaded = $true
   } finally {
@@ -678,6 +686,90 @@ function Disable-WebSessionNativeRetry {
   }
 }
 
+function New-DumplingsHttpClient {
+  <#
+  .SYNOPSIS
+    Create a configured HttpClient backed by SocketsHttpHandler and HttpResilienceHandler.
+  .DESCRIPTION
+    Applies SocketsHttpHandler connection lifetime rotation (PooledConnectionLifetime) and wraps
+    requests in HttpResilienceHandler for per-host admission (runner-wide NetworkRateLimiter in
+    ThreadJob mode or direct Coordinator IPC pipe in ProcessWorker mode), redirect handling at
+    the admission boundary, bounded response buffering within the concurrency lease, shared cooldown
+    publication on 429/503, bounded idempotent retries (GET/HEAD/OPTIONS), and wait-cap enforcement.
+  #>
+  [OutputType([Net.Http.HttpClient])]
+  param (
+    [ValidateRange(1, 3600)][int]$TimeoutSeconds = 100,
+    [ValidateRange(1, [long]::MaxValue)][long]$MaxResponseContentBufferSize = 1MB,
+    [bool]$AllowAutoRedirect = $true,
+    [bool]$UseCookies = $true,
+    [bool]$BufferResponseContent = $true,
+    [ValidateRange(1, 1440)][int]$PooledConnectionLifetimeMinutes = 10,
+    [ValidateRange(0, 10)][int]$MaxRetryCount = 2,
+    [ValidateRange(0, 60)][double]$RetryIntervalSec = 2.0,
+    [ValidateRange(0, 3600)][int]$MaximumRetryDelaySeconds = 30,
+    [ValidateRange(0, 7200)][int]$MaximumTotalRetryDelaySeconds = 60,
+    [ValidateRange(0, 1024)][int]$PerHostMaxConcurrency = 4,
+    [ValidateRange(0, 600)][double]$PerHostMinimumIntervalSeconds = 0.0,
+    [int]$LeaseDurationSeconds = -1,
+    [AllowNull()][Net.Http.HttpMessageHandler]$InnerHandler,
+    [AllowNull()]$Limiter,
+    [AllowNull()]$AdmissionBackend
+  )
+
+  Import-NetworkHttpAssembly
+
+  $Config = $Script:DumplingsPluginConfiguration
+  if ($LeaseDurationSeconds -le 0) {
+    $LeaseDurationSeconds = if ($Config -and $null -ne $Config['LeaseDurationSeconds']) { [int]$Config['LeaseDurationSeconds'] } else { 180 }
+  }
+
+  $BaseHandler = if ($null -ne $InnerHandler) {
+    $InnerHandler
+  } else {
+    $SocketsHandler = [Net.Http.SocketsHttpHandler]::new()
+    $SocketsHandler.PooledConnectionLifetime = [timespan]::FromMinutes($PooledConnectionLifetimeMinutes)
+    # Redirects are handled by HttpResilienceHandler at the admission boundary so each hop uses its own host bucket.
+    $SocketsHandler.AllowAutoRedirect = $false
+    $SocketsHandler.UseCookies = $UseCookies
+    $SocketsHandler
+  }
+
+  $Options = [Dumplings.Networking.HttpResilienceOptions]::new()
+  $Options.MaxRetryCount = $MaxRetryCount
+  $Options.RetryIntervalMs = [int][Math]::Ceiling($RetryIntervalSec * 1000.0)
+  $Options.MaximumRetryDelaySeconds = $MaximumRetryDelaySeconds
+  $Options.MaximumTotalRetryDelaySeconds = $MaximumTotalRetryDelaySeconds
+  $Options.PerHostMaxConcurrency = $PerHostMaxConcurrency
+  $Options.PerHostMinimumIntervalMs = [long][Math]::Ceiling($PerHostMinimumIntervalSeconds * 1000.0)
+  $Options.LeaseDurationMs = [long]$LeaseDurationSeconds * 1000L
+  $Options.WorkerInstanceId = Get-NetworkWorkerInstanceId
+  $Options.AllowAutoRedirect = $AllowAutoRedirect
+  $Options.BufferResponseContent = $BufferResponseContent
+  $Options.MaxResponseContentBufferSize = $MaxResponseContentBufferSize
+
+  $Backend = if ($null -ne $AdmissionBackend) {
+    $AdmissionBackend
+  } elseif ($null -ne $Limiter) {
+    [Dumplings.Networking.LocalNetworkAdmissionBackend]::new($Limiter)
+  } elseif (Test-UseNetworkCoordinatorRpc -ExplicitLimiter $null) {
+    $Session = Get-Variable -Name DumplingsSessionStorage -Scope Global -ValueOnly -ErrorAction Ignore
+    $RpcClient = if ($Session -is [Collections.IDictionary] -and $Session.Contains('CoordinatorRpcClient')) { $Session['CoordinatorRpcClient'] } else { $null }
+    if ($null -eq $RpcClient -or [string]::IsNullOrWhiteSpace([string]$RpcClient.PipeName) -or [string]::IsNullOrWhiteSpace([string]$RpcClient.AuthToken)) {
+      throw 'Coordinator RPC is active, but no CoordinatorRpcClient pipe endpoint is configured for HttpResilienceHandler.'
+    }
+    [Dumplings.Networking.CoordinatorPipeAdmissionBackend]::new([string]$RpcClient.PipeName, [string]$RpcClient.AuthToken)
+  } else {
+    [Dumplings.Networking.LocalNetworkAdmissionBackend]::new((Get-NetworkRateLimiter))
+  }
+
+  $ResilienceHandler = [Dumplings.Networking.HttpResilienceHandler]::new($BaseHandler, $Backend, $Options)
+  $Client = [Net.Http.HttpClient]::new($ResilienceHandler, $true)
+  $Client.Timeout = [timespan]::FromSeconds($TimeoutSeconds)
+  $Client.MaxResponseContentBufferSize = $MaxResponseContentBufferSize
+  return $Client
+}
+
 Export-ModuleMember -Function `
   Get-NetworkWorkerInstanceId, `
   Get-NetworkHttpConfiguration, `
@@ -694,4 +786,5 @@ Export-ModuleMember -Function `
   Get-NetworkConfirmedRejectionKind, `
   Test-NetworkRateLimitException, `
   Test-NetworkPermissionDeniedException, `
-  Disable-WebSessionNativeRetry
+  Disable-WebSessionNativeRetry, `
+  New-DumplingsHttpClient
