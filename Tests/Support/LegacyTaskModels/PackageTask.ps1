@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   A model to check updates, send messages and submit manifests for WinGet packages
 .DESCRIPTION
@@ -60,6 +60,8 @@ class PackageTaskBehavior : DumplingsTaskBase {
   [System.Collections.IDictionary]$InstallerSignatureFiles = [ordered]@{}
   [System.Collections.IDictionary]$InstallerSignatureSources = [ordered]@{}
   [string]$WrittenStatePath
+  [long]$SnapshotId = 0
+  [Collections.IDictionary]$Services = @{}
   hidden [Collections.Generic.HashSet[string]]$BorrowedTrackingFiles = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
   hidden [Collections.Generic.HashSet[string]]$OwnedTrackingFiles = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
   hidden [object]$PendingInstallerUpdate
@@ -71,7 +73,12 @@ class PackageTaskBehavior : DumplingsTaskBase {
   hidden [object]$LastQueuedTicket
   #endregion
 
-  PackageTaskBehavior([Collections.IDictionary]$Properties) : base($Properties) { $this.InitializeState() }
+  PackageTaskBehavior([Collections.IDictionary]$Properties) : base($Properties) {
+    if ($Properties -is [Collections.IDictionary] -and ([Collections.IDictionary]$Properties).Contains('Services') -and $Properties['Services'] -is [Collections.IDictionary]) {
+      $this.Services = $Properties['Services']
+    }
+    $this.InitializeState()
+  }
 
   hidden [void] InitializeState() {
     # Load last state
@@ -102,8 +109,131 @@ class PackageTaskBehavior : DumplingsTaskBase {
     if ($this.PendingInstallerUpdate -and -not $this.PendingInstallerUpdate.Completed) { throw 'Complete the pending installer update before checking again.' }
     $PreviousMessaging = $this.MessageEnabled
     $this.MessageEnabled = $false
+    $OriginalLastState = $this.LastState
+    $SwappedLastState = $false
+    $LegacyFieldsToRetire = [Collections.Generic.List[string]]::new()
     try {
-      $Result = Get-PackageTaskInstallerUpdate -Task $this -Options $Options -Force:([bool]$Global:DumplingsPreference['Force'])
+      $EffectiveOptions = $Options
+      $LegacyTranslations = [Collections.Generic.List[object]]::new()
+      if ($Options -is [Collections.IDictionary]) {
+        $HasTopLegacy = ([Collections.IDictionary]$Options).Contains('LegacyState')
+        $HasNestedLegacy = ([Collections.IDictionary]$Options).Contains('Installers') -and @($Options['Installers'] | Where-Object { $_ -is [Collections.IDictionary] -and ([Collections.IDictionary]$_).Contains('LegacyState') }).Count -gt 0
+        if ($HasTopLegacy -or $HasNestedLegacy) {
+          $EffectiveOptions = [ordered]@{}
+          foreach ($Pair in $Options.GetEnumerator()) {
+            if ([string]$Pair.Key -cne 'LegacyState') { $EffectiveOptions[$Pair.Key] = $Pair.Value }
+          }
+          $CurrentInstallers = @($this.CurrentState['Installer'])
+          if (([Collections.IDictionary]$Options).Contains('Installers') -and @($Options['Installers']).Count -gt 0) {
+            $CleanInstallers = [Collections.Generic.List[object]]::new()
+            $DefaultLegacy = if ($HasTopLegacy) { $Options['LegacyState'] } else { $null }
+            foreach ($InstOpt in @($Options['Installers'])) {
+              $EffLegacy = if ($InstOpt -is [Collections.IDictionary] -and ([Collections.IDictionary]$InstOpt).Contains('LegacyState')) { $InstOpt['LegacyState'] } else { $DefaultLegacy }
+              if ($InstOpt -is [Collections.IDictionary] -and ([Collections.IDictionary]$InstOpt).Contains('LegacyState')) {
+                $CleanInst = [ordered]@{}
+                foreach ($InstPair in $InstOpt.GetEnumerator()) {
+                  if ([string]$InstPair.Key -cne 'LegacyState') { $CleanInst[$InstPair.Key] = $InstPair.Value }
+                }
+                $CleanInstallers.Add($CleanInst)
+              } else {
+                $CleanInstallers.Add($InstOpt)
+              }
+              if ($EffLegacy -is [Collections.IDictionary]) {
+                $TargetIdx = if ($InstOpt -is [Collections.IDictionary] -and ([Collections.IDictionary]$InstOpt).Contains('InstallerIndex')) { [int]$InstOpt['InstallerIndex'] } else { 0 }
+                $EffKey = if ($InstOpt -is [Collections.IDictionary] -and ([Collections.IDictionary]$InstOpt).Contains('Key')) { [string]$InstOpt['Key'] } elseif (([Collections.IDictionary]$Options).Contains('Key')) { [string]$Options['Key'] } else { '' }
+                $EffVal = if ($InstOpt -is [Collections.IDictionary] -and ([Collections.IDictionary]$InstOpt).Contains('Validator')) { [string]$InstOpt['Validator'] } elseif (([Collections.IDictionary]$Options).Contains('Validator')) { [string]$Options['Validator'] } else { 'Auto' }
+                $EffHdr = if ($InstOpt -is [Collections.IDictionary] -and ([Collections.IDictionary]$InstOpt).Contains('HeaderName')) { [string]$InstOpt['HeaderName'] } elseif (([Collections.IDictionary]$Options).Contains('HeaderName')) { [string]$Options['HeaderName'] } else { '' }
+                $LegacyTranslations.Add(@{ LegacyMap = $EffLegacy; TargetIndex = $TargetIdx; Key = $EffKey; Validator = $EffVal; HeaderName = $EffHdr })
+              }
+            }
+            $EffectiveOptions['Installers'] = $CleanInstallers.ToArray()
+          } elseif ($HasTopLegacy -and $Options['LegacyState'] -is [Collections.IDictionary]) {
+            $EffKey = if (([Collections.IDictionary]$Options).Contains('Key')) { [string]$Options['Key'] } else { '' }
+            $EffVal = if (([Collections.IDictionary]$Options).Contains('Validator')) { [string]$Options['Validator'] } else { 'Auto' }
+            $EffHdr = if (([Collections.IDictionary]$Options).Contains('HeaderName')) { [string]$Options['HeaderName'] } else { '' }
+            $TargetIndices = if ($CurrentInstallers.Count -gt 0) { @(0..($CurrentInstallers.Count - 1)) } else { @(0) }
+            foreach ($TargetIdx in $TargetIndices) {
+              $LegacyTranslations.Add(@{ LegacyMap = $Options['LegacyState']; TargetIndex = $TargetIdx; Key = $EffKey; Validator = $EffVal; HeaderName = $EffHdr })
+            }
+          }
+        }
+      }
+      if ($LegacyTranslations.Count -gt 0) {
+        foreach ($Tr in $LegacyTranslations) {
+          if (([Collections.IDictionary]$Tr.LegacyMap).Contains('ValidatorField')) {
+            $LegacyFieldsToRetire.Add([string]$Tr.LegacyMap['ValidatorField'])
+          }
+        }
+        if ($this.LastState -is [Collections.IDictionary] -and -not ([Collections.IDictionary]$this.LastState).Contains('InstallerTracking')) {
+          $OldInstallers = @($this.LastState['Installer'])
+          $CurrentInstallers = @($this.CurrentState['Installer'])
+          $ArtifactsMap = [ordered]@{}
+          foreach ($Tr in $LegacyTranslations) {
+            $LegacyMap = $Tr.LegacyMap
+            $OldIndex = if (([Collections.IDictionary]$LegacyMap).Contains('InstallerIndex')) {
+              [int]$LegacyMap['InstallerIndex']
+            } elseif ($OldInstallers.Count -eq 1) {
+              0
+            } elseif ($Tr.TargetIndex -ge 0 -and $Tr.TargetIndex -lt $OldInstallers.Count) {
+              $Tr.TargetIndex
+            } else {
+              -1
+            }
+            if ($OldIndex -lt 0 -or $OldIndex -ge $OldInstallers.Count) { continue }
+            $Old = $OldInstallers[$OldIndex]
+            $TargetInstaller = if ($Tr.TargetIndex -ge 0 -and $Tr.TargetIndex -lt $CurrentInstallers.Count) { $CurrentInstallers[$Tr.TargetIndex] } else { $Old }
+            $Key = if (-not [string]::IsNullOrWhiteSpace($Tr.Key)) {
+              $Tr.Key
+            } else {
+              $Selectors = [ordered]@{}
+              foreach ($SelName in 'InstallerLocale', 'Architecture', 'InstallerType', 'NestedInstallerType', 'Scope') {
+                if ($TargetInstaller -is [Collections.IDictionary] -and ([Collections.IDictionary]$TargetInstaller).Contains($SelName)) {
+                  $Selectors[$SelName] = $TargetInstaller[$SelName]
+                }
+              }
+              'auto:' + [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes(($Selectors | ConvertTo-Json -Compress))))
+            }
+            $Kind = $Tr.Validator
+            $ValName = switch ($Kind) { 'Header' { $Tr.HeaderName } 'ETag' { 'ETag' } 'LastModified' { 'Last-Modified' } 'ContentLength' { 'Content-Length' } default { 'SHA256' } }
+            $Values = [Collections.Generic.List[string]]::new()
+            if (([Collections.IDictionary]$LegacyMap).Contains('ValidatorField')) {
+              $VField = [string]$LegacyMap['ValidatorField']
+              if (([Collections.IDictionary]$this.LastState).Contains($VField) -and $null -ne $this.LastState[$VField]) {
+                foreach ($RawVal in @($this.LastState[$VField])) {
+                  if ($null -ne $RawVal -and -not [string]::IsNullOrWhiteSpace([string]$RawVal)) { $Values.Add([string]$RawVal) }
+                }
+              }
+            }
+            $SrcDigest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes([string]$Old['InstallerUrl'])))
+            $ArtifactsMap[$Key] = [ordered]@{
+              RequestIdentity       = ''
+              SourceIdentity        = $SrcDigest
+              VersionReaderIdentity = ''
+              ValidatorKind         = $Kind
+              ValidatorName         = $ValName
+              AcceptedValues        = $Values.ToArray()
+              Sha256                = [string]$Old['InstallerSha256']
+              Version               = [string]$this.LastState['Version']
+              RealVersion           = [string]$this.LastState['RealVersion']
+            }
+          }
+          if ($ArtifactsMap.Count -gt 0) {
+            $TempLastState = Copy-Object $this.LastState
+            $TempLastState['InstallerTracking'] = [ordered]@{
+              SchemaVersion = 1
+              Artifacts     = $ArtifactsMap
+            }
+            $this.LastState = $TempLastState
+            $SwappedLastState = $true
+          }
+        }
+      }
+      $Result = Get-PackageTaskInstallerUpdate -Task $this -Options $EffectiveOptions -Force:([bool]$Global:DumplingsPreference['Force'])
+      if ($Result.CandidateState -is [Collections.IDictionary]) {
+        foreach ($RetireField in $LegacyFieldsToRetire) {
+          if (-not [string]::IsNullOrWhiteSpace($RetireField)) { $Result.CandidateState.Remove($RetireField) }
+        }
+      }
       foreach ($Warning in $Result.Warnings) { $this.Log($Warning, 'Warning') }
       if ($Result.Accepted) {
         foreach ($Path in $this.InstallerFiles.Values) { if (-not $this.OwnedTrackingFiles.Contains([string]$Path)) { $null = $this.BorrowedTrackingFiles.Add([string]$Path) } }
@@ -122,7 +252,10 @@ class PackageTaskBehavior : DumplingsTaskBase {
       $this.Log("Installer tracking: $($Result.Outcome)", 'Info')
       $this.PendingInstallerUpdate = $Result
       return $Result
-    } finally { $this.MessageEnabled = $PreviousMessaging }
+    } finally {
+      if ($SwappedLastState) { $this.LastState = $OriginalLastState }
+      $this.MessageEnabled = $PreviousMessaging
+    }
   }
 
   # Mark completion before external effects. Retrying a partly failed submission
@@ -172,6 +305,14 @@ class PackageTaskBehavior : DumplingsTaskBase {
 
   # Write the state to a log file and a state file in YAML format
   [void] Write() {
+    if (-not $Global:DumplingsPreference.EnableWrite -or $Global:DumplingsPreference['Dry']) { return }
+    if (-not [string]::IsNullOrWhiteSpace($this.Path)) {
+      $StatePath = Join-Path $this.Path 'State.yaml'
+      $HasNumeric = @(Get-ChildItem -LiteralPath $this.Path -Filter 'Log_*.yaml' -File -ErrorAction Ignore | Where-Object { $_.BaseName -match '^Log_\d+$' }).Count -gt 0
+      if (-not $HasNumeric -and (Test-Path -LiteralPath $StatePath -PathType Leaf)) {
+        Remove-Item -LiteralPath $StatePath -Force -ErrorAction Ignore
+      }
+    }
     Write-DumplingsTaskState -Context $this
   }
 

@@ -71,14 +71,14 @@ function Resolve-InstallerSignatureNestedIdentity {
     [Collections.Generic.HashSet[string]]$DuplicateAliases
   )
 
-  $Alias = if ($NestedFile.Contains('PortableCommandAlias')) { [string]$NestedFile['PortableCommandAlias'] } else { '' }
+  $Alias = if (Test-InstallerSigKey $NestedFile 'PortableCommandAlias') { [string]$NestedFile['PortableCommandAlias'] } else { '' }
   if (-not [string]::IsNullOrWhiteSpace($Alias)) {
     $NormalizedAlias = $Alias.Trim().ToLowerInvariant()
     if ($null -eq $DuplicateAliases -or -not $DuplicateAliases.Contains($NormalizedAlias)) {
       return "alias:$NormalizedAlias"
     }
   }
-  $RawPath = if ($NestedFile.Contains('RelativeFilePath')) { [string]$NestedFile['RelativeFilePath'] } else { '' }
+  $RawPath = if (Test-InstallerSigKey $NestedFile 'RelativeFilePath') { [string]$NestedFile['RelativeFilePath'] } else { '' }
   $NormalizedPath = try {
     ConvertTo-NormalizedArchiveRelativePath -RelativePath $RawPath
   } catch {
@@ -95,7 +95,7 @@ function Test-InstallerSignatureContainerSkipped {
   )
 
   if ($Role -cne 'Download') { return $false }
-  $DeclaredType = if ($Installer.Contains('InstallerType')) { [string]$Installer['InstallerType'] } else { '' }
+  $DeclaredType = if (Test-InstallerSigKey $Installer 'InstallerType') { [string]$Installer['InstallerType'] } else { '' }
   if ($DeclaredType -ieq 'zip') { return $true }
   if ($DeclaredType -iin @('appx', 'msix')) { return $false }
   if ([string]::IsNullOrWhiteSpace($DeclaredType)) {
@@ -343,71 +343,80 @@ function Get-InstallerSignatureLogger {
   { param($Message, $Level) if ($Level -eq 'Warning') { Write-Warning $Message } else { Write-Verbose $Message } }
 }
 
+function Test-InstallerSigKey {
+  param ($Target, [string]$Name)
+  return $Target -is [Collections.IDictionary] -and ([Collections.IDictionary]$Target).Contains($Name)
+}
+
+function Test-InstallerSigFieldPresent {
+  param ($Target, [string]$Name)
+  if ($null -eq $Target) { return $false }
+  if ($Target -is [Collections.IDictionary]) { return ([Collections.IDictionary]$Target).Contains($Name) }
+  return $null -ne $Target.PSObject.Properties[$Name]
+}
+
+function Get-InstallerSigField {
+  param ($Target, [string]$Name)
+  if ($null -eq $Target) { return $null }
+  if ($Target -is [Collections.IDictionary]) {
+    if (([Collections.IDictionary]$Target).Contains($Name)) { return , $Target[$Name] }
+    return $null
+  }
+  $Prop = $Target.PSObject.Properties[$Name]
+  if ($Prop) { return , $Prop.Value }
+  return $null
+}
+
 function Get-PackageTaskSignatureHistory {
   param ($Task)
 
-  if ($Task.Config.StateFormat -eq 2 -and $Task.PSObject.Properties['InstallerSignatureBaseline']) {
-    return $Task.InstallerSignatureBaseline
-  }
-  return $Task.LastState['InstallerSignatures']
+  return (Get-InstallerSigField $Task 'InstallerSignatureBaseline')
 }
 
 function Sync-PackageTaskInstallerSignature {
   <#
   .SYNOPSIS
-    Carry signer observations into task data (v2) or current state and its saved log (v1).
+    Persist signer observations into task data (Data.yaml).
   .DESCRIPTION
-    V2 logs remain immutable. V1 only updates the signature section of a log
-    written by this task instance. Evidence never enters manifest fields or
+    Release logs remain immutable. Evidence never enters manifest fields or
     requires downloading a file solely for signatures.
   .PARAMETER Task
-    PackageTask owns the dictionaries and saved log. No file ownership transfers.
+    PackageTask owning runtime signature records and task data. No file ownership transfers.
   .PARAMETER Logger
     Optional callback accepting message and level.
   .OUTPUTS
     None. Persistence failures log a warning and do not stop package updates.
   #>
   param ([Parameter(Mandatory)]$Task, $Logger)
-  if (-not $Task.PSObject.Properties['InstallerSignatureRecords']) { return }
+  $TaskRecords = Get-InstallerSigField $Task 'InstallerSignatureRecords'
+  if ($TaskRecords -isnot [Collections.IDictionary]) { return }
   try {
     $Records = [ordered]@{}
     $Previous = Get-PackageTaskSignatureHistory $Task
-    if ($Previous -is [Collections.IDictionary] -and $Previous['SchemaVersion'] -eq 1 -and $Previous['Variants'] -is [Collections.IDictionary]) {
-      foreach ($Key in $Previous.Variants.Keys) { $Records[$Key] = Copy-Object $Previous.Variants[$Key] }
+    if ($Previous -is [Collections.IDictionary] -and (Test-InstallerSigKey $Previous 'SchemaVersion') -and $Previous['SchemaVersion'] -eq 1 -and (Test-InstallerSigKey $Previous 'Variants') -and $Previous['Variants'] -is [Collections.IDictionary]) {
+      $PrevVariants = $Previous['Variants']
+      foreach ($Key in $PrevVariants.Keys) { $Records[$Key] = Copy-Object $PrevVariants[$Key] }
     }
-    foreach ($Key in $Task.InstallerSignatureRecords.Keys) { $Records[$Key] = Copy-Object $Task.InstallerSignatureRecords[$Key] }
-    if ($Task.Config.StateFormat -eq 2) {
-      # A detached effect view must not persist signer history on the owning task.
-      if (-not $Task.PSObject.Properties['TaskData']) { return }
-      if (-not $Global:DumplingsPreference.EnableWrite -or $Global:DumplingsPreference['Dry']) { return }
-      $Adapter = $Script:InstallerSignatureHostAdapter
-      if (-not $Adapter -or -not $Adapter.GetTaskData -or -not $Adapter.SaveTaskData) { return }
-      $Data = & $Adapter.GetTaskData $Task
-      if ($Records.Count -eq 0) {
-        if (-not $Data.Contains('InstallerSignatures')) { return }
-        $Data.Remove('InstallerSignatures')
-      } else { $Data.InstallerSignatures = [ordered]@{ SchemaVersion = 1; Variants = $Records } }
-      & $Adapter.SaveTaskData $Task
-      return
+    foreach ($Key in $TaskRecords.Keys) { $Records[$Key] = Copy-Object $TaskRecords[$Key] }
+    # A detached effect view, script-text task, or pathless child must not persist signer history on disk.
+    if (Test-InstallerSigFieldPresent $Task 'StateOwner') {
+      if ($null -eq (Get-InstallerSigField $Task 'StateOwner')) { return }
     }
+    if ([bool](Get-InstallerSigField $Task 'IsDynamic')) { return }
+    if (-not (Test-InstallerSigFieldPresent $Task 'TaskData')) { return }
+    if (-not [string]::IsNullOrWhiteSpace([string](Get-InstallerSigField $Task 'ScriptText'))) { return }
+    $HasScriptPath = -not [string]::IsNullOrWhiteSpace([string](Get-InstallerSigField $Task 'ScriptPath'))
+    $HasTaskPath = -not [string]::IsNullOrWhiteSpace([string](Get-InstallerSigField $Task 'Path'))
+    if (-not $HasScriptPath -and -not $HasTaskPath) { return }
+    if (-not $Global:DumplingsPreference -or -not (Get-InstallerSigField $Global:DumplingsPreference 'EnableWrite') -or (Get-InstallerSigField $Global:DumplingsPreference 'Dry')) { return }
+    $Adapter = $Script:InstallerSignatureHostAdapter
+    if (-not $Adapter -or -not $Adapter.GetTaskData -or -not $Adapter.SaveTaskData) { return }
+    $Data = & $Adapter.GetTaskData $Task
     if ($Records.Count -eq 0) {
-      $Task.CurrentState.Remove('InstallerSignatures')
-    } else { $Task.CurrentState['InstallerSignatures'] = [ordered]@{ SchemaVersion = 1; Variants = $Records } }
-    if ($Global:DumplingsPreference['EnableWrite'] -and $Task.WrittenStatePath) {
-      $Saved = Get-Content -LiteralPath $Task.WrittenStatePath -Raw -ErrorAction Stop | ConvertFrom-Yaml -Ordered
-      if (Test-ObjectValueEqual $Saved['InstallerSignatures'] $Task.CurrentState['InstallerSignatures']) { return }
-      if ($Records.Count -eq 0) { $Saved.Remove('InstallerSignatures') }
-      else { $Saved['InstallerSignatures'] = $Task.CurrentState.InstallerSignatures }
-      # Replacing an existing release log must not leave State.yaml pointing at
-      # truncated YAML if serialization or the write fails.
-      $TemporaryPath = Join-Path ([IO.Path]::GetDirectoryName($Task.WrittenStatePath)) ([IO.Path]::GetRandomFileName())
-      try {
-        $Saved | ConvertTo-Yaml -OutFile $TemporaryPath -Force -ErrorAction Stop
-        [IO.File]::Move($TemporaryPath, $Task.WrittenStatePath, $true)
-      } finally {
-        if (Test-Path -LiteralPath $TemporaryPath) { Remove-Item -LiteralPath $TemporaryPath -Force -ErrorAction Continue }
-      }
-    }
+      if (-not (Test-InstallerSigKey $Data 'InstallerSignatures')) { return }
+      $null = $Data.Remove('InstallerSignatures')
+    } else { $Data['InstallerSignatures'] = [ordered]@{ SchemaVersion = 1; Variants = $Records } }
+    & $Adapter.SaveTaskData $Task
   } catch {
     $Logger ??= Get-InstallerSignatureLogger $Task
     $null = $Logger.Invoke("Could not save installer signature observations ($($_.Exception.GetType().Name)).", 'Warning')
@@ -454,8 +463,9 @@ function Register-PackageTaskInstallerSignature {
   try {
     $File = Get-Item -LiteralPath $Path -ErrorAction Stop
     if ($File -isnot [IO.FileInfo]) { return }
-    $Evidence = if ($Task -and $Task.PSObject.Properties['InstallerFileEvidence'] -and $Task.InstallerFileEvidence -is [Collections.IDictionary]) {
-      $Task.InstallerFileEvidence[$File.FullName]
+    $FileEvidenceMap = Get-InstallerSigField $Task 'InstallerFileEvidence'
+    $Evidence = if ($FileEvidenceMap -is [Collections.IDictionary] -and (Test-InstallerSigKey $FileEvidenceMap $File.FullName)) {
+      $FileEvidenceMap[$File.FullName]
     }
     if (!(Test-InstallerTrackingCompleteArtifact -File $File -Observation $Evidence)) {
       $null = $Logger.Invoke('Installer signature observation skipped: the local installer file is incomplete.', 'Verbose')
@@ -470,64 +480,77 @@ function Register-PackageTaskInstallerSignature {
       return
     }
     $Key = Get-InstallerSignatureVariantKey -Installer $Installer -Role $Role -NestedIdentity $NestedIdentity
-    $LabelParts = @($Role, [string]$Installer['Architecture'], [string]$Installer['Scope'])
+    $LabelParts = @($Role, [string](Get-InstallerSigField $Installer 'Architecture'), [string](Get-InstallerSigField $Installer 'Scope'))
     if ($Role -ceq 'Nested' -and -not [string]::IsNullOrWhiteSpace($NestedIdentity)) {
       $LabelParts += (Format-InstallerSignatureDisplayText -Value $NestedIdentity -MaxLength 80)
     }
     $LabelParts += $Key.Substring(0, 12)
     $Label = "Installer signature [$($LabelParts -join '/')]"
-    $HasTask = $Task -and $Task.PSObject.Properties['InstallerSignatureRecords']
+    $SigRecords = Get-InstallerSigField $Task 'InstallerSignatureRecords'
+    $HasTask = $SigRecords -is [Collections.IDictionary]
+    $SigSources = if ($HasTask) { Get-InstallerSigField $Task 'InstallerSignatureSources' } else { $null }
+    $SigFiles = if ($HasTask) { Get-InstallerSigField $Task 'InstallerSignatureFiles' } else { $null }
     $Identity = Get-InstallerTrackingFileIdentity -Path $Path
     $ObsArgs = @{ Path = $Path }
-    if ($Installer.Contains('InstallerType') -and -not [string]::IsNullOrWhiteSpace([string]$Installer['InstallerType'])) {
-      $ObsArgs['InstallerType'] = [string]$Installer['InstallerType']
+    $InstTypeVal = [string](Get-InstallerSigField $Installer 'InstallerType')
+    if (-not [string]::IsNullOrWhiteSpace($InstTypeVal)) {
+      $ObsArgs['InstallerType'] = $InstTypeVal
     }
-    if ($Installer.Contains('InstallerUrl') -and -not [string]::IsNullOrWhiteSpace([string]$Installer['InstallerUrl'])) {
-      $ObsArgs['SourceUri'] = [string]$Installer['InstallerUrl']
+    $InstUrlVal = [string](Get-InstallerSigField $Installer 'InstallerUrl')
+    if (-not [string]::IsNullOrWhiteSpace($InstUrlVal)) {
+      $ObsArgs['SourceUri'] = $InstUrlVal
     }
     if ($HasTask) {
-      $Url = ([uri][string]$Installer['InstallerUrl']).AbsoluteUri
-      $Ambiguous = $Task.InstallerSignatureSources.Contains($Key) -and $Task.InstallerSignatureSources[$Key] -cne $Url
+      if ($SigSources -isnot [Collections.IDictionary]) { $SigSources = @{} }
+      if ($SigFiles -isnot [Collections.IDictionary]) { $SigFiles = @{} }
+      $Url = ([uri]$InstUrlVal).AbsoluteUri
+      $Ambiguous = (Test-InstallerSigKey $SigSources $Key) -and $SigSources[$Key] -cne $Url
       $CacheKey = "$Key|$Identity"
-      if (-not $Ambiguous -and $Task.InstallerSignatureFiles.Contains($CacheKey)) { return }
-      $Task.InstallerSignatureFiles[$CacheKey] = $true
+      if (-not $Ambiguous -and (Test-InstallerSigKey $SigFiles $CacheKey)) { return }
+      $SigFiles[$CacheKey] = $true
       $ObsIdentityKey = $Identity
-      $Observation = if ($Task.InstallerSignatureFiles.Contains($ObsIdentityKey)) { $Task.InstallerSignatureFiles[$ObsIdentityKey] } else {
+      $Observation = if (Test-InstallerSigKey $SigFiles $ObsIdentityKey) { $SigFiles[$ObsIdentityKey] } else {
         $Value = Get-InstallerSignatureObservation @ObsArgs
-        $Task.InstallerSignatureFiles[$ObsIdentityKey] = $Value
+        $SigFiles[$ObsIdentityKey] = $Value
         $Value
       }
       if ($Ambiguous) {
-        if (-not $Task.InstallerSignatureFiles.Contains("ambiguous:$CacheKey")) {
+        if (-not (Test-InstallerSigKey $SigFiles "ambiguous:$CacheKey")) {
           $Logger.Invoke("${Label}: ambiguous variant selectors; observed $($Observation.Presence)/$($Observation.VerificationStatus), signer comparison skipped.", 'Warning')
-          $Task.InstallerSignatureFiles["ambiguous:$CacheKey"] = $true
+          $SigFiles["ambiguous:$CacheKey"] = $true
         }
         # Discard this run's record so the persisted previous baseline survives.
-        $Task.InstallerSignatureRecords.Remove($Key)
-        $Task.InstallerSignatureSources[$Key] = $null
+        $null = $SigRecords.Remove($Key)
+        $SigSources[$Key] = $null
         Sync-PackageTaskInstallerSignature -Task $Task -Logger $Logger
         return
       }
-      $Task.InstallerSignatureSources[$Key] = $Url
+      $SigSources[$Key] = $Url
     } else { $Observation = Get-InstallerSignatureObservation @ObsArgs }
 
     $Previous = $null
     if ($HasTask) {
       $History = Get-PackageTaskSignatureHistory $Task
-      if ($History -is [Collections.IDictionary] -and $History['SchemaVersion'] -eq 1 -and $History['Variants'] -is [Collections.IDictionary]) { $Previous = $History.Variants[$Key] }
-      if ($Task.InstallerSignatureRecords.Contains($Key)) { $Previous = $Task.InstallerSignatureRecords[$Key] }
+      if ($History -is [Collections.IDictionary] -and (Test-InstallerSigKey $History 'SchemaVersion') -and $History['SchemaVersion'] -eq 1 -and (Test-InstallerSigKey $History 'Variants') -and $History['Variants'] -is [Collections.IDictionary] -and (Test-InstallerSigKey $History['Variants'] $Key)) {
+        $Previous = $History['Variants'][$Key]
+      }
+      if (Test-InstallerSigKey $SigRecords $Key) { $Previous = $SigRecords[$Key] }
     }
-    $Baseline = if ($Previous -is [Collections.IDictionary]) { $Previous['Baseline'] } else { $null }
-    $Comparable = ($Observation.Presence -ceq 'Signed' -and $Observation.VerificationStatus -ceq 'Valid') -or
-    ($Observation.Presence -ceq 'Unsigned' -and $Observation.VerificationStatus -ceq 'NotSigned')
+    $Baseline = if ($Previous -is [Collections.IDictionary]) { Get-InstallerSigField $Previous 'Baseline' } else { $null }
+    $ObsPresence = [string](Get-InstallerSigField $Observation 'Presence')
+    $ObsVerStatus = [string](Get-InstallerSigField $Observation 'VerificationStatus')
+    $ObsSigType = [string](Get-InstallerSigField $Observation 'SignatureType')
+    $ObsSha = [string](Get-InstallerSigField $Observation 'CertificateSha256')
+    $Comparable = ($ObsPresence -ceq 'Signed' -and $ObsVerStatus -ceq 'Valid') -or
+    ($ObsPresence -ceq 'Unsigned' -and $ObsVerStatus -ceq 'NotSigned')
     if (!$Comparable) {
-      if ($Observation.Presence -ceq 'Signed') {
-        $SafeSubject = Format-InstallerSignatureDisplayText $Observation['Subject']
-        $SafeIssuer = Format-InstallerSignatureDisplayText $Observation['Issuer']
-        $RawSha = [string]$Observation['CertificateSha256']
+      if ($ObsPresence -ceq 'Signed') {
+        $SafeSubject = Format-InstallerSignatureDisplayText (Get-InstallerSigField $Observation 'Subject')
+        $SafeIssuer = Format-InstallerSignatureDisplayText (Get-InstallerSigField $Observation 'Issuer')
+        $RawSha = $ObsSha
         $ShortSha = if ($RawSha.Length -gt 12) { $RawSha.Substring(0, 12) } else { $RawSha }
         $SignerDetail = "signer '${SafeSubject}', issuer '${SafeIssuer}' [${ShortSha}]"
-        if ($Observation.VerificationStatus -ceq 'UnverifiedPortable') {
+        if ($ObsVerStatus -ceq 'UnverifiedPortable') {
           $Logger.Invoke("${Label}: observed embedded ${SignerDetail} (UnverifiedPortable; OS trust verification unavailable on this host); baseline unchanged.", 'Info')
         } else {
           $ChainSuffix = ''
@@ -535,34 +558,37 @@ function Register-PackageTaskInstallerSignature {
           if ($RawSha -and $Script:SignatureChainDiagnostics.TryGetValue($RawSha, [ref]$ChainValue) -and $ChainValue) {
             $ChainSuffix = "; chain: $ChainValue"
           }
-          $Logger.Invoke("${Label}: signature verification $($Observation.VerificationStatus) (presence Signed); ${SignerDetail}${ChainSuffix}; baseline unchanged, update continues.", 'Warning')
+          $Logger.Invoke("${Label}: signature verification ${ObsVerStatus} (presence Signed); ${SignerDetail}${ChainSuffix}; baseline unchanged, update continues.", 'Warning')
         }
-      } elseif ($Observation.VerificationStatus -ceq 'UnverifiedPortable') {
+      } elseif ($ObsVerStatus -ceq 'UnverifiedPortable') {
         $Logger.Invoke("${Label}: OS trust verification unavailable on this host (UnverifiedPortable); baseline unchanged.", 'Verbose')
-      } elseif ($Observation.VerificationStatus -ceq 'UnsupportedFormat') {
+      } elseif ($ObsVerStatus -ceq 'UnsupportedFormat') {
         $Logger.Invoke("${Label}: portable signature verification is not supported for this file format on this host (UnsupportedFormat); baseline unchanged.", 'Verbose')
       } else {
-        $Logger.Invoke("${Label}: signature verification $($Observation.VerificationStatus) (presence $($Observation.Presence)); update continues.", 'Warning')
+        $Logger.Invoke("${Label}: signature verification ${ObsVerStatus} (presence ${ObsPresence}); update continues.", 'Warning')
       }
     } elseif ($Baseline) {
-      $BaseSubject = Format-InstallerSignatureDisplayText $Baseline['Subject']
-      $ObsSubject = Format-InstallerSignatureDisplayText $Observation['Subject']
-      if ($Baseline.Presence -eq 'Signed' -and $Observation.Presence -eq 'Unsigned') {
-        $Logger.Invoke("${Label}: signature lost (signed -> unsigned); previous signer '${BaseSubject}' [$($Baseline.CertificateSha256)]. Update continues.", 'Warning')
-      } elseif ($Baseline.Presence -ne $Observation.Presence -or $Baseline['CertificateSha256'] -cne $Observation['CertificateSha256'] -or $Baseline.SignatureType -cne $Observation.SignatureType) {
-        $Logger.Invoke("${Label}: signer changed from $($Baseline.Presence) '${BaseSubject}' [$($Baseline['CertificateSha256'])] to $($Observation.Presence) '${ObsSubject}' [$($Observation['CertificateSha256'])]. Certificate renewal can cause this; update continues.", 'Warning')
+      $BasePresence = [string](Get-InstallerSigField $Baseline 'Presence')
+      $BaseSha = [string](Get-InstallerSigField $Baseline 'CertificateSha256')
+      $BaseSigType = [string](Get-InstallerSigField $Baseline 'SignatureType')
+      $BaseSubject = Format-InstallerSignatureDisplayText (Get-InstallerSigField $Baseline 'Subject')
+      $ObsSubject = Format-InstallerSignatureDisplayText (Get-InstallerSigField $Observation 'Subject')
+      if ($BasePresence -eq 'Signed' -and $ObsPresence -eq 'Unsigned') {
+        $Logger.Invoke("${Label}: signature lost (signed -> unsigned); previous signer '${BaseSubject}' [${BaseSha}]. Update continues.", 'Warning')
+      } elseif ($BasePresence -ne $ObsPresence -or $BaseSha -cne $ObsSha -or $BaseSigType -cne $ObsSigType) {
+        $Logger.Invoke("${Label}: signer changed from ${BasePresence} '${BaseSubject}' [${BaseSha}] to ${ObsPresence} '${ObsSubject}' [${ObsSha}]. Certificate renewal can cause this; update continues.", 'Warning')
       }
     } else {
       $IsBroadSelector = $Role -ceq 'Download' -and
-      [string]::IsNullOrWhiteSpace([string]$Installer['InstallerType']) -and
-      [string]::IsNullOrWhiteSpace([string]$Installer['Scope']) -and
-      [string]::IsNullOrWhiteSpace([string]$Installer['NestedInstallerType'])
+      [string]::IsNullOrWhiteSpace($InstTypeVal) -and
+      [string]::IsNullOrWhiteSpace([string](Get-InstallerSigField $Installer 'Scope')) -and
+      [string]::IsNullOrWhiteSpace([string](Get-InstallerSigField $Installer 'NestedInstallerType'))
       $InitLevel = $IsBroadSelector ? 'Verbose' : 'Info'
-      $Logger.Invoke("${Label}: initializing signer baseline ($($Observation.Presence)); no previous comparable observation.", $InitLevel)
+      $Logger.Invoke("${Label}: initializing signer baseline (${ObsPresence}); no previous comparable observation.", $InitLevel)
     }
     if ($HasTask) {
       if ($Comparable) { $Baseline = $Observation }
-      $Task.InstallerSignatureRecords[$Key] = [ordered]@{ Observation = $Observation; Baseline = $Baseline }
+      $SigRecords[$Key] = [ordered]@{ Observation = $Observation; Baseline = $Baseline }
       Sync-PackageTaskInstallerSignature -Task $Task -Logger $Logger
     }
   } catch { $Logger.Invoke("Installer signature observation unavailable ($($_.Exception.GetType().Name)). Update continues.", 'Warning') }
@@ -582,13 +608,16 @@ function Register-PackageTaskCachedInstallerSignature {
     None. Repeated calls are idempotent for unchanged files.
   #>
   param ([Parameter(Mandatory)]$Task, $Logger)
-  if (-not $Task.PSObject.Properties['InstallerSignatureRecords']) { return }
+  if (-not ((Get-InstallerSigField $Task 'InstallerSignatureRecords') -is [Collections.IDictionary])) { return }
   $Logger ??= Get-InstallerSignatureLogger $Task
-  foreach ($Installer in $Task.CurrentState.Installer) {
-    if ($Installer.Contains('Query')) { continue }
-    $Url = [string]$Installer['InstallerUrl']
-    if ($Task.InstallerFiles.Contains($Url) -and (Test-Path -LiteralPath $Task.InstallerFiles[$Url])) {
-      Register-PackageTaskInstallerSignature -Task $Task -Installer $Installer -Path $Task.InstallerFiles[$Url] -Logger $Logger
+  $CurrentState = Get-InstallerSigField $Task 'CurrentState'
+  $Installers = if ($null -ne $CurrentState) { Get-InstallerSigField $CurrentState 'Installer' } else { @() }
+  $InstallerFiles = Get-InstallerSigField $Task 'InstallerFiles'
+  foreach ($Installer in @($Installers)) {
+    if ($null -eq $Installer -or (Test-InstallerSigKey $Installer 'Query')) { continue }
+    $Url = [string](Get-InstallerSigField $Installer 'InstallerUrl')
+    if ($InstallerFiles -is [Collections.IDictionary] -and (Test-InstallerSigKey $InstallerFiles $Url) -and (Test-Path -LiteralPath $InstallerFiles[$Url])) {
+      Register-PackageTaskInstallerSignature -Task $Task -Installer $Installer -Path $InstallerFiles[$Url] -Logger $Logger
     }
   }
   Sync-PackageTaskInstallerSignature -Task $Task -Logger $Logger

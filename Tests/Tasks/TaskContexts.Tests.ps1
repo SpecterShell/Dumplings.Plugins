@@ -77,7 +77,7 @@ Describe 'Native task context factories' {
   It 'reads persisted state without marking an existing package as new' {
     $directory = (New-Item -ItemType Directory -Path (Join-Path $TestDrive 'existing task')).FullName
     [IO.File]::WriteAllText((Join-Path $directory 'Script.ps1'), '')
-    [IO.File]::WriteAllText((Join-Path $directory 'State.yaml'), "Version: '1.2.3'`nEvidence: retained`n")
+    [IO.File]::WriteAllText((Join-Path $directory 'Log_1.yaml'), "StateFormat: 2`nState:`n  Version: '1.2.3'`n  Evidence: retained`n")
     $task = New-DumplingsPackageTaskContext -Properties @{ Name = 'Fixture.Existing'; Path = $directory; Config = @{} }
     try {
       $task.Status | Should -BeNullOrEmpty

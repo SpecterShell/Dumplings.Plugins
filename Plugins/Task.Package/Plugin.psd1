@@ -6,7 +6,7 @@
   License           = 'Apache-2.0'
   PowerShellVersion = '7.6'
   TaskType          = 'PackageTask'
-  Dependencies      = @('Task.Base', 'Task.Commands', 'WinGet.Submission')
+  Dependencies      = @('Task.Base', 'Task.Commands', 'WinGet.Publication')
   Modules           = @('Task.Package.psm1')
   Initialize        = 'Initialize.ps1'
   Runtime           = 'Runtime.ps1'

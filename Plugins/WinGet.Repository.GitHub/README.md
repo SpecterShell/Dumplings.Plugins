@@ -20,7 +20,7 @@ Writes require an explicit branch and expected head. `Commit` returns the expect
 
 Policy consumers can read the bound account, inspect complete PR file lists, read manifests at a pinned PR head and obtain exact version-removal paths. Search results are hints and do not serve as package evidence. PR reads verify the configured base repository, and fork reads reuse the explicitly bound credential.
 
-Use [WinGet.Publication](../WinGet.Publication/README.md) for coordinated manifest publication. The repository client alone does not apply task submission policy or port every safeguard from [WinGet.Submission](../WinGet.Submission/README.md). Direct Core hosts use `New-WinGetGitHubRepositoryDefinition` to define the same services.
+Use [WinGet.Publication](../WinGet.Publication/README.md) for coordinated manifest publication. The repository client alone does not apply task submission policy. Direct Core hosts use `New-WinGetGitHubRepositoryDefinition` to define the same services.
 
 ## License
 

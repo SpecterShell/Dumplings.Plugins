@@ -82,7 +82,7 @@ BeforeAll {
   function New-IceRoutingPublication {
     param ($Writer, $Pulls)
     [pscustomobject]@{
-      Id = 'chosen'; Writer = $Writer; PullRequest = $Pulls
+      Id = 'chosen'; ManifestPath = 'fonts'; Writer = $Writer; PullRequest = $Pulls
       Config = $Pulls ? @{ Mode = 'PullRequest'; BaseRef = 'stable'; ForkBaseRef = 'fork-default' } : @{ Mode = 'Commit'; Branch = 'stable' }
     }
   }
@@ -332,7 +332,7 @@ Describe 'Historical Ice task state' -Tag Unit, Offline {
     $Directory = (New-Item -ItemType Directory -Path (Join-Path $TestDrive "origin-replay-$RemoveOrigin")).FullName
     $Properties = @{
       Name = 'Example.Task'; Path = $Directory; Services = @{ publish = @($Delivery) }
-      Config = @{ StateFormat = 2; Ice = @{ Fields = @('ReleaseNotes'); RetryRuns = 3 } }
+      Config = @{ StateFormat = 2; WinGetRootPath = 'fonts'; Ice = @{ Fields = @('ReleaseNotes'); RetryRuns = 3 } }
     }
     $Target = @{ PackageIdentifier = 'Example.Task'; PackageVersion = '2.7'; SourceVersion = '2025-release'; PackageLocale = 'en-US' }
     Set-Content "$Directory/Script.ps1" ''
@@ -344,7 +344,7 @@ Describe 'Historical Ice task state' -Tag Unit, Offline {
       $Contexts.Add($Original)
       $Original.CurrentState.Version = $Target.SourceVersion
       $Original.CurrentState.RealVersion = $Target.PackageVersion
-      Register-DumplingsTaskIce $Original $Target @{}
+      Register-DumplingsTaskIce $Original $Target @{} -CurrentState $Original.CurrentState
       Write-DumplingsTaskSnapshot $Original $Original.CurrentState
       $Original.TaskData.PendingMetadata[0].PublicationSnapshotId | Should -Be 1
       if ($RemoveOrigin) { $Original.TaskData.PendingMetadata[0].Remove('PublicationSnapshotId') }
@@ -355,7 +355,7 @@ Describe 'Historical Ice task state' -Tag Unit, Offline {
       $Contexts.Add($Replay)
       $Replay.CurrentState.Version = $Target.SourceVersion
       $Replay.CurrentState.RealVersion = $Target.PackageVersion
-      Register-DumplingsTaskIce $Replay $Target @{} @{ ReleaseNotes = 'Discovered on replay' }
+      Register-DumplingsTaskIce $Replay $Target @{} @{ ReleaseNotes = 'Discovered on replay' } -CurrentState $Replay.CurrentState
       Write-DumplingsTaskSnapshot $Replay $Replay.CurrentState
 
       $Saved = Get-Content "$Directory/Data.yaml" -Raw | ConvertFrom-Yaml -Ordered
@@ -388,7 +388,7 @@ Describe 'Historical Ice task state' -Tag Unit, Offline {
   It 'round-trips selections through numbered logs, preserves retries in dry runs and never falls back to legacy submission' {
     $Writer = New-IceRoutingRepository 123
     $Delivery = New-IceRoutingPublication $Writer
-    $Properties = @{ Name = 'Example.Task'; Path = $TestDrive; Config = @{ StateFormat = 2; Ice = @{ Fields = @('ReleaseNotes'); RetryRuns = 3 } } }
+    $Properties = @{ Name = 'Example.Task'; Path = $TestDrive; Config = @{ StateFormat = 2; WinGetRootPath = 'fonts'; Ice = @{ Fields = @('ReleaseNotes'); RetryRuns = 3 } } }
     Set-Content "$TestDrive/Script.ps1" ''
     Set-Content "$TestDrive/Ice.ps1" 'param($Target, $Lookup, $Fields, $Response) @{}'
     $Global:DumplingsPreference = @{ EnableWrite = $true; EnableSubmit = $true }
@@ -398,7 +398,7 @@ Describe 'Historical Ice task state' -Tag Unit, Offline {
       $Initial.CurrentState.Version = '2025-release'
       $Initial.CurrentState.RealVersion = '2.7'
       $Target = @{ PackageIdentifier = 'Example.Task'; PackageVersion = '2.7'; SourceVersion = '2025-release'; PackageLocale = 'en-US' }
-      Register-DumplingsTaskIce $Initial $Target @{}
+      Register-DumplingsTaskIce $Initial $Target @{} -CurrentState $Initial.CurrentState
       Write-DumplingsTaskSnapshot $Initial $Initial.CurrentState
       Save-WinGetPublicationReceipt -Task $Initial -Receipt (New-IceRoutingReceipt $Delivery)
       $LogHash = (Get-FileHash "$TestDrive/Log_1.yaml").Hash
@@ -407,7 +407,6 @@ Describe 'Historical Ice task state' -Tag Unit, Offline {
       $Reloaded | Add-Member NoteProperty Services @{ publish = @($Delivery) } -Force
       $Reloaded.TaskData.PendingMetadata[0].Target.PublicationBindings[0].Writer.ManifestPath | Should -Be 'fonts'
       Set-Content "$TestDrive/Ice.ps1" 'param($Target, $Lookup, $Fields, $Response) @{ ReleaseNotes = "Late notes for $($Target.SourceVersion)" }'
-      Mock Submit-DumplingsIceMetadata -ModuleName WinGetSubmission { throw 'Legacy fallback must not run.' }
       $Global:DumplingsPreference.Dry = $true
       Invoke-DumplingsTaskIce $Reloaded 'dry'
       $Reloaded.TaskData.PendingMetadata[0].RemainingRuns | Should -Be 3
@@ -419,7 +418,6 @@ Describe 'Historical Ice task state' -Tag Unit, Offline {
       $Saved.DeliveryStatus | Should -Be 'Delivered'
       $Saved.RemainingRuns | Should -Be 2
       (Get-FileHash "$TestDrive/Log_1.yaml").Hash | Should -Be $LogHash
-      Should -Invoke Submit-DumplingsIceMetadata -ModuleName WinGetSubmission -Times 0 -Exactly
     } finally {
       if ($Initial) { $Initial.ArtifactOwner.Dispose() }
       if ($Reloaded) { $Reloaded.ArtifactOwner.Dispose() }
@@ -434,13 +432,11 @@ Describe 'Historical Ice task state' -Tag Unit, Offline {
     }
     $Target = @{ PackageIdentifier = 'Example.Task'; PackageVersion = '2.7'; SourceVersion = '2.7'; PackageLocale = 'en-US' }
     Set-Content "$TestDrive/Ice.ps1" 'param($Target, $Lookup, $Fields, $Response) @{ ReleaseNotes = "Discovered notes" }'
-    Mock Get-WinGetSubmissionRepository -ModuleName TaskIce { throw 'Legacy route should not be selected.' }
-    Register-DumplingsTaskIce $Context $Target @{}
+    Register-DumplingsTaskIce $Context $Target @{} -CurrentState $Context.CurrentState
     $Context.IceSnapshot.Target.Contains('PublicationBindings') | Should -BeTrue
     $Context.IceSnapshot.Target.PublicationBindings.Count | Should -Be 0
     $Context.IceSnapshot.RetryRuns | Should -Be 0
     $Context.CurrentState.Locale[0].Value | Should -Be 'Discovered notes'
-    Should -Invoke Get-WinGetSubmissionRepository -ModuleName TaskIce -Times 0 -Exactly
   }
 
   It 'preserves UTF-8 BOM end-to-end through WinGetGitHubRepositoryClient ReadAt and Ice patch delivery' {

@@ -109,7 +109,7 @@ function Test-WinGetInstallerUrlIntersection {
   foreach ($Installer in @($ReferenceInstaller)) {
     if ($null -eq $Installer) { continue }
     $InstallerUrl = if ($Installer -is [System.Collections.IDictionary]) {
-      if ($Installer.Contains('InstallerUrl')) { [string]$Installer['InstallerUrl'] }
+      if (([Collections.IDictionary]$Installer).Contains('InstallerUrl')) { [string]$Installer['InstallerUrl'] }
     } else {
       $Property = $Installer.PSObject.Properties['InstallerUrl']
       if ($null -ne $Property) { [string]$Property.Value }
@@ -123,7 +123,7 @@ function Test-WinGetInstallerUrlIntersection {
   foreach ($Installer in @($DifferenceInstaller)) {
     if ($null -eq $Installer) { continue }
     $InstallerUrl = if ($Installer -is [System.Collections.IDictionary]) {
-      if ($Installer.Contains('InstallerUrl')) { [string]$Installer['InstallerUrl'] }
+      if (([Collections.IDictionary]$Installer).Contains('InstallerUrl')) { [string]$Installer['InstallerUrl'] }
     } else {
       $Property = $Installer.PSObject.Properties['InstallerUrl']
       if ($null -ne $Property) { [string]$Property.Value }
@@ -246,7 +246,7 @@ function New-WinGetSubmissionPlan {
 function Get-WinGetDestinationClaimKey {
   <#
   .SYNOPSIS
-    Build a unified physical destination claim key shared across WinGet.Publication and legacy WinGet.Submission.
+    Build a canonical physical destination claim key for WinGet.Publication.
   .DESCRIPTION
     For GitHub destinations, normalizes Owner/Repository to lowercase so legacy submission
     (which knows Owner/Repo without querying RepositoryId) and Cordis WinGet.Publication
@@ -293,15 +293,42 @@ function Get-WinGetPublicationDescriptor {
   [OutputType([hashtable])]
   param ([Parameter(Mandatory)]$Publication)
 
-  $TargetService = if ($Publication.Config -and $Publication.Config['Mode'] -ceq 'PullRequest' -and $Publication.PullRequest) {
-    $Publication.PullRequest
-  } else {
-    $Publication.Writer
+  $ReadField = {
+    param ($Obj, [string]$Name)
+    if ($null -eq $Obj) { return $null }
+    if ($Obj -is [Collections.IDictionary]) {
+      if (([Collections.IDictionary]$Obj).Contains($Name)) { return , $Obj[$Name] }
+      return $null
+    }
+    $Prop = $Obj.PSObject.Properties[$Name]
+    if ($Prop) { return , $Prop.Value }
+    return $null
   }
-  $WriterDesc = if ($Publication.Writer -and $Publication.Writer.PSObject.Methods['GetDescriptor']) {
-    $Publication.Writer.GetDescriptor()
-  } elseif ($Publication.PSObject.Properties['Descriptor'] -and $Publication.Descriptor -is [Collections.IDictionary]) {
-    $Publication.Descriptor
+  $HasKey = {
+    param ($Obj, [string]$Name)
+    if ($Obj -is [Collections.IDictionary]) {
+      return ([Collections.IDictionary]$Obj).Contains($Name)
+    }
+    return $false
+  }
+  $RawCfg = & $ReadField $Publication 'Config'
+  $Cfg = if ($RawCfg -is [Collections.IDictionary]) { $RawCfg } else { @{} }
+  $Mode = if (& $HasKey $Cfg 'Mode') { [string]$Cfg['Mode'] } else { '' }
+  $Writer = & $ReadField $Publication 'Writer'
+  $PullRequest = & $ReadField $Publication 'PullRequest'
+  $PubId = [string](& $ReadField $Publication 'Id')
+  $PubDescriptor = & $ReadField $Publication 'Descriptor'
+  $PubManifestPath = & $ReadField $Publication 'ManifestPath'
+
+  $TargetService = if ($Mode -ceq 'PullRequest' -and $PullRequest) {
+    $PullRequest
+  } else {
+    $Writer
+  }
+  $WriterDesc = if ($Writer -and $Writer.PSObject.Methods['GetDescriptor']) {
+    $Writer.GetDescriptor()
+  } elseif ($PubDescriptor -is [Collections.IDictionary]) {
+    $PubDescriptor
   } else {
     $null
   }
@@ -310,31 +337,31 @@ function Get-WinGetPublicationDescriptor {
   } else {
     $WriterDesc
   }
-  $ManifestPath = if ($Publication.PSObject.Properties['ManifestPath'] -and $null -ne $Publication.ManifestPath) {
-    [string]$Publication.ManifestPath
-  } elseif ($WriterDesc -and $WriterDesc.Contains('ManifestPath')) {
+  $ManifestPath = if ($null -ne $PubManifestPath) {
+    [string]$PubManifestPath
+  } elseif (& $HasKey $WriterDesc 'ManifestPath') {
     [string]$WriterDesc['ManifestPath']
   } else {
     $null
   }
   if ($null -eq $ManifestPath) {
-    throw "Publication '$($Publication.Id)' does not expose a ManifestPath descriptor."
+    throw "Publication '$PubId' does not expose a ManifestPath descriptor."
   }
   $NormalizedRoot = $ManifestPath.Replace('\', '/').Trim('/')
-  if ($WriterDesc -and $TargetDesc -and $WriterDesc.Contains('ManifestPath') -and $TargetDesc.Contains('ManifestPath')) {
+  if ((& $HasKey $WriterDesc 'ManifestPath') -and (& $HasKey $TargetDesc 'ManifestPath')) {
     if (([string]$WriterDesc['ManifestPath']).Replace('\', '/').Trim('/') -cne ([string]$TargetDesc['ManifestPath']).Replace('\', '/').Trim('/')) {
-      throw "Publication '$($Publication.Id)' writer and PR target have different ManifestPath values."
+      throw "Publication '$PubId' writer and PR target have different ManifestPath values."
     }
   }
   return @{
-    Id           = [string]$Publication.Id
-    Mode         = [string]($Publication.Config['Mode'])
+    Id           = $PubId
+    Mode         = $Mode
     ManifestPath = $NormalizedRoot
-    Kind         = if ($TargetDesc -and $TargetDesc.Contains('Kind')) { [string]$TargetDesc['Kind'] } else { '' }
-    Owner        = if ($TargetDesc -and $TargetDesc.Contains('Owner')) { [string]$TargetDesc['Owner'] } else { '' }
-    Repository   = if ($TargetDesc -and $TargetDesc.Contains('Repository')) { [string]$TargetDesc['Repository'] } else { '' }
-    RepositoryId = if ($TargetDesc -and $TargetDesc.Contains('RepositoryId')) { [string]$TargetDesc['RepositoryId'] } else { '' }
-    BaseRef      = if ($Publication.Config['Mode'] -ceq 'Commit') { [string]$Publication.Config['Branch'] } else { [string]$Publication.Config['BaseRef'] }
+    Kind         = if (& $HasKey $TargetDesc 'Kind') { [string]$TargetDesc['Kind'] } else { '' }
+    Owner        = if (& $HasKey $TargetDesc 'Owner') { [string]$TargetDesc['Owner'] } else { '' }
+    Repository   = if (& $HasKey $TargetDesc 'Repository') { [string]$TargetDesc['Repository'] } else { '' }
+    RepositoryId = if (& $HasKey $TargetDesc 'RepositoryId') { [string]$TargetDesc['RepositoryId'] } else { '' }
+    BaseRef      = if ($Mode -ceq 'Commit') { if (& $HasKey $Cfg 'Branch') { [string]$Cfg['Branch'] } else { '' } } else { if (& $HasKey $Cfg 'BaseRef') { [string]$Cfg['BaseRef'] } else { '' } }
   }
 }
 
@@ -359,7 +386,7 @@ function Select-WinGetTaskPublications {
   if ($All.Count -eq 0) {
     return @()
   }
-  $TargetRoot = if ($Config -is [Collections.IDictionary] -and $Config.Contains('WinGetRootPath') -and -not [string]::IsNullOrWhiteSpace([string]$Config['WinGetRootPath'])) {
+  $TargetRoot = if ($Config -is [Collections.IDictionary] -and ([Collections.IDictionary]$Config).Contains('WinGetRootPath') -and -not [string]::IsNullOrWhiteSpace([string]$Config['WinGetRootPath'])) {
     ([string]$Config['WinGetRootPath']).Replace('\', '/').Trim('/')
   } else {
     'manifests'
@@ -565,7 +592,7 @@ function Get-WinGetPublicationRemoval {
 
   $HasExplicit = $false
   $ExplicitValue = $false
-  if ($TaskConfig -is [Collections.IDictionary] -and $TaskConfig.Contains('RemoveLastVersion')) {
+  if ($TaskConfig -is [Collections.IDictionary] -and ([Collections.IDictionary]$TaskConfig).Contains('RemoveLastVersion')) {
     if ($TaskConfig['RemoveLastVersion'] -isnot [bool]) { throw 'Task RemoveLastVersion must be a boolean.' }
     $HasExplicit = $true
     $ExplicitValue = [bool]$TaskConfig['RemoveLastVersion']

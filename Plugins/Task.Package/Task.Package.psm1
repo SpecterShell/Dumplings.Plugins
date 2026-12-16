@@ -22,19 +22,7 @@ function New-DumplingsPackageTaskContext {
   $status = [Collections.Generic.List[string]]::new()
   $logs = [Collections.Generic.List[string]]::new()
   $hasDiskScript = -not [string]::IsNullOrWhiteSpace([string]$context.ScriptPath)
-  if ($hasDiskScript) {
-    if ($context.Config.StateFormat -ne 2) {
-      $statePath = Join-Path (Split-Path -Parent $context.ScriptPath) 'State.yaml'
-      if (Test-Path -LiteralPath $statePath) {
-        $stored = Read-DumplingsTaskDictionary -Path $statePath
-        if ($stored) {
-          foreach ($key in $stored.psbase.Keys) { $lastState[$key] = $stored[$key] }
-        }
-      } else {
-        $status.Add('New')
-      }
-    }
-  } else {
+  if (-not $hasDiskScript) {
     if ('LastState' -in $Properties.psbase.Keys -and $Properties['LastState'] -is [Collections.IDictionary]) {
       foreach ($key in $Properties['LastState'].Keys) { $lastState[$key] = $Properties['LastState'][$key] }
     } else {
@@ -78,7 +66,7 @@ function New-DumplingsPackageTaskContext {
       LastQueuedByTransport      = [ordered]@{}
     })
   try {
-    if ($hasDiskScript -and $task.Config.StateFormat -eq 2) { Initialize-DumplingsTaskState -Context $task }
+    if ($hasDiskScript) { Initialize-DumplingsTaskState -Context $task }
     return $task
   } catch {
     $owner.Dispose()

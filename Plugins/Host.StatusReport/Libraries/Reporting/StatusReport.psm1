@@ -138,8 +138,7 @@ function Get-ReceiptField {
 function Resolve-TaskSubmissionEvidence {
   <#
   .SYNOPSIS
-    Extract confirmed submission evidence from real WinGet.Publication or legacy
-    WinGet.Submission receipts without guessing from Status flags.
+    Extract confirmed submission evidence from WinGet.Publication receipts without guessing from Status flags.
   #>
   param (
     [object]$Task,
@@ -295,31 +294,6 @@ function Resolve-TaskSubmissionEvidence {
     }
     if ($HasPublishBinding) {
       return @{ Submitted = $null; SubmissionStatus = $null }
-    }
-  }
-
-  # Legacy StateFormat 2 receipt confirmation in TaskData.Submissions["Log_$SnapshotId"]
-  $TaskData = Get-TaskPropertyValue -Task $Task -Name 'TaskData'
-  if ($TaskData -is [Collections.IDictionary] -and $TaskData.Contains('Submissions') -and $TaskData['Submissions'] -is [Collections.IDictionary]) {
-    $SnapshotId = [string](Get-TaskPropertyValue -Task $Task -Name 'SnapshotId')
-    if (-not [string]::IsNullOrWhiteSpace($SnapshotId)) {
-      $Key = "Log_$SnapshotId"
-      if ($TaskData['Submissions'].Contains($Key) -and $TaskData['Submissions'][$Key] -is [Collections.IDictionary]) {
-        $Receipt = $TaskData['Submissions'][$Key]
-        $ReceiptId = [string](Get-ReceiptField -Receipt $Receipt -Name 'PackageIdentifier')
-        $ReceiptVer = [string](Get-ReceiptField -Receipt $Receipt -Name 'PackageVersion')
-        $ReceiptStatus = [string](Get-ReceiptField -Receipt $Receipt -Name 'Status')
-        if (-not [string]::IsNullOrWhiteSpace($ReceiptId) -and -not [string]::IsNullOrWhiteSpace($ReceiptVer) -and -not [string]::IsNullOrWhiteSpace($ReceiptStatus)) {
-          $IdMatches = [string]::IsNullOrWhiteSpace($Identifier) -or ($ReceiptId -ieq $Identifier)
-          $VerMatches = [string]::IsNullOrWhiteSpace($PackageVersion) -or ($ReceiptVer -ceq $PackageVersion)
-          if ($IdMatches -and $VerMatches) {
-            $IsSubmitted = if ($ReceiptStatus -cin $SubmittedStatuses) { $true }
-            elseif ($ReceiptStatus -cin $NotSubmittedStatuses) { $false }
-            else { $null }
-            return @{ Submitted = $IsSubmitted; SubmissionStatus = $ReceiptStatus }
-          }
-        }
-      }
     }
   }
 

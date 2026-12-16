@@ -4,15 +4,15 @@
 
 Select `Task.Package` to register the `PackageTask` factory in a Core worker. It creates a fresh context with independent state, logs, and installer ownership. A task declares `Type: PackageTask` in `Config.yaml` and receives the context through `param($Context)`. [Task.Base](../Task.Base/README.md) provides shared fields and [Task.Commands](../Task.Commands/README.md) owns comparison, state, and effects. Use [Task.Simple](../Task.Simple/README.md) for scripts that do not need package state.
 
-Submission requires `EnableSubmit` and a configured WinGet identifier. An explicit `publish` binding can select multiple [publication targets](../WinGet.Publication/README.md), or disable publication with an empty selection. Without that binding, the [legacy submission path](../WinGet.Submission/README.md) claims the effective identifier for the run so two tasks do not submit the same package.
+Submission requires `EnableSubmit`, a configured WinGet identifier, and bound [publication targets](../WinGet.Publication/README.md) on `publish` (an explicit empty array disables publication).
 
 ## Numbered snapshots and deferred metadata
 
-By default the writer uses a timestamped release log and a `State.yaml` link. `StateFormat: 2` opts into immutable `Log_<number>.yaml` snapshots, a comparison checkpoint in `State.yaml`, and mutable work in `Data.yaml`, including deferred metadata and late signer observations. `WriteCheckpoint: false` skips the comparison checkpoint without disabling enabled snapshot and data writes.
+Package tasks use immutable `Log_<number>.yaml` snapshots, a comparison checkpoint in `State.yaml`, and mutable work in `Data.yaml`, including deferred metadata, publication receipts, pending publication plans, and late signer observations. `WriteCheckpoint: false` skips the comparison checkpoint without disabling enabled snapshot and data writes.
 
-Ice requires numbered state. Register the lookups before completing the release decision, using only serializable, non-secret request inputs. The `task:before` lifecycle hook retries outstanding metadata before discovery when skip policy permits, even if the run finds no new release. Recovered values are saved before delivery on a write-enabled run. See the [state and deferred metadata guide](https://github.com/SpecterShell/Dumplings/blob/HEAD/.agents/skills/author-dumplings-task/references/task/state-version-cache.md) for supported fields, handlers, and locale rules.
+Register `Ice.ps1` lookups before completing the release decision, using only serializable, non-secret request inputs. The `task:before` lifecycle hook retries outstanding metadata and pending publication plans before discovery when skip policy permits, even if the run finds no new release. Recovered values are saved before delivery on a write-enabled run. See the [state and deferred metadata guide](https://github.com/SpecterShell/Dumplings/blob/HEAD/.agents/skills/author-dumplings-task/references/task/state-version-cache.md) for supported fields, handlers, and locale rules.
 
-Numbered state and Ice do not persist task data in dry mode. Legacy state and messaging have separate preference gates. Follow the [dry-run procedure](https://github.com/SpecterShell/Dumplings/blob/HEAD/.agents/skills/author-dumplings-task/references/task/lifecycle.md#validate-the-task) since `-Dry` alone does not disable legacy effects.
+Numbered state and Ice do not persist task data in dry mode. State writes and messaging have separate preference gates. Follow the [dry-run procedure](https://github.com/SpecterShell/Dumplings/blob/HEAD/.agents/skills/author-dumplings-task/references/task/lifecycle.md#validate-the-task) since `-Dry` alone does not disable messaging.
 
 ## Versionless installer tracking
 

@@ -152,7 +152,7 @@ Describe 'Task status registration and sanitization' -Tag Unit {
     $Record.Error | Should -BeNullOrEmpty
   }
 
-  It 'records confirmed submission evidence from real WinGet.Publication and legacy TaskData.Submissions receipts' {
+  It 'records confirmed submission evidence from real WinGet.Publication receipts' {
     # 1. Single WinGet.Publication receipt using real Status field
     $TaskSubmitted = [pscustomobject]@{
       Config             = [ordered]@{ WinGetIdentifier = 'Acme.Pub' }
@@ -188,39 +188,7 @@ Describe 'Task status registration and sanitization' -Tag Unit {
     Register-DumplingsTaskStatus -Storage $Script:Storage -TaskName 'Acme.Stale' -Task $TaskStale
     $Script:Storage['__DumplingsTaskStatusRecords']['Acme.Stale'].Submitted | Should -BeNullOrEmpty
 
-    # 4. Legacy TaskData.Submissions["Log_$SnapshotId"] receipt
-    $TaskLegacy = [pscustomobject]@{
-      Config       = [ordered]@{ WinGetIdentifier = 'Acme.Legacy' }
-      CurrentState = [ordered]@{ Version = '5.1.0' }
-      SnapshotId   = 'snap-7'
-      TaskData     = [ordered]@{
-        Submissions = [ordered]@{
-          'Log_snap-7' = [ordered]@{ PackageIdentifier = 'Acme.Legacy'; PackageVersion = '5.1.0'; Status = 'Submitted'; PullRequestNumber = 99 }
-        }
-      }
-    }
-    Register-DumplingsTaskStatus -Storage $Script:Storage -TaskName 'Acme.Legacy' -Task $TaskLegacy
-    $RecLegacy = $Script:Storage['__DumplingsTaskStatusRecords']['Acme.Legacy']
-    $RecLegacy.Submitted | Should -BeTrue
-    $RecLegacy.SubmissionStatus | Should -BeExactly 'Submitted'
-
-    # 5. Legacy AlreadyPublished receipt
-    $TaskAlready = [pscustomobject]@{
-      Config       = [ordered]@{ WinGetIdentifier = 'Acme.Already' }
-      CurrentState = [ordered]@{ Version = '5.2.0' }
-      SnapshotId   = 'snap-8'
-      TaskData     = [ordered]@{
-        Submissions = [ordered]@{
-          'Log_snap-8' = [ordered]@{ PackageIdentifier = 'Acme.Already'; PackageVersion = '5.2.0'; Status = 'AlreadyPublished' }
-        }
-      }
-    }
-    Register-DumplingsTaskStatus -Storage $Script:Storage -TaskName 'Acme.Already' -Task $TaskAlready
-    $RecAlready = $Script:Storage['__DumplingsTaskStatusRecords']['Acme.Already']
-    $RecAlready.Submitted | Should -BeFalse
-    $RecAlready.SubmissionStatus | Should -BeExactly 'AlreadyPublished'
-
-    # 6. Two bound targets via real Task.Base New-DumplingsTaskContextData Services ReadOnlyDictionary where only 1 produced a receipt -> Partial:1/2, Submitted=$false
+    # 4. Two bound targets via real Task.Base New-DumplingsTaskContextData Services ReadOnlyDictionary where only 1 produced a receipt -> Partial:1/2, Submitted=$false
     $BaseTaskProps = New-DumplingsTaskContextData -Properties @{
       Name       = 'Acme.TwoTargets'
       ScriptText = 'param($Context)'

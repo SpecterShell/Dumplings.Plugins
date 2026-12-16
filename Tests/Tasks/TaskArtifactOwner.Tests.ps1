@@ -134,13 +134,13 @@ Describe 'Task artifact ownership and decisions' -Tag Unit, Offline {
     [IO.File]::ReadAllText($Borrowed) | Should -BeExactly '2.0'
   }
 
-  It 'appends legacy status flags and logs without replacing the pending decision' {
+  It 'preserves pending decisions independently of Compare-PackageTaskState' {
     $Existing = Get-DumplingsTaskUpdate -Context $Task
     $Task.LastState = @{ Version = '1.0'; Installer = @() }
     $Task.CurrentState.Version = '2.0'
-    $Task.Status.Add('Changed')
-    Get-DumplingsTaskStatus -Context $Task | Should -BeExactly 'Changed|Updated'
-    $Task.Logs[0] | Should -Match '^Updated: 1\.0 .* 2\.0$'
+    $Changes = @(Compare-PackageTaskState -CurrentState $Task.CurrentState -LastState $Task.LastState -New $false -Force $false -CheckVersionOnly $false)
+    (@($Changes | ForEach-Object { $_.Flags } | Where-Object { $_ }) -join '|') | Should -BeExactly 'Updated'
+    $Changes[0].Message | Should -Match '^Updated: 1\.0 .* 2\.0$'
     [object]::ReferenceEquals($Task.PendingTaskUpdate, $Existing) | Should -BeTrue
     $Task.Effects | Should -BeNullOrEmpty
   }

@@ -128,21 +128,57 @@ function Write-TaskStateMapping {
   } finally { [IO.File]::Delete($Temporary) }
 }
 
-function Get-TaskStateLog {
-  param ($Context, [switch]$Legacy, [long]$AfterId = -1)
-
-  $Dir = [IO.Path]::GetDirectoryName($Context.ScriptPath)
-  if ($Legacy) {
-    $LegacyMatches = [Collections.Generic.List[IO.FileInfo]]::new()
-    foreach ($FilePath in [IO.Directory]::EnumerateFiles($Dir, 'Log_*.yaml')) {
-      $Name = [IO.Path]::GetFileName($FilePath)
-      if ($Name -match '^Log_\d{8}T\d{6}Z(?:_.+)?\.yaml$') {
-        $LegacyMatches.Add([IO.FileInfo]::new($FilePath))
-      }
-    }
-    $LegacyMatches.Sort([Comparison[IO.FileInfo]] { param($a, $b) [string]::Compare($b.Name, $a.Name, [StringComparison]::OrdinalIgnoreCase) })
-    return $LegacyMatches.ToArray()
+function Get-TaskStateField {
+  param ($Target, [string]$Name)
+  if ($null -eq $Target) { return $null }
+  if ($Target -is [Collections.IDictionary]) {
+    if (([Collections.IDictionary]$Target).Contains($Name)) { return , $Target[$Name] }
+    return $null
   }
+  $Prop = $Target.PSObject.Properties[$Name]
+  if ($Prop) { return , $Prop.Value }
+  return $null
+}
+
+function Test-TaskContextHasDiskState {
+  param ($Context)
+  if ($null -eq $Context) { return $false }
+  $ScriptText = [string](Get-TaskStateField $Context 'ScriptText')
+  if (-not [string]::IsNullOrWhiteSpace($ScriptText)) { return $false }
+  $ScriptPath = [string](Get-TaskStateField $Context 'ScriptPath')
+  if (-not [string]::IsNullOrWhiteSpace($ScriptPath)) { return $true }
+  $Path = [string](Get-TaskStateField $Context 'Path')
+  return -not [string]::IsNullOrWhiteSpace($Path)
+}
+
+function Set-TaskStateField {
+  param ($Target, [string]$Name, $Value)
+  if ($Target -is [Collections.IDictionary]) {
+    $Target[$Name] = $Value
+  } elseif ($Target.PSObject.Properties[$Name]) {
+    $Target.$Name = $Value
+  } else {
+    $Target | Add-Member -NotePropertyName $Name -NotePropertyValue $Value -Force
+  }
+}
+
+function Get-TaskStateDirectory {
+  param ($Context)
+  $ScriptPath = [string](Get-TaskStateField $Context 'ScriptPath')
+  if (-not [string]::IsNullOrWhiteSpace($ScriptPath)) {
+    return [IO.Path]::GetDirectoryName($ScriptPath)
+  }
+  $Path = [string](Get-TaskStateField $Context 'Path')
+  if (-not [string]::IsNullOrWhiteSpace($Path)) {
+    return $Path
+  }
+  throw 'Task context requires ScriptPath or Path for disk-backed state.'
+}
+
+function Get-TaskStateLog {
+  param ($Context, [long]$AfterId = -1)
+
+  $Dir = Get-TaskStateDirectory $Context
   $Numeric = [Collections.Generic.List[psobject]]::new()
   foreach ($FilePath in [IO.Directory]::EnumerateFiles($Dir, 'Log_*.yaml')) {
     $Base = [IO.Path]::GetFileNameWithoutExtension($FilePath)
@@ -174,21 +210,17 @@ function Get-TaskStateHead {
   if ($Latest) {
     return @{ Id = $Latest.Id; Snapshot = (Read-TaskStateLog $Latest) }
   }
-  $Path = Join-Path (Split-Path -Parent $Context.ScriptPath) 'State.yaml'
+  $Path = Join-Path (Get-TaskStateDirectory $Context) 'State.yaml'
   if (Test-Path -LiteralPath $Path -PathType Leaf) {
-    $State = Read-TaskStateMapping $Path
-    if ($State.StateFormat -eq 2) { throw "Task checkpoint '${Path}' has no numeric release snapshots." }
-    return @{ Snapshot = @{ State = $State } }
+    throw "Task checkpoint '${Path}' has no numeric release snapshots."
   }
-  $Latest = Get-TaskStateLog $Context -Legacy | Select-Object -First 1
-  if ($Latest) { return @{ Snapshot = @{ State = (Read-TaskStateMapping $Latest.FullName) } } }
 }
 
 function Get-TaskMetadataLookupIdentity {
   param ([Collections.IDictionary]$Lookup)
 
   $Identity = Copy-Object $Lookup
-  $Identity.Remove('currentVersion')
+  $null = $Identity.Remove('currentVersion')
   return $Identity
 }
 
@@ -254,10 +286,10 @@ function Get-DumplingsTaskData {
   [OutputType([Collections.IDictionary])]
   param ([Parameter(Mandatory)]$Context)
 
-  if ($Context.Config.StateFormat -ne 2) { throw 'Task data requires Config.StateFormat: 2.' }
-  if ($null -ne $Context.TaskData) { return $Context.TaskData }
+  $ExistingTaskData = Get-TaskStateField $Context 'TaskData'
+  if ($null -ne $ExistingTaskData) { return $ExistingTaskData }
 
-  $Path = Join-Path (Split-Path -Parent $Context.ScriptPath) 'Data.yaml'
+  $Path = Join-Path (Get-TaskStateDirectory $Context) 'Data.yaml'
   $Stored = if (Test-Path -LiteralPath $Path -PathType Leaf) { Read-TaskStateMapping $Path } else { [ordered]@{} }
   $Data = Copy-Object $Stored
   if ($Data.Contains('PendingMetadata') -and ($Data.PendingMetadata -isnot [Collections.IList])) {
@@ -282,8 +314,8 @@ function Get-DumplingsTaskData {
     foreach ($Ice in $Snapshot.IceSnapshot) { Add-TaskPendingMetadataItem -Data $Data -Id $Log.Id -Ice $Ice -State $Snapshot.State }
     $Data.LastScannedSnapshotId = $Log.Id
   }
-  $Context.SavedTaskData = $Stored
-  $Context.TaskData = $Data
+  Set-TaskStateField -Target $Context -Name 'SavedTaskData' -Value $Stored
+  Set-TaskStateField -Target $Context -Name 'TaskData' -Value $Data
   return $Data
 }
 
@@ -299,15 +331,18 @@ function Save-DumplingsTaskData {
   param ([Parameter(Mandatory)]$Context)
 
   if (-not $Global:DumplingsPreference.EnableWrite -or $Global:DumplingsPreference['Dry']) { return }
+  if (-not (Test-TaskContextHasDiskState $Context)) { return }
   $Data = Get-DumplingsTaskData -Context $Context
   $Saved = Copy-Object $Data
+  $RawPriorSaved = Get-TaskStateField $Context 'SavedTaskData'
+  $PriorSaved = if ($RawPriorSaved -is [Collections.IDictionary]) { $RawPriorSaved } else { [ordered]@{} }
   # An empty implicit queue doesn't require a new file or rewrite of provider data.
-  if (-not $Saved.PendingMetadata.Count -and -not $Context.SavedTaskData.Contains('PendingMetadata')) {
-    $Saved.Remove('PendingMetadata')
+  if (-not $Saved.PendingMetadata.Count -and -not ([Collections.IDictionary]$PriorSaved).Contains('PendingMetadata')) {
+    $null = $Saved.Remove('PendingMetadata')
   }
-  if (Test-ObjectValueEqual $Saved $Context.SavedTaskData) { return }
-  Write-TaskStateMapping -Path (Join-Path (Split-Path -Parent $Context.ScriptPath) 'Data.yaml') -Mapping $Saved -Replace
-  $Context.SavedTaskData = $Saved
+  if (Test-ObjectValueEqual $Saved $PriorSaved) { return }
+  Write-TaskStateMapping -Path (Join-Path (Get-TaskStateDirectory $Context) 'Data.yaml') -Mapping $Saved -Replace
+  Set-TaskStateField -Target $Context -Name 'SavedTaskData' -Value $Saved
 }
 
 function Get-DumplingsTaskPreviousCursor {
@@ -326,7 +361,6 @@ function Get-DumplingsTaskPreviousCursor {
   [OutputType([string])]
   param ([Parameter(Mandatory)]$Context, [ValidateNotNullOrEmpty()][string]$CursorField = 'Version')
 
-  if ($Context.Config.StateFormat -ne 2) { throw 'Task history requires Config.StateFormat: 2.' }
   $Head = Get-TaskStateHead $Context
   if (-not $Head) { return }
   if ($null -ne $Head.Snapshot.SourceInputCursor) { return [string]$Head.Snapshot.SourceInputCursor }
@@ -336,29 +370,30 @@ function Get-DumplingsTaskPreviousCursor {
     $Cursor = [string](Read-TaskStateLog $Log).State[$CursorField]
     if ($Cursor -and $Cursor -cne $Current) { return $Cursor }
   }
-  foreach ($Log in (Get-TaskStateLog $Context -Legacy)) {
-    $Cursor = [string](Read-TaskStateMapping $Log.FullName)[$CursorField]
-    if ($Cursor -and $Cursor -cne $Current) { return $Cursor }
-  }
 }
 
 function Initialize-DumplingsTaskState {
   <#
   .SYNOPSIS
-    Load the accepted release and recover pending registrations for a v2 context.
+    Load the accepted release and recover pending registrations for a package task context.
   .PARAMETER Context
-    Newly constructed StateFormat 2 package task. This command never writes files.
+    Newly constructed package task. This command never writes files.
   #>
   [CmdletBinding()]
   param ([Parameter(Mandatory)]$Context)
 
   $Head = Get-TaskStateHead $Context
   if ($Head) {
-    foreach ($Key in $Head.Snapshot.State.psbase.Keys) { $Context.LastState[$Key] = $Head.Snapshot.State[$Key] }
-    $Context.SnapshotId = $Head.Id
-  } else { $Context.Status.Add('New') }
+    $LastState = Get-TaskStateField $Context 'LastState'
+    foreach ($Key in $Head.Snapshot.State.psbase.Keys) { $LastState[$Key] = $Head.Snapshot.State[$Key] }
+    Set-TaskStateField $Context 'SnapshotId' $Head.Id
+  } else {
+    $Status = Get-TaskStateField $Context 'Status'
+    if ($null -ne $Status) { $Status.Add('New') }
+  }
   $Data = Get-DumplingsTaskData -Context $Context
-  $Context.InstallerSignatureBaseline = Copy-Object ($Data.InstallerSignatures ?? $Context.LastState.InstallerSignatures)
+  $SigBaseline = if ($Data -is [Collections.IDictionary] -and ([Collections.IDictionary]$Data).Contains('InstallerSignatures')) { Copy-Object $Data['InstallerSignatures'] } else { $null }
+  Set-TaskStateField $Context 'InstallerSignatureBaseline' $SigBaseline
 }
 
 function Get-TaskStateComparison {
@@ -384,36 +419,36 @@ function Write-DumplingsTaskSnapshot {
   param ([Parameter(Mandatory)]$Context, [Parameter(Mandatory)][Collections.IDictionary]$CurrentState)
 
   if (-not $Global:DumplingsPreference.EnableWrite -or $Global:DumplingsPreference['Dry']) { return }
+  if (-not (Test-TaskContextHasDiskState $Context)) { return }
   $EffectiveState = $CurrentState
-  $TaskVerifications = if ($Context -is [Collections.IDictionary] -and $Context.Contains('InstallerVerifications')) {
-    $Context['InstallerVerifications']
-  } elseif ($Context.PSObject.Properties['InstallerVerifications']) {
-    $Context.InstallerVerifications
-  } else { $null }
-  $TaskConfig = if ($Context -is [Collections.IDictionary]) { $Context['Config'] } else { $Context.Config }
-  $TaskVerificationConfig = if ($TaskConfig -is [Collections.IDictionary] -and $TaskConfig.Contains('InstallerVerification')) { $TaskConfig['InstallerVerification'] } else { $null }
+  $TaskVerifications = Get-TaskStateField $Context 'InstallerVerifications'
+  $TaskConfig = Get-TaskStateField $Context 'Config'
+  $TaskVerificationConfig = if ($TaskConfig -is [Collections.IDictionary] -and ([Collections.IDictionary]$TaskConfig).Contains('InstallerVerification')) { $TaskConfig['InstallerVerification'] } else { $null }
   $HasProtection = ($null -ne $TaskVerificationConfig) -or ($null -ne $TaskVerifications -and $TaskVerifications.Count -gt 0)
   if ($HasProtection) {
-    $RawAcquisitionPolicy = if ($TaskConfig -is [Collections.IDictionary] -and $TaskConfig.Contains('WinGetInstallerAcquisitionPolicy')) {
+    $RawAcquisitionPolicy = if ($TaskConfig -is [Collections.IDictionary] -and ([Collections.IDictionary]$TaskConfig).Contains('WinGetInstallerAcquisitionPolicy')) {
       [string]$TaskConfig['WinGetInstallerAcquisitionPolicy']
     } else { '' }
     $AcquisitionPolicy = Resolve-InstallerAcquisitionPolicy -Policy $RawAcquisitionPolicy
-    $ExistingFiles = if ($Context.PSObject.Properties['InstallerFiles'] -and $null -ne $Context.InstallerFiles) { @($Context.InstallerFiles) } else { @() }
-    $ExistingEvidence = if ($Context.PSObject.Properties['InstallerFileEvidence'] -and $null -ne $Context.InstallerFileEvidence) { $Context.InstallerFileEvidence } else { @{} }
-    $TaskServices = if ($Context.PSObject.Properties['Services']) { $Context.Services } else { $null }
-    $TaskPath = if ($Context.PSObject.Properties['Path']) { [string]$Context.Path } else { $null }
+    $ExistingFilesValue = Get-TaskStateField $Context 'InstallerFiles'
+    $ExistingFiles = if ($null -ne $ExistingFilesValue) { @($ExistingFilesValue) } else { @() }
+    $ExistingEvidenceValue = Get-TaskStateField $Context 'InstallerFileEvidence'
+    $ExistingEvidence = if ($null -ne $ExistingEvidenceValue) { $ExistingEvidenceValue } else { @{} }
+    $TaskServices = Get-TaskStateField $Context 'Services'
+    $TaskPathValue = Get-TaskStateField $Context 'Path'
+    $TaskPath = if ($null -ne $TaskPathValue) { [string]$TaskPathValue } else { $null }
     $Verified = Invoke-PackageTaskInstallerVerification -CandidateState $CurrentState `
       -VerificationConfig $TaskVerificationConfig -Verifications $TaskVerifications -TaskRootPath $TaskPath `
       -AcquisitionPolicy $AcquisitionPolicy -ExistingFileMaps $ExistingFiles -ExistingFileEvidence $ExistingEvidence `
       -Services $TaskServices
     if ($Verified.Protected) {
       $EffectiveState = $Verified.CandidateState
-      if ($Verified.StagedFiles.Count -gt 0 -and $Context.PSObject.Properties['InstallerFiles'] -and $Context.InstallerFiles -is [Collections.IDictionary]) {
-        foreach ($Pair in $Verified.StagedFiles.GetEnumerator()) { $Context.InstallerFiles[$Pair.Key] = $Pair.Value }
+      if ($Verified.StagedFiles.Count -gt 0 -and $ExistingFilesValue -is [Collections.IDictionary]) {
+        foreach ($Pair in $Verified.StagedFiles.GetEnumerator()) { $ExistingFilesValue[$Pair.Key] = $Pair.Value }
       }
-      if ($Context.PSObject.Properties['InstallerFileEvidence'] -and $Context.InstallerFileEvidence -is [Collections.IDictionary]) {
+      if ($ExistingEvidenceValue -is [Collections.IDictionary]) {
         foreach ($EvPath in $Verified.FileEvidence.Keys) {
-          Merge-InstallerFileEvidence -Destination $Context.InstallerFileEvidence -Path $EvPath -Entry $Verified.FileEvidence[$EvPath]
+          Merge-InstallerFileEvidence -Destination $ExistingEvidenceValue -Path $EvPath -Entry $Verified.FileEvidence[$EvPath]
         }
       }
     }
@@ -421,39 +456,46 @@ function Write-DumplingsTaskSnapshot {
   $Data = Get-DumplingsTaskData -Context $Context
   $Head = Get-TaskStateHead $Context
   $State = Copy-Object $EffectiveState
-  $State.Remove('InstallerSignatures')
+  $null = $State.Remove('InstallerSignatures')
   $Snapshot = [ordered]@{ StateFormat = 2; State = $State }
-  if ($null -ne $Context.SourceInputCursor) { $Snapshot.SourceInputCursor = [string]$Context.SourceInputCursor }
-  if ($Context.IceSnapshot) {
-    $Registrations = @(foreach ($Ice in $Context.IceSnapshot) {
+  $SourceInputCursor = Get-TaskStateField $Context 'SourceInputCursor'
+  if ($null -ne $SourceInputCursor) { $Snapshot.SourceInputCursor = [string]$SourceInputCursor }
+  $IceSnapshotValue = Get-TaskStateField $Context 'IceSnapshot'
+  if ($IceSnapshotValue) {
+    $Registrations = @(foreach ($Ice in $IceSnapshotValue) {
         [ordered]@{ Target = $Ice.Target; Lookup = $Ice.Lookup; Fields = @($Ice.Fields); RetryRuns = [int]$Ice.RetryRuns; MissingFields = @($Ice.MissingFields) }
       })
     # Keep the existing mapping for single-locale tasks and read both shapes on restart.
-    $Snapshot.IceSnapshot = $Context.IceSnapshot -is [Collections.IDictionary] ? $Registrations[0] : $Registrations
+    $Snapshot.IceSnapshot = $IceSnapshotValue -is [Collections.IDictionary] ? $Registrations[0] : $Registrations
   }
 
-  $Directory = Split-Path -Parent $Context.ScriptPath
+  $Directory = Get-TaskStateDirectory $Context
   if ($Head.Id -and (Test-ObjectValueEqual $State $Head.Snapshot.State) -and
     (-not $Snapshot.Contains('IceSnapshot') -or (Test-ObjectValueEqual $Snapshot.IceSnapshot $Head.Snapshot.IceSnapshot)) -and
     (-not $Snapshot.Contains('SourceInputCursor') -or (Test-ObjectValueEqual $Snapshot.SourceInputCursor $Head.Snapshot.SourceInputCursor))) {
     # Replaying the same accepted release does not create a fresh retry budget.
-    $Context.SnapshotId = $Head.Id
+    Set-TaskStateField -Target $Context -Name 'SnapshotId' -Value $Head.Id
   } else {
     $Id = [long]($Head.Id ?? 0) + 1L
     $Path = Join-Path $Directory ('Log_{0}.yaml' -f $Id.ToString([Globalization.CultureInfo]::InvariantCulture))
     Write-TaskStateMapping -Path $Path -Mapping $Snapshot
-    $Context.SnapshotId = $Id
+    Set-TaskStateField -Target $Context -Name 'SnapshotId' -Value $Id
+    if ($Context -is [Collections.IDictionary] -or $Context.PSObject.Properties['WrittenStatePath']) {
+      Set-TaskStateField -Target $Context -Name 'WrittenStatePath' -Value $Path
+    }
     foreach ($Ice in $Snapshot.IceSnapshot) { Add-TaskPendingMetadataItem -Data $Data -Id $Id -Ice $Ice -State $State }
     $Data.LastScannedSnapshotId = $Id
   }
   Save-DumplingsTaskData -Context $Context
 
-  if ($false -eq ($Context.Config.WriteCheckpoint ?? $true)) { return }
+  $WriteCheckpoint = if ($TaskConfig -is [Collections.IDictionary] -and ([Collections.IDictionary]$TaskConfig).Contains('WriteCheckpoint')) { $TaskConfig['WriteCheckpoint'] } else { $true }
+  if ($false -eq $WriteCheckpoint) { return }
   $Path = Join-Path $Directory 'State.yaml'
   $Comparison = Get-TaskStateComparison $State
   $Checkpoint = if (Test-Path -LiteralPath $Path -PathType Leaf) { Read-TaskStateMapping $Path }
+  $CurrentSnapshotId = Get-TaskStateField $Context 'SnapshotId'
   if ($Checkpoint.StateFormat -ne 2 -or -not (Test-ObjectValueEqual $Comparison $Checkpoint.Comparison)) {
-    Write-TaskStateMapping -Path $Path -Mapping ([ordered]@{ StateFormat = 2; SnapshotId = $Context.SnapshotId; Comparison = $Comparison }) -Replace
+    Write-TaskStateMapping -Path $Path -Mapping ([ordered]@{ StateFormat = 2; SnapshotId = $CurrentSnapshotId; Comparison = $Comparison }) -Replace
   }
 }
 

@@ -53,11 +53,11 @@ Before opening a new PR, publication checks the latest destination for the compl
 
 ## Deferred metadata
 
-Confirmed target-scoped receipts are written to `Data.yaml` for StateFormat 2 tasks when state writes are enabled. They include snapshot and source versions, repository identities, manifest roots, baseline provenance and content hashes. Manifest text and live services are excluded. Ambiguous PR outcomes retain the committed branch for reconciliation. The repository PR helper preserves configured HTTP retries and returns a verified existing PR when a retry reports it already exists.
+Confirmed target-scoped receipts are written to `Data.yaml` when state writes are enabled. They include snapshot and source versions, repository identities, manifest roots, baseline provenance and content hashes. Manifest text and live services are excluded. Ambiguous PR outcomes retain the committed branch for reconciliation. The repository PR helper preserves configured HTTP retries and returns a verified existing PR when a retry reports it already exists.
 
-`Ice.ps1` retains the original publication bindings. Delivery fills only missing fields for the saved version and locale. Open PRs are patched at a verified head. Merged versions receive an exact-version metadata PR, or a direct commit for commit-mode publication. Completed targets are retained when another target fails. Changed or ambiguous bindings fail closed. Dry runs consume no retry budget. Tasks without a publication binding retain legacy Ice delivery.
+`Ice.ps1` retains the original publication bindings. Delivery fills only missing fields for the saved version and locale. Open PRs are patched at a verified head. Merged versions receive an exact-version metadata PR, or a direct commit for commit-mode publication. Completed targets are retained when another target fails. Changed or ambiguous bindings fail closed. Dry runs consume no retry budget.
 
-Importing this plugin does not change the host preset or migrate task files. See [task publication bindings](https://github.com/SpecterShell/Dumplings/blob/HEAD/.agents/skills/author-dumplings-task/references/task/lifecycle.md#create-the-task-files) for task configuration. Direct hosts can use `New-WinGetManifestPublicationDefinition` and `Invoke-WinGetManifestPublication`; installer files supplied by the task remain borrowed.
+See [task publication bindings](https://github.com/SpecterShell/Dumplings/blob/HEAD/.agents/skills/author-dumplings-task/references/task/lifecycle.md#create-the-task-files) for task configuration. Direct hosts can use `New-WinGetManifestPublicationDefinition` and `Invoke-WinGetManifestPublication`; installer files supplied by the task remain borrowed.
 
 ## License
 

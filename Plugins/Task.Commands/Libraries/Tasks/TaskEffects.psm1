@@ -139,7 +139,7 @@ function Register-DumplingsTaskDeliveryProvider {
   #>
   [CmdletBinding()]
   param (
-    [Parameter(Mandatory)][ValidateSet('Legacy', 'Publication')][string]$Kind,
+    [Parameter(Mandatory)][ValidateSet('Publication')][string]$Kind,
     [Parameter(Mandatory)][Collections.IDictionary]$Handlers
   )
 
@@ -158,7 +158,7 @@ function Get-DumplingsTaskDeliveryProvider {
     Retrieve a registered task delivery provider by kind for the current runspace.
   #>
   [CmdletBinding()]
-  param ([Parameter(Mandatory)][ValidateSet('Legacy', 'Publication')][string]$Kind)
+  param ([Parameter(Mandatory)][ValidateSet('Publication')][string]$Kind)
 
   $Provider = $null
   if ($Script:TaskDeliveryProviderRegistry.TryGetValue($Kind, [ref]$Provider)) {
@@ -167,12 +167,26 @@ function Get-DumplingsTaskDeliveryProvider {
   return $null
 }
 
+function Test-TaskEffectKey {
+  param ($Target, [string]$Name)
+
+  if ($Target -is [Collections.IDictionary]) {
+    return ([Collections.IDictionary]$Target).Contains($Name)
+  }
+  return $false
+}
+
 function Get-TaskEffectField {
   param ($Context, [string]$Name)
 
-  if ($Context -is [Collections.IDictionary]) { return , $Context[$Name] }
+  if ($null -eq $Context) { return $null }
+  if ($Context -is [Collections.IDictionary]) {
+    if (([Collections.IDictionary]$Context).Contains($Name)) { return , $Context[$Name] }
+    return $null
+  }
   $Property = $Context.PSObject.Properties[$Name]
   if ($Property) { return , $Property.Value }
+  return $null
 }
 
 function Write-TaskEffectConsole {
@@ -246,7 +260,7 @@ function Register-DumplingsInstallerVerification {
   )
 
   $TaskConfig = Get-TaskEffectField $Context Config
-  $VerConfig = if ($TaskConfig -is [Collections.IDictionary] -and $TaskConfig.Contains('InstallerVerification')) {
+  $VerConfig = if (Test-TaskEffectKey $TaskConfig 'InstallerVerification') {
     $TaskConfig['InstallerVerification']
   } else { $null }
   $TaskPath = [string](Get-TaskEffectField $Context Path)
@@ -285,7 +299,7 @@ function Register-DumplingsInstallerVerification {
       Add-Member -InputObject $Context -MemberType NoteProperty -Name InstallerVerifications -Value $Registry -Force
     }
   }
-  if ($Registry.Contains($Spec.InstallerUrl)) {
+  if (Test-TaskEffectKey $Registry $Spec.InstallerUrl) {
     $Existing = $Registry[$Spec.InstallerUrl]
     if ($Existing.PolicyDigest -cne $Spec.PolicyDigest) {
       throw "Conflicting installer verification registration for '$($Spec.InstallerUrl)'."
@@ -330,18 +344,26 @@ function Get-TaskEffectView {
   } else {
     Copy-InstallerOrdinalDictionary $CtxVerifications
   }
-  $ContextScriptPath = [string](Get-TaskEffectField $Context ScriptPath)
-  $HasDiskOwner = -not [string]::IsNullOrWhiteSpace($ContextScriptPath) -and ($Context.PSObject.Properties['TaskData'] -or ($Context -is [Collections.IDictionary] -and $Context.Contains('TaskData')))
+  $HasExplicitStateOwner = (Test-TaskEffectKey $Context 'StateOwner') -or ($null -ne $Context.PSObject.Properties['StateOwner'])
+  $ResolvedStateOwner = if ($HasExplicitStateOwner) { Get-TaskEffectField $Context StateOwner } else { $Context }
+  $ContextScriptText = [string](Get-TaskEffectField $ResolvedStateOwner ScriptText)
+  $ContextScriptPath = [string](Get-TaskEffectField $ResolvedStateOwner ScriptPath)
+  $ContextPath = [string](Get-TaskEffectField $Context Path)
+  $OwnerPath = [string](Get-TaskEffectField $ResolvedStateOwner Path)
+  $HasDiskOwner = $null -ne $ResolvedStateOwner -and
+    [string]::IsNullOrWhiteSpace($ContextScriptText) -and
+    (-not [string]::IsNullOrWhiteSpace($ContextScriptPath) -or -not [string]::IsNullOrWhiteSpace($OwnerPath)) -and
+    ($ResolvedStateOwner.PSObject.Properties['TaskData'] -or (Test-TaskEffectKey $ResolvedStateOwner 'TaskData'))
   $IsSecondarySubmission = [bool](
     $Arguments.ContainsKey('CurrentState') -or
-    ($HasSubmissionOverrides -and $Arguments['SubmissionOptions'].Contains('WinGetIdentifier'))
+    ($HasSubmissionOverrides -and (Test-TaskEffectKey $Arguments['SubmissionOptions'] 'WinGetIdentifier'))
   )
   $SharedResults = Get-TaskEffectField $Context PublicationResults
   if ($null -eq $SharedResults) { $SharedResults = [Collections.Generic.List[object]]::new() }
   $View = [pscustomobject]@{
-    Name                   = $Context.Name; Config = $EffectiveConfig; Path = $Context.Path
+    Name                   = Get-TaskEffectField $Context Name; Config = $EffectiveConfig; Path = $ContextPath
     ScriptPath             = if ($HasDiskOwner -and -not $IsSecondarySubmission) { $ContextScriptPath } else { $null }
-    StateOwner             = if ($HasDiskOwner -and -not $IsSecondarySubmission) { $Context } else { $null }
+    StateOwner             = if ($HasDiskOwner -and -not $IsSecondarySubmission) { $ResolvedStateOwner } else { $null }
     IsSecondarySubmission  = $IsSecondarySubmission
     SnapshotId             = if (-not $IsSecondarySubmission) { Get-TaskEffectField $Context SnapshotId } else { $null }
     ParentTask             = Get-TaskEffectField $Context ParentTask
@@ -351,7 +373,7 @@ function Get-TaskEffectView {
     CurrentState           = $ViewCurrentState
     LastState              = Copy-Object ($Prior ?? @{})
     InstallerFiles         = $ViewFiles
-    InstallerFileEvidence  = $Context.InstallerFileEvidence
+    InstallerFileEvidence  = Get-TaskEffectField $Context InstallerFileEvidence
     InstallerVerifications = $ViewVerifications
     InstallerSignatureRecords = [ordered]@{}; InstallerSignatureFiles = @{}; InstallerSignatureSources = @{}
     WrittenStatePath       = $null
@@ -525,13 +547,23 @@ function Write-DumplingsTaskState {
     [AllowNull()][Collections.IDictionary]$LastState,
     [ValidateNotNull()][Collections.IDictionary]$InstallerFiles
   )
-  $UseSnapshots = $Context.Config.StateFormat -eq 2
-  if ($UseSnapshots -and (-not $Global:DumplingsPreference.EnableWrite -or $Global:DumplingsPreference['Dry'])) { return }
+  if (-not $Global:DumplingsPreference.EnableWrite -or $Global:DumplingsPreference['Dry']) { return }
+  $ScriptText = Get-TaskEffectField $Context ScriptText
+  if (-not [string]::IsNullOrWhiteSpace([string]$ScriptText)) {
+    Write-Log -Object "Skipping state write for script-text task '$($Context.Name)'" -Level Verbose
+    return
+  }
+  $TaskPath = Get-TaskEffectField $Context Path
+  $ScriptPath = Get-TaskEffectField $Context ScriptPath
+  if ([string]::IsNullOrWhiteSpace([string]$TaskPath) -and [string]::IsNullOrWhiteSpace([string]$ScriptPath)) {
+    Write-Log -Object "Skipping state write for in-memory task '$($Context.Name)' (no task directory)" -Level Verbose
+    return
+  }
   $Task = Get-TaskEffectView $Context $PSBoundParameters
-  $TaskVerConfig = if ($Task.Config -is [Collections.IDictionary] -and $Task.Config.Contains('InstallerVerification')) { $Task.Config['InstallerVerification'] } else { $null }
+  $TaskVerConfig = if (Test-TaskEffectKey $Task.Config 'InstallerVerification') { $Task.Config['InstallerVerification'] } else { $null }
   $TaskVerifications = Get-TaskEffectField $Task InstallerVerifications
   if ($null -ne $TaskVerConfig -or ($null -ne $TaskVerifications -and $TaskVerifications.Count -gt 0)) {
-    $RawAcq = if ($Task.Config -is [Collections.IDictionary] -and $Task.Config.Contains('WinGetInstallerAcquisitionPolicy')) {
+    $RawAcq = if (Test-TaskEffectKey $Task.Config 'WinGetInstallerAcquisitionPolicy') {
       [string]$Task.Config['WinGetInstallerAcquisitionPolicy']
     } else { '' }
     $AcquisitionPolicy = Resolve-InstallerAcquisitionPolicy -Policy $RawAcq
@@ -559,31 +591,7 @@ function Write-DumplingsTaskState {
     }
   }
   Register-PackageTaskCachedInstallerSignature -Task $Task -Logger (New-DumplingsTaskLogger -Context $Task)
-  if (-not $Global:DumplingsPreference.EnableWrite) { return }
-  if ([string]::IsNullOrWhiteSpace([string]$Context.Path)) {
-    Write-Log -Object "Skipping state write for in-memory task '$($Context.Name)' (no task directory)" -Level Verbose
-    return
-  }
-
-  if ($UseSnapshots) {
-    Write-DumplingsTaskSnapshot -Context $Context -CurrentState $Task.CurrentState
-    return
-  }
-
-  $Stamp = Get-Date -AsUTC -Format "yyyyMMdd'T'HHmmss'Z'"
-  $LogName = "Log_${Stamp}.yaml"
-  $LogPath = Join-Path $Context.Path $LogName
-  # Two explicit writes in the same second must not share a late-signature destination.
-  if (Test-Path -LiteralPath $LogPath) {
-    $LogName = "Log_${Stamp}_$([IO.Path]::GetRandomFileName()).yaml"
-    $LogPath = Join-Path $Context.Path $LogName
-  }
-  Write-Log -Object "Writing current state to log file ${LogPath}"
-  $Task.CurrentState | ConvertTo-Yaml -OutFile $LogPath -ErrorAction Stop
-  $StatePath = Join-Path $Context.Path 'State.yaml'
-  Write-Log -Object "Linking current state to the latest log file ${StatePath}"
-  $null = New-Item -Path $StatePath -ItemType SymbolicLink -Value $LogName -Force -ErrorAction Stop
-  $Task.WrittenStatePath = $LogPath
+  Write-DumplingsTaskSnapshot -Context $Context -CurrentState $Task.CurrentState
 }
 
 function Get-DumplingsTaskMessageTransports {
@@ -649,7 +657,7 @@ function Get-DumplingsTaskTransportDedupState {
   )
 
   $Map = Get-TaskEffectField $Context LastQueuedByTransport
-  if ($Map -is [Collections.IDictionary] -and $Map.Contains($Transport)) {
+  if (Test-TaskEffectKey $Map $Transport) {
     return $Map[$Transport]
   }
   if ($IsPrimary) {
@@ -690,13 +698,13 @@ function Set-DumplingsTaskTransportDedupState {
   }
   $Map[$Transport] = $Entry
   if ($IsPrimary) {
-    if ($Context.PSObject.Properties['LastQueuedTicket'] -or ($Context -is [Collections.IDictionary] -and $Context.Contains('LastQueuedTicket'))) {
+    if ($Context.PSObject.Properties['LastQueuedTicket'] -or (Test-TaskEffectKey $Context 'LastQueuedTicket')) {
       $Context.LastQueuedTicket = $Ticket
     }
-    if ($Context.PSObject.Properties['LastQueuedSessionKey'] -or ($Context -is [Collections.IDictionary] -and $Context.Contains('LastQueuedSessionKey'))) {
+    if ($Context.PSObject.Properties['LastQueuedSessionKey'] -or (Test-TaskEffectKey $Context 'LastQueuedSessionKey')) {
       $Context.LastQueuedSessionKey = $SessionKey
     }
-    if ($Context.PSObject.Properties['LastQueuedMessage'] -or ($Context -is [Collections.IDictionary] -and $Context.Contains('LastQueuedMessage'))) {
+    if ($Context.PSObject.Properties['LastQueuedMessage'] -or (Test-TaskEffectKey $Context 'LastQueuedMessage')) {
       $Context.LastQueuedMessage = $Message
     }
   }
@@ -734,7 +742,7 @@ function Send-DumplingsTaskMessage {
   $Custom = $PSCmdlet.ParameterSetName -eq 'Custom'
   if (-not $Custom) {
     $TaskConfig = Get-TaskEffectField $Context Config
-    $TaskVerConfig = if ($TaskConfig -is [Collections.IDictionary] -and $TaskConfig.Contains('InstallerVerification')) { $TaskConfig['InstallerVerification'] } else { $null }
+    $TaskVerConfig = if (Test-TaskEffectKey $TaskConfig 'InstallerVerification') { $TaskConfig['InstallerVerification'] } else { $null }
     $TaskVerifications = Get-TaskEffectField $Context InstallerVerifications
     if ($null -ne $TaskVerConfig -or ($null -ne $TaskVerifications -and $TaskVerifications.Count -gt 0)) {
       $EffectiveVerifications = if ($PSBoundParameters.ContainsKey('CurrentState') -and $null -ne $TaskVerifications) {
@@ -824,7 +832,7 @@ function Reset-DumplingsTaskMessage {
   param ([Parameter(Mandatory)]$Context)
 
   $Context.MessageSessionGeneration++
-  if ($Context.PSObject.Properties['MessageSession'] -or ($Context -is [Collections.IDictionary] -and $Context.Contains('MessageSession'))) {
+  if ($Context.PSObject.Properties['MessageSession'] -or (Test-TaskEffectKey $Context 'MessageSession')) {
     $Context.MessageSession = [Collections.Generic.List[Tuple[string, long]]]::new()
   }
   $Map = Get-TaskEffectField $Context LastQueuedByTransport
@@ -858,143 +866,70 @@ function Submit-DumplingsTaskManifest {
   )
   if (-not $Global:DumplingsPreference.EnableSubmit) { return }
   $EffectiveConfig = Get-TaskEffectConfigView -Context $Context -SubmissionOptions $SubmissionOptions
-  if (-not ($EffectiveConfig.Contains('WinGetPackageIdentifier') -or $EffectiveConfig.Contains('WinGetIdentifier'))) { return }
+  if (-not (Test-TaskEffectKey $EffectiveConfig 'WinGetIdentifier')) { return }
   $Bindings = Get-TaskEffectField $Context Services
   $HasExplicitOverridePubs = $PSBoundParameters.ContainsKey('OverridePublications') -and $null -ne $OverridePublications
-  if ($HasExplicitOverridePubs -or ($Bindings -and $Bindings.Keys -ccontains 'publish')) {
-    $PubProvider = Get-DumplingsTaskDeliveryProvider -Kind 'Publication'
-    if (-not $PubProvider -or -not $PubProvider.Contains('InvokePublication') -or -not $PubProvider.Contains('SaveReceipt')) {
-      throw 'No publication delivery provider is registered for bound task publications.'
-    }
-    $SelectedPubs = if ($HasExplicitOverridePubs) {
-      @($OverridePublications | Where-Object { $null -ne $_ })
-    } elseif ($PubProvider.Contains('SelectPublications')) {
-      @(& $PubProvider['SelectPublications'] @($Bindings['publish']) $EffectiveConfig)
-    } else {
-      @($Bindings['publish'])
-    }
-    # An explicit empty selection disables publication, rather than falling back
-    # to global repository preferences. Each target gets an independent view.
-    $Task = Get-TaskEffectView $Context $PSBoundParameters
-    $Failures = [Collections.Generic.List[Exception]]::new()
-    foreach ($Publication in $SelectedPubs) {
-      try {
-        $SkipAnalysis = $Global:DumplingsPreference.SkipInstallerAnalysis -or $EffectiveConfig.SkipInstallerAnalysis
-        $OutputRoot = Get-Variable DumplingsOutput -Scope Global -ValueOnly -ErrorAction Ignore
-        $OutputRoot ??= Join-Path $PWD 'Outputs'
-        $OutputPath = Join-Path (Join-Path (Join-Path $OutputRoot 'WinGet') $Task.Name) $Publication.Id
-        $Result = & $PubProvider['InvokePublication'] $Publication $Task ([bool]$Global:DumplingsPreference['Dry']) $OutputPath ([bool]$SkipAnalysis) (New-DumplingsTaskLogger -Context $Task) ([bool]$IsRecovery)
-        if ($Result -is [Collections.IDictionary]) {
-          $BaseTaskId = Get-PackageTaskIdentifier -Config $Context.Config
-          if (-not $Result.Contains('TaskPackageIdentifier') -and -not [string]::IsNullOrWhiteSpace($BaseTaskId)) {
-            $Result['TaskPackageIdentifier'] = $BaseTaskId
-          }
-          if (-not $Result.Contains('IsSecondarySubmission')) {
-            $Result['IsSecondarySubmission'] = [bool](Get-TaskEffectField $Task IsSecondarySubmission)
-          }
-        }
-        $Results = Get-TaskEffectField $Task PublicationResults
-        if ($null -ne $Results) { $Results.Add($Result) }
-        & $PubProvider['SaveReceipt'] $Task $Result
-        $Link = if ($Result['PullRequestUrl']) { " - $($Result.PullRequestUrl)" } else { '' }
-        Write-DumplingsTaskLog -Context $Task -Message "Publication '$($Publication.Id)': $($Result.Status)$Link" -Level Info
-      } catch {
-        $Failures.Add($_.Exception)
-        $Results = Get-TaskEffectField $Task PublicationResults
-        if ($null -ne $Results) {
-          $FailedPkgId = Get-PackageTaskIdentifier -Config $EffectiveConfig
-          $FailedVer = [string]($Task.CurrentState['RealVersion'] ?? $Task.CurrentState['Version'])
-          $BaseTaskId = Get-PackageTaskIdentifier -Config $Context.Config
-          $Results.Add([ordered]@{
-              TargetId              = [string]$Publication.Id
-              PackageIdentifier     = $FailedPkgId
-              PackageVersion        = $FailedVer
-              SourceVersion         = [string]$Task.CurrentState['Version']
-              TaskPackageIdentifier = $BaseTaskId
-              IsSecondarySubmission = [bool](Get-TaskEffectField $Task IsSecondarySubmission)
-              Status                = 'Failed'
-              Error                 = [string]$_.Exception.Message
-            })
-        }
-        Write-DumplingsTaskWarning -Context $Task -Message "Publication '$($Publication.Id)' failed" -ErrorRecord $_
-      }
-    }
-    if ($Failures.Count) { throw [AggregateException]::new('One or more manifest publications failed; successful target receipts were retained.', $Failures) }
-    return
+  if (-not $HasExplicitOverridePubs -and -not ($Bindings -and $Bindings.Keys -ccontains 'publish')) {
+    throw 'No manifest publication services are bound to Task.Package (publish).'
   }
-  [string]$Identifier = Get-PackageTaskIdentifier -Config $EffectiveConfig
-  if ([string]::IsNullOrWhiteSpace($Identifier)) { throw 'The effective WinGet submission identifier is null or empty' }
-  $LegacyProvider = Get-DumplingsTaskDeliveryProvider -Kind 'Legacy'
-  if (-not $LegacyProvider -or -not $LegacyProvider.Contains('SendManifest')) {
-    throw 'No legacy manifest submission provider is registered.'
+  $PubProvider = Get-DumplingsTaskDeliveryProvider -Kind 'Publication'
+  if (-not $PubProvider -or -not (Test-TaskEffectKey $PubProvider 'InvokePublication') -or -not (Test-TaskEffectKey $PubProvider 'SaveReceipt')) {
+    throw 'No publication delivery provider is registered for bound task publications.'
   }
+  $SelectedPubs = if ($HasExplicitOverridePubs) {
+    @($OverridePublications | Where-Object { $null -ne $_ })
+  } elseif (Test-TaskEffectKey $PubProvider 'SelectPublications') {
+    @(& $PubProvider['SelectPublications'] @($Bindings['publish']) $EffectiveConfig)
+  } else {
+    @($Bindings['publish'])
+  }
+  # An explicit empty selection disables publication. Each target gets an independent view.
   $Task = Get-TaskEffectView $Context $PSBoundParameters
-  $IsDynamic = [bool](Get-TaskEffectField $Context IsDynamic)
-  $ParentTask = Get-TaskEffectField $Context ParentTask
-  $AllowOwners = if ($IsDynamic -and -not [string]::IsNullOrWhiteSpace([string]$ParentTask)) { @([string]$ParentTask) } else { @() }
-
-  # During coexistence/reverse cutover, acquire the unified physical destination claim key
-  # so Legacy and WinGet.Publication always contend on the exact same destination claim!
-  $UnifiedClaimKey = $null
-  $PubProviderForClaim = Get-DumplingsTaskDeliveryProvider -Kind 'Publication'
-  if ($LegacyProvider.Contains('GetRepository') -and $PubProviderForClaim -and $PubProviderForClaim.Contains('GetDestinationClaimKey')) {
+  $Failures = [Collections.Generic.List[Exception]]::new()
+  foreach ($Publication in $SelectedPubs) {
     try {
-      $LegacyRepo = & $LegacyProvider['GetRepository'] $EffectiveConfig $false
-      if ($LegacyRepo -and -not [string]::IsNullOrWhiteSpace([string]$LegacyRepo['UpstreamOwner']) -and -not [string]::IsNullOrWhiteSpace([string]$LegacyRepo['UpstreamName'])) {
-        $UnifiedClaimKey = & $PubProviderForClaim['GetDestinationClaimKey'] 'GitHub' ([string]$LegacyRepo['UpstreamOwner']) ([string]$LegacyRepo['UpstreamName']) '' ([string]$LegacyRepo['RootPath']) $Identifier 'PullRequest' ([string]$LegacyRepo['UpstreamBranch'])
-      }
-    } catch { $UnifiedClaimKey = $null }
-  }
-  $UnifiedClaimAcquired = $false
-  if (-not [string]::IsNullOrWhiteSpace($UnifiedClaimKey) -and (Get-Command -Name 'Request-DumplingsClaim' -ErrorAction Ignore)) {
-    $UnifiedClaimResult = Request-DumplingsClaim -Namespace 'winget.destination' -Key $UnifiedClaimKey -Owner $Context.Name -AllowOwner $AllowOwners
-    if (-not [bool]$UnifiedClaimResult['Acquired']) {
-      $Owner = [string]$UnifiedClaimResult['Owner']
-      Write-DumplingsTaskLog -Context $Task -Message "Skipping WinGet submission for ${Identifier}; task '${Owner}' already owns the submission claim" -Level Warning
-      return
-    }
-    $UnifiedClaimAcquired = $true
-  }
-
-  if (-not $UnifiedClaimAcquired) {
-    if ((Get-Command -Name Test-DumplingsCoordinatorRpc -ErrorAction Ignore) -and (Test-DumplingsCoordinatorRpc)) {
-      $ClaimResult = if ($LegacyProvider.Contains('RequestClaim')) {
-        & $LegacyProvider['RequestClaim'] $Identifier $Context.Name $AllowOwners $Global:DumplingsStorage
-      } else {
-        Invoke-DumplingsCoordinatorRpc -Method 'core.claim.acquire' -Params @{
-          Namespace  = 'winget.submission'
-          Key        = $Identifier
-          Owner      = $Context.Name
-          AllowOwner = $AllowOwners
+      $ConfigSkipAnalysis = if (Test-TaskEffectKey $EffectiveConfig 'SkipInstallerAnalysis') { [bool]$EffectiveConfig['SkipInstallerAnalysis'] } else { $false }
+      $SkipAnalysis = [bool]$Global:DumplingsPreference['SkipInstallerAnalysis'] -or $ConfigSkipAnalysis
+      $OutputRoot = Get-Variable DumplingsOutput -Scope Global -ValueOnly -ErrorAction Ignore
+      $OutputRoot ??= Join-Path $PWD 'Outputs'
+      $OutputPath = Join-Path (Join-Path (Join-Path $OutputRoot 'WinGet') $Task.Name) $Publication.Id
+      $Result = & $PubProvider['InvokePublication'] $Publication $Task ([bool]$Global:DumplingsPreference['Dry']) $OutputPath ([bool]$SkipAnalysis) (New-DumplingsTaskLogger -Context $Task) ([bool]$IsRecovery)
+      if ($Result -is [Collections.IDictionary]) {
+        $BaseTaskId = Get-PackageTaskIdentifier -Config $Context.Config
+        if (-not (Test-TaskEffectKey $Result 'TaskPackageIdentifier') -and -not [string]::IsNullOrWhiteSpace($BaseTaskId)) {
+          $Result['TaskPackageIdentifier'] = $BaseTaskId
+        }
+        if (-not (Test-TaskEffectKey $Result 'IsSecondarySubmission')) {
+          $Result['IsSecondarySubmission'] = [bool](Get-TaskEffectField $Task IsSecondarySubmission)
         }
       }
-      if (-not [bool]$ClaimResult['Acquired']) {
-        $Owner = [string]$ClaimResult['Owner']
-        Write-DumplingsTaskLog -Context $Task -Message "Skipping WinGet submission for ${Identifier}; task '${Owner}' already owns the submission claim" -Level Warning
-        return
+      $Results = Get-TaskEffectField $Task PublicationResults
+      if ($null -ne $Results) { $Results.Add($Result) }
+      & $PubProvider['SaveReceipt'] $Task $Result
+      $Link = if ($Result['PullRequestUrl']) { " - $($Result.PullRequestUrl)" } else { '' }
+      Write-DumplingsTaskLog -Context $Task -Message "Publication '$($Publication.Id)': $($Result.Status)$Link" -Level Info
+    } catch {
+      $Failures.Add($_.Exception)
+      $Results = Get-TaskEffectField $Task PublicationResults
+      if ($null -ne $Results) {
+        $FailedPkgId = Get-PackageTaskIdentifier -Config $EffectiveConfig
+        $FailedVer = [string]($Task.CurrentState['RealVersion'] ?? $Task.CurrentState['Version'])
+        $BaseTaskId = Get-PackageTaskIdentifier -Config $Context.Config
+        $Results.Add([ordered]@{
+            TargetId              = [string]$Publication.Id
+            PackageIdentifier     = $FailedPkgId
+            PackageVersion        = $FailedVer
+            SourceVersion         = [string]$Task.CurrentState['Version']
+            TaskPackageIdentifier = $BaseTaskId
+            IsSecondarySubmission = [bool](Get-TaskEffectField $Task IsSecondarySubmission)
+            Status                = 'Failed'
+            Error                 = [string]$_.Exception.Message
+          })
       }
-    } else {
-      $Claims = if ($LegacyProvider.Contains('GetClaimRegistry')) {
-        & $LegacyProvider['GetClaimRegistry'] $Global:DumplingsStorage
-      } elseif ($Global:DumplingsStorage) {
-        $Global:DumplingsStorage['__DumplingsWinGetSubmissionClaims']
-      } else { $null }
-      if ($Claims -isnot [Collections.Concurrent.ConcurrentDictionary[string, string]]) { throw 'The runner-wide WinGet submission claim registry is unavailable or invalid' }
-
-      [string]$Owner = $null
-      if (-not $Claims.TryAdd($Identifier, $Context.Name)) {
-        $null = $Claims.TryGetValue($Identifier, [ref]$Owner)
-        $OwnedByParent = $IsDynamic -and -not [string]::IsNullOrWhiteSpace([string]$ParentTask) -and $Owner -ceq [string]$ParentTask
-        if ($Owner -cne $Context.Name -and -not $OwnedByParent) {
-          Write-DumplingsTaskLog -Context $Task -Message "Skipping WinGet submission for ${Identifier}; task '${Owner}' already owns the submission claim" -Level Warning
-          return
-        }
-      }
+      Write-DumplingsTaskWarning -Context $Task -Message "Publication '$($Publication.Id)' failed" -ErrorRecord $_
     }
   }
-  Write-DumplingsTaskLog -Context $Task -Message 'Submitting WinGet manifests' -Level Info
-  $SkipAnalysis = $Global:DumplingsPreference.SkipInstallerAnalysis -or $EffectiveConfig.SkipInstallerAnalysis
-  & $LegacyProvider['SendManifest'] $Task ([bool]$SkipAnalysis) (New-DumplingsTaskLogger -Context $Task)
+  if ($Failures.Count) { throw [AggregateException]::new('One or more manifest publications failed; successful target receipts were retained.', $Failures) }
 }
 
 function Resume-DumplingsTaskSubmission {
@@ -1019,10 +954,13 @@ function Resume-DumplingsTaskSubmission {
   )
 
   $Preference = $Global:DumplingsPreference
-  if ($Context.Config.StateFormat -ne 2 -or $Preference['Dry'] -or !$Context.SnapshotId -or
+  if ($Preference['Dry'] -or !$Context.SnapshotId -or
     $SourceVersion -cne $Context.LastState.Version -or !$Context.LastState.FullSubmissionIntent) { return $false }
   $Intent = $Context.LastState.FullSubmissionIntent
-  $SavedSubOptions = if ($Intent -is [Collections.IDictionary] -and $Intent.Contains('SubmissionOptions') -and $Intent['SubmissionOptions'] -is [Collections.IDictionary] -and $Intent['SubmissionOptions'].Count -gt 0) {
+  if (-not (Test-TaskEffectKey $Intent 'PublicationBindings')) {
+    throw 'Legacy repository-scoped FullSubmissionIntent is no longer supported.'
+  }
+  $SavedSubOptions = if ((Test-TaskEffectKey $Intent 'SubmissionOptions') -and $Intent['SubmissionOptions'] -is [Collections.IDictionary] -and $Intent['SubmissionOptions'].Count -gt 0) {
     $Intent['SubmissionOptions']
   } else { $null }
   $EffectiveConfigForIntent = if ($null -ne $SavedSubOptions) {
@@ -1030,125 +968,77 @@ function Resume-DumplingsTaskSubmission {
   } else {
     $Context.Config
   }
-  $ReferenceId = $EffectiveConfigForIntent['WinGetPackageIdentifier'] ?? $EffectiveConfigForIntent['WinGetIdentifier']
+  $ReferenceId = $EffectiveConfigForIntent['WinGetIdentifier']
   $ExpectedId = Get-PackageTaskIdentifier -Config $EffectiveConfigForIntent
   $ExpectedVer = [string]($Context.LastState.RealVersion ?? $Context.LastState.Version)
 
-  # Dispatch strictly by saved intent shape so BOTH legacy -> publication and publication -> legacy
-  # transitions recover outstanding intents cleanly!
-  if ($Intent -is [Collections.IDictionary] -and $Intent.Contains('PublicationBindings')) {
-    if ($Intent.ReferenceIdentifier -cne $ReferenceId -or $Intent.PackageIdentifier -cne $ExpectedId -or $Intent.PackageVersion -cne $ExpectedVer) {
-      throw 'The saved publication submission intent does not match the current WinGet profile.'
-    }
-    $SavedBindings = @($Intent['PublicationBindings'] | Where-Object { $null -ne $_ })
-    if ($SavedBindings.Count -eq 0) { return $false }
+  if ($Intent.ReferenceIdentifier -cne $ReferenceId -or $Intent.PackageIdentifier -cne $ExpectedId -or $Intent.PackageVersion -cne $ExpectedVer) {
+    throw 'The saved publication submission intent does not match the current WinGet profile.'
+  }
+  $SavedBindings = @($Intent['PublicationBindings'] | Where-Object { $null -ne $_ })
+  if ($SavedBindings.Count -eq 0) { return $false }
 
-    $PubProvider = Get-DumplingsTaskDeliveryProvider -Kind 'Publication'
-    if (-not $PubProvider -or -not $PubProvider.Contains('GetIceBinding')) {
-      throw 'No publication delivery provider is registered for recovering saved publication intents.'
-    }
-    $Services = Get-TaskEffectField $Context Services
-    $AvailableByKey = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
-    $AmbiguousKeys = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-    foreach ($RoleName in 'publish', 'recoveryPublish') {
-      $BoundList = $null
-      if ($Services -is [Collections.Generic.IReadOnlyDictionary[string, object]]) {
-        $null = $Services.TryGetValue($RoleName, [ref]$BoundList)
-      } elseif ($Services -is [Collections.IDictionary] -and $Services.Contains($RoleName)) {
-        $BoundList = $Services[$RoleName]
+  $PubProvider = Get-DumplingsTaskDeliveryProvider -Kind 'Publication'
+  if (-not $PubProvider -or -not (Test-TaskEffectKey $PubProvider 'GetIceBinding')) {
+    throw 'No publication delivery provider is registered for recovering saved publication intents.'
+  }
+  $Services = Get-TaskEffectField $Context Services
+  $AvailableByKey = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+  $AmbiguousKeys = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  $BoundList = $null
+  if ($Services -is [Collections.Generic.IReadOnlyDictionary[string, object]]) {
+    $null = $Services.TryGetValue('publish', [ref]$BoundList)
+  } elseif (Test-TaskEffectKey $Services 'publish') {
+    $BoundList = $Services['publish']
+  }
+  foreach ($Pub in @($BoundList)) {
+    if ($null -eq $Pub) { continue }
+    try {
+      $B = & $PubProvider['GetIceBinding'] $Pub
+      $K = ConvertTo-Json -InputObject @($B.Mode, $B.Writer.Kind, [string]$B.Writer.RepositoryId, $B.Writer.ManifestPath, $B.Destination.Kind, [string]$B.Destination.RepositoryId, $B.Destination.ManifestPath, $B.BaseRef) -Compress
+      if ($AvailableByKey.ContainsKey($K)) {
+        if (-not [object]::ReferenceEquals($AvailableByKey[$K], $Pub) -and [string]$AvailableByKey[$K].Id -cne [string]$Pub.Id) {
+          $null = $AmbiguousKeys.Add($K)
+        }
+      } else {
+        $AvailableByKey[$K] = $Pub
       }
-      foreach ($Pub in @($BoundList)) {
-        if ($null -eq $Pub) { continue }
-        try {
-          $B = & $PubProvider['GetIceBinding'] $Pub
-          $K = ConvertTo-Json -InputObject @($B.Mode, $B.Writer.Kind, [string]$B.Writer.RepositoryId, $B.Writer.ManifestPath, $B.Destination.Kind, [string]$B.Destination.RepositoryId, $B.Destination.ManifestPath, $B.BaseRef) -Compress
-          if ($AvailableByKey.ContainsKey($K)) {
-            if (-not [object]::ReferenceEquals($AvailableByKey[$K], $Pub) -and [string]$AvailableByKey[$K].Id -cne [string]$Pub.Id) {
-              $null = $AmbiguousKeys.Add($K)
-            }
-          } else {
-            $AvailableByKey[$K] = $Pub
-          }
-        } catch { $null = $_ }
-      }
-    }
-
-    $SettledStatuses = @('Submitted', 'AlreadyPublished', 'UpdatedPullRequest', 'ExistingPullRequest', 'Committed', 'Unchanged')
-    $SavedReceipts = if ($Context.TaskData -is [Collections.IDictionary] -and $Context.TaskData['Publications'] -is [Collections.IDictionary]) {
-      @($Context.TaskData['Publications'].psbase.Values)
-    } else { @() }
-
-    $UnsettledPubs = [Collections.Generic.List[object]]::new()
-    foreach ($Binding in $SavedBindings) {
-      $BKey = ConvertTo-Json -InputObject @($Binding.Mode, $Binding.Writer.Kind, [string]$Binding.Writer.RepositoryId, $Binding.Writer.ManifestPath, $Binding.Destination.Kind, [string]$Binding.Destination.RepositoryId, $Binding.Destination.ManifestPath, $Binding.BaseRef) -Compress
-      $Confirmed = @($SavedReceipts | Where-Object {
-          $_.SnapshotId -eq $Context.SnapshotId -and
-          $_.PackageIdentifier -ceq $Intent.PackageIdentifier -and
-          $_.PackageVersion -ceq $Intent.PackageVersion -and
-          $_.Status -cin $SettledStatuses -and
-          (ConvertTo-Json -InputObject @($_.Mode, $_.Writer.Kind, [string]$_.Writer.RepositoryId, $_.Writer.ManifestPath, $_.Destination.Kind, [string]$_.Destination.RepositoryId, $_.Destination.ManifestPath, $_.BaseRef) -Compress) -ceq $BKey
-        })
-      if ($Confirmed.Count -gt 0) { continue }
-      if ($AmbiguousKeys.Contains($BKey)) {
-        throw "The saved publication submission intent matches multiple bound publications for '$BKey'."
-      }
-      if (-not $AvailableByKey.ContainsKey($BKey)) {
-        throw "The saved publication submission intent requires a bound publication matching '$BKey'."
-      }
-      $UnsettledPubs.Add($AvailableByKey[$BKey])
-    }
-    if ($UnsettledPubs.Count -eq 0) { return $false }
-    if ($Preference['EnableWrite'] -and $Preference['EnableSubmit']) {
-      if (@($Context.LastState.Installer).Count -ne 1 -or $Context.LastState.Installer[0].InstallerUrl -cne $InstallerUrl) {
-        throw 'The saved full submission does not contain the expected version-pinned installer URL.'
-      }
-      $Context.CurrentState = Copy-Object $Context.LastState
-      $ReplayArgs = @{ Context = $Context; IsRecovery = $true; OverridePublications = $UnsettledPubs.ToArray() }
-      if ($null -ne $SavedSubOptions) { $ReplayArgs['SubmissionOptions'] = $SavedSubOptions }
-      Submit-DumplingsTaskManifest @ReplayArgs
-    }
-    return $true
+    } catch { $null = $_ }
   }
 
-  $LegacyProvider = Get-DumplingsTaskDeliveryProvider -Kind 'Legacy'
-  if (-not $LegacyProvider -or -not $LegacyProvider.Contains('GetRepository')) {
-    throw 'No legacy manifest submission provider is registered.'
+  $SettledStatuses = @('Submitted', 'AlreadyPublished', 'UpdatedPullRequest', 'ExistingPullRequest', 'Committed', 'Unchanged')
+  $SavedReceipts = if ($Context.TaskData -is [Collections.IDictionary] -and $Context.TaskData['Publications'] -is [Collections.IDictionary]) {
+    @($Context.TaskData['Publications'].psbase.Values)
+  } else { @() }
+
+  $UnsettledPubs = [Collections.Generic.List[object]]::new()
+  foreach ($Binding in $SavedBindings) {
+    $BKey = ConvertTo-Json -InputObject @($Binding.Mode, $Binding.Writer.Kind, [string]$Binding.Writer.RepositoryId, $Binding.Writer.ManifestPath, $Binding.Destination.Kind, [string]$Binding.Destination.RepositoryId, $Binding.Destination.ManifestPath, $Binding.BaseRef) -Compress
+    $Confirmed = @($SavedReceipts | Where-Object {
+        $_.SnapshotId -eq $Context.SnapshotId -and
+        $_.PackageIdentifier -ceq $Intent.PackageIdentifier -and
+        $_.PackageVersion -ceq $Intent.PackageVersion -and
+        $_.Status -cin $SettledStatuses -and
+        (ConvertTo-Json -InputObject @($_.Mode, $_.Writer.Kind, [string]$_.Writer.RepositoryId, $_.Writer.ManifestPath, $_.Destination.Kind, [string]$_.Destination.RepositoryId, $_.Destination.ManifestPath, $_.BaseRef) -Compress) -ceq $BKey
+      })
+    if ($Confirmed.Count -gt 0) { continue }
+    if ($AmbiguousKeys.Contains($BKey)) {
+      throw "The saved publication submission intent matches multiple bound publications for '$BKey'."
+    }
+    if (-not $AvailableByKey.ContainsKey($BKey)) {
+      throw "The saved publication submission intent requires a bound publication matching '$BKey'."
+    }
+    $UnsettledPubs.Add($AvailableByKey[$BKey])
   }
-  $Repository = & $LegacyProvider['GetRepository'] $EffectiveConfigForIntent $true
-  if ($Intent.ReferenceIdentifier -cne $ReferenceId -or $Intent.PackageIdentifier -cne $ExpectedId -or
-    $Intent.PackageVersion -cne $ExpectedVer -or
-    !(Test-ObjectValueEqual -Left $Intent.Repository -Right $Repository)) {
-    throw 'The saved full submission intent does not match the current WinGet profile.'
-  }
-  $Receipts = $Context.TaskData['Submissions']
-  $Receipt = ${Receipts}?["Log_$($Context.SnapshotId)"]
-  if ($Receipt.PackageIdentifier -ceq $Intent.PackageIdentifier -and $Receipt.PackageVersion -ceq $Intent.PackageVersion -and
-    ($Receipt.Status -in 'NoChanges', 'AlreadyPublished' -or ($Receipt.Status -eq 'Submitted' -and $Receipt.PullRequestNumber -gt 0))) { return $false }
+  if ($UnsettledPubs.Count -eq 0) { return $false }
   if ($Preference['EnableWrite'] -and $Preference['EnableSubmit']) {
     if (@($Context.LastState.Installer).Count -ne 1 -or $Context.LastState.Installer[0].InstallerUrl -cne $InstallerUrl) {
       throw 'The saved full submission does not contain the expected version-pinned installer URL.'
     }
     $Context.CurrentState = Copy-Object $Context.LastState
-    # Acquire the unified destination claim before legacy recovery so it contends cleanly with Publication!
-    $PubProviderForClaim = Get-DumplingsTaskDeliveryProvider -Kind 'Publication'
-    if ($PubProviderForClaim -and $PubProviderForClaim.Contains('GetDestinationClaimKey') -and (Get-Command -Name 'Request-DumplingsClaim' -ErrorAction Ignore)) {
-      $RecClaimKey = & $PubProviderForClaim['GetDestinationClaimKey'] 'GitHub' ([string]$Repository['UpstreamOwner']) ([string]$Repository['UpstreamName']) '' ([string]$Repository['RootPath']) $ExpectedId 'PullRequest' ([string]$Repository['UpstreamBranch'])
-      $RecClaim = Request-DumplingsClaim -Namespace 'winget.destination' -Key $RecClaimKey -Owner $Context.Name
-      if (-not [bool]$RecClaim['Acquired']) {
-        Write-DumplingsTaskLog -Context $Context -Message "Skipping legacy recovery for ${ExpectedId}; task '$($RecClaim.Owner)' already owns the destination claim" -Level Warning
-        return $true
-      }
-    }
-    # Always route a legacy intent to Legacy delivery when available (even if preset switched to Publication).
-    if ($LegacyProvider.Contains('SendManifest')) {
-      $LegacyViewParams = if ($null -ne $SavedSubOptions) { @{ SubmissionOptions = $SavedSubOptions } } else { @{} }
-      $LegacyOnlyView = Get-TaskEffectView $Context $LegacyViewParams
-      & $LegacyProvider['SendManifest'] $LegacyOnlyView ([bool]($Preference['SkipInstallerAnalysis'] -or $EffectiveConfigForIntent['SkipInstallerAnalysis'])) (New-DumplingsTaskLogger -Context $Context)
-    } else {
-      $LegacyReplayArgs = @{ Context = $Context; IsRecovery = $true }
-      if ($null -ne $SavedSubOptions) { $LegacyReplayArgs['SubmissionOptions'] = $SavedSubOptions }
-      Submit-DumplingsTaskManifest @LegacyReplayArgs
-    }
+    $ReplayArgs = @{ Context = $Context; IsRecovery = $true; OverridePublications = $UnsettledPubs.ToArray() }
+    if ($null -ne $SavedSubOptions) { $ReplayArgs['SubmissionOptions'] = $SavedSubOptions }
+    Submit-DumplingsTaskManifest @ReplayArgs
   }
   return $true
 }

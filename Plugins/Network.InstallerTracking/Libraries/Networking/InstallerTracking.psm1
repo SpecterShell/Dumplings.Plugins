@@ -193,61 +193,6 @@ function Invoke-InstallerTrackingProbe {
   return $Response
 }
 
-function Get-InstallerTrackingLegacyRecord {
-  param ($Task, [Collections.IDictionary]$Options)
-  $Mapping = $Options.LegacyState
-  if (-not $Mapping) { return $null }
-  if ($Mapping -isnot [Collections.IDictionary]) { throw 'LegacyState requires a dictionary.' }
-  if ($Mapping.Contains('ValidatorField')) {
-    if ($Mapping.ValidatorField -isnot [string] -or [string]::IsNullOrWhiteSpace($Mapping.ValidatorField) -or $Mapping.ValidatorField -in 'Version', 'RealVersion', 'Installer', 'Locale', 'InstallerTracking', 'ReleaseTime') { throw 'LegacyState.ValidatorField must name a dedicated validator field.' }
-  } elseif ($Options.Validator -ne 'Hash' -or !$Mapping.Contains('InstallerIndex')) {
-    throw 'LegacyState requires ValidatorField, or InstallerIndex alone for Hash tracking.'
-  }
-  if ($Options.Validator -eq 'Auto') { throw 'LegacyState requires an explicit validator, not Auto.' }
-  if ($Task.LastState['InstallerTracking']) { return $null }
-  $OldInstallers = @($Task.LastState.Installer)
-  if ($Mapping.Contains('InstallerIndex')) { $Index = [int]$Mapping.InstallerIndex }
-  elseif ($OldInstallers.Count -eq 1) { $Index = 0 }
-  else { return $null }
-  if ($Index -lt 0 -or $Index -ge $OldInstallers.Count) { return $null }
-  $Old = $OldInstallers[$Index]
-  # Legacy state can identify previous bytes, but cannot prove which request or
-  # version reader produced them. Verify once before trusting the new fast path;
-  # this also catches old multi-architecture scripts that read only one version.
-  $Kind = $Options.Validator
-  $Values = [Collections.Generic.List[string]]::new()
-  if ($Mapping.Contains('ValidatorField')) {
-    $RawField = $null
-    if ($Task.LastState.Contains($Mapping.ValidatorField)) { $RawField = $Task.LastState[$Mapping.ValidatorField] }
-    if ($Kind -eq 'Value') {
-      if ($RawField -is [string]) {
-        $Value = ConvertTo-InstallerTrackingValidator 'Value' $RawField
-        if ($null -ne $Value) { $Values.Add($Value) }
-      } elseif ($RawField -is [Collections.IList]) {
-        foreach ($Raw in $RawField) {
-          $Value = ConvertTo-InstallerTrackingValidator 'Value' $Raw
-          if ($null -ne $Value) { $Values.Add($Value) }
-        }
-      }
-    } else {
-      foreach ($Raw in @($RawField)) {
-        $Value = ConvertTo-InstallerTrackingValidator $Kind $Raw
-        if ($null -ne $Value) { $Values.Add($Value) }
-      }
-    }
-  }
-  $Validator = Get-InstallerTrackingValidator $null $Options
-  $Name = switch ($Kind) { Header { $Options.HeaderName } ETag { 'ETag' } LastModified { 'Last-Modified' } ContentLength { 'Content-Length' } default { $Validator.Name } }
-  return [ordered]@{
-    RequestIdentity       = ''
-    SourceIdentity        = Get-InstallerTrackingDigest ([string]$Old.InstallerUrl)
-    ValidatorKind = $Kind; ValidatorName = $Name; AcceptedValues = $Values.ToArray()
-    Sha256 = [string]$Old.InstallerSha256; Version = [string]$Task.LastState.Version
-    RealVersion           = [string]$Task.LastState['RealVersion']
-    VersionReaderIdentity = ''
-  }
-}
-
 function Get-PackageTaskInstallerUpdate {
   <#
   .SYNOPSIS
@@ -262,7 +207,6 @@ function Get-PackageTaskInstallerUpdate {
     Headers, UserAgent, Proxy, Probe(Uri, Options), Download(Uri, DestinationPath,
     Options), RequestKey, VersionKey, AllowRollback and per-entry Installers overrides.
     Overrides require InstallerIndex; Key disambiguates nonliteral selectors.
-    LegacyState maps ValidatorField and optional old InstallerIndex explicitly. In Hash mode an index alone selects a saved InstallerSha256.
   .PARAMETER Force
     Re-download and read every artifact, ignoring accepted validators and hashes.
   .OUTPUTS
@@ -282,7 +226,7 @@ function Get-PackageTaskInstallerUpdate {
     [DateTimeOffset]$NowUtc = [DateTimeOffset]::UtcNow
   )
 
-  $Allowed = @('Validator', 'ValidatorValue', 'ReadVersion', 'HeaderName', 'SelectValue', 'Method', 'Headers', 'UserAgent', 'Proxy', 'Probe', 'Download', 'RequestKey', 'VersionKey', 'AllowRollback', 'SkipOlderLastModified', 'Installers', 'Key', 'LegacyState', 'InstallerIndex', 'Verification')
+  $Allowed = @('Validator', 'ValidatorValue', 'ReadVersion', 'HeaderName', 'SelectValue', 'Method', 'Headers', 'UserAgent', 'Proxy', 'Probe', 'Download', 'RequestKey', 'VersionKey', 'AllowRollback', 'SkipOlderLastModified', 'Installers', 'Key', 'InstallerIndex', 'Verification')
   foreach ($Name in $Options.Keys) { if ($Name -notin $Allowed -or $Name -eq 'InstallerIndex') { throw "Unknown installer tracking option '$Name'." } }
   $Defaults = @{ Validator = 'Auto'; Method = 'HEAD'; Headers = @{} }
   foreach ($Name in $Options.Keys) { $Defaults[$Name] = $Options[$Name] }
@@ -352,10 +296,10 @@ function Get-PackageTaskInstallerUpdate {
         $Override = $Overrides[$Index]
         if ($Override.Contains('Validator')) {
           if ($Override.Validator -ne 'Value' -and -not $Override.Contains('ValidatorValue')) {
-            $Settings.Remove('ValidatorValue')
+            $null = $Settings.Remove('ValidatorValue')
           } elseif ($Override.Validator -eq 'Value') {
             foreach ($HttpKey in 'Probe', 'HeaderName', 'SelectValue') {
-              if (-not $Override.Contains($HttpKey)) { $Settings.Remove($HttpKey) }
+              if (-not $Override.Contains($HttpKey)) { $null = $Settings.Remove($HttpKey) }
             }
           }
         }
@@ -426,8 +370,7 @@ function Get-PackageTaskInstallerUpdate {
       $Identity = Get-InstallerTrackingRequestIdentity $Uri $Settings
       if ($DownloadIdentities.ContainsKey($CanonicalUrl) -and $DownloadIdentities[$CanonicalUrl] -cne $Identity) { throw 'Different download requests for the same InstallerUrl cannot share InstallerFiles; use distinct artifact URLs.' }
       $DownloadIdentities[$CanonicalUrl] = $Identity
-      $Previous = Get-InstallerTrackingLegacyRecord -Task $Task -Options $Settings
-      if ($Tracking) { $Previous = $Tracking.Artifacts[$Key] }
+      $Previous = if ($Tracking) { $Tracking.Artifacts[$Key] } else { $null }
       if ($null -ne $Previous -and $Previous -isnot [Collections.IDictionary]) { throw 'Malformed installer tracking artifact record.' }
       $Records.Add([pscustomobject]@{
           Key = $Key; InstallerIndex = $Index; Uri = $Uri; CanonicalUrl = $CanonicalUrl; DeclaredSha256 = $DeclaredSha256
@@ -577,7 +520,7 @@ function Get-PackageTaskInstallerUpdate {
             if ([string]$Sha256 -notmatch '^[a-fA-F0-9]{64}$') { $Sha256 = (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash }
             $Response = ConvertFrom-HttpInstallerDownloadResponseHeader -Result $Downloaded -Uri $Record.Uri
             if ($null -eq $Response.StatusCode) { $Response = $null }
-            elseif ($Response.StatusCode -eq 206) { $Response.Headers.Remove('Content-Length') }
+            elseif ($Response.StatusCode -eq 206) { $null = $Response.Headers.Remove('Content-Length') }
           }
           if (!$Settings.Download -and $Response -and $Response.StatusCode -notin 200, 206) { throw 'Downloaded installer response did not have an accepted HTTP success status.' }
           if ($IdentityBefore -cne (Get-InstallerTrackingFileIdentity $Path)) { throw 'Installer changed while its hash was being calculated.' }
@@ -666,7 +609,7 @@ function Get-PackageTaskInstallerUpdate {
         if ($File.Identity -cne (Get-InstallerTrackingFileIdentity $Path)) {
           throw "Installer file '$Path' changed before ReadVersion."
         }
-        if ($Task.PSObject.Properties['InstallerSignatureRecords']) {
+        if (($Task -is [Collections.IDictionary] -and ([Collections.IDictionary]$Task).Contains('InstallerSignatureRecords')) -or $Task.PSObject.Properties['InstallerSignatureRecords']) {
           Register-PackageTaskInstallerSignature -Task $Task -Installer $Candidate.Installer[$Record.InstallerIndex] -Path $Path
         }
         $SameBytes = $HasPrevious -and $Sha256 -ieq $Previous.Sha256
@@ -739,7 +682,7 @@ function Get-PackageTaskInstallerUpdate {
       if ($Artifact.Version -cne $Version -or $Artifact.RealVersion -cne $RealVersion) { throw 'Tracked installers report inconsistent Version/RealVersion values; accepted state is retained.' }
     }
     $Candidate.Version = $Version
-    if ($RealVersion) { $Candidate['RealVersion'] = $RealVersion } else { $Candidate.Remove('RealVersion') }
+    if ($RealVersion) { $Candidate['RealVersion'] = $RealVersion } else { $null = $Candidate.Remove('RealVersion') }
     $Candidate['InstallerTracking'] = $NewTracking
     $Comparison = if ($NewTask) { 0 } else { ([ChunkVersion]$Version).CompareTo([ChunkVersion]$Task.LastState.Version) }
     if ($Tracking -and $Tracking.Artifacts.Count -ne $NewTracking.Artifacts.Count) { $UrlsChanged = $true }
@@ -752,8 +695,6 @@ function Get-PackageTaskInstallerUpdate {
       $Candidate = Copy-Object $Task.LastState
       $Candidate['InstallerTracking'] = $NewTracking
     }
-    # Retire only the explicitly mapped root fields, after carrying forward any unchanged metadata.
-    foreach ($Record in $Records) { if ($Record.Options.LegacyState.ValidatorField) { $Candidate.Remove([string]$Record.Options.LegacyState.ValidatorField) } }
     $Publish = $Outcome -in 'Forced', 'Updated', 'Rebuilt' -or ($Outcome -eq 'Rollbacked' -and $AllowedRollback)
     $KeepFiles = $Accepted
     return [pscustomobject]@{

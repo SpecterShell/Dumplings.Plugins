@@ -10,7 +10,12 @@ Describe 'Package task state file I/O' -Tag Unit, Offline {
     if ($AddedLog) { function global:Write-Log {} }
 
     function New-StateStoreContext {
-      $Task = New-DumplingsPackageTaskContext -Properties @{ Name = 'StateStore.Fixture'; Path = $Directory; Config = $Config }
+      $Task = New-DumplingsPackageTaskContext -Properties @{
+        Name     = 'StateStore.Fixture'
+        Path     = $Directory
+        Config   = $Config
+        Services = @{ publish = @($Script:TestPub) }
+      }
       $Contexts.Add($Task)
       return $Task
     }
@@ -36,8 +41,15 @@ Describe 'Package task state file I/O' -Tag Unit, Offline {
     $Contexts = [Collections.Generic.List[object]]::new()
     $DataPath = Join-Path $Directory 'Data.yaml'
     $StatePath = Join-Path $Directory 'State.yaml'
+    $TestWriter = [pscustomobject]@{}
+    $TestWriter | Add-Member ScriptMethod GetDescriptor { @{ Kind = 'GitHub'; ManifestPath = 'manifests' } }
+    $TestWriter | Add-Member ScriptMethod GetIdentity { @{ Kind = 'GitHub'; RepositoryId = 101L; Owner = 'bot'; Repository = 'winget-pkgs'; Ref = 'master'; ManifestPath = 'manifests' } }
+    $Script:TestPub = [pscustomobject]@{ Id = 'test-pub'; Config = @{ Mode = 'Commit'; Branch = 'master' }; ManifestPath = 'manifests'; Writer = $TestWriter; PullRequest = $null }
     $Ice = [ordered]@{
-      Target        = @{ PackageIdentifier = 'StateStore.Fixture'; PackageVersion = '8.0'; SourceVersion = '2.0'; PackageLocale = 'en-US' }
+      Target        = @{
+        PackageIdentifier   = 'StateStore.Fixture'; PackageVersion = '8.0'; SourceVersion = '2.0'; PackageLocale = 'en-US'
+        PublicationBindings = @(Get-WinGetPublicationIceBinding -Publication $Script:TestPub)
+      }
       Lookup        = @{ currentVersion = '1.0'; channel = 'stable'; platform = 'windows_64' }
       Fields        = @('ReleaseNotes', 'ReleaseTime')
       RetryRuns     = 3
@@ -109,42 +121,6 @@ Describe 'Package task state file I/O' -Tag Unit, Offline {
     $Reloaded.LastState.Version | Should -Be '2.1'
     $Reloaded.SnapshotId | Should -Be 3
     Get-DumplingsTaskPreviousCursor -Context $Reloaded | Should -BeExactly '2.0'
-  }
-
-  It 'leaves a legacy symlink and its target untouched with WriteCheckpoint disabled' {
-    $LegacyName = 'Log_20260101T000000Z.yaml'
-    $LegacyPath = Join-Path $Directory $LegacyName
-    $Legacy = "Version: '1.0'`n"
-    [IO.File]::WriteAllText($LegacyPath, $Legacy)
-    $null = New-Item -Path $StatePath -ItemType SymbolicLink -Value $LegacyPath
-    $Config.WriteCheckpoint = $false
-    $Task = New-StateStoreContext
-    $Task.LastState.Version | Should -BeExactly '1.0'
-    Set-StateStoreCandidate $Task '2.0'
-    $Task.IceSnapshot = $Ice
-    Write-DumplingsTaskState -Context $Task
-    (Get-Item -LiteralPath $StatePath).LinkType | Should -Be 'SymbolicLink'
-    [IO.File]::ReadAllText($LegacyPath) | Should -BeExactly $Legacy
-    (Read-StateStoreFile 'Data.yaml').PendingMetadata[0].SnapshotId | Should -Be 1
-    $Reloaded = New-StateStoreContext
-    $Reloaded.LastState.Version | Should -Be '2.0'
-    Get-DumplingsTaskPreviousCursor -Context $Reloaded | Should -BeExactly '1.0'
-  }
-
-  It 'replaces the legacy symlink without touching its target and recovers if the checkpoint is deleted' {
-    $LegacyPath = Join-Path $Directory 'Log_20260101T000000Z.yaml'
-    $Legacy = "Version: '1.0'`n"
-    [IO.File]::WriteAllText($LegacyPath, $Legacy)
-    $null = New-Item -Path $StatePath -ItemType SymbolicLink -Value $LegacyPath
-    $Task = New-StateStoreContext
-    Set-StateStoreCandidate $Task '2.0'
-    Write-DumplingsTaskState -Context $Task
-    (Get-Item -LiteralPath $StatePath).LinkType | Should -BeNullOrEmpty
-    [IO.File]::ReadAllText($LegacyPath) | Should -BeExactly $Legacy
-    [IO.File]::Delete($StatePath)
-    $Reloaded = New-StateStoreContext
-    $Reloaded.LastState.Version | Should -Be '2.0'
-    $Reloaded.SnapshotId | Should -Be 1
   }
 
   It 'recovers a registration from the committed snapshot after an interrupted Data.yaml write' {
@@ -295,8 +271,8 @@ Describe 'Package task state file I/O' -Tag Unit, Offline {
     $English = $Ice.Target
     $Chinese = Copy-Object $English
     $Chinese.PackageLocale = 'zh-CN'
-    Register-DumplingsTaskIce $Task $English $Ice.Lookup @{ ReleaseTime = '2026-11-23' }
-    Register-DumplingsTaskIce $Task $Chinese $Ice.Lookup @{}
+    Register-DumplingsTaskIce $Task $English $Ice.Lookup @{ ReleaseTime = '2026-11-23' } -CurrentState $Task.CurrentState
+    Register-DumplingsTaskIce $Task $Chinese $Ice.Lookup @{} -CurrentState $Task.CurrentState
     Write-DumplingsTaskState -Context $Task
     $Original = (Get-FileHash -LiteralPath (Join-Path $Directory 'Log_1.yaml')).Hash
     $Item = $Task.TaskData.PendingMetadata[0]
@@ -312,7 +288,7 @@ Describe 'Package task state file I/O' -Tag Unit, Offline {
     $Refreshed.SourceInputCursor = '1.1'
     $Lookup = Copy-Object $Ice.Lookup
     $Lookup.currentVersion = '1.1'
-    Register-DumplingsTaskIce $Refreshed $English $Lookup @{ ReleaseTime = '2026-11-23'; ReleaseNotes = 'Exact English notes' }
+    Register-DumplingsTaskIce $Refreshed $English $Lookup @{ ReleaseTime = '2026-11-23'; ReleaseNotes = 'Exact English notes' } -CurrentState $Refreshed.CurrentState
     Write-DumplingsTaskState -Context $Refreshed
     $Snapshot = Read-StateStoreFile 'Log_2.yaml'
     $Snapshot.IceSnapshot[0].MissingFields | Should -BeNullOrEmpty
@@ -347,20 +323,20 @@ Describe 'Package task state file I/O' -Tag Unit, Offline {
 
     $Global:DumplingsPreference.EnableSubmit = $true
     Mock Write-DumplingsTaskWarning -ModuleName TaskIce {}
-    Mock Submit-DumplingsIceMetadata -ModuleName WinGetSubmission { throw 'Offline lost delivery response' }
+    Mock Submit-DumplingsPublicationIceMetadata -ModuleName WinGetPublicationIce { throw 'Offline lost delivery response' }
     Invoke-DumplingsTaskIce (New-StateStoreContext) 'failed-delivery'
     $AwaitingDelivery = (Read-StateStoreFile 'Data.yaml').PendingMetadata[0]
     $AwaitingDelivery.DeliveryStatus | Should -BeNullOrEmpty
     $AwaitingDelivery['Values'].ReleaseNotes | Should -BeExactly 'Exact English notes'
     $AwaitingDelivery.PullRequestNumber | Should -Be 41
 
-    Mock Submit-DumplingsIceMetadata -ModuleName WinGetSubmission { 'Delivered' }
+    Mock Submit-DumplingsPublicationIceMetadata -ModuleName WinGetPublicationIce { 'Delivered' }
     Invoke-DumplingsTaskIce (New-StateStoreContext) 'confirmed-delivery'
     $Delivered = (Read-StateStoreFile 'Data.yaml').PendingMetadata[0]
     $Delivered.DeliveryStatus | Should -BeExactly 'Delivered'
     $Delivered['Values'].Count | Should -Be 0
     $Delivered.PullRequestNumber | Should -Be 41
-    Should -Invoke Submit-DumplingsIceMetadata -ModuleName WinGetSubmission -Times 2 -Exactly -ParameterFilter {
+    Should -Invoke Submit-DumplingsPublicationIceMetadata -ModuleName WinGetPublicationIce -Times 2 -Exactly -ParameterFilter {
       $Item.Target.PackageLocale -ceq 'en-US' -and $Values.ReleaseNotes -ceq 'Exact English notes'
     }
   }
@@ -449,16 +425,105 @@ Describe 'Package task state file I/O' -Tag Unit, Offline {
     (Read-StateStoreFile 'Data.yaml').InstallerSignatures.Variants.variant.Baseline.CertificateSha256 | Should -BeExactly 'signer'
   }
 
-  It 'retains the timestamped snapshot and symlink for a v1 task' {
-    $Config.Remove('StateFormat')
-    $Directory = (New-Item -ItemType Directory -Path (Join-Path $TestDrive 'v1')).FullName
-    [IO.File]::WriteAllText((Join-Path $Directory 'Script.ps1'), '')
-    $Task = New-StateStoreContext
-    Set-StateStoreCandidate $Task '1.0'
-    Write-DumplingsTaskState -Context $Task
-    (Get-Item -LiteralPath (Join-Path $Directory 'State.yaml')).LinkType | Should -Be 'SymbolicLink'
-    (Get-Item -LiteralPath $Task.WrittenStatePath).Name | Should -Match '^Log_\d{8}T\d{6}Z\.yaml$'
-    (Read-StateStoreFile 'State.yaml').Version | Should -Be '1.0'
+  It 'supports dictionary contexts and PSCustomObjects with cold or pre-populated TaskData without SavedTaskData' {
+    $DictCtx = @{
+      ScriptPath = (Join-Path $Directory 'Script.ps1')
+      Path       = $Directory
+      TaskData   = $null
+    }
+    $DictData = Get-DumplingsTaskData -Context $DictCtx
+    $DictData.Marker = 'from-dict'
+    Save-DumplingsTaskData -Context $DictCtx
+    (Read-StateStoreFile 'Data.yaml').Marker | Should -BeExactly 'from-dict'
+
+    $ColdObj = [pscustomobject]@{
+      Path     = $Directory
+      TaskData = $null
+    }
+    $ColdData = Get-DumplingsTaskData -Context $ColdObj
+    $ColdData.Marker | Should -BeExactly 'from-dict'
+    $ColdObj.SavedTaskData.Marker | Should -BeExactly 'from-dict'
+    $ColdData.Cold = $true
+    Save-DumplingsTaskData -Context $ColdObj
+    (Read-StateStoreFile 'Data.yaml').Cold | Should -BeTrue
+
+    $WarmObj = [pscustomobject]@{
+      Path     = $Directory
+      TaskData = [ordered]@{ Marker = 'from-dict'; Cold = $true; Warm = 'updated'; PendingMetadata = @() }
+    }
+    Save-DumplingsTaskData -Context $WarmObj
+    (Read-StateStoreFile 'Data.yaml').Warm | Should -BeExactly 'updated'
+    $WarmObj.SavedTaskData.Warm | Should -BeExactly 'updated'
+  }
+
+  It 'skips disk writes for inline ScriptText and pathless contexts' {
+    $InlineCtx = [pscustomobject]@{
+      Path       = $Directory
+      ScriptText = 'param($Context)'
+      Config     = @{ WinGetIdentifier = 'Inline.App' }
+      TaskData   = [ordered]@{ Marker = 'inline'; PendingMetadata = @() }
+    }
+    Write-DumplingsTaskSnapshot -Context $InlineCtx -CurrentState ([ordered]@{ Version = '1.0'; Installer = @(); Locale = @() })
+    Save-DumplingsTaskData -Context $InlineCtx
+    [IO.File]::Exists((Join-Path $Directory 'Log_1.yaml')) | Should -BeFalse
+    [IO.File]::Exists((Join-Path $Directory 'State.yaml')) | Should -BeFalse
     [IO.File]::Exists((Join-Path $Directory 'Data.yaml')) | Should -BeFalse
+
+    $PathlessCtx = [pscustomobject]@{
+      Config   = @{ WinGetIdentifier = 'Pathless.App' }
+      TaskData = [ordered]@{ Marker = 'pathless'; PendingMetadata = @() }
+    }
+    { Write-DumplingsTaskSnapshot -Context $PathlessCtx -CurrentState ([ordered]@{ Version = '1.0'; Installer = @(); Locale = @() }) } | Should -Not -Throw
+    { Save-DumplingsTaskData -Context $PathlessCtx } | Should -Not -Throw
+  }
+
+  It 'supports generic Dictionary[string, object] contexts and SavedTaskData without Contains overload errors' {
+    $GenericCtx = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+    $GenericCtx['Path'] = $Directory
+    $GenericCtx['ScriptPath'] = (Join-Path $Directory 'Script.ps1')
+    $GenericCtx['TaskData'] = $null
+
+    $Data = Get-DumplingsTaskData -Context $GenericCtx
+    $Data['GenericMarker'] = 'ok'
+    $Prior = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+    $Prior['Old'] = 'value'
+    $GenericCtx['SavedTaskData'] = $Prior
+
+    { Save-DumplingsTaskData -Context $GenericCtx } | Should -Not -Throw
+    (Read-StateStoreFile 'Data.yaml').GenericMarker | Should -BeExactly 'ok'
+  }
+
+  It 'retains staged files, verification evidence, and WrittenStatePath on a protected dictionary context' {
+    $StagedPath = Join-Path $Directory 'verified.exe'
+    [IO.File]::WriteAllText($StagedPath, 'verified-installer-bytes')
+    $VerCfg = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+    $VerCfg['Mode'] = 'Enforce'
+    $DictCfg = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+    $DictCfg['WinGetIdentifier'] = 'Protected.Dict'
+    $DictCfg['InstallerVerification'] = $VerCfg
+
+    $DictCtx = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+    $DictCtx['Path'] = $Directory
+    $DictCtx['ScriptPath'] = (Join-Path $Directory 'Script.ps1')
+    $DictCtx['Config'] = $DictCfg
+    $DictCtx['InstallerFiles'] = [ordered]@{}
+    $DictCtx['InstallerFileEvidence'] = [ordered]@{}
+    $DictCtx['WrittenStatePath'] = $null
+
+    $Candidate = [ordered]@{ Version = '3.0'; Installer = @([ordered]@{ InstallerUrl = 'https://example.invalid/v3.exe' }); Locale = @() }
+    Mock Invoke-PackageTaskInstallerVerification -ModuleName TaskStateStore {
+      [pscustomobject]@{
+        Protected      = $true
+        CandidateState = $CandidateState
+        StagedFiles    = [ordered]@{ 'https://example.invalid/v3.exe' = $StagedPath }
+        FileEvidence   = [ordered]@{ $StagedPath = [ordered]@{ Sha256 = ('A' * 64); IsComplete = $true } }
+      }
+    }
+
+    Write-DumplingsTaskSnapshot -Context $DictCtx -CurrentState $Candidate
+    $DictCtx['SnapshotId'] | Should -Be 1
+    $DictCtx['WrittenStatePath'] | Should -BeExactly (Join-Path $Directory 'Log_1.yaml')
+    $DictCtx['InstallerFiles']['https://example.invalid/v3.exe'] | Should -BeExactly $StagedPath
+    $DictCtx['InstallerFileEvidence'][$StagedPath].Sha256 | Should -BeExactly ('A' * 64)
   }
 }

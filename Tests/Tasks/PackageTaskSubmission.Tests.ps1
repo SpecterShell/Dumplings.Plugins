@@ -1,4 +1,4 @@
-. (Join-Path $PSScriptRoot '..\Support\TestBootstrap.ps1')
+﻿. (Join-Path $PSScriptRoot '..\Support\TestBootstrap.ps1')
 
 BeforeAll {
   $Script:DumplingsTestRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
@@ -19,7 +19,16 @@ BeforeAll {
       [Parameter(Mandatory)][System.Collections.IDictionary]$Config
     )
 
-    [pscustomobject]@{ Name = $Name; Config = $Config; Logs = [Collections.Generic.List[string]]::new() }
+    [pscustomobject]@{
+      Name               = $Name
+      Config             = $Config
+      CurrentState       = [ordered]@{ Version = '2.0.0'; Installer = @(); Locale = @() }
+      LastState          = [ordered]@{}
+      InstallerFiles     = [ordered]@{}
+      Logs               = [Collections.Generic.List[string]]::new()
+      Services           = @{ publish = @([pscustomobject]@{ Id = 'winget-publication'; ManifestPath = 'manifests' }) }
+      PublicationResults = [Collections.Generic.List[object]]::new()
+    }
   }
 
   function New-CheckTestTask {
@@ -32,88 +41,71 @@ BeforeAll {
 
     [pscustomobject]@{
       Name = $Name; Config = $Config; Status = [Collections.Generic.List[string]]::new(); Logs = [Collections.Generic.List[string]]::new()
+      MessageEnabled = $false; PendingTaskUpdate = $null
       CurrentState = [ordered]@{ Version = '2.0.0'; Installer = @([ordered]@{ InstallerUrl = $CurrentInstallerUrl }); Locale = @() }
       LastState    = [ordered]@{ Version = '1.0.0'; Installer = @([ordered]@{ InstallerUrl = $LastInstallerUrl }); Locale = @() }
     }
   }
 }
 
-Describe 'PackageTask WinGet submission claims' -Tag Unit {
+Describe 'PackageTask WinGet publication dispatch' -Tag Unit {
   BeforeEach {
     $Global:DumplingsPreference = [ordered]@{ EnableSubmit = $true }
-    $Global:DumplingsStorage = [hashtable]::Synchronized(@{})
-    $Global:DumplingsStorage['__DumplingsWinGetSubmissionClaims'] =
-    [Collections.Concurrent.ConcurrentDictionary[string, string]]::new([StringComparer]::OrdinalIgnoreCase)
     $Global:SubmissionTestCalls = [Collections.Generic.List[string]]::new()
+    $Global:SubmissionTestIdentifiers = [Collections.Generic.List[string]]::new()
     $Global:SubmissionTestSkipInstallerAnalysis = [Collections.Generic.List[bool]]::new()
     $Global:SubmissionTestShouldFail = $false
-    Mock Send-WinGetManifest -ModuleName WinGetSubmission {
-      param ($Task, [switch]$SkipInstallerAnalysis, [scriptblock]$Logger)
+    Mock Save-WinGetPublicationReceipt -ModuleName WinGet.Publication {}
+    Mock Invoke-WinGetManifestPublication -ModuleName WinGet.Publication {
+      param ($Publication, $Task, [switch]$Dry, [string]$OutputPath, [switch]$SkipInstallerAnalysis, [scriptblock]$Logger)
       if ($Global:SubmissionTestShouldFail) { throw 'synthetic submission failure' }
       $Global:SubmissionTestCalls.Add($Task.Name)
+      $Global:SubmissionTestIdentifiers.Add((Get-PackageTaskIdentifier -Config $Task.Config))
       $Global:SubmissionTestSkipInstallerAnalysis.Add($SkipInstallerAnalysis.IsPresent)
-      $null = $Logger.Invoke('from submission', 'Info')
+      if ($Logger) { $null = $Logger.Invoke('from submission', 'Info') }
+      @{ Status = 'Submitted'; TargetId = $Publication.Id }
     }
   }
 
-  It 'allows one task to claim an identifier and skips a different task case-insensitively' {
-    $First = New-SubmissionTestTask -Name First -Config ([ordered]@{ WinGetIdentifier = 'Example.Package' })
-    $Second = New-SubmissionTestTask -Name Second -Config ([ordered]@{ WinGetIdentifier = 'example.package' })
+  It 'publishes a task with a bound publication service and records its log output' {
+    $Task = New-SubmissionTestTask -Name First -Config ([ordered]@{ WinGetIdentifier = 'Example.Package' })
 
-    Submit-DumplingsTaskManifest -Context $First
-    Submit-DumplingsTaskManifest -Context $Second
+    Submit-DumplingsTaskManifest -Context $Task
 
     $Global:SubmissionTestCalls.ToArray() | Should -Be @('First')
-    $First.Logs | Should -Contain 'from submission'
-    $Second.Logs -join "`n" | Should -Match "task 'First' already owns"
+    $Task.Logs | Should -Contain 'from submission'
+    $Task.PublicationResults.Count | Should -Be 1
   }
 
-  It 'allows the owning task to submit the same identifier again' {
-    $Task = New-SubmissionTestTask -Name Owner -Config ([ordered]@{ WinGetIdentifier = 'Example.Package' })
-
-    Submit-DumplingsTaskManifest -Context $Task
-    Submit-DumplingsTaskManifest -Context $Task
-
-    $Global:SubmissionTestCalls.ToArray() | Should -Be @('Owner', 'Owner')
-  }
-
-  It 'claims the effective new identifier using submission precedence' {
+  It 'resolves WinGetNewPackageIdentifier over WinGetIdentifier without legacy aliases' {
     $Task = New-SubmissionTestTask -Name Alias -Config ([ordered]@{
         WinGetIdentifier           = 'Example.Reference'
-        WinGetPackageIdentifier    = 'Example.PackageReference'
-        WinGetNewIdentifier        = 'Example.LegacyTarget'
         WinGetNewPackageIdentifier = 'Example.Target'
       })
 
     Submit-DumplingsTaskManifest -Context $Task
 
-    $Global:DumplingsStorage['__DumplingsWinGetSubmissionClaims'].ContainsKey('Example.Target') | Should -BeTrue
-    $Global:DumplingsStorage['__DumplingsWinGetSubmissionClaims'].Count | Should -Be 1
+    $Global:SubmissionTestIdentifiers.ToArray() | Should -Be @('Example.Target')
   }
 
-  It 'allows unrelated identifiers to submit independently' {
-    $First = New-SubmissionTestTask -Name First -Config ([ordered]@{ WinGetIdentifier = 'Example.One' })
-    $Second = New-SubmissionTestTask -Name Second -Config ([ordered]@{ WinGetIdentifier = 'Example.Two' })
-    Submit-DumplingsTaskManifest -Context $First
-    Submit-DumplingsTaskManifest -Context $Second
+  It 'requires a bound publish service when WinGetIdentifier is configured' {
+    $Task = New-SubmissionTestTask -Name Unbound -Config ([ordered]@{ WinGetIdentifier = 'Example.Unbound' })
+    $Task.Services = @{}
 
-    $Global:SubmissionTestCalls.ToArray() | Should -Be @('First', 'Second')
+    { Submit-DumplingsTaskManifest -Context $Task } | Should -Throw '*No manifest publication services are bound*'
   }
 
-  It 'retains the claim after submission failure' {
-    $First = New-SubmissionTestTask -Name First -Config ([ordered]@{ WinGetIdentifier = 'Example.Package' })
-    $Second = New-SubmissionTestTask -Name Second -Config ([ordered]@{ WinGetIdentifier = 'Example.Package' })
+  It 'propagates publication failures and records failed target result' {
+    $Task = New-SubmissionTestTask -Name Failing -Config ([ordered]@{ WinGetIdentifier = 'Example.Package' })
     $Global:SubmissionTestShouldFail = $true
 
-    { Submit-DumplingsTaskManifest -Context $First } | Should -Throw '*synthetic submission failure*'
-    $Global:SubmissionTestShouldFail = $false
-    Submit-DumplingsTaskManifest -Context $Second
-
+    { Submit-DumplingsTaskManifest -Context $Task } | Should -Throw '*synthetic submission failure*'
     $Global:SubmissionTestCalls | Should -BeNullOrEmpty
-    $Global:DumplingsStorage['__DumplingsWinGetSubmissionClaims']['Example.Package'] | Should -BeExactly 'First'
+    $Task.PublicationResults.Count | Should -Be 1
+    $Task.PublicationResults[0].Status | Should -BeExactly 'Failed'
   }
 
-  It 'passes the global installer-analysis skip preference to submission' {
+  It 'passes the global installer-analysis skip preference to publication' {
     $Global:DumplingsPreference.SkipInstallerAnalysis = $true
     $Task = New-SubmissionTestTask -Name GlobalSkip -Config ([ordered]@{ WinGetIdentifier = 'Example.GlobalSkip' })
 
@@ -122,7 +114,7 @@ Describe 'PackageTask WinGet submission claims' -Tag Unit {
     $Global:SubmissionTestSkipInstallerAnalysis.ToArray() | Should -Be @($true)
   }
 
-  It 'passes the task installer-analysis skip setting to submission' {
+  It 'passes the task installer-analysis skip setting to publication' {
     $Task = New-SubmissionTestTask -Name TaskSkip -Config ([ordered]@{
         WinGetIdentifier      = 'Example.TaskSkip'
         SkipInstallerAnalysis = $true
@@ -144,7 +136,7 @@ Describe 'Task status source-change warning' -Tag Unit {
       -LastInstallerUrl 'https://github.com/example/old/releases/download/v1/app.exe' `
       -CurrentInstallerUrl 'https://github.com/example/new/releases/download/v2/app.exe'
 
-    $null = Get-DumplingsTaskStatus -Context $Task
+    $null = Get-DumplingsTaskUpdate -Context $Task -RecordCheck
 
     $Task.Logs | Should -Contain "⚠️ [Installer #1/1] The installer source identity 'github.com/example/old' changed to 'github.com/example/new'"
   }
@@ -156,7 +148,7 @@ Describe 'Task status source-change warning' -Tag Unit {
     $Task.LastState.Installer += [ordered]@{ InstallerUrl = 'https://download.invantive.com/setup-arm64.msi' }
     $Task.CurrentState.Installer += [ordered]@{ InstallerUrl = 'https://download.invantive.eu/setup-arm64.msi' }
 
-    $null = Get-DumplingsTaskStatus -Context $Task
+    $null = Get-DumplingsTaskUpdate -Context $Task -RecordCheck
 
     $Task.Logs | Should -Contain "⚠️ [Installer #2/2] The installer source identity 'download.invantive.com' changed to 'download.invantive.eu'"
     @($Task.Logs.Where({ $_ -like '*source identity*' })).Count | Should -Be 1
@@ -168,7 +160,7 @@ Describe 'Task status source-change warning' -Tag Unit {
       -CurrentInstallerUrl 'https://new.example.com/setup.exe'
     $Task.LastState.Installer += [ordered]@{ InstallerUrl = 'https://cdn.example.com/setup.exe' }
 
-    $null = Get-DumplingsTaskStatus -Context $Task
+    $null = Get-DumplingsTaskUpdate -Context $Task -RecordCheck
 
     $Task.Logs | Should -Contain "⚠️ [Installer #1/1] The installer source identities 'download.example.com', 'cdn.example.com' changed to 'new.example.com'"
   }
@@ -190,7 +182,7 @@ Describe 'Task status source-change warning' -Tag Unit {
       -LastInstallerUrl 'https://github.com/example/repo/releases/download/v1/app.exe' `
       -CurrentInstallerUrl 'https://github.com/example/repo/releases/download/v2/app.exe'
 
-    $null = Get-DumplingsTaskStatus -Context $Task
+    $null = Get-DumplingsTaskUpdate -Context $Task -RecordCheck
 
     $Task.Logs -join "`n" | Should -Not -Match 'source identity'
   }
@@ -202,7 +194,7 @@ Describe 'Task status source-change warning' -Tag Unit {
     $Task.LastState.Installer += [ordered]@{ InstallerUrl = 'https://gitlab.com/api/v4/projects/4207231/packages/generic/graphviz-releases/16.0.0/windows_10_cmake_Release_graphviz-install-16.0.0-win64.exe' }
     $Task.CurrentState.Installer += [ordered]@{ InstallerUrl = 'https://gitlab.com/api/v4/projects/4207231/packages/generic/graphviz-releases/16.1.0/windows_10_cmake_Release_graphviz-install-16.1.0-win64.exe' }
 
-    $null = Get-DumplingsTaskStatus -Context $Task
+    $null = Get-DumplingsTaskUpdate -Context $Task -RecordCheck
 
     $Task.Logs -join "`n" | Should -Not -Match 'source identity'
   }
@@ -212,7 +204,7 @@ Describe 'Task status source-change warning' -Tag Unit {
     $Task.LastState = $null
     $Task.Status.Add('New')
 
-    $null = Get-DumplingsTaskStatus -Context $Task
+    $null = Get-DumplingsTaskUpdate -Context $Task -RecordCheck
 
     $Task.Logs -join "`n" | Should -Not -Match 'source identity'
   }
@@ -223,7 +215,7 @@ Describe 'Task status source-change warning' -Tag Unit {
       -CurrentInstallerUrl 'https://github.com/example/new/releases/download/v2/app.exe' `
       -Config ([ordered]@{ CheckVersionOnly = $true })
 
-    $null = Get-DumplingsTaskStatus -Context $Task
+    $null = Get-DumplingsTaskUpdate -Context $Task -RecordCheck
 
     $Task.Logs -join "`n" | Should -Not -Match 'source identity'
   }
@@ -231,5 +223,5 @@ Describe 'Task status source-change warning' -Tag Unit {
 
 AfterAll {
   Remove-Item -Path 'Function:\Write-Log' -Force -ErrorAction Ignore
-  Remove-Variable -Name SubmissionTestCalls, SubmissionTestSkipInstallerAnalysis, SubmissionTestShouldFail -Scope Global -ErrorAction Ignore
+  Remove-Variable -Name SubmissionTestCalls, SubmissionTestIdentifiers, SubmissionTestSkipInstallerAnalysis, SubmissionTestShouldFail -Scope Global -ErrorAction Ignore
 }

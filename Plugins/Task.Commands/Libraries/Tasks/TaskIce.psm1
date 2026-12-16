@@ -94,9 +94,8 @@ function Invoke-TaskIceLookup {
 function Assert-TaskIcePolicy {
   param ([Collections.IDictionary]$Config, [switch]$RequireGitHubReleaseBody)
   $policy = Get-TaskIceField $Config Ice
-  $stateFormat = Get-TaskIceField $Config StateFormat
-  if ($stateFormat -is [bool] -or $stateFormat -ne 2 -or $policy -isnot [Collections.IDictionary]) {
-    throw 'Ice requires StateFormat: 2 and an Ice configuration.'
+  if ($policy -isnot [Collections.IDictionary]) {
+    throw 'Ice requires an Ice configuration.'
   }
   $rawFields = Get-TaskIceField $policy Fields
   [string[]]$fields = if ($null -ne $rawFields) { @(@($rawFields) | Select-Object -Unique) } else { @() }
@@ -143,8 +142,7 @@ function Register-DumplingsTaskIce {
   .PARAMETER GitHubRelease
     Discovery response for Ice.Handler GitHubReleaseBody. Captures the exact tag and, if available, release ID.
   .PARAMETER CurrentState
-    Candidate to enrich in place. Omit to automatically target the active uncompleted PendingTaskUpdate.CandidateState
-    (or Context.CurrentState for legacy tasks without a pending update). Cannot be combined with -Update.
+    Candidate to enrich in place. Omit to automatically target the active uncompleted PendingTaskUpdate.CandidateState. Cannot be combined with -Update.
   .PARAMETER Update
     Explicit uncompleted, accepted task update returned by Get-DumplingsTaskUpdate on this context.
     Cannot be combined with -CurrentState.
@@ -192,10 +190,7 @@ function Register-DumplingsTaskIce {
       throw 'Pending task update does not contain a valid CandidateState dictionary.'
     }
   } else {
-    $CurrentState = Get-TaskIceField $Context CurrentState
-    if ($CurrentState -isnot [Collections.IDictionary]) {
-      throw 'Task context does not contain a valid CurrentState dictionary.'
-    }
+    throw 'Register-DumplingsTaskIce requires an active uncompleted task update, -Update, or -CurrentState.'
   }
 
   $config = Get-TaskIceField $Context Config
@@ -239,28 +234,23 @@ function Register-DumplingsTaskIce {
     $hasPublish = $true
     $publishBindings = $services['publish']
   }
-  if ($hasPublish) {
-    $PubProvider = Get-DumplingsTaskDeliveryProvider -Kind 'Publication'
-    if (-not $PubProvider -or -not $PubProvider.Contains('GetIceBinding')) {
-      throw 'No publication Ice delivery provider is registered.'
-    }
-    $selectedPublish = if ($PubProvider.Contains('SelectPublications')) {
-      @(& $PubProvider['SelectPublications'] @($publishBindings) $config)
-    } else {
-      @($publishBindings | Where-Object { $null -ne $_ })
-    }
-    # TaskStateStore carries Target through both the immutable log and the retry queue.
-    $registeredTarget.PublicationBindings = @(foreach ($publication in $selectedPublish) {
-        if ($null -ne $publication) { & $PubProvider['GetIceBinding'] $publication }
-      })
-    if (!$registeredTarget.PublicationBindings.Count) { $budget = 0 }
-  } else {
-    $LegacyProvider = Get-DumplingsTaskDeliveryProvider -Kind 'Legacy'
-    if (-not $LegacyProvider -or -not $LegacyProvider.Contains('GetRepository')) {
-      throw 'No legacy manifest submission provider is registered.'
-    }
-    $registeredTarget.Repository = & $LegacyProvider['GetRepository'] $config $true
+  if (-not $hasPublish) {
+    throw 'No manifest publication services are bound to Task.Package (publish).'
   }
+  $PubProvider = Get-DumplingsTaskDeliveryProvider -Kind 'Publication'
+  if (-not $PubProvider -or -not $PubProvider.Contains('GetIceBinding')) {
+    throw 'No publication Ice delivery provider is registered.'
+  }
+  $selectedPublish = if ($PubProvider.Contains('SelectPublications')) {
+    @(& $PubProvider['SelectPublications'] @($publishBindings) $config)
+  } else {
+    @($publishBindings | Where-Object { $null -ne $_ })
+  }
+  # TaskStateStore carries Target through both the immutable log and the retry queue.
+  $registeredTarget.PublicationBindings = @(foreach ($publication in $selectedPublish) {
+      if ($null -ne $publication) { & $PubProvider['GetIceBinding'] $publication }
+    })
+  if (!$registeredTarget.PublicationBindings.Count) { $budget = 0 }
   $policyLocales = Get-TaskIceField $policy Locales
   if ($policyLocales) {
     if ($policyLocales -isnot [Collections.IList] -or $registeredTarget.PackageLocale -cnotin $policyLocales) { throw 'Ice target locale is not in Ice.Locales.' }
@@ -277,29 +267,14 @@ function Register-DumplingsTaskIce {
       elseif (!@($candidateLocale | Where-Object { (Get-TaskIceField $_ Locale) -eq $registeredTarget.PackageLocale -and (Get-TaskIceField $_ Key) -ceq $field -and (Get-TaskIceField $_ Value) }).Count) { $field }
     })
   $found = Invoke-TaskIceLookup -Context $Context -Target $registeredTarget -Lookup $Lookup -Fields $missing -Response $Response
-  $targetsToUpdate = [Collections.Generic.List[object]]::new()
-  $targetsToUpdate.Add($candidate)
-  if (-not $PSBoundParameters.ContainsKey('CurrentState') -and -not $PSBoundParameters.ContainsKey('Update') -and
-    $null -ne $pending -and [bool](Get-TaskIceField $pending RecordCheckFromContext)) {
-    $rawContextCurrentState = Get-TaskIceField $Context CurrentState
-    if ($rawContextCurrentState -is [Collections.IDictionary] -and -not [object]::ReferenceEquals($candidate, $rawContextCurrentState)) {
-      $ctxVersion = Get-TaskIceField $rawContextCurrentState Version
-      $ctxRealVersion = Get-TaskIceField $rawContextCurrentState RealVersion
-      if ($ctxVersion -ceq $candidateVersion -and $ctxRealVersion -ceq $candidateRealVersion) {
-        $targetsToUpdate.Add($rawContextCurrentState)
-      }
-    }
-  }
-  foreach ($targetState in $targetsToUpdate) {
-    foreach ($field in $found.psbase.Keys) {
-      if ($field -eq 'ReleaseTime') { $targetState['ReleaseTime'] = $found[$field] }
-      else {
-        $rawCurrentLocales = Get-TaskIceField $targetState Locale
-        $currentLocales = if ($null -ne $rawCurrentLocales) { @($rawCurrentLocales) } else { @() }
-        $entry = @($currentLocales | Where-Object { (Get-TaskIceField $_ Locale) -eq $registeredTarget.PackageLocale -and (Get-TaskIceField $_ Key) -ceq $field })
-        if ($entry.Count) { $entry[0]['Value'] = $found[$field] }
-        else { $targetState['Locale'] = @($currentLocales) + @([ordered]@{ Locale = $registeredTarget.PackageLocale; Key = $field; Value = $found[$field] }) }
-      }
+  foreach ($field in $found.psbase.Keys) {
+    if ($field -eq 'ReleaseTime') { $candidate['ReleaseTime'] = $found[$field] }
+    else {
+      $rawCurrentLocales = Get-TaskIceField $candidate Locale
+      $currentLocales = if ($null -ne $rawCurrentLocales) { @($rawCurrentLocales) } else { @() }
+      $entry = @($currentLocales | Where-Object { (Get-TaskIceField $_ Locale) -eq $registeredTarget.PackageLocale -and (Get-TaskIceField $_ Key) -ceq $field })
+      if ($entry.Count) { $entry[0]['Value'] = $found[$field] }
+      else { $candidate['Locale'] = @($currentLocales) + @([ordered]@{ Locale = $registeredTarget.PackageLocale; Key = $field; Value = $found[$field] }) }
     }
   }
   $registration = [ordered]@{
@@ -344,7 +319,18 @@ function Invoke-DumplingsTaskIce {
     [Parameter(Mandatory, ParameterSetName = 'RetryExhausted')][ValidateNotNullOrEmpty()][string]$RetryExhaustedLocale
   )
 
-  if ($Context.Config.StateFormat -ne 2 -or !$Context.Config.Ice) { return }
+  if (!$Context.Config.Ice) { return }
+  $ScriptText = if ($Context -is [Collections.IDictionary]) {
+    if (([Collections.IDictionary]$Context).Contains('ScriptText')) { [string]$Context['ScriptText'] } else { '' }
+  } elseif ($Context.PSObject.Properties['ScriptText']) { [string]$Context.ScriptText } else { '' }
+  if (-not [string]::IsNullOrWhiteSpace($ScriptText)) { return }
+  $ScriptPath = if ($Context -is [Collections.IDictionary]) {
+    if (([Collections.IDictionary]$Context).Contains('ScriptPath')) { [string]$Context['ScriptPath'] } else { '' }
+  } elseif ($Context.PSObject.Properties['ScriptPath']) { [string]$Context.ScriptPath } else { '' }
+  $TaskPath = if ($Context -is [Collections.IDictionary]) {
+    if (([Collections.IDictionary]$Context).Contains('Path')) { [string]$Context['Path'] } else { '' }
+  } elseif ($Context.PSObject.Properties['Path']) { [string]$Context.Path } else { '' }
+  if ([string]::IsNullOrWhiteSpace($ScriptPath) -and [string]::IsNullOrWhiteSpace($TaskPath)) { return }
   $pref = $Global:DumplingsPreference
   if (!$pref.Dry -and !$pref.EnableWrite) { return }
   $data = Get-DumplingsTaskData -Context $Context
@@ -357,8 +343,10 @@ function Invoke-DumplingsTaskIce {
   }
   foreach ($item in $items) {
     if (!$item -or $item.LastRunId -ceq $RunId) { continue }
-    $scoped = 'PublicationBindings' -in $item.Target.psbase.Keys
-    if ($scoped -and !$item.Target.PublicationBindings.Count) { continue }
+    if ('PublicationBindings' -notin $item.Target.psbase.Keys) {
+      throw "Legacy repository-scoped Ice row for $($item.Target.PackageIdentifier) $($item.Target.PackageVersion) is no longer supported."
+    }
+    if (!$item.Target.PublicationBindings.Count) { continue }
     if (($retryExhausted -or $item.RemainingRuns -gt 0) -and $item.PendingFields.Count) {
       $item.LastRunId = $RunId
       $found = Invoke-TaskIceLookup -Context $Context -Target $item.Target -Lookup $item.Lookup -Fields $item.PendingFields
@@ -370,31 +358,23 @@ function Invoke-DumplingsTaskIce {
         Write-DumplingsTaskLog -Context $Context -Level Warning -Message "Deferred lookup exhausted for $($item.Target.PackageVersion): $($item.PendingFields -join ', ')"
       }
     }
-    if (!$pref.EnableSubmit -or !$item['Values'].psbase.Count -or (!$scoped -and $item.DeliveryStatus -eq 'Conflict')) { continue }
+    if (!$pref.EnableSubmit -or !$item['Values'].psbase.Count) { continue }
     try {
-      $outcome = if ($scoped) {
-        $PubProvider = Get-DumplingsTaskDeliveryProvider -Kind 'Publication'
-        if (-not $PubProvider -or -not $PubProvider.Contains('SubmitIceMetadata')) {
-          throw 'No publication Ice delivery provider is registered.'
-        }
-        & $PubProvider['SubmitIceMetadata'] $Context $item $item['Values']
-      } else {
-        $LegacyProvider = Get-DumplingsTaskDeliveryProvider -Kind 'Legacy'
-        if (-not $LegacyProvider -or -not $LegacyProvider.Contains('SubmitIceMetadata')) {
-          throw 'No legacy Ice delivery provider is registered.'
-        }
-        & $LegacyProvider['SubmitIceMetadata'] $Context $item $item['Values']
+      $PubProvider = Get-DumplingsTaskDeliveryProvider -Kind 'Publication'
+      if (-not $PubProvider -or -not $PubProvider.Contains('SubmitIceMetadata')) {
+        throw 'No publication Ice delivery provider is registered.'
       }
+      $outcome = & $PubProvider['SubmitIceMetadata'] $Context $item $item['Values']
       if ($outcome -notin 'Delivered', 'Conflict', 'Pending', 'DryRun') { throw 'Invalid deferred metadata delivery outcome.' }
     } catch {
       Write-DumplingsTaskWarning -Context $Context -Message "Deferred metadata delivery for $($item.Target.PackageVersion) will be retried" -ErrorRecord $_
       continue
     }
-    if ($outcome -in 'Delivered', 'Conflict' -or ($scoped -and $outcome -eq 'Pending')) {
+    if ($outcome -in 'Delivered', 'Conflict', 'Pending') {
       $previousOutcome = $item.DeliveryStatus
       $item.DeliveryStatus = $outcome
       if ($outcome -eq 'Delivered') { $item['Values'] = [ordered]@{} }
-      elseif ($outcome -eq 'Conflict' -and (!$scoped -or $previousOutcome -ne 'Conflict')) { Write-DumplingsTaskLog -Context $Context -Level Warning -Message "Deferred metadata for $($item.Target.PackageIdentifier) $($item.Target.PackageVersion) [$($item.Target.PackageLocale)] conflicts with the delivery target. Review the saved fields in Data.yaml: $($item['Values'].psbase.Keys -join ', ')." }
+      elseif ($outcome -eq 'Conflict' -and $previousOutcome -ne 'Conflict') { Write-DumplingsTaskLog -Context $Context -Level Warning -Message "Deferred metadata for $($item.Target.PackageIdentifier) $($item.Target.PackageVersion) [$($item.Target.PackageLocale)] conflicts with the delivery target. Review the saved fields in Data.yaml: $($item['Values'].psbase.Keys -join ', ')." }
       if (!$pref.Dry) { Save-DumplingsTaskData -Context $Context }
     }
   }

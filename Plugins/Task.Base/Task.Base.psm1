@@ -112,8 +112,8 @@ function Get-PackageTaskIdentifier {
   [OutputType([string])]
   param ([Collections.IDictionary]$Config, [string]$Fallback)
   if ($Config) {
-    foreach ($Key in 'WinGetNewPackageIdentifier', 'WinGetNewIdentifier', 'WinGetPackageIdentifier', 'WinGetIdentifier') {
-      if ($Config.Contains($Key) -and -not [string]::IsNullOrWhiteSpace([string]$Config[$Key])) { return [string]$Config[$Key] }
+    foreach ($Key in 'WinGetNewPackageIdentifier', 'WinGetIdentifier') {
+      if (([Collections.IDictionary]$Config).Contains($Key) -and -not [string]::IsNullOrWhiteSpace([string]$Config[$Key])) { return [string]$Config[$Key] }
     }
   }
   return $Fallback

@@ -319,23 +319,18 @@ function Submit-DumplingsPublicationIceMetadata {
 
   $Services = if ($Context -is [Collections.IDictionary]) { $Context['Services'] } else { ($Context.PSObject.Properties['Services'])?.Value }
   $AllPublications = [Collections.Generic.List[object]]::new()
-  foreach ($RoleName in 'publish', 'recoveryPublish') {
-    $BoundList = $null
-    if ($Services -is [Collections.Generic.IReadOnlyDictionary[string, object]]) {
-      $null = $Services.TryGetValue($RoleName, [ref]$BoundList)
-    } elseif ($Services -is [Collections.IDictionary] -and $Services.Contains($RoleName)) {
-      $BoundList = $Services[$RoleName]
-    }
-    foreach ($PubItem in @($BoundList)) {
-      if ($null -ne $PubItem) { $AllPublications.Add($PubItem) }
-    }
+  $BoundList = $null
+  if ($Services -is [Collections.Generic.IReadOnlyDictionary[string, object]]) {
+    $null = $Services.TryGetValue('publish', [ref]$BoundList)
+  } elseif ($Services -is [Collections.IDictionary] -and ([Collections.IDictionary]$Services).Contains('publish')) {
+    $BoundList = $Services['publish']
+  }
+  foreach ($PubItem in @($BoundList)) {
+    if ($null -ne $PubItem) { $AllPublications.Add($PubItem) }
   }
   $Available = @{}
-  $SeenIds = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
   $Unresolved = $false
   foreach ($Publication in $AllPublications) {
-    $PubId = if ($Publication.PSObject.Properties['Id']) { [string]$Publication.Id } else { '' }
-    if (-not [string]::IsNullOrWhiteSpace($PubId) -and -not $SeenIds.Add($PubId)) { continue }
     try {
       $Key = Get-PublicationIceBindingKey (Get-WinGetPublicationIceBinding -Publication $Publication)
       # Two indistinguishable active bindings do not prove which service should receive the write.
@@ -409,7 +404,7 @@ function Submit-DumplingsPublicationIceMetadata {
     switch -CaseSensitive ($State.Status) {
       Delivered {
         $State.DeliveredFields = @($State.DeliveredFields) + @($Outstanding.psbase.Keys)
-        $State.Remove('Attempt')
+        $null = $State.Remove('Attempt')
         if (@($Values.psbase.Keys | Where-Object { $_ -cnotin $State.DeliveredFields }).Count) { $State.Status = 'Pending'; $Pending = $true }
       }
       Conflict { $Conflict = $true }

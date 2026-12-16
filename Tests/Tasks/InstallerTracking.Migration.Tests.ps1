@@ -68,7 +68,7 @@ Describe 'Migrated versionless task scripts' -Tag Unit -Skip:(-not (Test-Path (J
         @{ RawContentStream = [IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes($Text)) }
       }
     }
-    $Task = New-DumplingsPackageTaskContext -Properties @{ Name = $Name; Path = $Directory.FullName }
+    $Task = New-DumplingsPackageTaskContext -Properties @{ Name = $Name; Path = $Directory.FullName; Services = @{ publish = @() } }
     try {
       $ScriptCommand = Get-Command $Task.ScriptPath -CommandType ExternalScript
       $ScriptCommand.Parameters.Keys | Should -Contain 'Context'

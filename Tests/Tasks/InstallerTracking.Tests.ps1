@@ -300,66 +300,14 @@ Describe 'Versionless installer tracking decisions' -Tag Unit {
     $Result.Artifacts.Count | Should -Be 2
   }
 
-  It 'rejects unknown options, future state, and empty versions' {
+  It 'rejects unknown options including retired LegacyState, future state, and empty versions' {
     { Get-PackageTaskInstallerUpdate $Task @{ Validater = 'ETag' } } | Should -Throw '*Unknown*'
+    { Get-PackageTaskInstallerUpdate $Task @{ Validator = 'ETag'; ReadVersion = { '2.0' }; LegacyState = @{ ValidatorField = 'ETag' } } } | Should -Throw '*Unknown*'
     $Task.LastState['InstallerTracking'] = @{ SchemaVersion = 2; Artifacts = @{} }
     { Get-PackageTaskInstallerUpdate $Task $Options } | Should -Throw '*Unsupported*'
     $Task.LastState.Remove('InstallerTracking')
     $Options.ReadVersion = { '' }
     { Get-PackageTaskInstallerUpdate $Task $Options } | Should -Throw '*empty version*'
-  }
-
-  It 'imports explicit legacy mappings without editing their accepted source object' {
-    $First = Save-TrackingBaseline $Task $Options
-    $Task.LastState.Remove('InstallerTracking')
-    $Task.LastState['ETag'] = @('"one"')
-    $Options.LegacyState = @{ ValidatorField = 'ETag' }
-    $Result = Get-PackageTaskInstallerUpdate $Task $Options
-    $Result.Outcome | Should -Be 'EvidenceChanged'
-    $Result.CandidateState.Contains('ETag') | Should -BeFalse
-    $Task.LastState.ETag | Should -Be @('"one"')
-    Should -Invoke Invoke-HttpInstallerDownload -ModuleName InstallerTracking -Times 2 -Exactly
-    $Global:TrackingReadCalls.Count | Should -Be 2
-    $Task.LastState.Installer[0].Remove('InstallerSha256')
-    $null = Get-PackageTaskInstallerUpdate $Task $Options
-    Should -Invoke Invoke-HttpInstallerDownload -ModuleName InstallerTracking -Times 3 -Exactly
-  }
-
-  It 'verifies an indexed legacy SHA256 without requiring or deleting a root hash field' {
-    $Options.Validator = 'Hash'
-    $Options.LegacyState = @{ InstallerIndex = 0 }
-    $old = Copy-Object $Task.CurrentState.Installer[0]
-    $old['InstallerSha256'] = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Global:TrackingBytes))
-    $Task.LastState = @{ Version = '2.0'; Installer = @($old); Hash = 'unrelated' }
-    $result = Get-PackageTaskInstallerUpdate $Task $Options
-    $result.Outcome | Should -Be 'EvidenceChanged'
-    $result.ShouldSubmit | Should -BeFalse
-    $result.CandidateState.Hash | Should -BeExactly 'unrelated'
-    $Global:TrackingBytes = [byte[]](4, 5)
-    (Get-PackageTaskInstallerUpdate $Task $Options).Outcome | Should -Be 'Rebuilt'
-    $Global:TrackingReadCalls.Count | Should -Be 2
-    Should -Invoke Invoke-HttpInstallerHeaderProbe -ModuleName InstallerTracking -Times 0 -Exactly
-    $Options.Validator = 'ETag'
-    { Get-PackageTaskInstallerUpdate $Task $Options } | Should -Throw '*ValidatorField*'
-  }
-
-  It 'can retain legacy state on a timestamp rollback independently of package rollback permission' {
-    $Options.Validator = 'LastModified'
-    $Options.AllowRollback = $Options.SkipOlderLastModified = $true
-    $Options.LegacyState = @{ ValidatorField = 'LastModified' }
-    $Task.LastState = @{ Version = '3.0'; Installer = (Copy-Object $Task.CurrentState.Installer); LastModified = 'Thu, 03 Dec 2026 00:00:00 GMT' }
-    $Global:TrackingProbeHeaders = @{ 'Last-Modified' = 'Tue, 01 Dec 2026 00:00:00 GMT' }
-    $result = Get-PackageTaskInstallerUpdate $Task $Options
-    $result.Outcome | Should -BeExactly OlderLastModified
-    $result.Accepted | Should -BeFalse
-    $result.ShouldSubmit | Should -BeFalse
-    $result.ShouldWrite | Should -BeFalse
-    Should -Invoke Invoke-HttpInstallerDownload -ModuleName InstallerTracking -Times 0 -Exactly
-    (Get-PackageTaskInstallerUpdate $Task $Options -Force).Outcome | Should -Be Forced
-    $Global:TrackingProbeHeaders['Last-Modified'] = 'Fri, 04 Dec 2026 00:00:00 GMT'
-    $result = Get-PackageTaskInstallerUpdate $Task $Options
-    $result.Outcome | Should -Be Rollbacked
-    $result.ShouldSubmit | Should -BeTrue
   }
 
   It 'does not download a newer architecture when another tracked timestamp goes backwards' {
@@ -475,14 +423,11 @@ Describe 'Versionless installer tracking decisions' -Tag Unit {
     { Get-PackageTaskInstallerUpdate $Task $Options } | Should -Throw '*Malformed*'
   }
 
-  It 'normalizes typed legacy dates without relying on the current culture' {
+  It 'normalizes typed validator dates without relying on the current culture' {
     InModuleScope InstallerTracking {
       (ConvertTo-InstallerTrackingValidator LastModified ([datetime]::new(2026, 9, 22, 10, 0, 0, [DateTimeKind]::Utc))) | Should -Be '2026-09-22T10:00:00.0000000+00:00'
       (ConvertTo-InstallerTrackingValidator ETag "bad`nvalue") | Should -BeNullOrEmpty
     }
-    $Options.LegacyState = @{ ValidatorField = 'Version' }
-    { Get-PackageTaskInstallerUpdate $Task $Options } | Should -Throw '*dedicated validator*'
-    Should -Invoke Invoke-HttpInstallerDownload -ModuleName InstallerTracking -Times 0 -Exactly
   }
 
   It 'reports distinct installer-contextual errors for empty, non-HTTP(S), and credentialed URLs' {
@@ -503,7 +448,12 @@ Describe 'PackageTask installer tracking lifecycle' -Tag Unit {
     function New-LifecycleTask {
       $Directory = New-Item -Path (Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))) -ItemType Directory
       [IO.File]::WriteAllText((Join-Path $Directory.FullName 'Script.ps1'), 'param($Context)')
-      $Task = New-DumplingsPackageTaskContext -Properties @{ Name = 'Tracking'; Path = $Directory.FullName; Config = @{ WinGetIdentifier = 'Example.Package' } }
+      $Task = New-DumplingsPackageTaskContext -Properties @{
+        Name     = 'Tracking'
+        Path     = $Directory.FullName
+        Config   = @{ WinGetIdentifier = 'Example.Package' }
+        Services = @{ publish = @([pscustomobject]@{ Id = 'winget-publication'; ManifestPath = 'manifests' }) }
+      }
       $Task.CurrentState.Installer += [ordered]@{ Architecture = 'x64'; InstallerUrl = 'https://example.test/setup.exe' }
       return $Task
     }
@@ -518,10 +468,11 @@ Describe 'PackageTask installer tracking lifecycle' -Tag Unit {
     $Task = New-LifecycleTask
     $Options = @{ Validator = 'Hash'; ReadVersion = { '2.0' } }
     Mock Show-DumplingsTaskState -ModuleName TaskUpdate {}
-    Mock New-Item -ModuleName TaskEffects -ParameterFilter { $ItemType -eq 'SymbolicLink' } {}
     Mock Send-QueuedTelegramMessage -ModuleName TaskEffects { [pscustomobject]@{ State = 'Pending' } }
     Mock Register-PackageTaskCachedInstallerSignature -ModuleName TaskUpdate {}
     Mock Register-PackageTaskCachedInstallerSignature -ModuleName TaskEffects {}
+    Mock Invoke-WinGetManifestPublication -ModuleName WinGet.Publication { @{ Status = 'Submitted'; TargetId = $Publication.Id } }
+    Mock Save-WinGetPublicationReceipt -ModuleName WinGet.Publication {}
     Mock New-TempFile -ModuleName InstallerTracking { Join-Path $TestDrive ([guid]::NewGuid().ToString('N')) }
     Mock Invoke-HttpInstallerDownload -ModuleName InstallerTracking {
       param($Uri, $DestinationPath)
@@ -572,7 +523,7 @@ Describe 'PackageTask installer tracking lifecycle' -Tag Unit {
   }
 
   It 'does not publish while checking and completes a new task exactly once' {
-    Mock Send-WinGetManifest -ModuleName TaskEffects { throw 'Unexpected submission' }
+    Mock Invoke-WinGetManifestPublication -ModuleName WinGet.Publication { throw 'Unexpected submission' }
     $Task.MessageEnabled = $true
     $Superseded = Get-DumplingsTaskUpdate -Context $Task -InstallerTracking $Options
     $Result = Get-DumplingsTaskUpdate -Context $Task -InstallerTracking $Options
@@ -582,23 +533,22 @@ Describe 'PackageTask installer tracking lifecycle' -Tag Unit {
     $Task.InstallerFiles.Count | Should -Be 0
     $Task.WrittenStatePath | Should -BeNullOrEmpty
     Should -Invoke Show-DumplingsTaskState -ModuleName TaskUpdate -Times 0 -Exactly
-    Should -Invoke New-Item -ModuleName TaskEffects -Times 0 -Exactly -ParameterFilter { $ItemType -eq 'SymbolicLink' }
     Should -Invoke Send-QueuedTelegramMessage -ModuleName TaskEffects -Times 0 -Exactly
-    Should -Invoke Send-WinGetManifest -ModuleName TaskEffects -Times 0 -Exactly
+    Should -Invoke Invoke-WinGetManifestPublication -ModuleName WinGet.Publication -Times 0 -Exactly
 
     Complete-DumplingsTaskUpdate -Context $Task -Update $Result
     Complete-DumplingsTaskUpdate -Context $Task -Update $Result
     Should -Invoke Show-DumplingsTaskState -ModuleName TaskUpdate -Times 1 -Exactly
-    Should -Invoke New-Item -ModuleName TaskEffects -Times 1 -Exactly -ParameterFilter { $ItemType -eq 'SymbolicLink' }
     Should -Invoke Send-QueuedTelegramMessage -ModuleName TaskEffects -Times 0 -Exactly
-    Should -Invoke Send-WinGetManifest -ModuleName TaskEffects -Times 0 -Exactly
+    Should -Invoke Invoke-WinGetManifestPublication -ModuleName WinGet.Publication -Times 0 -Exactly
     Test-Path -LiteralPath $Task.WrittenStatePath | Should -BeTrue
+    Test-Path -LiteralPath (Join-Path $Task.Path 'Log_1.yaml') | Should -BeTrue
     foreach ($Path in $Result.Files.Values) { Test-Path -LiteralPath $Path | Should -BeTrue }
     $Task.ArtifactOwner.Dispose()
     foreach ($Path in $Result.Files.Values) { Test-Path -LiteralPath $Path | Should -BeFalse }
   }
   It 'rejects foreign decisions, preserves PR policy, and honors disabled gates' {
-    Mock Send-WinGetManifest -ModuleName TaskEffects { throw 'Unexpected submission' }
+    Mock Invoke-WinGetManifestPublication -ModuleName WinGet.Publication { throw 'Unexpected submission' }
     $Other = New-LifecycleTask
     $Result = Get-DumplingsTaskUpdate -Context $Task -InstallerTracking $Options
     try {
@@ -615,8 +565,8 @@ Describe 'PackageTask installer tracking lifecycle' -Tag Unit {
     $Result.ShouldSubmit | Should -BeTrue
     Complete-DumplingsTaskUpdate -Context $Task -Update $Result
     $Task.Config.Contains('IgnorePRCheck') | Should -BeFalse
-    Should -Invoke New-Item -ModuleName TaskEffects -Times 1 -Exactly -ParameterFilter { $ItemType -eq 'SymbolicLink' }
-    Should -Invoke Send-WinGetManifest -ModuleName TaskEffects -Times 0 -Exactly
+    Test-Path -LiteralPath (Join-Path $Task.Path 'Log_2.yaml') | Should -BeFalse
+    Should -Invoke Invoke-WinGetManifestPublication -ModuleName WinGet.Publication -Times 0 -Exactly
     Should -Invoke Send-QueuedTelegramMessage -ModuleName TaskEffects -Times 0 -Exactly
   }
   It 'retains borrowed custom files through successful and failed checks' {
@@ -638,7 +588,7 @@ Describe 'PackageTask installer tracking lifecycle' -Tag Unit {
     [IO.File]::ReadAllText($Borrowed) | Should -BeExactly 'caller-owned'
   }
 
-  It 'keeps another authors PR blocking a same-version rebuild' {
+  It 'keeps PR policy intact on a same-version rebuild without enabling IgnorePRCheck' {
     $First = Get-DumplingsTaskUpdate -Context $Task -InstallerTracking $Options
     Complete-DumplingsTaskUpdate -Context $Task -Update $First
     $Task.LastState = Copy-Object $Task.CurrentState
@@ -651,18 +601,13 @@ Describe 'PackageTask installer tracking lifecycle' -Tag Unit {
     $Result = Get-DumplingsTaskUpdate -Context $Task -InstallerTracking $Options
     $Result.Outcome | Should -Be 'Rebuilt'
     $Result.ShouldSubmit | Should -BeTrue
-    $Global:DumplingsPreference.WinGetOriginRepoOwner = 'TestBot'
-    Mock Get-WinGetLocalRepoPath -ModuleName WinGetSubmission { $null }
-    Mock Get-WinGetGitHubBranch -ModuleName WinGetSubmission { @{ object = @{ sha = 'A' * 40 } } }
-    Mock Get-WinGetGitHubPackageVersion -ModuleName WinGetSubmission { '2.0' }
-    Mock Get-WinGetGitHubApiTokenUser -ModuleName WinGetSubmission { @{ login = 'TestBot' } }
-    Mock Find-WinGetGitHubPullRequest -ModuleName WinGetSubmission {
-      @{ items = @(@{ number = 42; title = 'Update: Example.Package version 2.0'; html_url = 'https://example.test/pr/42'; user = @{ login = 'OtherAuthor' } }) }
+    $ObservedIgnorePr = $null
+    Mock Invoke-WinGetManifestPublication -ModuleName WinGet.Publication {
+      $ObservedIgnorePr = [bool]$Task.Config['IgnorePRCheck']
+      throw 'Another author already opened a PR for this package version.'
     }
-    Mock Read-WinGetGitHubManifests -ModuleName WinGetSubmission { throw 'Should not reach manifest reads' }
-    { Complete-DumplingsTaskUpdate -Context $Task -Update $Result } | Should -Throw '*process will be terminated*'
-    Should -Invoke Find-WinGetGitHubPullRequest -ModuleName WinGetSubmission -Times 1 -Exactly
-    Should -Invoke Read-WinGetGitHubManifests -ModuleName WinGetSubmission -Times 0 -Exactly
+    { Complete-DumplingsTaskUpdate -Context $Task -Update $Result } | Should -Throw '*Another author*'
+    $ObservedIgnorePr | Should -BeFalse
     $Task.Config.Contains('IgnorePRCheck') | Should -BeFalse
   }
   AfterAll { Remove-Item Function:\Write-Log -ErrorAction Ignore }
@@ -814,111 +759,22 @@ Describe 'Value validator installer tracking' -Tag Unit, Offline {
     $Vals[1].ValidatorKind | Should -BeExactly 'Hash'
   }
 
-  It 'supports LegacyState migration with non-string rejection and YAML string round-trip' {
-    $Task.LastState = [ordered]@{
-      Version        = '1.0.0'
-      UpstreamDigest = '0123'
-      Installer      = @([ordered]@{
-          InstallerUrl    = 'https://example.test/setup.exe'
-          Architecture    = 'x64'
-          InstallerSha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Global:TrackingBytes))
-        })
-      Locale         = @()
-    }
-    $Migrated = Get-PackageTaskInstallerUpdate -Task $Task -Options @{
+  It 'preserves numeric-looking Value tokens across YAML serialization round-trips' {
+    $Initial = Get-PackageTaskInstallerUpdate -Task $Task -Options @{
       Validator      = 'Value'
       ValidatorValue = '0123'
       ReadVersion    = $ReadVersion
-      LegacyState    = @{ ValidatorField = 'UpstreamDigest'; InstallerIndex = 0 }
     }
-    $Migrated.Outcome | Should -Be 'EvidenceChanged'
-    $Migrated.CandidateState.Contains('UpstreamDigest') | Should -BeFalse
-    @($Migrated.CandidateState.InstallerTracking.Artifacts.Values)[0].AcceptedValues | Should -Be @('0123')
+    $Initial.Outcome | Should -Be 'New'
+    @($Initial.CandidateState.InstallerTracking.Artifacts.Values)[0].AcceptedValues | Should -Be @('0123')
 
     # Round-trip through powershell-yaml preserves numeric/boolean-looking strings
-    $Yaml = ConvertTo-Yaml $Migrated.CandidateState
+    $Yaml = ConvertTo-Yaml $Initial.CandidateState
     $RoundTripped = ConvertFrom-Yaml -Yaml $Yaml -Ordered
     $Task.LastState = $RoundTripped
     $Fast = Get-PackageTaskInstallerUpdate -Task $Task -Options @{ Validator = 'Value'; ValidatorValue = '0123'; ReadVersion = $ReadVersion }
     $Fast.Outcome | Should -Be 'Unchanged'
     $Fast.Artifacts[0].Downloaded | Should -BeFalse
-
-    # Non-string scalar in LegacyState.ValidatorField is ignored (not coerced to string)
-    $Task.LastState = [ordered]@{
-      Version        = '1.0.0'
-      UpstreamDigest = 123
-      Installer      = @([ordered]@{
-          InstallerUrl    = 'https://example.test/setup.exe'
-          Architecture    = 'x64'
-          InstallerSha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Global:TrackingBytes))
-        })
-      Locale         = @()
-    }
-    $NonStr = Get-PackageTaskInstallerUpdate -Task $Task -Options @{
-      Validator      = 'Value'
-      ValidatorValue = '123'
-      ReadVersion    = $ReadVersion
-      LegacyState    = @{ ValidatorField = 'UpstreamDigest'; InstallerIndex = 0 }
-    }
-    @($NonStr.CandidateState.InstallerTracking.Artifacts.Values)[0].AcceptedValues | Should -HaveCount 0
-
-    # HashSet[string] and nested singleton list are NOT unwrapped into valid legacy Value tokens
-    $HashSetVal = [Collections.Generic.HashSet[string]]::new([string[]]@('0123'))
-    $Task.LastState['UpstreamDigest'] = $HashSetVal
-    $FromSet = Get-PackageTaskInstallerUpdate -Task $Task -Options @{
-      Validator      = 'Value'
-      ValidatorValue = '0123'
-      ReadVersion    = $ReadVersion
-      LegacyState    = @{ ValidatorField = 'UpstreamDigest'; InstallerIndex = 0 }
-    }
-    @($FromSet.CandidateState.InstallerTracking.Artifacts.Values)[0].AcceptedValues | Should -HaveCount 0
-
-    $Task.LastState['UpstreamDigest'] = @(,@('0123'))
-    $FromNested = Get-PackageTaskInstallerUpdate -Task $Task -Options @{
-      Validator      = 'Value'
-      ValidatorValue = '0123'
-      ReadVersion    = $ReadVersion
-      LegacyState    = @{ ValidatorField = 'UpstreamDigest'; InstallerIndex = 0 }
-    }
-    @($FromNested.CandidateState.InstallerTracking.Artifacts.Values)[0].AcceptedValues | Should -HaveCount 0
-
-    # Public Get-DumplingsTaskUpdate also rejects HashSet[string] BEFORE Copy-Object normalizes it into Object[]
-    $PubDir = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
-    $null = New-Item -Path $PubDir -ItemType Directory -Force
-    Set-Content -LiteralPath (Join-Path $PubDir 'Script.ps1') -Value ''
-    $PubTask = New-DumplingsPackageTaskContext -Properties @{ Name = 'Example.HashSetLegacy'; Path = $PubDir; Config = @{ Type = 'PackageTask' } }
-    try {
-      $PubTask.Status.Clear()
-      $PubTask.CurrentState.Installer = @([ordered]@{ InstallerUrl = 'https://example.test/setup.exe'; Architecture = 'x64' })
-      $PubLast = [ordered]@{
-        Version        = '1.0.0'
-        UpstreamDigest = [Collections.Generic.HashSet[string]]::new([string[]]@('0123'))
-        Installer      = @([ordered]@{
-            InstallerUrl    = 'https://example.test/setup.exe'
-            Architecture    = 'x64'
-            InstallerSha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Global:TrackingBytes))
-          })
-        Locale         = @()
-      }
-      $PubUpdate = Get-DumplingsTaskUpdate -Context $PubTask -LastState $PubLast -InstallerTracking @{
-        Validator      = 'Value'
-        ValidatorValue = '0123'
-        ReadVersion    = $ReadVersion
-        LegacyState    = @{ ValidatorField = 'UpstreamDigest'; InstallerIndex = 0 }
-      }
-      @($PubUpdate.CandidateState.InstallerTracking.Artifacts.Values)[0].AcceptedValues | Should -HaveCount 0
-
-      # Inherited LegacyState when an installer override switches to Validator = 'Value'
-      $PubUpdateOv = Get-DumplingsTaskUpdate -Context $PubTask -LastState $PubLast -InstallerTracking @{
-        Validator   = 'Hash'
-        ReadVersion = $ReadVersion
-        LegacyState = @{ ValidatorField = 'UpstreamDigest'; InstallerIndex = 0 }
-        Installers  = @(@{ InstallerIndex = 0; Validator = 'Value'; ValidatorValue = '0123' })
-      }
-      @($PubUpdateOv.CandidateState.InstallerTracking.Artifacts.Values)[0].AcceptedValues | Should -HaveCount 0
-    } finally {
-      $PubTask.ArtifactOwner.Dispose()
-    }
   }
 }
 

@@ -10,9 +10,10 @@ BeforeAll {
     Set-Content -LiteralPath (Join-Path $Directory 'Script.ps1') -Value ''
     $Task = [pscustomobject]@{
       Name = $Name; Path = $Directory.FullName; Config = @{}; Logs = [Collections.Generic.List[string]]::new()
-      CurrentState = [ordered]@{}; LastState = [ordered]@{}; InstallerFiles = @{}; InstallerFileEvidence = @{}
+      CurrentState = [ordered]@{}; LastState = [ordered]@{}; TaskData = [ordered]@{}; SavedTaskData = [ordered]@{}; InstallerSignatureBaseline = $null
+      InstallerFiles = @{}; InstallerFileEvidence = @{}
       InstallerSignatureRecords = [ordered]@{}; InstallerSignatureFiles = @{}; InstallerSignatureSources = @{}
-      WrittenStatePath = $null; InvocationSucceeded = $false; InvocationSkipped = $false
+      WrittenStatePath = $null; SnapshotId = $null; SourceInputCursor = $null; InvocationSucceeded = $false; InvocationSkipped = $false
     }
     $Task.CurrentState.Version = '2.0'
     $Task.CurrentState.Installer = @([ordered]@{ Architecture = 'x64'; InstallerType = 'exe'; InstallerUrl = 'https://example.test/2/setup.exe' })
@@ -22,10 +23,10 @@ BeforeAll {
     param ($Task, $Observation, [string]$Role = 'Download')
     $Key = Get-InstallerSignatureVariantKey $Task.CurrentState.Installer[0] -Role $Role
     $Task.LastState = [ordered]@{
-      Version             = '1.0'
-      Installer           = @([ordered]@{ InstallerUrl = 'https://example.test/1/setup.exe' })
-      InstallerSignatures = [ordered]@{ SchemaVersion = 1; Variants = [ordered]@{ $Key = [ordered]@{ Observation = $Observation; Baseline = $Observation } } }
+      Version   = '1.0'
+      Installer = @([ordered]@{ InstallerUrl = 'https://example.test/1/setup.exe' })
     }
+    $Task.InstallerSignatureBaseline = [ordered]@{ SchemaVersion = 1; Variants = [ordered]@{ $Key = [ordered]@{ Observation = $Observation; Baseline = $Observation } } }
     return $Key
   }
 }
@@ -112,8 +113,8 @@ Describe 'PackageTask signer history and warnings' {
     [IO.File]::WriteAllBytes($Path, [byte[]](4, 5, 6, 7))
     Register-PackageTaskInstallerSignature -Task $Task -Installer $Task.CurrentState.Installer[0] -Path $Path
     $Key = Get-InstallerSignatureVariantKey $Task.CurrentState.Installer[0]
-    $Task.CurrentState.InstallerSignatures.Variants[$Key].Baseline.CertificateSha256 | Should -Be $Signed.CertificateSha256
-    $Task.CurrentState.InstallerSignatures.Variants[$Key].Observation.Presence | Should -Be 'Unknown'
+    $Task.InstallerSignatureRecords[$Key].Baseline.CertificateSha256 | Should -Be $Signed.CertificateSha256
+    $Task.InstallerSignatureRecords[$Key].Observation.Presence | Should -Be 'Unknown'
     Should -Invoke Get-InstallerSignatureObservation -ModuleName InstallerSignature -Times 2 -Exactly
   }
   It 'warns on signed to unsigned without stopping or changing release fields' {
@@ -123,7 +124,7 @@ Describe 'PackageTask signer history and warnings' {
     $Task.Logs -join '\n' | Should -Match 'signature lost'
     $Task.CurrentState.Version | Should -Be '2.0'
     $Task.CurrentState.Installer[0].Keys | Should -Not -Contain 'InstallerSignatures'
-    $Task.CurrentState.InstallerSignatures.Variants[$Key].Baseline.Presence | Should -Be 'Unsigned'
+    $Task.InstallerSignatureRecords[$Key].Baseline.Presence | Should -Be 'Unsigned'
   }
   It 'warns on certificate rotation including renewal under the same subject' {
     $null = Set-SignatureBaseline $Task $Signed
@@ -141,8 +142,8 @@ Describe 'PackageTask signer history and warnings' {
     $Key = Set-SignatureBaseline $Task $Signed
     $Global:SignatureTestObservation = [ordered]@{ Presence = 'Unknown'; VerificationStatus = 'ExtractionError'; SignatureType = 'None' }
     Register-PackageTaskInstallerSignature -Task $Task -Installer $Task.CurrentState.Installer[0] -Path $Path
-    $Task.CurrentState.InstallerSignatures.Variants[$Key].Observation.Presence | Should -Be 'Unknown'
-    $Task.CurrentState.InstallerSignatures.Variants[$Key].Baseline.CertificateSha256 | Should -Be $Signed.CertificateSha256
+    $Task.InstallerSignatureRecords[$Key].Observation.Presence | Should -Be 'Unknown'
+    $Task.InstallerSignatureRecords[$Key].Baseline.CertificateSha256 | Should -Be $Signed.CertificateSha256
     $Task.Logs -join '\n' | Should -Not -Match 'signature lost|initializing'
     $Task.Logs -join '\n' | Should -Match 'ExtractionError'
   }
@@ -164,7 +165,7 @@ Describe 'PackageTask signer history and warnings' {
     $Global:SignatureTestObservation.VerificationStatus = $VerificationStatus
     $Global:SignatureTestObservation.CertificateSha256 = 'B' * 64
     Register-PackageTaskInstallerSignature -Task $Task -Installer $Task.CurrentState.Installer[0] -Path $Path
-    $Record = $Task.CurrentState.InstallerSignatures.Variants[$Key]
+    $Record = $Task.InstallerSignatureRecords[$Key]
     $Record.Observation.VerificationStatus | Should -BeExactly $VerificationStatus
     $Record.Observation.CertificateSha256 | Should -BeExactly ('B' * 64)
     $Record.Baseline.CertificateSha256 | Should -BeExactly $Signed.CertificateSha256
@@ -196,7 +197,7 @@ Describe 'PackageTask signer history and warnings' {
     $Key86 = Get-InstallerSignatureVariantKey $Other
     $OtherSigner = Copy-Object $Signed
     $OtherSigner.CertificateSha256 = 'B' * 64
-    $Task.LastState.InstallerSignatures.Variants[$Key86] = [ordered]@{ Observation = $OtherSigner; Baseline = $OtherSigner }
+    $Task.InstallerSignatureBaseline.Variants[$Key86] = [ordered]@{ Observation = $OtherSigner; Baseline = $OtherSigner }
     $Task.CurrentState.Installer = @($Other, $Task.CurrentState.Installer[0])
     $Path86 = Join-Path $TestDrive 'x86.exe'
     [IO.File]::WriteAllBytes($Path86, [byte[]](4, 5, 6))
@@ -205,10 +206,11 @@ Describe 'PackageTask signer history and warnings' {
     $Global:SignatureTestObservation = $Signed
     Register-PackageTaskInstallerSignature -Task $Task -Installer $Task.CurrentState.Installer[1] -Path $Path
     $Task.Logs | Should -BeNullOrEmpty
-    $Task.CurrentState.InstallerSignatures.Variants[$Key64].Baseline.CertificateSha256 | Should -Be ('A' * 64)
-    $Task.CurrentState.InstallerSignatures.Variants[$Key86].Baseline.CertificateSha256 | Should -Be ('B' * 64)
+    $Task.InstallerSignatureRecords[$Key64].Baseline.CertificateSha256 | Should -Be ('A' * 64)
+    $Task.InstallerSignatureRecords[$Key86].Baseline.CertificateSha256 | Should -Be ('B' * 64)
   }
   It 'keeps ambiguous same-selector artifacts from overwriting a previous baseline' {
+    $Global:DumplingsPreference.EnableWrite = $true
     $Key = Set-SignatureBaseline $Task $Signed
     Register-PackageTaskInstallerSignature -Task $Task -Installer $Task.CurrentState.Installer[0] -Path $Path
     $Other = Copy-Object $Task.CurrentState.Installer[0]
@@ -218,56 +220,92 @@ Describe 'PackageTask signer history and warnings' {
     Register-PackageTaskInstallerSignature -Task $Task -Installer $Other -Path $OtherPath
     $Task.Logs -join '\n' | Should -Match 'ambiguous variant'
     $Task.InstallerSignatureRecords.Count | Should -Be 0
-    $Task.CurrentState.InstallerSignatures.Variants[$Key].Baseline.CertificateSha256 | Should -Be $Signed.CertificateSha256
+    $Task.TaskData.InstallerSignatures.Variants[$Key].Baseline.CertificateSha256 | Should -Be $Signed.CertificateSha256
     Should -Invoke Get-InstallerSignatureObservation -ModuleName InstallerSignature -Times 2 -Exactly
   }
-  It 'carries history through a normal write even when no artifact is downloaded' {
+  It 'carries history through a normal write into Data.yaml even when no artifact is downloaded' {
+    $Global:DumplingsPreference.EnableWrite = $true
     $Key = Set-SignatureBaseline $Task $Signed
     Write-DumplingsTaskState -Context $Task
-    $Task.CurrentState.InstallerSignatures.Variants.Contains($Key) | Should -BeTrue
-    Test-Path -LiteralPath (Join-Path $Task.Path 'State.yaml') | Should -BeFalse
+    $Saved = Get-Content -LiteralPath (Join-Path $Task.Path 'Data.yaml') -Raw | ConvertFrom-Yaml -Ordered
+    $Saved.InstallerSignatures.Variants.Contains($Key) | Should -BeTrue
+    $LogDoc = Get-Content -LiteralPath (Join-Path $Task.Path 'Log_1.yaml') -Raw | ConvertFrom-Yaml -Ordered
+    $LogDoc.State.Contains('InstallerSignatures') | Should -BeFalse
   }
-  It 'observes registered files during Write even with disk writes disabled' {
+  It 'skips disk writes during Write when disabled while cached signer observation still works in memory' {
     $Task.InstallerFiles[$Task.CurrentState.Installer[0].InstallerUrl] = $Path
     Write-DumplingsTaskState -Context $Task
+    $Task.InstallerSignatureRecords.Count | Should -Be 0
+    Test-Path -LiteralPath (Join-Path $Task.Path 'Data.yaml') | Should -BeFalse
+    Register-PackageTaskCachedInstallerSignature -Task $Task
     $Task.InstallerSignatureRecords.Count | Should -Be 1
-    Test-Path -LiteralPath (Join-Path $Task.Path 'State.yaml') | Should -BeFalse
+    Test-Path -LiteralPath (Join-Path $Task.Path 'Data.yaml') | Should -BeFalse
   }
-  It 'persists late observations in the already written release snapshot and reloads them' {
+  It 'does not erase disk signer history for a script-text task pointed at a directory or warn for a pathless child' {
+    $Global:DumplingsPreference.EnableWrite = $true
+    $Key = Set-SignatureBaseline $Task $Signed
+    Write-DumplingsTaskState -Context $Task
+    $DataPath = Join-Path $Task.Path 'Data.yaml'
+    $Before = Get-Content -LiteralPath $DataPath -Raw
+
+    $ScriptTextChild = [pscustomobject]@{
+      Name                      = 'DynamicChild'
+      Path                      = $Task.Path
+      ScriptPath                = $null
+      ScriptText                = 'param($Context)'
+      Config                    = @{}
+      Logs                      = [Collections.Generic.List[string]]::new()
+      CurrentState              = [ordered]@{ Version = '2.0'; Installer = @(); Locale = @() }
+      LastState                 = [ordered]@{}
+      TaskData                  = $null
+      SavedTaskData             = $null
+      InstallerSignatureBaseline = $null
+      InstallerSignatureRecords = [ordered]@{}
+    }
+    Sync-PackageTaskInstallerSignature -Task $ScriptTextChild
+    $ScriptTextChild.Logs | Should -BeNullOrEmpty
+    (Get-Content -LiteralPath $DataPath -Raw) | Should -BeExactly $Before
+
+    $PathlessChild = [pscustomobject]@{
+      Name                      = 'PathlessChild'
+      Path                      = $null
+      ScriptPath                = $null
+      ScriptText                = 'param($Context)'
+      Config                    = @{}
+      Logs                      = [Collections.Generic.List[string]]::new()
+      CurrentState              = [ordered]@{ Version = '2.0'; Installer = @(); Locale = @() }
+      LastState                 = [ordered]@{}
+      TaskData                  = $null
+      SavedTaskData             = $null
+      InstallerSignatureBaseline = $null
+      InstallerSignatureRecords = [ordered]@{}
+    }
+    Sync-PackageTaskInstallerSignature -Task $PathlessChild
+    $PathlessChild.Logs | Should -BeNullOrEmpty
+  }
+  It 'persists late observations in Data.yaml without modifying the immutable release log' {
     $Global:DumplingsPreference.EnableWrite = $true
     Write-DumplingsTaskState -Context $Task
+    $LogBefore = Get-Content -LiteralPath $Task.WrittenStatePath -Raw
     $Task.CurrentState['LateOptionalMetadata'] = 'must not replace the saved release'
     Register-PackageTaskInstallerSignature -Task $Task -Installer $Task.CurrentState.Installer[0] -Path $Path
-    $Saved = Get-Content -LiteralPath (Join-Path $Task.Path 'State.yaml') -Raw | ConvertFrom-Yaml -Ordered
+    $Saved = Get-Content -LiteralPath (Join-Path $Task.Path 'Data.yaml') -Raw | ConvertFrom-Yaml -Ordered
     $Saved.InstallerSignatures.Variants.Count | Should -Be 1
-    $Saved.Contains('LateOptionalMetadata') | Should -BeFalse
-    (Get-Content -LiteralPath $Task.WrittenStatePath -Raw | ConvertFrom-Yaml -Ordered).InstallerSignatures.Variants.Count | Should -Be 1
+    (Get-Content -LiteralPath $Task.WrittenStatePath -Raw) | Should -BeExactly $LogBefore
   }
   It 'turns signature persistence failures into warnings' {
     $Global:DumplingsPreference.EnableWrite = $true
-    $Task.WrittenStatePath = Join-Path $TestDrive 'missing/log.yaml'
+    Mock Save-DumplingsTaskData -ModuleName TaskEffects { throw 'simulated persistence failure' }
     { Register-PackageTaskInstallerSignature -Task $Task -Installer $Task.CurrentState.Installer[0] -Path $Path } | Should -Not -Throw
     $Task.Logs -join '\n' | Should -Match 'Could not save'
   }
-  It 'preserves the saved release and cleans staging files if a late signature write fails' {
+  It 'preserves the saved release and Data.yaml if a late signature write fails' {
     $Global:DumplingsPreference.EnableWrite = $true
     Write-DumplingsTaskState -Context $Task
     $Before = Get-Content -LiteralPath $Task.WrittenStatePath -Raw
-    if ($IsWindows) {
-      $Lock = [IO.File]::Open($Task.WrittenStatePath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
-      try {
-        Register-PackageTaskInstallerSignature -Task $Task -Installer $Task.CurrentState.Installer[0] -Path $Path
-      } finally { $Lock.Dispose() }
-    } else {
-      Mock ConvertTo-Yaml -ModuleName InstallerSignature {
-        param($OutFile)
-        [IO.File]::WriteAllText($OutFile, 'partial-staging-output')
-        throw 'simulated write failure'
-      }
-      Register-PackageTaskInstallerSignature -Task $Task -Installer $Task.CurrentState.Installer[0] -Path $Path
-    }
+    Mock Save-DumplingsTaskData -ModuleName TaskEffects { throw 'simulated write failure' }
+    Register-PackageTaskInstallerSignature -Task $Task -Installer $Task.CurrentState.Installer[0] -Path $Path
     (Get-Content -LiteralPath $Task.WrittenStatePath -Raw) | Should -BeExactly $Before
-    @(Get-ChildItem -LiteralPath $Task.Path -File).Count | Should -Be 3
     $Task.Logs -join '\n' | Should -Match 'Could not save installer signature observations'
   }
   It 'captures registered downloads after a failed task and is idempotent' {
@@ -309,7 +347,7 @@ Describe 'PackageTask signer history and warnings' {
     Should -Invoke Get-InstallerSignatureObservation -ModuleName InstallerSignature -Times 0 -Exactly
     $Task.InstallerSignatureFiles.Count | Should -Be 0
     $Task.InstallerSignatureRecords.Count | Should -Be 0
-    $Task.CurrentState.InstallerSignatures.Variants[$Key].Baseline.CertificateSha256 |
+    $Task.InstallerSignatureBaseline.Variants[$Key].Baseline.CertificateSha256 |
       Should -BeExactly $Signed.CertificateSha256
     Test-Path -LiteralPath $Path | Should -BeTrue
   }
@@ -327,7 +365,7 @@ Describe 'PackageTask signer history and warnings' {
     $Task.InstallerFileEvidence[$Path] = @{ HttpStatusCode = 200; BytesDownloaded = 3; IsComplete = $true }
     Register-PackageTaskCachedInstallerSignature -Task $Task
     Should -Invoke Get-InstallerSignatureObservation -ModuleName InstallerSignature -Times 1 -Exactly
-    $Task.CurrentState.InstallerSignatures.Variants[$Key].Baseline.CertificateSha256 | Should -BeExactly ('B' * 64)
+    $Task.InstallerSignatureRecords[$Key].Baseline.CertificateSha256 | Should -BeExactly ('B' * 64)
     $Task.Logs -join '\n' | Should -Match 'signer changed.*renewal'
     Test-Path -LiteralPath $Path | Should -BeTrue
   }
@@ -337,7 +375,7 @@ Describe 'PackageTask signer history and warnings' {
     $Task.InstallerFiles[$Task.CurrentState.Installer[0].InstallerUrl] = Join-Path $TestDrive 'not-downloaded.exe'
     Register-PackageTaskCachedInstallerSignature -Task $Task
     Should -Invoke Get-InstallerSignatureObservation -ModuleName InstallerSignature -Times 0 -Exactly
-    $Task.CurrentState.InstallerSignatures.Variants[$Key].Baseline.CertificateSha256 |
+    $Task.InstallerSignatureBaseline.Variants[$Key].Baseline.CertificateSha256 |
       Should -BeExactly $Signed.CertificateSha256
   }
 }
@@ -370,7 +408,6 @@ Describe 'Signer observations in versionless downloads' {
     Should -Invoke Get-InstallerSignatureObservation -ModuleName InstallerSignature -Times 0 -Exactly
     Complete-DumplingsTaskUpdate -Context $Task -Update $Result
     $Task.InstallerSignatureRecords.Count | Should -Be 1
-    $Task.CurrentState.InstallerSignatures.Variants.Count | Should -Be 1
     Should -Invoke Get-InstallerSignatureObservation -ModuleName InstallerSignature -Times 1 -Exactly
   }
   It 'keeps failed downloads out of the signer history and removes their files' {
@@ -600,10 +637,10 @@ Describe 'Exact ZIP extraction, portable multi-payload signatures, AppX aliases,
     # Reorder declarations in a subsequent run and verify identical keys + zero signer-change warnings.
     $Task2 = New-SignatureTask -Name 'UvPortableReordered'
     $Task2.LastState = [ordered]@{
-      Version             = '0.13.15'
-      Installer           = @([ordered]@{ InstallerUrl = $Url })
-      InstallerSignatures = [ordered]@{ SchemaVersion = 1; Variants = Copy-Object $Task.InstallerSignatureRecords }
+      Version   = '0.13.15'
+      Installer = @([ordered]@{ InstallerUrl = $Url })
     }
+    $Task2.InstallerSignatureBaseline = [ordered]@{ SchemaVersion = 1; Variants = Copy-Object $Task.InstallerSignatureRecords }
     $Url2 = 'https://example.test/0.13.16/uv-x64.zip'
     $Task2.CurrentState.Installer = @([ordered]@{ InstallerUrl = $Url2 })
     $Manifest2 = New-WinGetManifestModel -PackageIdentifier 'Astral.Uv' -PackageVersion '0.13.15' -ManifestVersion '1.28.0' -InstallerDefaults ([ordered]@{}) -Installers @([ordered]@{
@@ -750,7 +787,7 @@ Describe 'Exact ZIP extraction, portable multi-payload signatures, AppX aliases,
     $ObsBadAppx.Presence | Should -BeExactly 'Unknown'
     $ObsBadAppx.VerificationStatus | Should -BeExactly 'ExtractionError'
 
-    # Signed Windows baseline followed by UnverifiedPortable observation preserves baseline in StateFormat 1 and 2
+    # Signed Windows baseline followed by UnverifiedPortable observation preserves baseline in v2 task data
     $ValidBaseline = [ordered]@{
       Presence = 'Signed'; VerificationStatus = 'Valid'; SignatureType = 'Authenticode'
       CertificateSha256 = 'A' * 64; Subject = 'CN=Trusted'; Issuer = 'CN=RootCA'
@@ -761,20 +798,12 @@ Describe 'Exact ZIP extraction, portable multi-payload signatures, AppX aliases,
         CertificateSha256 = 'B' * 64; Subject = 'CN=PortableSigner'; Issuer = 'CN=RootCA'
       }
     }
-    foreach ($StateFormat in @(1, 2)) {
-      $Task = New-SignatureTask -Name "PortableState$StateFormat"
-      $Task.Config['StateFormat'] = $StateFormat
-      $Key = Get-InstallerSignatureVariantKey $Task.CurrentState.Installer[0]
-      $History = [ordered]@{ SchemaVersion = 1; Variants = [ordered]@{ $Key = [ordered]@{ Observation = $ValidBaseline; Baseline = $ValidBaseline } } }
-      if ($StateFormat -eq 2) {
-        $Task | Add-Member -NotePropertyName InstallerSignatureBaseline -NotePropertyValue $History -Force
-      } else {
-        $Task.LastState['InstallerSignatures'] = $History
-      }
-      Register-PackageTaskInstallerSignature -Task $Task -Installer $Task.CurrentState.Installer[0] -Path $BadFile
-      $Task.InstallerSignatureRecords[$Key].Baseline.CertificateSha256 | Should -BeExactly ('A' * 64)
-      $Task.InstallerSignatureRecords[$Key].Observation.VerificationStatus | Should -BeExactly 'UnverifiedPortable'
-    }
+    $Task = New-SignatureTask -Name 'PortableStateV2'
+    $Key = Get-InstallerSignatureVariantKey $Task.CurrentState.Installer[0]
+    $Task.InstallerSignatureBaseline = [ordered]@{ SchemaVersion = 1; Variants = [ordered]@{ $Key = [ordered]@{ Observation = $ValidBaseline; Baseline = $ValidBaseline } } }
+    Register-PackageTaskInstallerSignature -Task $Task -Installer $Task.CurrentState.Installer[0] -Path $BadFile
+    $Task.InstallerSignatureRecords[$Key].Baseline.CertificateSha256 | Should -BeExactly ('A' * 64)
+    $Task.InstallerSignatureRecords[$Key].Observation.VerificationStatus | Should -BeExactly 'UnverifiedPortable'
   }
 
   It 'creates and cleans an extension-bearing alias for extensionless AppX/MSIX packages on Windows, including hardlink copy fallback and failure cleanup' {
@@ -1001,5 +1030,77 @@ Describe 'Exact ZIP extraction, portable multi-payload signatures, AppX aliases,
     $GoldenInstaller = [ordered]@{ Architecture = 'x64'; InstallerType = 'zip'; NestedInstallerType = 'msi'; Scope = 'machine' }
     $ExpectedGolden = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes('{"Role":"Nested","InstallerLocale":"","Architecture":"x64","InstallerType":"zip","NestedInstallerType":"msi","Scope":"machine"}')))
     (Get-InstallerSignatureVariantKey -Installer $GoldenInstaller -Role Nested) | Should -BeExactly $ExpectedGolden
+  }
+
+  It 'persists and compares signer history across runs for dictionary-backed tasks (Hashtable and generic Dictionary)' {
+    $DictTaskDir = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+    $null = New-Item -Path $DictTaskDir -ItemType Directory -Force
+    $Bin1 = Join-Path $TestDrive 'dict-signer-v1.exe'
+    $Bin2 = Join-Path $TestDrive 'dict-signer-v2.exe'
+    [IO.File]::WriteAllText($Bin1, 'signed-v1')
+    [IO.File]::WriteAllText($Bin2, 'signed-v2')
+
+    $Url1 = 'https://example.invalid/dict-v1.exe'
+    $Url2 = 'https://example.invalid/dict-v2.exe'
+    $Obs1 = [ordered]@{ ObservedAt = '2026-12-16T00:00:00Z'; Presence = 'Signed'; VerificationStatus = 'Valid'; SignatureType = 'Authenticode'; Subject = 'CN=Contoso V1'; Issuer = 'CN=Root'; CertificateSha256 = ('1' * 64) }
+    $Obs2 = [ordered]@{ ObservedAt = '2026-12-16T01:00:00Z'; Presence = 'Signed'; VerificationStatus = 'Valid'; SignatureType = 'Authenticode'; Subject = 'CN=Contoso V2'; Issuer = 'CN=Root'; CertificateSha256 = ('2' * 64) }
+    Mock Get-InstallerSignatureObservation -ModuleName InstallerSignature {
+      param($Path)
+      if ($Path -eq $Bin1) { $Obs1 } else { $Obs2 }
+    }
+
+    $SavedPref = $Global:DumplingsPreference
+    try {
+      $Global:DumplingsPreference = @{ EnableWrite = $true; Dry = $false }
+
+      # Run 1: Hashtable disk-backed task (Path only, no ScriptPath) using Register-PackageTaskCachedInstallerSignature
+      $Logs1 = [Collections.Generic.List[string]]::new()
+      $DictTask1 = @{
+        Name                       = 'Contoso.DictSigner'
+        Path                       = $DictTaskDir
+        TaskData                   = $null
+        CurrentState               = @{ Version = '1.0'; Installer = @(@{ Architecture = 'x64'; InstallerType = 'inno'; InstallerUrl = $Url1 }) }
+        InstallerFiles             = @{ $Url1 = $Bin1 }
+        InstallerFileEvidence      = @{}
+        InstallerSignatureRecords  = [ordered]@{}
+        InstallerSignatureFiles    = @{}
+        InstallerSignatureSources  = @{}
+        InstallerSignatureBaseline = $null
+        Logs                       = $Logs1
+      }
+      Register-PackageTaskCachedInstallerSignature -Task $DictTask1 -Logger { param($m, $l) $Logs1.Add("$l`: $m") }.GetNewClosure()
+      $DataPath = Join-Path $DictTaskDir 'Data.yaml'
+      [IO.File]::Exists($DataPath) | Should -BeTrue
+      $SavedData1 = Get-Content -LiteralPath $DataPath -Raw | ConvertFrom-Yaml -Ordered
+      $SavedData1.Contains('InstallerSignatures') | Should -BeTrue
+      $SavedData1['InstallerSignatures']['Variants'].Count | Should -Be 1
+
+      # Run 2: Generic Dictionary[string, object] task reloads saved baseline and detects signer change
+      $Logs2 = [Collections.Generic.List[string]]::new()
+      $DictTask2 = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+      $DictTask2['Name'] = 'Contoso.DictSigner'
+      $DictTask2['Path'] = $DictTaskDir
+      $DictTask2['TaskData'] = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+      $DictTask2['CurrentState'] = @{ Version = '2.0'; Installer = @(@{ Architecture = 'x64'; InstallerType = 'inno'; InstallerUrl = $Url2 }) }
+      $DictTask2['InstallerFiles'] = @{ $Url2 = $Bin2 }
+      $DictTask2['InstallerFileEvidence'] = @{}
+      $DictTask2['InstallerSignatureRecords'] = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+      $DictTask2['InstallerSignatureFiles'] = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+      $DictTask2['InstallerSignatureSources'] = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+      $DictTask2['InstallerSignatureBaseline'] = $SavedData1['InstallerSignatures']
+      $DictTask2['Logs'] = $Logs2
+
+      Register-PackageTaskCachedInstallerSignature -Task $DictTask2 -Logger { param($m, $l) $Logs2.Add("$l`: $m") }.GetNewClosure()
+      ($Logs2 -join "`n") | Should -Match "Warning:.*signer changed from Signed 'CN=Contoso V1'"
+      $SavedData2 = Get-Content -LiteralPath $DataPath -Raw | ConvertFrom-Yaml -Ordered
+      $FirstVariant = @($SavedData2['InstallerSignatures']['Variants'].Values)[0]
+      $FirstVariant['Baseline']['CertificateSha256'] | Should -BeExactly ('2' * 64)
+
+      # Ambiguous generic Dictionary signer removal must emit zero pipeline output (no leaked Boolean from Dictionary.Remove).
+      $AmbOut = @(Register-PackageTaskInstallerSignature -Task $DictTask2 -Installer @{ Architecture = 'x64'; InstallerType = 'inno'; InstallerUrl = 'https://example.invalid/dict-v2-alt.exe' } -Path $Bin1 -Logger { param($m, $l) $Logs2.Add("$l`: $m") }.GetNewClosure())
+      $AmbOut.Count | Should -Be 0
+    } finally {
+      $Global:DumplingsPreference = $SavedPref
+    }
   }
 }

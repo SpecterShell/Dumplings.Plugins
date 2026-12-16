@@ -23,6 +23,7 @@ Describe 'Task preset to local-first publication dry replay' -Tag Unit, Offline 
   Apply = {
     param($Context, $Config)
     $Writer = [pscustomobject]@{}
+    $Writer | Add-Member ScriptMethod GetDescriptor { @{ Kind = 'Local'; ManifestPath = 'fonts' } }
     $Writer | Add-Member ScriptMethod GetIdentity { @{ Kind = 'Local'; RepositoryId = 'offline-destination'; ManifestPath = 'fonts' } }
     $Writer | Add-Member ScriptMethod GetHead { param($Ref) @{ Sha = ('a' * 40) } }
     $Writer | Add-Member ScriptMethod ReadManifestsAt { param($Id, $Version, $Sha) @{ Status = 'VersionNotFound' } }
@@ -68,6 +69,7 @@ Describe 'Task preset to local-first publication dry replay' -Tag Unit, Offline 
 - id: Task.Package
   config:
     WinGetIdentifier: Example.Scoped
+    WinGetRootPath: fonts
 '@
     Set-Content (Join-Path $TaskDirectory 'Script.ps1') 'param($Context) Submit-DumplingsTaskManifest -Context $Context'
     $Plan = Get-DumplingsPluginLoadPlan -Path $Preset
@@ -104,18 +106,8 @@ Describe 'Task preset to local-first publication dry replay' -Tag Unit, Offline 
       Test-Path (Join-Path $Written 'Example.Scoped.yaml') | Should -BeTrue
       Test-WinGetManifest -Path $Written
       Test-Path (Join-Path $TaskDirectory 'State.yaml') | Should -BeFalse
-
-      # Replay the older entry point against the same baseline and compare the
-      # complete serialized bundles, not just a few projected fields.
-      $Global:DumplingsPreference.LocalRepoPath = Join-Path $Root 'repository'
-      $Global:DumplingsPreference.WinGetRootPath = 'fonts'
-      $Global:DumplingsPreference.WinGetOriginRepoOwner = 'offline-writer'
-      $Global:DumplingsPreference.IgnorePRCheck = $true
-      $Task.Config['WinGetManifestVersion'] = '1.28.0'
-      Mock Get-WinGetGitHubApiTokenUser -ModuleName WinGetSubmission { @{ login = 'offline-token-account' } }
-      Send-WinGetManifest -Task $Task -SkipInstallerAnalysis -Logger { param($Message, $Level) }
-      $Legacy = Read-WinGetLocalManifests -PackageIdentifier 'Example.Scoped' -Path (Join-Path $Global:DumplingsOutput 'WinGet/Example.Scoped/2.0')
-      Test-ObjectValueEqual $Task.PublicationResults[0].Content $Legacy | Should -BeTrue
+      $SavedFromDisk = Read-WinGetLocalManifests -PackageIdentifier 'Example.Scoped' -Path $Written
+      Test-ObjectValueEqual $Task.PublicationResults[0].Content $SavedFromDisk | Should -BeTrue
     } finally {
       if ($Local) { $Local.Dispose() }
       if ($Scope) { $Scope.Dispose() }

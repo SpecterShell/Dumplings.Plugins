@@ -79,29 +79,6 @@ function Compare-PackageTaskState {
   }
 }
 
-function Get-DumplingsTaskStatus {
-  <#
-  .SYNOPSIS
-    Compare the task's current state and append its legacy status flags and logs.
-  .PARAMETER Context
-    Task whose current and last states are compared. No pending decision is issued.
-  #>
-  [CmdletBinding()]
-  [OutputType([string])]
-  param ([Parameter(Mandatory)]$Context)
-
-  $Arguments = @{
-    CurrentState = $Context.CurrentState; LastState = $Context.LastState
-    New = $Context.Status.Contains('New'); Force = [bool]$Global:DumplingsPreference.Force
-    CheckVersionOnly = [bool]$Context.Config.CheckVersionOnly
-  }
-  Compare-PackageTaskState @Arguments | ForEach-Object {
-    if ($_.Message) { Write-DumplingsTaskLog -Context $Context -Message $_.Message -Level $_.Level }
-    if ($_.Flags) { $Context.Status.AddRange($_.Flags) }
-  }
-  return ($Context.Status -join '|')
-}
-
 function Get-TaskUpdateField {
   param ($Target, [Parameter(Mandatory)][string]$Name)
   if ($null -eq $Target) { return $null }
@@ -172,50 +149,14 @@ function Get-DumplingsTaskUpdate {
     [DateTimeOffset]$NowUtc = [DateTimeOffset]::UtcNow
   )
 
-  # PackageTask initializes a placeholder LastState when State.yaml is absent.
+  # PackageTask initializes a placeholder LastState when no prior snapshot exists.
   if (-not $PSBoundParameters.ContainsKey('LastState') -and 'New' -in $Context.Status -and [string]::IsNullOrWhiteSpace($LastState.Version)) { $LastState = $null }
-  $RawLastState = $LastState
   $LastState = Copy-Object $LastState
   $Result = $null
   $Flags = [Collections.Generic.List[string]]::new()
   $Warnings = [Collections.Generic.List[string]]::new()
   $LogEntries = [Collections.Generic.List[object]]::new()
   $Tracked = $PSCmdlet.ParameterSetName -eq 'Tracked'
-  if ($Tracked -and $RawLastState -is [Collections.IDictionary] -and $LastState -is [Collections.IDictionary] -and $InstallerTracking -is [Collections.IDictionary]) {
-    # Copy-Object normalizes arbitrary IEnumerable (e.g. HashSet[string]) into Object[], which
-    # would bypass Value tracking's strict scalar/IList check on LegacyState.ValidatorField.
-    $InvalidLegacyFields = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-    $TopValidator = if ($InstallerTracking.Contains('Validator')) { [string]$InstallerTracking['Validator'] } else { 'Auto' }
-    $TopLegacy = if ($InstallerTracking.Contains('LegacyState') -and $InstallerTracking['LegacyState'] -is [Collections.IDictionary]) { $InstallerTracking['LegacyState'] } else { $null }
-    $CheckEntries = [Collections.Generic.List[hashtable]]::new()
-    if ($null -ne $TopLegacy) {
-      $CheckEntries.Add(@{ Validator = $TopValidator; LegacyState = $TopLegacy })
-    }
-    if ($InstallerTracking.Contains('Installers')) {
-      foreach ($Ov in @($InstallerTracking['Installers'])) {
-        if ($Ov -isnot [Collections.IDictionary]) { continue }
-        $EffVal = if ($Ov.Contains('Validator')) { [string]$Ov['Validator'] } else { $TopValidator }
-        $EffLeg = if ($Ov.Contains('LegacyState') -and $Ov['LegacyState'] -is [Collections.IDictionary]) { $Ov['LegacyState'] } else { $TopLegacy }
-        if ($null -ne $EffLeg) {
-          $CheckEntries.Add(@{ Validator = $EffVal; LegacyState = $EffLeg })
-        }
-      }
-    }
-    foreach ($Entry in $CheckEntries) {
-      if ($Entry.Validator -ne 'Value') { continue }
-      $Leg = $Entry.LegacyState
-      if (-not $Leg.Contains('ValidatorField')) { continue }
-      $FieldName = [string]$Leg['ValidatorField']
-      if ([string]::IsNullOrWhiteSpace($FieldName) -or -not $RawLastState.Contains($FieldName)) { continue }
-      $OrigVal = $RawLastState[$FieldName]
-      if ($OrigVal -isnot [string] -and $OrigVal -isnot [Collections.IList]) {
-        $null = $InvalidLegacyFields.Add($FieldName)
-      }
-    }
-    foreach ($BadField in $InvalidLegacyFields) {
-      if ($LastState.Contains($BadField)) { $LastState[$BadField] = $null }
-    }
-  }
   $Owner = Get-TaskUpdateArtifactOwner -Context $Context -Required:$Tracked
   $PreviousUpdate = Get-TaskUpdateField $Context PendingTaskUpdate
   $PreviousIceSnapshot = Get-TaskUpdateField $Context IceSnapshot
@@ -290,9 +231,8 @@ function Get-DumplingsTaskUpdate {
       CheckedVersion  = [string]$Candidate.Version
       CheckedUrls     = [string[]]@(foreach ($Entry in $Candidate.Installer) { [string]$Entry.InstallerUrl })
       CheckedTracking = $CheckedTracking
-      TrackingOwner          = $Tracked ? $Owner : $null
-      RecordCheck            = $RecordCheck.IsPresent
-      RecordCheckFromContext = $RecordCheck.IsPresent -and (-not $PSBoundParameters.ContainsKey('CurrentState') -or [object]::ReferenceEquals($CurrentState, $Context.CurrentState))
+      TrackingOwner   = $Tracked ? $Owner : $null
+      RecordCheck     = $RecordCheck.IsPresent
     } -Force -ErrorAction Stop
     if ($Context -is [Collections.IDictionary]) {
       $Context['PendingTaskUpdate'] = $Result
@@ -449,7 +389,7 @@ function Complete-DumplingsTaskUpdate {
         }
       }
 
-      if ($RecoverableSubmission -and $Context.Config.StateFormat -eq 2 -and $Update.ShouldWrite -and $WillSubmit -and
+      if ($RecoverableSubmission -and $Update.ShouldWrite -and $WillSubmit -and
         $Global:DumplingsPreference['EnableWrite'] -and $Global:DumplingsPreference['EnableSubmit'] -and !$Global:DumplingsPreference['Dry'] -and
         $Update.LastState.Version -and [ChunkVersion]$Snapshot.Version -gt [ChunkVersion]$Update.LastState.Version) {
         $EffectiveConfigForIntent = if ($null -ne $SubmissionOptions -and $SubmissionOptions.Count -gt 0) {
@@ -470,38 +410,25 @@ function Complete-DumplingsTaskUpdate {
           $HasPublishForIntent = $true
           $IntentPublishBindings = $IntentServices['publish']
         }
-        if ($HasPublishForIntent) {
-          $PubProvider = Get-DumplingsTaskDeliveryProvider -Kind 'Publication'
-          if (-not $PubProvider -or -not $PubProvider.Contains('GetIceBinding')) {
-            throw 'No publication delivery provider is registered.'
-          }
-          $SelectedIntentPubs = if ($PubProvider.Contains('SelectPublications')) {
-            @(& $PubProvider['SelectPublications'] @($IntentPublishBindings) $EffectiveConfigForIntent)
-          } else {
-            @($IntentPublishBindings | Where-Object { $null -ne $_ })
-          }
-          if ($SelectedIntentPubs.Count -gt 0) {
-            $Snapshot.FullSubmissionIntent = [ordered]@{
-              PublicationBindings = @(foreach ($Pub in $SelectedIntentPubs) { & $PubProvider['GetIceBinding'] $Pub })
-              ReferenceIdentifier = $EffectiveConfigForIntent['WinGetPackageIdentifier'] ?? $EffectiveConfigForIntent['WinGetIdentifier']
-              PackageIdentifier   = Get-PackageTaskIdentifier -Config $EffectiveConfigForIntent
-              PackageVersion      = [string]($Snapshot.RealVersion ?? $Snapshot.Version)
-              SourceVersion       = [string]$Snapshot.Version
-            }
-            if ($null -ne $SubmissionOptions -and $SubmissionOptions.Count -gt 0) {
-              $Snapshot.FullSubmissionIntent['SubmissionOptions'] = Copy-Object $SubmissionOptions
-            }
-          }
+        if (-not $HasPublishForIntent) {
+          throw 'RecoverableSubmission requires bound manifest publication services (Task.Package.bind.publish).'
+        }
+        $PubProvider = Get-DumplingsTaskDeliveryProvider -Kind 'Publication'
+        if (-not $PubProvider -or -not $PubProvider.Contains('GetIceBinding')) {
+          throw 'No publication delivery provider is registered.'
+        }
+        $SelectedIntentPubs = if ($PubProvider.Contains('SelectPublications')) {
+          @(& $PubProvider['SelectPublications'] @($IntentPublishBindings) $EffectiveConfigForIntent)
         } else {
-          $LegacyProvider = Get-DumplingsTaskDeliveryProvider -Kind 'Legacy'
-          if (-not $LegacyProvider -or -not $LegacyProvider.Contains('GetRepository')) {
-            throw 'No legacy manifest submission provider is registered.'
-          }
+          @($IntentPublishBindings | Where-Object { $null -ne $_ })
+        }
+        if ($SelectedIntentPubs.Count -gt 0) {
           $Snapshot.FullSubmissionIntent = [ordered]@{
-            Repository          = & $LegacyProvider['GetRepository'] $EffectiveConfigForIntent $true
-            ReferenceIdentifier = $EffectiveConfigForIntent['WinGetPackageIdentifier'] ?? $EffectiveConfigForIntent['WinGetIdentifier']
+            PublicationBindings = @(foreach ($Pub in $SelectedIntentPubs) { & $PubProvider['GetIceBinding'] $Pub })
+            ReferenceIdentifier = $EffectiveConfigForIntent['WinGetIdentifier']
             PackageIdentifier   = Get-PackageTaskIdentifier -Config $EffectiveConfigForIntent
             PackageVersion      = [string]($Snapshot.RealVersion ?? $Snapshot.Version)
+            SourceVersion       = [string]$Snapshot.Version
           }
           if ($null -ne $SubmissionOptions -and $SubmissionOptions.Count -gt 0) {
             $Snapshot.FullSubmissionIntent['SubmissionOptions'] = Copy-Object $SubmissionOptions
@@ -589,4 +516,4 @@ function Complete-DumplingsTaskUpdate {
   }
 }
 
-Export-ModuleMember -Function New-DumplingsTaskArtifactOwner, Get-DumplingsTaskStatus, Get-DumplingsTaskUpdate, Complete-DumplingsTaskUpdate, Compare-PackageTaskState
+Export-ModuleMember -Function New-DumplingsTaskArtifactOwner, Get-DumplingsTaskUpdate, Complete-DumplingsTaskUpdate, Compare-PackageTaskState

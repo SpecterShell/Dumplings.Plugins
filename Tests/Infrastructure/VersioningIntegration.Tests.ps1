@@ -26,7 +26,7 @@ Describe 'PackageTask chunk version state comparison' {
     $TaskPath = Join-Path $TestDrive ([guid]::NewGuid().ToString())
     $null = New-Item -Path $TaskPath -ItemType Directory
     Set-Content -LiteralPath (Join-Path $TaskPath 'Script.ps1') -Value ''
-    Set-Content -LiteralPath (Join-Path $TaskPath 'State.yaml') -Value "Version: ${LastVersion}"
+    Set-Content -LiteralPath (Join-Path $TaskPath 'Log_1.yaml') -Value "StateFormat: 2`nState:`n  Version: ${LastVersion}"
 
     $Task = New-DumplingsPackageTaskContext -Properties ([ordered]@{
         Name   = 'VersionTest'
@@ -36,7 +36,7 @@ Describe 'PackageTask chunk version state comparison' {
     $Task.CurrentState = [ordered]@{ Version = $CurrentVersion }
     $Global:DumplingsPreference = [ordered]@{}
 
-    try { Get-DumplingsTaskStatus -Context $Task | Should -Be $ExpectedStatus } finally { $Task.ArtifactOwner.Dispose() }
+    try { ((Get-DumplingsTaskUpdate -Context $Task).StatusFlags -join '|') | Should -Be $ExpectedStatus } finally { $Task.ArtifactOwner.Dispose() }
   }
 }
 

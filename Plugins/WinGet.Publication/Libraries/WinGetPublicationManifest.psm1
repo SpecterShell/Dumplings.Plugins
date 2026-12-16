@@ -52,31 +52,55 @@ function New-WinGetPublicationManifest {
     [scriptblock]$Logger = { param($Message, $Level) Write-Verbose "[$Level] $Message" }
   )
 
-  $Identifier = $Task.Config['WinGetNewPackageIdentifier'] ?? $Task.Config['WinGetNewIdentifier'] ?? $Task.Config['WinGetPackageIdentifier'] ?? $Task.Config['WinGetIdentifier']
-  $Version = $Task.CurrentState.Contains('RealVersion') ? $Task.CurrentState.RealVersion : $Task.CurrentState.Version
-  $Installers = Copy-Object $Task.CurrentState.Installer
-  if ($Task.CurrentState['ReleaseTime']) {
-    $Date = (ConvertTo-WinGetPublicationReleaseDate $Task.CurrentState.ReleaseTime) ?? (throw 'Invalid WinGet ReleaseTime.')
+  $HasKey = {
+    param ($Target, [string]$Name)
+    if ($Target -is [Collections.IDictionary]) { return ([Collections.IDictionary]$Target).Contains($Name) }
+    return $false
+  }
+  $ReadField = {
+    param ($Target, [string]$Name)
+    if ($null -eq $Target) { return $null }
+    if ($Target -is [Collections.IDictionary]) {
+      if (([Collections.IDictionary]$Target).Contains($Name)) { return , $Target[$Name] }
+      return $null
+    }
+    $Prop = $Target.PSObject.Properties[$Name]
+    if ($Prop) { return , $Prop.Value }
+    return $null
+  }
+
+  $TaskCfg = & $ReadField $Task 'Config'
+  $TaskState = & $ReadField $Task 'CurrentState'
+  $Identifier = (& $ReadField $TaskCfg 'WinGetNewPackageIdentifier') ?? (& $ReadField $TaskCfg 'WinGetIdentifier')
+  $Version = if (& $HasKey $TaskState 'RealVersion') { $TaskState['RealVersion'] } else { & $ReadField $TaskState 'Version' }
+  $Installers = Copy-Object (& $ReadField $TaskState 'Installer')
+  $ReleaseTimeVal = & $ReadField $TaskState 'ReleaseTime'
+  if ($ReleaseTimeVal) {
+    $Date = (ConvertTo-WinGetPublicationReleaseDate $ReleaseTimeVal) ?? (throw 'Invalid WinGet ReleaseTime.')
     foreach ($Installer in $Installers) {
-      $Installer.ReleaseDate = if ($null -eq $Installer['ReleaseDate']) { $Date } else {
-        (ConvertTo-WinGetPublicationReleaseDate $Installer['ReleaseDate']) ?? (throw 'Invalid installer ReleaseDate.')
+      $InstReleaseDate = & $ReadField $Installer 'ReleaseDate'
+      $Installer.ReleaseDate = if ($null -eq $InstReleaseDate) { $Date } else {
+        (ConvertTo-WinGetPublicationReleaseDate $InstReleaseDate) ?? (throw 'Invalid installer ReleaseDate.')
       }
     }
   }
   $Options = @{}
-  if ($Task.PSObject.Properties['InstallerFileEvidence']) { $Options.InstallerFileEvidence = $Task.InstallerFileEvidence }
-  if ($Task.PSObject.Properties['InstallerVerifications'] -and $null -ne $Task.InstallerVerifications) { $Options.InstallerVerifications = $Task.InstallerVerifications }
-  if ($Task.Config.Contains('InstallerVerification') -and $null -ne $Task.Config['InstallerVerification']) { $Options.InstallerVerificationConfig = $Task.Config['InstallerVerification'] }
-  if ($Task.PSObject.Properties['Path'] -and -not [string]::IsNullOrWhiteSpace([string]$Task.Path)) { $Options.TaskRootPath = [string]$Task.Path }
-  if ($Task.PSObject.Properties['InstallerSignatureRecords']) { $Options.SignatureTask = $Task }
-  if ($Task.Config.Contains('WinGetInstallerAcquisitionPolicy')) { $Options.InstallerAcquisitionPolicy = $Task.Config['WinGetInstallerAcquisitionPolicy'] }
+  $FileEv = & $ReadField $Task 'InstallerFileEvidence'
+  if ($null -ne $FileEv) { $Options.InstallerFileEvidence = $FileEv }
+  $InstVer = & $ReadField $Task 'InstallerVerifications'
+  if ($null -ne $InstVer) { $Options.InstallerVerifications = $InstVer }
+  if ((& $HasKey $TaskCfg 'InstallerVerification') -and $null -ne $TaskCfg['InstallerVerification']) { $Options.InstallerVerificationConfig = $TaskCfg['InstallerVerification'] }
+  $TaskPathVal = [string](& $ReadField $Task 'Path')
+  if (-not [string]::IsNullOrWhiteSpace($TaskPathVal)) { $Options.TaskRootPath = $TaskPathVal }
+  if (($Task -is [Collections.IDictionary] -and ([Collections.IDictionary]$Task).Contains('InstallerSignatureRecords')) -or $Task.PSObject.Properties['InstallerSignatureRecords']) { $Options.SignatureTask = $Task }
+  if (& $HasKey $TaskCfg 'WinGetInstallerAcquisitionPolicy') { $Options.InstallerAcquisitionPolicy = $TaskCfg['WinGetInstallerAcquisitionPolicy'] }
   if ($PSBoundParameters.ContainsKey('ManifestVersion')) {
     $Options.ManifestVersion = Get-WinGetAuthoringManifestVersion -ManifestVersion $ManifestVersion
-  } elseif ($Task.Config.Contains('WinGetManifestVersion')) {
-    $Options.ManifestVersion = Get-WinGetAuthoringManifestVersion -ManifestVersion $Task.Config['WinGetManifestVersion']
+  } elseif (& $HasKey $TaskCfg 'WinGetManifestVersion') {
+    $Options.ManifestVersion = Get-WinGetAuthoringManifestVersion -ManifestVersion $TaskCfg['WinGetManifestVersion']
   }
   $EffectiveServices = @{}
-  $TaskServices = if ($Task.PSObject.Properties['Services']) { $Task.Services } else { $null }
+  $TaskServices = & $ReadField $Task 'Services'
   if ($TaskServices -is [Collections.IDictionary]) {
     foreach ($SvcKey in 'WinGet.Download', 'Network.Web', 'WinGet.Update.Parser', 'WinGet.Update.Partial', 'Network.InstallerTracking.SidecarFetcher') {
       if ($TaskServices.Keys -ccontains $SvcKey) { $EffectiveServices[$SvcKey] = $TaskServices[$SvcKey] }
@@ -87,7 +111,9 @@ function New-WinGetPublicationManifest {
   }
   if ($EffectiveServices.Count -gt 0) { $Options.Services = $EffectiveServices }
   if ($SkipInstallerAnalysis) { $null = & $Logger 'Skipping installer analysis while generating WinGet manifests as configured' 'Info' }
-  Update-WinGetManifest -Manifest $Manifest -NewPackageIdentifier $Identifier -PackageVersion $Version -InstallerEntries $Installers -LocaleEntries $Task.CurrentState.Locale -InstallerFiles $Task.InstallerFiles @Options -ReplaceInstallers:$Task.Config['WinGetReplaceMode'] -SkipInstallerAnalysis:$SkipInstallerAnalysis -PreserveReleaseNotes:$PreserveReleaseNotes -Logger $Logger
+  $ReplaceMode = [bool](& $ReadField $TaskCfg 'WinGetReplaceMode')
+  $TaskFiles = (& $ReadField $Task 'InstallerFiles') ?? @{}
+  Update-WinGetManifest -Manifest $Manifest -NewPackageIdentifier $Identifier -PackageVersion $Version -InstallerEntries $Installers -LocaleEntries (& $ReadField $TaskState 'Locale') -InstallerFiles $TaskFiles @Options -ReplaceInstallers:$ReplaceMode -SkipInstallerAnalysis:$SkipInstallerAnalysis -PreserveReleaseNotes:$PreserveReleaseNotes -Logger $Logger
 }
 
 Export-ModuleMember -Function ConvertTo-WinGetPublicationReleaseDate, New-WinGetPublicationManifest

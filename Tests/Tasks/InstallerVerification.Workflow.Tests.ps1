@@ -787,12 +787,15 @@ Describe 'Installer verification workflow integration' -Tag Unit, Offline {
           Config   = Copy-Object $Task.Config
         }
         try {
-          $RepoObj = [ordered]@{ Kind = 'Test'; Repo = 'r' }
-          Mock Get-DumplingsTaskDeliveryProvider -ModuleName TaskEffects -ParameterFilter { $Kind -eq 'Legacy' } {
-            @{ GetRepository = { param($c, $s) [ordered]@{ Kind = 'Test'; Repo = 'r' } } }
+          $PubBinding = [ordered]@{
+            Mode        = 'Commit'
+            Writer      = $Pub.Writer.GetIdentity()
+            Destination = $Pub.Writer.GetIdentity()
+            BaseRef     = 'main'
           }
           Mock Get-DumplingsTaskDeliveryProvider -ModuleName TaskEffects -ParameterFilter { $Kind -eq 'Publication' } {
             @{
+              GetIceBinding     = { param($Publication) [ordered]@{ Mode = 'Commit'; Writer = $Publication.Writer.GetIdentity(); Destination = $Publication.Writer.GetIdentity(); BaseRef = 'main' } }
               InvokePublication = {
                 param($Publication, $Task, [bool]$Dry, [string]$OutputPath, [bool]$SkipInstallerAnalysis, $Logger)
                 $ReadDocs = $Publication.Reader.ReadManifests('Contoso.Pub', '1.0.0').Documents
@@ -810,7 +813,7 @@ Describe 'Installer verification workflow integration' -Tag Unit, Offline {
             Installer            = @([ordered]@{ Architecture = 'x64'; InstallerUrl = $Url; InstallerSha256 = $PayloadSha })
             Locale               = @()
             FullSubmissionIntent = [ordered]@{
-              Repository          = $RepoObj
+              PublicationBindings = @($PubBinding)
               ReferenceIdentifier = 'Contoso.Pub'
               PackageIdentifier   = 'Contoso.Pub'
               PackageVersion      = '2.0.0'

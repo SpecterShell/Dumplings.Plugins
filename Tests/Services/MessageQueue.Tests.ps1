@@ -517,8 +517,6 @@ Describe 'Task command queued messaging' -Tag Unit {
   It 'uses effective WinGet identifier precedence for state coalescing' {
     $Task = New-MessageQueueTestTask -Name Example -Config ([ordered]@{
         WinGetIdentifier           = 'Example.Reference'
-        WinGetPackageIdentifier    = 'Example.PackageReference'
-        WinGetNewIdentifier        = 'Example.LegacyTarget'
         WinGetNewPackageIdentifier = 'Example.Target'
       })
 

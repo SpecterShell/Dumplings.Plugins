@@ -357,106 +357,264 @@ try {
     ($Out -join "`n") | Should -Match 'PUB_ONLY_OK'
   }
 
-  It 'runs the unchanged legacy hourly preset in a fresh process (manifest ReleaseTime + pending rename + legacy Ice ReleaseTime)' {
-    $Tmp = Join-Path $TestDrive 'sub2-legacy-hourly.ps1'
-    Set-Content -LiteralPath $Tmp -Value @"
-`$ErrorActionPreference = 'Stop'
-Set-Location '$($Script:RepoRoot)'
-Import-Module './Core/Libraries/PluginStore.psm1' -Force
-Import-Module './Core/Libraries/PluginRuntime.psm1' -Force
-`$Plan = Get-DumplingsPluginLoadPlan -Path './Preset.yaml'
-`$Scope = [Dumplings.Core.ResourceScope]::new('legacy-hourly')
-try {
-  `$null = . './Core/Libraries/Import-DumplingsPluginLoadPlan.ps1' -Plan `$Plan -Scope `$Scope -PassThru
-  `$d = ConvertTo-WinGetPublicationReleaseDate ([datetime]::SpecifyKind([datetime]'2026-12-16', 'Utc'))
-  if (`$d -cne '2026-12-16') { throw "Unexpected date: `$d" }
-  `$Global:DumplingsPreference = @{ EnableWrite = `$true; EnableSubmit = `$true; Dry = `$false }
-  `$Ctx = [pscustomobject]@{ Config = @{ WinGetIdentifier = 'Contoso.App'; WinGetOriginRepoOwner = 'SpecterShell' } }
-  `$Repo = Get-WinGetSubmissionRepository -Config `$Ctx.Config -IceBinding
-  `$Item = [ordered]@{ Target = [ordered]@{ PackageIdentifier = 'Contoso.App'; PackageVersion = '1.0.0'; SourceVersion = '1.0.0'; PackageLocale = 'en-US'; Repository = `$Repo } }
-  `$Bad = Submit-DumplingsIceMetadata -Context `$Ctx -Item `$Item -Values ([ordered]@{ ReleaseTime = 'not-a-date' })
-  if (`$Bad -cne 'Conflict') { throw "Expected Conflict on invalid ReleaseTime, got `$Bad" }
-  # Also verify valid deferred ReleaseTime delivers ReleaseDate through the real legacy Submit-DumplingsIceMetadata path!
-  `$IceCaptured = @{ Content = '' }
-  & (Get-Module WinGetSubmission) {
-    param(`$Cap)
-    `$Script:TestIceCap = `$Cap
-    function script:Invoke-GitHubApi {
-      param([string]`$Uri)
-      if (`$Uri -like '*/pulls?*') { return @() }
-      return [pscustomobject]@{ permissions = [pscustomobject]@{ push = `$true } }
-    }
-    function script:Find-WinGetGitHubPullRequest { @{ incomplete_results = `$false; total_count = 0; items = @() } }
-    function script:Get-WinGetGitHubApiTokenUser { @{ login = 'SpecterShell' } }
-    function script:Get-WinGetGitHubPullRequest {
-      [pscustomobject]@{
-        number = 50; state = 'open'; merged = `$false
-        user = [pscustomobject]@{ login = 'SpecterShell' }
-        base = [pscustomobject]@{ ref = 'master'; repo = [pscustomobject]@{ full_name = 'microsoft/winget-pkgs' } }
-        head = [pscustomobject]@{ ref = 'feat-contoso'; sha = ('1' * 40); repo = [pscustomobject]@{ full_name = 'SpecterShell/winget-pkgs'; default_branch = 'master' } }
-      }
-    }
-    function script:Get-WinGetGitHubPullRequestFile {
-      @([pscustomobject]@{ filename = 'manifests/c/Contoso/App/1.0.0/Contoso.App.installer.yaml'; status = 'added' })
-    }
-    function script:Read-WinGetGitHubManifestContent {
-      param([string]`$Uri)
-      if (`$Uri -like '*.installer.yaml*') {
-        "PackageIdentifier: Contoso.App`nPackageVersion: 1.0.0`nInstallers:`n- Architecture: x64`n  InstallerType: inno`n  InstallerUrl: https://example.test/1.exe`n  InstallerSha256: `$('A' * 64)`nManifestType: installer`nManifestVersion: 1.10.0`n"
-      } else {
-        "PackageIdentifier: Contoso.App`nPackageVersion: 1.0.0`nDefaultLocale: en-US`nManifestType: version`nManifestVersion: 1.10.0`n"
-      }
-    }
-    function script:Invoke-WinGetGitHubCommitMutation {
-      param(`$FileChanges)
-      `$Add = @(`$FileChanges.additions | Where-Object { `$_.path -like '*.installer.yaml' })[0]
-      if (`$Add) { `$Script:TestIceCap.Content = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([string]`$Add.contents)) }
-      return ('2' * 40)
-    }
-  } `$IceCaptured
-  `$ItemOk = [ordered]@{ PullRequestNumber = 50; Target = `$Item.Target }
-  `$IceRes = Submit-DumplingsIceMetadata -Context `$Ctx -Item `$ItemOk -Values ([ordered]@{ ReleaseTime = [datetime]::SpecifyKind([datetime]'2026-12-16', 'Utc') })
-  if (`$IceRes -cne 'Delivered') { throw "Expected Delivered for valid legacy Ice ReleaseTime, got `$IceRes" }
-  if (`$IceCaptured.Content -notmatch 'ReleaseDate:\s*2026-12-16') { throw "Delivered legacy Ice manifest missing ReleaseDate: `$(`$IceCaptured.Content)" }
-  `$BaseDocs = @{
-    Version   = "PackageIdentifier: Contoso.App`nPackageVersion: 1.0.0`nDefaultLocale: en-US`nManifestType: version`nManifestVersion: 1.10.0`n"
-    Installer = "PackageIdentifier: Contoso.App`nPackageVersion: 1.0.0`nInstallers:`n- Architecture: x64`n  InstallerType: inno`n  InstallerUrl: https://example.test/1.exe`n  InstallerSha256: $('A' * 64)`nManifestType: installer`nManifestVersion: 1.10.0`n"
-    Locale    = @{ 'en-US' = "PackageIdentifier: Contoso.App`nPackageVersion: 1.0.0`nPackageLocale: en-US`nPublisher: Contoso`nPackageName: App`nLicense: MIT`nShortDescription: App`nManifestType: defaultLocale`nManifestVersion: 1.10.0`n" }
-  }
-  `$Base = ConvertFrom-WinGetManifestYaml -Content `$BaseDocs
-  `$TaskObj = [pscustomobject]@{ Config = @{ WinGetIdentifier = 'Contoso.App'; WinGetInstallerAcquisitionPolicy = 'CachedOnly' }; CurrentState = [ordered]@{ Version = '2.0.0'; ReleaseTime = '2026-12-16'; Installer = @([ordered]@{ Architecture = 'x64'; InstallerUrl = 'https://example.test/2.exe'; InstallerSha256 = ('B' * 64) }); Locale = @() }; InstallerFiles = @{} }
-  `$Updated = New-WinGetPublicationManifest -Task `$TaskObj -Manifest `$Base -SkipInstallerAnalysis
-  if (`$Updated.Installers[0].ReleaseDate -cne '2026-12-16') { throw "Unexpected ReleaseDate: `$(`$Updated.Installers[0].ReleaseDate)" }
-  # Exercise actual Send-WinGetManifest end-to-end in Dry mode with offline local repo!
-  `$LocalRepo = Join-Path '$TestDrive' 'legacy-local-repo'
-  `$PkgDir = Join-Path `$LocalRepo 'manifests/c/Contoso/App/1.0.0'
-  `$null = New-Item -Path `$PkgDir -ItemType Directory -Force
-  Set-Content -LiteralPath (Join-Path `$PkgDir 'Contoso.App.yaml') `$BaseDocs.Version
-  Set-Content -LiteralPath (Join-Path `$PkgDir 'Contoso.App.installer.yaml') `$BaseDocs.Installer
-  Set-Content -LiteralPath (Join-Path `$PkgDir 'Contoso.App.locale.en-US.yaml') `$BaseDocs.Locale['en-US']
-  `$Global:DumplingsOutput = Join-Path '$TestDrive' 'legacy-out'
-  `$Global:DumplingsPreference = @{ EnableWrite = `$false; EnableSubmit = `$true; Dry = `$true; WinGetOriginRepoOwner = 'SpecterShell'; LocalRepoPath = `$LocalRepo }
-  & (Get-Module WinGetSubmission) { `$Script:GitHubTokenUsername = 'SpecterShell' }
-  Send-WinGetManifest -Task `$TaskObj -SkipInstallerAnalysis
-  if (-not (Test-Path -LiteralPath (Join-Path `$Global:DumplingsOutput 'WinGet/Contoso.App/2.0.0/Contoso.App.installer.yaml'))) { throw 'Send-WinGetManifest did not emit manifests' }
-  'LEGACY_HOURLY_OK'
-} finally {
-  `$Scope.Dispose()
-}
-"@
-    $Out = & pwsh -NoProfile -File $Tmp 2>&1
-    $LASTEXITCODE | Should -Be 0 -Because ($Out -join "`n")
-    ($Out -join "`n") | Should -Match 'LEGACY_HOURLY_OK'
+  It 'preserves Mode and BaseRef for dictionary-backed commit publications targeting distinct branches' {
+    $Writer = [pscustomobject]@{}
+    $Writer | Add-Member ScriptMethod GetDescriptor { @{ Kind = 'GitHub'; Owner = 'Contoso'; Repository = 'winget-pkgs'; ManifestPath = 'manifests' } }
+    $PubStable = @{ Id = 'pub-stable'; Writer = $Writer; Config = @{ Mode = 'Commit'; Branch = 'stable' } }
+    $PubTesting = @{ Id = 'pub-testing'; Writer = $Writer; Config = @{ Mode = 'Commit'; Branch = 'testing' } }
+
+    $DescStable = Get-WinGetPublicationDescriptor -Publication $PubStable
+    $DescTesting = Get-WinGetPublicationDescriptor -Publication $PubTesting
+    $DescStable.Mode | Should -BeExactly 'Commit'
+    $DescStable.BaseRef | Should -BeExactly 'stable'
+    $DescTesting.Mode | Should -BeExactly 'Commit'
+    $DescTesting.BaseRef | Should -BeExactly 'testing'
+
+    $Selected = @(Select-WinGetTaskPublications -Publications @($PubStable, $PubTesting) -Config @{ WinGetIdentifier = 'Contoso.App' })
+    $Selected.Count | Should -Be 2
   }
 
-  It 'activates Preset.yaml + Presets/winget-publication.yaml offline and selects manifests vs fonts with zero network calls' {
+  It 'supports generic Dictionary[string, object] publications, Config, and Descriptors without Contains overload errors' {
+    $Desc1 = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+    $Desc1['Kind'] = 'GitHub'
+    $Desc1['Owner'] = 'Contoso'
+    $Desc1['Repository'] = 'winget-pkgs'
+    $Desc1['ManifestPath'] = 'manifests'
+
+    $Cfg1 = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+    $Cfg1['Mode'] = 'Commit'
+    $Cfg1['Branch'] = 'stable'
+
+    $Pub1 = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+    $Pub1['Id'] = 'generic-stable'
+    $Pub1['Config'] = $Cfg1
+    $Pub1['Descriptor'] = $Desc1
+
+    $TaskCfg = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+    $TaskCfg['WinGetIdentifier'] = 'Contoso.App'
+    $TaskCfg['WinGetRootPath'] = 'manifests'
+
+    $Resolved = Get-WinGetPublicationDescriptor -Publication $Pub1
+    $Resolved.Id | Should -BeExactly 'generic-stable'
+    $Resolved.Mode | Should -BeExactly 'Commit'
+    $Resolved.BaseRef | Should -BeExactly 'stable'
+    $Resolved.ManifestPath | Should -BeExactly 'manifests'
+
+    $Selected = @(Select-WinGetTaskPublications -Publications @($Pub1) -Config $TaskCfg)
+    $Selected.Count | Should -Be 1
+  }
+
+  It 'saves receipts and resumes pending publication plans for disk-backed dictionary tasks while excluding detached views and dynamic children' {
+    $DictDir = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+    $null = New-Item -Path $DictDir -ItemType Directory -Force
+    $DictScript = Join-Path $DictDir 'Script.ps1'
+    Set-Content -LiteralPath $DictScript -Value ''
+
+    $OpenedPrs = [Collections.Generic.List[string]]::new()
+    $WriterId = @{ Kind = 'GitHub'; RepositoryId = 5001; Owner = 'SpecterShell'; Repository = 'winget-pkgs'; Ref = 'master'; ManifestPath = 'manifests' }
+    $DestId = @{ Kind = 'GitHub'; RepositoryId = 5002; Owner = 'microsoft'; Repository = 'winget-pkgs'; Ref = 'master'; ManifestPath = 'manifests' }
+    $FakeWriter = [pscustomobject]@{}
+    $FakeWriter | Add-Member ScriptMethod GetDescriptor { $WriterId.Clone() }.GetNewClosure()
+    $FakeWriter | Add-Member ScriptMethod GetIdentity { $WriterId.Clone() }.GetNewClosure()
+    $FakeWriter | Add-Member ScriptMethod GetHead { param($r) @{ Sha = '1' * 40; TreeSha = '2' * 40 } }
+    $FakeWriter | Add-Member ScriptMethod EnsureBranch { param($b, $s) $b }
+    $FakeWriter | Add-Member ScriptMethod FastForward { param($b, $s) }
+    $FakeWriter | Add-Member ScriptMethod Commit { param($r, $s, $c) '3' * 40 }
+    $FakePr = [pscustomobject]@{}
+    $FakePr | Add-Member ScriptMethod GetDescriptor { $DestId.Clone() }.GetNewClosure()
+    $FakePr | Add-Member ScriptMethod GetIdentity { $DestId.Clone() }.GetNewClosure()
+    $FakePr | Add-Member ScriptMethod GetHead { param($r) @{ Sha = '1' * 40; TreeSha = '2' * 40 } }
+    $FakePr | Add-Member ScriptMethod GetAuthenticatedUser { @{ login = 'spectobot' } }
+    $FakePr | Add-Member ScriptMethod FindPackagePullRequests { param($id, $v, $lim, $strict) @() }
+    $FakePr | Add-Member ScriptMethod FindPullRequests { param($o, $b, $base) @() }
+    $FakePr | Add-Member ScriptMethod OpenPullRequest {
+      param($Req)
+      $OpenedPrs.Add([string]$Req.Title)
+      @{ number = 777; html_url = 'https://github.com/microsoft/winget-pkgs/pull/777'; state = 'open'; head = @{ sha = '3' * 40 }; base = @{ ref = 'master'; sha = '1' * 40 } }
+    }.GetNewClosure()
+    $FakePub = [pscustomobject]@{
+      Id           = 'dict-resume-pub'
+      ManifestPath = 'manifests'
+      Reader       = $null
+      Writer       = $FakeWriter
+      PullRequest  = $FakePr
+      Config       = [ordered]@{ Mode = 'PullRequest'; BaseRef = 'master'; ForkBaseRef = 'master' }
+    }
+
+    $DictServices = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+    $DictServices['publish'] = @($FakePub)
+    $DictCfg = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+    $DictCfg['WinGetIdentifier'] = 'Contoso.DictResume'
+
+    $DictTask = [ordered]@{
+      Name       = 'Contoso.DictResume'
+      Path       = $DictDir
+      ScriptPath = $DictScript
+      Config     = $DictCfg
+      Services   = $DictServices
+      TaskData   = $null
+      Logs       = [Collections.Generic.List[string]]::new()
+    }
+
+    $SavedPref = $Global:DumplingsPreference
+    try {
+      $Global:DumplingsPreference = @{ EnableWrite = $true; EnableSubmit = $true; Dry = $false }
+      # Detached view (StateOwner = $null) and dynamic child (IsDynamic = $true) must NOT persist receipts.
+      $DetachedDict = Copy-Object $DictTask
+      $DetachedDict['StateOwner'] = $null
+      Save-WinGetPublicationReceipt -Task $DetachedDict -Receipt ([ordered]@{ TargetId = 'dict-resume-pub'; Status = 'Submitted'; PackageIdentifier = 'Contoso.DictResume'; PackageVersion = '1.0' })
+      [IO.File]::Exists((Join-Path $DictDir 'Data.yaml')) | Should -BeFalse
+
+      $DynamicDict = Copy-Object $DictTask
+      $DynamicDict['IsDynamic'] = $true
+      Save-WinGetPublicationReceipt -Task $DynamicDict -Receipt ([ordered]@{ TargetId = 'dict-resume-pub'; Status = 'Submitted'; PackageIdentifier = 'Contoso.DictResume'; PackageVersion = '1.0' })
+      [IO.File]::Exists((Join-Path $DictDir 'Data.yaml')) | Should -BeFalse
+
+      # Disk-backed dictionary task saves receipt and pending publication plan to Data.yaml and resumes it.
+      $Binding = Get-WinGetPublicationBinding -Publication $FakePub
+      $Data = Get-DumplingsTaskData -Context $DictTask
+      $Data['PendingPublicationPlans'] = [ordered]@{
+        'plan-1' = [ordered]@{
+          TargetBinding     = $Binding
+          PackageIdentifier = 'Contoso.DictResume'
+          PackageVersion    = '2.0.0'
+          SourceVersion     = '2.0.0'
+          SnapshotId        = 1L
+          BaseRef           = 'master'
+          Actions           = @([ordered]@{
+              ActionId  = 'act-1'
+              Kind      = 'BranchAction'
+              Shape     = 'Update'
+              Status    = 'Prepared'
+              Branch    = 'contoso-dictresume-2.0.0'
+              BaseSha   = ('1' * 40)
+              Commit    = ('3' * 40)
+              Message   = 'New version: Contoso.DictResume version 2.0.0'
+              Title     = 'New version: Contoso.DictResume version 2.0.0'
+              Body      = 'Resume test'
+              Additions = [ordered]@{}
+              Deletions = @()
+            })
+        }
+      }
+      Save-DumplingsTaskData -Context $DictTask
+      Save-WinGetPublicationReceipt -Task $DictTask -Receipt ([ordered]@{ TargetId = 'dict-resume-pub'; Status = 'Committed'; PackageIdentifier = 'Contoso.DictResume'; PackageVersion = '2.0.0' })
+      [IO.File]::Exists((Join-Path $DictDir 'Data.yaml')) | Should -BeTrue
+
+      # Reload into a fresh dictionary context and resume the pending plan.
+      $ReloadedDict = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+      $ReloadedDict['Name'] = 'Contoso.DictResume'
+      $ReloadedDict['Path'] = $DictDir
+      $ReloadedDict['ScriptPath'] = $DictScript
+      $ReloadedDict['Config'] = $DictCfg
+      $ReloadedDict['Services'] = $DictServices
+      $ReloadedDict['TaskData'] = $null
+      $ReloadedDict['Logs'] = [Collections.Generic.List[string]]::new()
+      $ReloadedDict['PublicationResults'] = [Collections.Generic.List[object]]::new()
+
+      Resume-DumplingsTaskPublicationPlan -Context $ReloadedDict
+      $OpenedPrs.Count | Should -Be 1
+      $OpenedPrs[0] | Should -BeExactly 'New version: Contoso.DictResume version 2.0.0'
+      $ReloadedDict['PublicationResults'].Count | Should -Be 1
+      $ReloadedDict['PublicationResults'][0].Status | Should -BeExactly 'Submitted'
+      $AfterData = Get-Content -LiteralPath (Join-Path $DictDir 'Data.yaml') -Raw | ConvertFrom-Yaml -Ordered
+      $AfterData.Contains('PendingPublicationPlans') | Should -BeFalse
+
+      # Path-only task (no ScriptPath) with warm preloaded generic Dictionary[string, object] TaskData
+      # must save receipts, save pending plans, and resume/remove plans without IDictionary.Contains errors;
+      # inline ScriptText tasks must still be excluded even when Path is set.
+      $PathOnlyDir = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+      $null = New-Item -Path $PathOnlyDir -ItemType Directory -Force
+      $InlineDict = [ordered]@{
+        Name       = 'Contoso.InlineOnly'
+        Path       = $PathOnlyDir
+        ScriptText = 'param($Context)'
+        Config     = $DictCfg
+        Services   = $DictServices
+        TaskData   = $null
+        Logs       = [Collections.Generic.List[string]]::new()
+      }
+      Save-WinGetPublicationReceipt -Task $InlineDict -Receipt ([ordered]@{ TargetId = 'dict-resume-pub'; Status = 'Submitted'; PackageIdentifier = 'Contoso.DictResume'; PackageVersion = '1.0' })
+      [IO.File]::Exists((Join-Path $PathOnlyDir 'Data.yaml')) | Should -BeFalse
+
+      $PathOnlyCfg = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+      $PathOnlyCfg['WinGetIdentifier'] = 'Contoso.PathOnlyWarm'
+      $WarmTaskData = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+      $PathOnlyTask = [ordered]@{
+        Name               = 'Contoso.PathOnlyWarm'
+        Path               = $PathOnlyDir
+        Config             = $PathOnlyCfg
+        Services           = $DictServices
+        TaskData           = $WarmTaskData
+        Logs               = [Collections.Generic.List[string]]::new()
+        PublicationResults = [Collections.Generic.List[object]]::new()
+      }
+      $WarmReceipt = [ordered]@{
+        TargetId          = 'dict-resume-pub'
+        Mode              = 'PullRequest'
+        Writer            = $WriterId
+        Destination       = $DestId
+        BaseRef           = 'master'
+        PackageIdentifier = 'Contoso.PathOnlyWarm'
+        PackageVersion    = '2.1.0'
+        ContentHash       = 'abc'
+        Status            = 'Committed'
+      }
+      Save-WinGetPublicationReceipt -Task $PathOnlyTask -Receipt $WarmReceipt
+      [IO.File]::Exists((Join-Path $PathOnlyDir 'Data.yaml')) | Should -BeTrue
+      ([Collections.IDictionary]$WarmTaskData).Contains('Publications') | Should -BeTrue
+
+      $WarmPlan = [ordered]@{
+        TargetBinding     = $Binding
+        PackageIdentifier = 'Contoso.PathOnlyWarm'
+        PackageVersion    = '2.1.0'
+        SourceVersion     = '2.1.0'
+        SnapshotId        = 2L
+        BaseRef           = 'master'
+        Actions           = @([ordered]@{
+            ActionId  = 'act-warm-1'
+            Kind      = 'BranchAction'
+            Shape     = 'Update'
+            Status    = 'Prepared'
+            Branch    = 'contoso-pathonlywarm-2.1.0'
+            BaseSha   = ('1' * 40)
+            Commit    = ('3' * 40)
+            Message   = 'New version: Contoso.PathOnlyWarm version 2.1.0'
+            Title     = 'New version: Contoso.PathOnlyWarm version 2.1.0'
+            Body      = 'Warm generic TaskData resume test'
+            Additions = [ordered]@{}
+            Deletions = @()
+          })
+      }
+      InModuleScope WinGet.Publication -Parameters @{ T = $PathOnlyTask; P = $WarmPlan } {
+        Save-WinGetPendingPublicationPlan -Task $T -PlanKey 'plan-warm-1' -Plan $P
+      }
+      ([Collections.IDictionary]$WarmTaskData).Contains('PendingPublicationPlans') | Should -BeTrue
+      # Swap PendingPublicationPlans to a generic Dictionary[string, object] too before resuming!
+      $GenericPlans = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+      $GenericPlans['plan-warm-1'] = $WarmTaskData['PendingPublicationPlans']['plan-warm-1']
+      $WarmTaskData['PendingPublicationPlans'] = $GenericPlans
+
+      $ResumeWarmOut = @(Resume-DumplingsTaskPublicationPlan -Context $PathOnlyTask)
+      $ResumeWarmOut.Count | Should -Be 0
+      $OpenedPrs.Count | Should -Be 2
+      $OpenedPrs[1] | Should -BeExactly 'New version: Contoso.PathOnlyWarm version 2.1.0'
+      $PathOnlyTask['PublicationResults'].Count | Should -Be 1
+      $PathOnlyTask['PublicationResults'][0].Status | Should -BeExactly 'Submitted'
+      ([Collections.IDictionary]$WarmTaskData).Contains('PendingPublicationPlans') | Should -BeFalse
+    } finally {
+      $Global:DumplingsPreference = $SavedPref
+    }
+  }
+
+  It 'activates Preset.yaml directly offline (without WinGet.Submission) and selects manifests vs fonts with zero network calls' {
     $Tmp = Join-Path $TestDrive 'sub3-activated-preset.ps1'
     Set-Content -LiteralPath $Tmp -Value @"
 `$ErrorActionPreference = 'Stop'
 Set-Location '$($Script:RepoRoot)'
 Import-Module './Core/Libraries/PluginStore.psm1' -Force
 Import-Module './Core/Libraries/PluginRuntime.psm1' -Force
-`$Plan = Get-DumplingsPluginLoadPlan -Path './Preset.yaml' -PatchPath './Presets/winget-publication.yaml'
+`$Plan = Get-DumplingsPluginLoadPlan -Path './Preset.yaml'
 `$Scope = [Dumplings.Core.ResourceScope]::new('test-stage71')
 try {
   `$Load = . './Core/Libraries/Import-DumplingsPluginLoadPlan.ps1' -Plan `$Plan -Scope `$Scope -PassThru
@@ -679,17 +837,6 @@ Describe 'Stage 7.1 — Route isolation, HistoricalUpdate, IgnorePRCheck, and St
         $Storage2['__DumplingsTaskStatusRecords']['Altova.MapForce'].Submitted | Should -BeTrue
         $Storage2['__DumplingsTaskStatusRecords']['Altova.MapForce'].SubmissionStatus | Should -BeExactly 'Submitted'
       } finally { $TaskAlt.ArtifactOwner.Dispose() }
-
-      # Legacy coexistence primary receipt slot protection: secondary view must NOT overwrite Data.Submissions['Log_1']!
-      $Data = Get-DumplingsTaskData -Context $Task
-      $Data['Submissions'] = [ordered]@{ 'Log_1' = [ordered]@{ PackageIdentifier = 'Bluebeam.Revu.21'; PackageVersion = '21.1.0'; Status = 'Submitted'; PullRequestNumber = 500 } }
-      Save-DumplingsTaskData -Context $Task
-      $SecondaryView = & (Get-Module TaskEffects) { param($c, $a) Get-TaskEffectView $c $a } $Task @{ SubmissionOptions = @{ WinGetIdentifier = 'Bluebeam.Revu.21.OCR' } }
-      $SecondaryView.IsSecondarySubmission | Should -BeTrue
-      & (Get-Module WinGetSubmission) { param($v) Save-TaskReleaseReceipt $v 'Bluebeam.Revu.21.OCR' '21.1.0' 999 } $SecondaryView
-      $ReloadedData = Get-DumplingsTaskData -Context $Task
-      $ReloadedData.Submissions['Log_1'].PackageIdentifier | Should -BeExactly 'Bluebeam.Revu.21'
-      $ReloadedData.Submissions['Log_1'].PullRequestNumber | Should -Be 500
     } finally {
       $Task.ArtifactOwner.Dispose()
     }
@@ -856,17 +1003,16 @@ Describe 'Stage 7.1 — Pre-write Prepared recovery, guarded task:before hook, a
     } finally { $Sf2Task.ArtifactOwner.Dispose() }
   }
 
-  It 'supports bidirectional legacy -> publication -> legacy recovery and unified destination claim contention' {
+  It 'enforces unified destination claim contention and recovers publication intent and Ice delivery cleanly' {
     $Pub = New-FakePubService
     $Dir = Join-Path $TestDrive ("reverse-" + [guid]::NewGuid().ToString('N'))
     $null = New-Item -Path $Dir -ItemType Directory -Force
     Set-Content -LiteralPath (Join-Path $Dir 'Script.ps1') 'param($Context)'
 
-    # Task has rolled back preset: NO 'publish' binding (new work goes Legacy), only 'recoveryPublish' for saved Publication work!
     $Task = New-DumplingsPackageTaskContext -Properties @{
       Name     = 'Contoso.Reverse'
       Path     = $Dir
-      Services = @{ recoveryPublish = @($Pub) }
+      Services = @{ publish = @($Pub) }
       Config   = [ordered]@{
         Type = 'PackageTask'; WinGetIdentifier = 'Contoso.Reverse'; StateFormat = 2
         WinGetInstallerAcquisitionPolicy = 'CachedOnly'
@@ -890,32 +1036,36 @@ Describe 'Stage 7.1 — Pre-write Prepared recovery, guarded task:before hook, a
         }
       }
 
-      # 1. Competing Legacy task claims the unified destination key through real Submit-DumplingsTaskManifest -> Publication recovery MUST respect that claim!
-      $CompDir = Join-Path $TestDrive ("comp-legacy-" + [guid]::NewGuid().ToString('N'))
+      # 1. Competing task claims the unified destination key -> Publication recovery MUST respect that claim!
+      $CompDir = Join-Path $TestDrive ("comp-pub-" + [guid]::NewGuid().ToString('N'))
       $null = New-Item -Path $CompDir -ItemType Directory -Force
       Set-Content -LiteralPath (Join-Path $CompDir 'Script.ps1') 'param($Context)'
-      $CompLegacy = New-DumplingsPackageTaskContext -Properties @{
-        Name   = 'Competing.LegacyTask'
-        Path   = $CompDir
-        Config = [ordered]@{ Type = 'PackageTask'; WinGetIdentifier = 'Contoso.Reverse'; StateFormat = 2; WinGetOriginRepoOwner = 'SpecterShell' }
+      $CompTask = New-DumplingsPackageTaskContext -Properties @{
+        Name     = 'Competing.PubTask'
+        Path     = $CompDir
+        Services = @{ publish = @($Pub) }
+        Config   = [ordered]@{ Type = 'PackageTask'; WinGetIdentifier = 'Contoso.Reverse'; StateFormat = 2; WinGetInstallerAcquisitionPolicy = 'CachedOnly' }
       }
       try {
-        $CompLegacy.CurrentState = [ordered]@{ Version = '2.0.0'; Installer = @([ordered]@{ Architecture = 'x64'; InstallerUrl = $Url; InstallerSha256 = ('B' * 64) }); Locale = @() }
-        Mock -ModuleName WinGetSubmission Send-WinGetManifest {}
-        Submit-DumplingsTaskManifest -Context $CompLegacy
-      } finally { $CompLegacy.ArtifactOwner.Dispose() }
+        $CompTask.CurrentState = [ordered]@{ Version = '2.0.0'; Installer = @([ordered]@{ Architecture = 'x64'; InstallerUrl = $Url; InstallerSha256 = ('B' * 64) }); Locale = @() }
+        Submit-DumplingsTaskManifest -Context $CompTask
+      } finally { $CompTask.ArtifactOwner.Dispose() }
 
+      $Pub.State.OpenPrCalls = 0
       (Resume-DumplingsTaskSubmission -Context $Task -SourceVersion '2.0.0' -InstallerUrl $Url) | Should -BeTrue
       $Task.PublicationResults[-1].Status | Should -BeExactly 'ClaimedByAnotherTask'
       $Pub.State.OpenPrCalls | Should -Be 0
 
-      # 2. With claim free, Publication intent recovers cleanly via recoveryPublish even without 'publish' bound!
+      # 2. With claim free, Publication intent recovers cleanly via publish!
       $Global:DumplingsSessionStorage.ClaimNamespaces.Clear()
+      $Pub.State.PullRequests.Clear()
+      $Pub.State.Branches.Clear()
+      $Pub.State.NextPrNumber = 100
       (Resume-DumplingsTaskSubmission -Context $Task -SourceVersion '2.0.0' -InstallerUrl $Url) | Should -BeTrue
       $Pub.State.OpenPrCalls | Should -Be 1
       $Task.PublicationResults[-1].Status | Should -BeExactly 'Submitted'
 
-      # 3. Saved Publication Ice row ALSO resolves via recoveryPublish and actually DELIVERS!
+      # 3. Saved Publication Ice row resolves via publish and delivers!
       $IceBinding = Get-WinGetPublicationIceBinding -Publication $Pub
       $Item = [ordered]@{
         SnapshotId = 1L
@@ -923,50 +1073,13 @@ Describe 'Stage 7.1 — Pre-write Prepared recovery, guarded task:before hook, a
           PackageIdentifier = 'Contoso.Reverse'; PackageVersion = '2.0.0'; SourceVersion = '2.0.0'; PackageLocale = 'en-US'
           PublicationBindings = @($IceBinding)
         }
-        Values = [ordered]@{ ReleaseNotes = 'Recovered after rollback' }
+        Values = [ordered]@{ ReleaseNotes = 'Recovered after resume' }
       }
       $Pfx2 = Get-WinGetGitHubPackagePath -PackageIdentifier 'Contoso.Reverse' -PackageVersion '2.0.0' -RootPath 'manifests'
       $Pub.State.PullRequests[100] | Add-Member NoteProperty Files @([pscustomobject]@{ filename = "$Pfx2/Contoso.Reverse.locale.en-US.yaml"; status = 'added' }) -Force
       $Pub.State.VersionsMap['2.0.0'] = @{ Version = '2.0.0'; ReleaseNotes = ''; Url = $Url }
       $IceOutcome = Submit-DumplingsPublicationIceMetadata -Context $Task -Item $Item -Values $Item.Values
       $IceOutcome | Should -BeExactly 'Delivered'
-
-      # 4. Reverse direction: saved LEGACY Repository intent recovers through Legacy delivery even while 'publish' is active!
-      $DirLeg = Join-Path $TestDrive ("legacy-intent-under-pub-" + [guid]::NewGuid().ToString('N'))
-      $null = New-Item -Path $DirLeg -ItemType Directory -Force
-      Set-Content -LiteralPath (Join-Path $DirLeg 'Script.ps1') 'param($Context)'
-      $TaskLeg = New-DumplingsPackageTaskContext -Properties @{
-        Name     = 'Contoso.LegacyUnderPub'
-        Path     = $DirLeg
-        Services = @{ publish = @($Pub) }
-        Config   = [ordered]@{ Type = 'PackageTask'; WinGetIdentifier = 'Contoso.LegacyUnderPub'; StateFormat = 2; WinGetOriginRepoOwner = 'SpecterShell' }
-      }
-      try {
-        $LegacyRepoBinding = Get-WinGetSubmissionRepository -Config $TaskLeg.Config -IceBinding
-        $TaskLeg.SnapshotId = 2L
-        $TaskLeg.LastState = [ordered]@{
-          Version = '3.0.0'
-          Installer = @([ordered]@{ Architecture = 'x64'; InstallerUrl = 'https://example.test/leg-3.0.exe'; InstallerSha256 = ('E' * 64) })
-          Locale = @()
-          FullSubmissionIntent = [ordered]@{
-            Repository          = $LegacyRepoBinding
-            ReferenceIdentifier = 'Contoso.LegacyUnderPub'
-            PackageIdentifier   = 'Contoso.LegacyUnderPub'
-            PackageVersion      = '3.0.0'
-          }
-        }
-        $Script:LegacyRecovered = $false
-        $OrigLegacyProv = Get-DumplingsTaskDeliveryProvider -Kind 'Legacy'
-        $SavedOrigSend = $OrigLegacyProv['SendManifest']
-        $OrigLegacyProv['SendManifest'] = { param($t, $s, $l) $Script:LegacyRecovered = ($t.Config.WinGetIdentifier -ceq 'Contoso.LegacyUnderPub') }
-        try {
-          $Global:DumplingsSessionStorage.ClaimNamespaces.Clear()
-          (Resume-DumplingsTaskSubmission -Context $TaskLeg -SourceVersion '3.0.0' -InstallerUrl 'https://example.test/leg-3.0.exe') | Should -BeTrue
-          $Script:LegacyRecovered | Should -BeTrue
-        } finally {
-          $OrigLegacyProv['SendManifest'] = $SavedOrigSend
-        }
-      } finally { $TaskLeg.ArtifactOwner.Dispose() }
     } finally { $Task.ArtifactOwner.Dispose() }
   }
 
@@ -1081,73 +1194,6 @@ Describe 'Stage 7.1 — Pre-write Prepared recovery, guarded task:before hook, a
       $PubC.State.OpenPrCalls | Should -Be 2
       $TaskC.TaskData.Contains('PendingPublicationPlans') | Should -BeFalse
     } finally { $TaskC.ArtifactOwner.Dispose() }
-  }
-
-  It 'enforces HistoricalUpdate = $true in legacy Send-WinGetManifest (exact version baseline, preserve release notes, zero deletions)' {
-    $Dir = Join-Path $TestDrive ("legacy-hist-" + [guid]::NewGuid().ToString('N'))
-    $null = New-Item -Path $Dir -ItemType Directory -Force
-    Set-Content -LiteralPath (Join-Path $Dir 'Script.ps1') 'param($Context)'
-    $Task = New-DumplingsPackageTaskContext -Properties @{
-      Name = 'Contoso.LegacyHist'; Path = $Dir
-      Config = [ordered]@{
-        Type = 'PackageTask'; WinGetIdentifier = 'Contoso.LegacyHist'; StateFormat = 2
-        RemoveLastVersion = $true; HistoricalUpdate = $true
-        WinGetInstallerAcquisitionPolicy = 'CachedOnly'
-      }
-    }
-    try {
-      $Task.CurrentState = [ordered]@{
-        Version = '1.0.0'
-        Installer = @([ordered]@{ Architecture = 'x64'; InstallerUrl = 'https://example.test/hist-1.0.exe'; InstallerSha256 = ('C' * 64) })
-        Locale = @()
-      }
-      $Script:LegacyHistCaptured = @{ Versions = @(); RemovedCalls = 0; SavedNotes = '' }
-      $FakeRepo = [ordered]@{
-        UpstreamOwner = 'microsoft'; UpstreamName = 'winget-pkgs'; UpstreamBranch = 'master'
-        OriginOwner = 'SpecterShell'; OriginName = 'winget-pkgs'; OriginBranch = 'master'
-        RootPath = 'manifests'; ForceOriginFallback = $false
-      }
-      $BaseV1 = @{
-        Version   = "PackageIdentifier: Contoso.LegacyHist`nPackageVersion: 1.0.0`nDefaultLocale: en-US`nManifestType: version`nManifestVersion: 1.10.0`n"
-        Installer = "PackageIdentifier: Contoso.LegacyHist`nPackageVersion: 1.0.0`nInstallers:`n- Architecture: x64`n  InstallerType: inno`n  InstallerUrl: https://example.test/old-1.0.exe`n  InstallerSha256: $('A' * 64)`nManifestType: installer`nManifestVersion: 1.10.0`n"
-        Locale    = @{ 'en-US' = "PackageIdentifier: Contoso.LegacyHist`nPackageVersion: 1.0.0`nPackageLocale: en-US`nPublisher: Contoso`nPackageName: Hist`nLicense: MIT`nShortDescription: Hist`nReleaseNotes: Keep old notes`nManifestType: defaultLocale`nManifestVersion: 1.10.0`n" }
-      }
-      Mock -ModuleName WinGetSubmission Get-WinGetSubmissionRepository { $FakeRepo }
-      Mock -ModuleName WinGetSubmission Get-WinGetGitHubBranch { @{ object = @{ sha = ('1' * 40) } } }
-      Mock -ModuleName WinGetSubmission Get-WinGetGitHubPackageVersion { @('1.0.0', '2.0.0') }
-      Mock -ModuleName WinGetSubmission Read-WinGetGitHubManifests {
-        $Script:LegacyHistCaptured.Versions += $PackageVersion
-        return $BaseV1
-      }
-      Mock -ModuleName WinGetSubmission Get-WinGetGitHubApiTokenUser { @{ login = 'SpecterShell' } }
-      Mock -ModuleName WinGetSubmission Find-WinGetGitHubPullRequest { @{ total_count = 0; incomplete_results = $false; items = @() } }
-      Mock -ModuleName WinGetSubmission New-WinGetGitHubBranch { @{ object = @{ sha = ('1' * 40) } } }
-      Mock -ModuleName WinGetSubmission Add-WinGetGitHubManifests {
-        $Script:LegacyHistCaptured.SavedNotes = [string]$Manifest.Locale['en-US']
-        return ('2' * 40)
-      }
-      Mock -ModuleName WinGetSubmission Invoke-WinGetSubmissionManifestRemoval {
-        $Script:LegacyHistCaptured.RemovedCalls++
-        return @{ CommitSha = ('3' * 40); Succeeded = $true }
-      }
-      Mock -ModuleName WinGetSubmission Get-WinGetSubmissionCandidateChange { @([pscustomobject]@{ filename = 'manifests/c/Contoso/LegacyHist/1.0.0/Contoso.LegacyHist.installer.yaml'; status = 'modified' }) }
-      Mock -ModuleName WinGetSubmission New-WinGetGitHubPullRequest {
-        return [pscustomobject]@{ number = 777; title = 'Update: Contoso.LegacyHist version 1.0.0'; html_url = 'https://github.com/microsoft/winget-pkgs/pull/777' }
-      }
-
-      Send-WinGetManifest -Task $Task -SkipInstallerAnalysis
-      $Script:LegacyHistCaptured.Versions | Should -Be @('1.0.0')
-      $Script:LegacyHistCaptured.RemovedCalls | Should -Be 0
-      $Script:LegacyHistCaptured.SavedNotes | Should -Match 'Keep old notes'
-
-      # Non-boolean task RemoveLastVersion ('false') must be rejected cleanly on legacy path EVEN in -Dry mode!
-      $Task.Config.HistoricalUpdate = $false
-      $Task.Config.RemoveLastVersion = 'false'
-      $Global:DumplingsPreference.Dry = $true
-      try {
-        { Send-WinGetManifest -Task $Task -SkipInstallerAnalysis } | Should -Throw '*RemoveLastVersion must be a boolean*'
-      } finally { $Global:DumplingsPreference.Dry = $false }
-    } finally { $Task.ArtifactOwner.Dispose() }
   }
 
   It 'fixes all Codex Stage 7.1 P1/P2 findings (RecoverableSubmission+Options, rollback read error, recovery PR check, destination recovery, Commit chaining, ordinal refs, Bluebeam secondary version/throw, historical locale delete, schemaVersion 1.9)' {

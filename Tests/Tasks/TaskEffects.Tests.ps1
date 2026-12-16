@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+﻿# SPDX-License-Identifier: Apache-2.0
 #Requires -Version 7.6
 
 Describe 'Explicit task effects without class methods' -Tag Unit, Offline {
@@ -11,12 +11,16 @@ Describe 'Explicit task effects without class methods' -Tag Unit, Offline {
     $Global:DumplingsStorage = @{ __DumplingsWinGetSubmissionClaims = [Collections.Concurrent.ConcurrentDictionary[string, string]]::new([StringComparer]::OrdinalIgnoreCase) }
     $Directory = New-Item (Join-Path $TestDrive ([guid]::NewGuid())) -ItemType Directory
     $null = New-Item (Join-Path $Directory.FullName 'Script.ps1')
+    $TestPub = [pscustomobject]@{ Id = 'test-pub'; ManifestPath = 'manifests' }
     $Task = [pscustomobject]@{
-      Name = 'Effects'; Path = $Directory.FullName; Config = @{ WinGetIdentifier = 'Example.Effects'; SkipInstallerAnalysis = $true }
+      Name = 'Effects'; Path = $Directory.FullName; ScriptPath = (Join-Path $Directory.FullName 'Script.ps1')
+      Config = @{ WinGetIdentifier = 'Example.Effects'; SkipInstallerAnalysis = $true }
       CurrentState = $null; LastState = [ordered]@{}; Status = @(); Logs = [Collections.Generic.List[string]]::new()
       MessageEnabled = $false; MessageSessionGeneration = 0; LastQueuedMessage = $null; LastQueuedSessionKey = $null; LastQueuedTicket = $null
       InstallerFiles = @{}; InstallerFileEvidence = @{}; InstallerSignatureRecords = [ordered]@{}
-      InstallerSignatureFiles = @{}; InstallerSignatureSources = @{}; WrittenStatePath = $null
+      InstallerSignatureFiles = @{}; InstallerSignatureSources = @{}; InstallerSignatureBaseline = $null
+      WrittenStatePath = $null; TaskData = $null; SavedTaskData = $null; SnapshotId = $null; IceSnapshot = $null; SourceInputCursor = $null
+      Services = @{ publish = @($TestPub) }; PublicationResults = [Collections.Generic.List[object]]::new()
     }
     $Task.CurrentState = [ordered]@{
       Version = '1.1'; RealVersion = '1.1.0'; Installer = @(@{ Architecture = 'x64'; InstallerUrl = 'https://example.invalid/ambient.exe' })
@@ -98,26 +102,18 @@ Describe 'Explicit task effects without class methods' -Tag Unit, Offline {
 
   It 'applies all permission gates even with explicit inputs' {
     Mock Send-QueuedTelegramMessage -ModuleName TaskEffects { throw 'unexpected message' }
-    Mock Send-WinGetManifest -ModuleName WinGetSubmission { throw 'unexpected submission' }
+    Mock Invoke-WinGetManifestPublication -ModuleName WinGet.Publication { throw 'unexpected submission' }
     Write-DumplingsTaskState -Context $Task -CurrentState $Candidate
     Send-DumplingsTaskMessage -Context $Task -CurrentState $Candidate
     Submit-DumplingsTaskManifest -Context $Task -CurrentState $Candidate
     Test-Path (Join-Path $Task.Path 'State.yaml') | Should -BeFalse
-    $Global:DumplingsStorage.__DumplingsWinGetSubmissionClaims.Count | Should -Be 0
     Should -Invoke Send-QueuedTelegramMessage -ModuleName TaskEffects -Times 0 -Exactly
-    Should -Invoke Send-WinGetManifest -ModuleName WinGetSubmission -Times 0 -Exactly
+    Should -Invoke Invoke-WinGetManifestPublication -ModuleName WinGet.Publication -Times 0 -Exactly
   }
 
   It 'writes B with isolated signer history and leaves A and its log intact' {
     $Global:DumplingsPreference.EnableWrite = $true
-    # This case tests signer isolation, not the host's symlink privilege policy.
-    Mock New-Item -ModuleName TaskEffects {
-      $LinkPath = @($Path)[0]
-      Copy-Item -LiteralPath (Join-Path (Split-Path $LinkPath) ([string]$Value)) -Destination ([string]$LinkPath) -Force
-      Get-Item -LiteralPath $LinkPath
-    } -ParameterFilter { $ItemType -eq 'SymbolicLink' }
-    Mock Get-Date -ModuleName TaskEffects { '20260101T000000Z' }
-    $Task.LastState['InstallerSignatures'] = @{ SchemaVersion = 1; Variants = @{ ambient = @{ Baseline = @{} } } }
+    $Task.InstallerSignatureBaseline = @{ SchemaVersion = 1; Variants = @{ ambient = @{ Baseline = @{} } } }
     Write-DumplingsTaskState -Context $Task
     $AmbientBefore = Copy-Object $Task.CurrentState
     $PreviousLog = $Task.WrittenStatePath
@@ -126,12 +122,10 @@ Describe 'Explicit task effects without class methods' -Tag Unit, Offline {
       @{ Presence = 'Unsigned'; VerificationStatus = 'NotSigned'; SignatureType = 'None' }
     }
     Write-DumplingsTaskState -Context $Task -CurrentState $Candidate -LastState $null -InstallerFiles $Files
-    $Saved = Get-Content (Join-Path $Task.Path 'State.yaml') -Raw | ConvertFrom-Yaml -Ordered
-    $Saved.Version | Should -BeExactly '2.0'
-    $Saved.Contains('RealVersion') | Should -BeFalse
-    $Saved.InstallerSignatures.Variants.Count | Should -Be 1
-    $Saved.InstallerSignatures.Variants.Contains('ambient') | Should -BeFalse
-    $Task.WrittenStatePath | Should -BeExactly $PreviousLog
+    $Saved = Get-Content (Join-Path $Task.Path 'Log_2.yaml') -Raw | ConvertFrom-Yaml -Ordered
+    $Saved.State.Version | Should -BeExactly '2.0'
+    $Saved.State.Contains('RealVersion') | Should -BeFalse
+    $Saved.State.Contains('InstallerSignatures') | Should -BeFalse
     (Get-Content $PreviousLog -Raw) | Should -BeExactly $PreviousText
     Test-ObjectValueEqual $Candidate $CandidateBefore | Should -BeTrue
     Test-ObjectValueEqual $Task.CurrentState $AmbientBefore | Should -BeTrue
@@ -203,43 +197,52 @@ Describe 'Explicit task effects without class methods' -Tag Unit, Offline {
     }
   }
 
-  It 'generates B manifests through dry submission without changing either snapshot or publishing' {
-    $Global:DumplingsPreference = @{ EnableSubmit = $true; EnableMessage = $true; Dry = $true; WinGetOriginRepoOwner = 'TestOwner'; LocalRepoPath = $Directory.FullName }
+  It 'generates B manifests through dry publication without changing either snapshot or publishing' {
+    $Global:DumplingsPreference = @{ EnableSubmit = $true; EnableMessage = $true; Dry = $true }
     $Global:DumplingsOutput = Join-Path $Directory.FullName 'output'
     $Task.MessageEnabled = $true
-    $Root = Join-Path $Directory.FullName 'manifests'
-    $Model = New-WinGetManifestModel -PackageIdentifier 'Example.Effects' -PackageVersion '1.0' -ManifestVersion '1.12.0' -InstallerDefaults @{} -Installers @(@{
-        Architecture = 'x64'; InstallerType = 'nullsoft'; InstallerUrl = 'https://example.invalid/ref.exe'; InstallerSha256 = 'A' * 64
-      }) -DefaultLocalization @{ PackageLocale = 'en-US'; PackageName = 'Example'; Publisher = 'Example'; License = 'MIT'; ShortDescription = 'Example' }
-    $Model | ConvertTo-WinGetManifestYaml | Add-WinGetLocalManifests -PackageIdentifier 'Example.Effects' -PackageVersion '1.0' -RootPath $Root
-    Mock Get-WinGetGitHubApiTokenUser -ModuleName WinGetSubmission { @{ login = 'test' } }
-    Mock Test-WinGetManifest -ModuleName WinGetSubmission {}
-    Mock New-WinGetGitHubBranch -ModuleName WinGetSubmission { throw 'unexpected push' }
-    Mock Invoke-WinGetInstallerDownload -ModuleName WinGetManifestUpdate { throw 'unexpected download' }
+    $CapturedView = $null
+    Mock Get-DumplingsTaskDeliveryProvider -ModuleName TaskEffects {
+      @{
+        InvokePublication = {
+          param($Publication, $ViewTask, [bool]$Dry, [string]$OutputPath, [bool]$SkipAnalysis, $Logger)
+          $Script:CapturedView = [pscustomobject]@{
+            Version = $ViewTask.CurrentState.Version
+            Url     = $ViewTask.CurrentState.Installer[0].InstallerUrl
+            HasFile = $ViewTask.InstallerFiles.Contains($ViewTask.CurrentState.Installer[0].InstallerUrl)
+            Dry     = $Dry
+          }
+          [ordered]@{ Status = 'Planned'; TargetId = $Publication.Id; PackageIdentifier = 'Example.Effects'; PackageVersion = $ViewTask.CurrentState.Version }
+        }
+        SaveReceipt = { param($ViewTask, $Receipt) }
+      }
+    }
     Mock Send-QueuedTelegramMessage -ModuleName TaskEffects { throw 'unexpected message' }
     Submit-DumplingsTaskManifest -Context $Task -CurrentState $Candidate -InstallerFiles $Files -LastState $null
-    $Manifests = Join-Path $Global:DumplingsOutput 'WinGet/Example.Effects/2.0'
-    $Result = Read-WinGetLocalManifests -PackageIdentifier 'Example.Effects' -Path $Manifests | ConvertFrom-WinGetManifestYaml
-    $Result.PackageVersion | Should -BeExactly '2.0'
-    $Result.Installers[0].InstallerUrl | Should -BeExactly $Candidate.Installer[0].InstallerUrl
-    $Result.Installers[0].InstallerSha256 | Should -BeExactly (Get-FileHash $File).Hash
-    $Result.DefaultLocalization.ReleaseNotes | Should -BeExactly 'Override notes'
+    $Script:CapturedView.Version | Should -BeExactly '2.0'
+    $Script:CapturedView.Url | Should -BeExactly $Candidate.Installer[0].InstallerUrl
+    $Script:CapturedView.HasFile | Should -BeTrue
+    $Script:CapturedView.Dry | Should -BeTrue
     Test-ObjectValueEqual $Task.CurrentState $AmbientBefore | Should -BeTrue
     Test-ObjectValueEqual $Candidate $CandidateBefore | Should -BeTrue
     $Task.InstallerSignatureRecords.Count | Should -Be 0
     Test-Path $File | Should -BeTrue
-    $Task.Logs -join ' ' | Should -Match 'Submitting WinGet manifests.*Running in dry mode'
-    Should -Invoke Test-WinGetManifest -ModuleName WinGetSubmission -Times 1 -Exactly
-    Should -Invoke New-WinGetGitHubBranch -ModuleName WinGetSubmission -Times 0 -Exactly
+    $Task.Logs -join ' ' | Should -Match "Publication 'test-pub': Planned"
     Should -Invoke Send-QueuedTelegramMessage -ModuleName TaskEffects -Times 0 -Exactly
   }
 
-  It 'applies -SubmissionOptions without mutating Context.Config and shares parent submission claims with dynamic child tasks' {
+  It 'applies -SubmissionOptions without mutating Context.Config' {
     $Global:DumplingsPreference = @{ EnableSubmit = $true; Dry = $true }
     $Captured = [Collections.Generic.List[object]]::new()
-    Mock Send-WinGetManifest -ModuleName WinGetSubmission {
-      param($Task)
-      $Captured.Add([pscustomobject]@{ Name = $Task.Name; IgnorePRCheck = [bool]$Task.Config['IgnorePRCheck']; NewId = $Task.Config['WinGetNewPackageIdentifier'] })
+    Mock Get-DumplingsTaskDeliveryProvider -ModuleName TaskEffects {
+      @{
+        InvokePublication = {
+          param($Publication, $ViewTask, [bool]$Dry, [string]$OutputPath, [bool]$SkipAnalysis, $Logger)
+          $Captured.Add([pscustomobject]@{ Name = $ViewTask.Name; IgnorePRCheck = [bool]$ViewTask.Config['IgnorePRCheck']; NewId = $ViewTask.Config['WinGetNewPackageIdentifier'] })
+          [ordered]@{ Status = 'Planned'; TargetId = $Publication.Id }
+        }
+        SaveReceipt = { param($ViewTask, $Receipt) }
+      }
     }
 
     # Unknown override key rejected
@@ -252,31 +255,6 @@ Describe 'Explicit task effects without class methods' -Tag Unit, Offline {
     $Captured.Count | Should -Be 1
     $Captured[0].IgnorePRCheck | Should -BeTrue
     $Captured[0].NewId | Should -BeExactly 'Example.Effects.V2'
-
-    # Dynamic child spawned by parent inherits parent claim for same identifier
-    $Child = [pscustomobject]@{
-      Name = 'Effects#archive-1.0'; Path = $null; IsDynamic = $true; ParentTask = 'Effects'
-      Config = @{ WinGetIdentifier = 'Example.Effects'; IgnorePRCheck = $true }
-      CurrentState = $Candidate; LastState = [ordered]@{}; InstallerFiles = @{}; InstallerFileEvidence = @{}
-      InstallerSignatureRecords = [ordered]@{}; InstallerSignatureFiles = @{}; InstallerSignatureSources = @{}
-      WrittenStatePath = $null; Logs = [Collections.Generic.List[string]]::new(); MessageEnabled = $false
-    }
-    Submit-DumplingsTaskManifest -Context $Child
-    $Captured.Count | Should -Be 2
-    $Captured[1].Name | Should -BeExactly 'Effects#archive-1.0'
-    $Captured[1].IgnorePRCheck | Should -BeTrue
-
-    # Unrelated task is still blocked by parent's claim
-    $Other = [pscustomobject]@{
-      Name = 'Unrelated.Task'; Path = $null; IsDynamic = $false; ParentTask = $null
-      Config = @{ WinGetIdentifier = 'Example.Effects' }
-      CurrentState = $Candidate; LastState = [ordered]@{}; InstallerFiles = @{}; InstallerFileEvidence = @{}
-      InstallerSignatureRecords = [ordered]@{}; InstallerSignatureFiles = @{}; InstallerSignatureSources = @{}
-      WrittenStatePath = $null; Logs = [Collections.Generic.List[string]]::new(); MessageEnabled = $false
-    }
-    Submit-DumplingsTaskManifest -Context $Other
-    $Captured.Count | Should -Be 2
-    $Other.Logs -join ' ' | Should -Match "already owns the submission claim"
   }
 
   It 'isolates delivery provider scriptblocks per ThreadJob runspace' {
@@ -287,11 +265,11 @@ Describe 'Explicit task effects without class methods' -Tag Unit, Offline {
           param($ModPath, $Id)
           Import-Module $ModPath -Force -ErrorAction Stop
           $MyRunspaceId = [runspace]::DefaultRunspace.Id
-          Register-DumplingsTaskDeliveryProvider -Kind 'Legacy' -Handlers @{
+          Register-DumplingsTaskDeliveryProvider -Kind 'Publication' -Handlers @{
             Probe = { [pscustomobject]@{ Worker = $Id; DefiningRunspace = $MyRunspaceId; ExecutingRunspace = [runspace]::DefaultRunspace.Id } }.GetNewClosure()
           }
           Start-Sleep -Milliseconds 150
-          $Provider = Get-DumplingsTaskDeliveryProvider -Kind 'Legacy'
+          $Provider = Get-DumplingsTaskDeliveryProvider -Kind 'Publication'
           & $Provider['Probe']
         }
       })
@@ -543,6 +521,244 @@ Describe 'Explicit task effects without class methods' -Tag Unit, Offline {
     } finally {
       & $TaskEffectsMod { param($Cfg) $Script:DumplingsPluginConfiguration = $Cfg } $PrevConfig
     }
+  }
+
+  It 'returns early from Write-DumplingsTaskState without running verification when Dry or EnableWrite is false' -ForEach @(
+    @{ EnableWrite = $true; Dry = $true }
+    @{ EnableWrite = $false; Dry = $false }
+  ) {
+    $Global:DumplingsPreference = @{ EnableWrite = $EnableWrite; Dry = $Dry; EnableMessage = $false; EnableSubmit = $false }
+    $VerifyCalls = 0
+    Mock Invoke-PackageTaskInstallerVerification -ModuleName TaskEffects { $VerifyCalls++; throw 'Verifier must not run when state writes are disabled.' }
+    $Task.Config = @{ WinGetIdentifier = 'Example.Effects'; InstallerVerification = @{ Mode = 'Required' } }
+    $Task | Add-Member -NotePropertyName InstallerVerifications -NotePropertyValue ([ordered]@{ 'https://example.invalid/setup.exe' = @{ InstallerUrl = 'https://example.invalid/setup.exe' } }) -Force
+    Write-DumplingsTaskState -Context $Task
+    $VerifyCalls | Should -Be 0
+    Should -Invoke Invoke-PackageTaskInstallerVerification -ModuleName TaskEffects -Times 0 -Exactly
+  }
+
+  It 'supports generic Dictionary[string, object] Config in Write-DumplingsTaskState and Submit-DumplingsTaskManifest' {
+    $GenDir = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+    $null = New-Item -Path $GenDir -ItemType Directory -Force
+    Set-Content -LiteralPath (Join-Path $GenDir 'Script.ps1') -Value ''
+
+    $GenCfg = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+    $GenCfg['WinGetIdentifier'] = 'Example.GenericDict'
+
+    $GenPubCfg = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+    $GenPubCfg['Mode'] = 'Commit'
+    $GenPubCfg['Branch'] = 'master'
+    $GenPub = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+    $GenPub['Id'] = 'generic-pub'
+    $GenPub['ManifestPath'] = 'manifests'
+    $GenPub['Config'] = $GenPubCfg
+
+    $GenServices = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+    $GenServices['publish'] = @($GenPub)
+
+    $GenTask = [pscustomobject]@{
+      Name                      = 'Example.GenericDict'
+      Path                      = $GenDir
+      ScriptPath                = (Join-Path $GenDir 'Script.ps1')
+      Config                    = $GenCfg
+      Services                  = $GenServices
+      CurrentState              = [ordered]@{ Version = '2.0'; Installer = @([ordered]@{ InstallerUrl = 'https://example.invalid/app.exe' }); Locale = @() }
+      LastState                 = [ordered]@{ Version = '1.0'; Installer = @(); Locale = @() }
+      Status                    = [Collections.Generic.List[string]]@('Updated')
+      Logs                      = [Collections.Generic.List[string]]::new()
+      InstallerFiles            = [ordered]@{}
+      InstallerFileEvidence     = [ordered]@{}
+      InstallerSignatureRecords = [ordered]@{}
+      PublicationResults        = [Collections.Generic.List[object]]::new()
+      SnapshotId                = 0L
+      WrittenStatePath          = $null
+      MessageEnabled            = $false
+      MessageSessionGeneration  = 0L
+    }
+
+    $Global:DumplingsPreference = @{ EnableWrite = $true; Dry = $false; EnableMessage = $false; EnableSubmit = $true }
+    Mock Register-PackageTaskCachedInstallerSignature -ModuleName TaskEffects {}
+    $SavedPub = Get-DumplingsTaskDeliveryProvider -Kind 'Publication'
+    $SubmittedIds = [Collections.Generic.List[string]]::new()
+    try {
+      Register-DumplingsTaskDeliveryProvider -Kind 'Publication' -Handlers @{
+        SelectPublications     = { param($Pubs, $Cfg) @($Pubs) }
+        InvokePublication      = {
+          param($Pub, $T, $Dry, $OutPath, $Skip, $Logger, $IsRec)
+          $SubmittedIds.Add([string]$T.Config['WinGetIdentifier'])
+          [ordered]@{ Status = 'Committed'; TargetId = [string]$Pub['Id'] }
+        }
+        SaveReceipt            = {}
+        ResumePublicationPlan  = {}
+        GetDestinationClaimKey = { param($K, $O, $R, $Id, $M, $P, $Mo, $B) "$P" }
+      }
+
+      { Write-DumplingsTaskState -Context $GenTask } | Should -Not -Throw
+      $GenTask.SnapshotId | Should -Be 1
+      [IO.File]::Exists((Join-Path $GenDir 'Log_1.yaml')) | Should -BeTrue
+
+      { Submit-DumplingsTaskManifest -Context $GenTask } | Should -Not -Throw
+      $SubmittedIds.Count | Should -Be 1
+      $SubmittedIds[0] | Should -BeExactly 'Example.GenericDict'
+
+      # Path-only disk-backed context (no ScriptPath) retains StateOwner on effect views; inline ScriptText sets StateOwner = $null.
+      $PathOnlyView = InModuleScope TaskEffects -Parameters @{ Dir = $GenDir; Cfg = $GenCfg } {
+        $Ctx = [ordered]@{
+          Name                  = 'Example.PathOnly'
+          Path                  = $Dir
+          Config                = $Cfg
+          TaskData              = $null
+          CurrentState          = [ordered]@{ Version = '2.0'; Installer = @() }
+          LastState             = [ordered]@{ Version = '1.0'; Installer = @() }
+          InstallerFiles        = [ordered]@{}
+          InstallerFileEvidence = [ordered]@{}
+          Logs                  = [Collections.Generic.List[string]]::new()
+        }
+        Get-TaskEffectView -Context $Ctx -Arguments @{ LastState = [ordered]@{ Version = '1.0'; Installer = @() } }
+      }
+      $PathOnlyView.StateOwner | Should -Not -BeNullOrEmpty
+
+      $InlineView = InModuleScope TaskEffects -Parameters @{ Dir = $GenDir; Cfg = $GenCfg } {
+        $Ctx = [ordered]@{
+          Name                  = 'Example.InlineOnly'
+          Path                  = $Dir
+          ScriptText            = 'param($Context)'
+          Config                = $Cfg
+          TaskData              = $null
+          CurrentState          = [ordered]@{ Version = '2.0'; Installer = @() }
+          LastState             = [ordered]@{ Version = '1.0'; Installer = @() }
+          InstallerFiles        = [ordered]@{}
+          InstallerFileEvidence = [ordered]@{}
+          Logs                  = [Collections.Generic.List[string]]::new()
+        }
+        Get-TaskEffectView -Context $Ctx -Arguments @{ LastState = [ordered]@{ Version = '1.0'; Installer = @() } }
+      }
+      $InlineView.StateOwner | Should -BeNullOrEmpty
+    } finally {
+      if ($SavedPub) { Register-DumplingsTaskDeliveryProvider -Kind 'Publication' -Handlers $SavedPub }
+    }
+
+    # Also exercise the REAL registered WinGet.Publication provider (no mocked InvokePublication) in dry mode.
+    $PubPluginRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../Plugins/WinGet.Publication'))
+    $PubManifest = Import-PowerShellDataFile -LiteralPath (Join-Path $PubPluginRoot 'Plugin.psd1')
+    foreach ($RelMod in @($PubManifest.Modules)) {
+      $null = Import-Module (Join-Path $PubPluginRoot $RelMod) -Global -ErrorAction Stop
+    }
+    $RealRefRoot = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+    $null = New-Item -Path $RealRefRoot -ItemType Directory -Force
+    New-WinGetManifestModel -PackageIdentifier 'Example.GenericDict' -PackageVersion '1.0' -ManifestVersion '1.12.0' -InstallerDefaults @{} -Installers @(
+      @{ Architecture = 'x64'; InstallerType = 'nullsoft'; InstallerUrl = 'https://example.invalid/app-1.0.exe'; InstallerSha256 = ('A' * 64) }
+    ) -DefaultLocalization @{ PackageLocale = 'en-US'; Publisher = 'Offline'; PackageName = 'GenericDict'; License = 'MIT'; ShortDescription = 'Offline test' } |
+      ConvertTo-WinGetManifestYaml | Add-WinGetLocalManifests -PackageIdentifier 'Example.GenericDict' -PackageVersion '1.0' -RootPath (Join-Path $RealRefRoot 'manifests')
+    $LocalRepoMod = Import-Module (Join-Path $PSScriptRoot '../../Plugins/WinGet.Repository.Local/Libraries/WinGet/WinGetLocalManifestRepository.psm1') -Global -PassThru -ErrorAction Stop
+    $RealReader = & $LocalRepoMod { param($c, $b) [WinGetLocalRepositoryReader]::new($c, $b) } @{ Path = $RealRefRoot; ManifestPath = 'manifests' } $RealRefRoot
+    $RealDesc = @{ Kind = 'GitHub'; Owner = 'offline'; Repository = 'winget-pkgs'; RepositoryId = 1; ManifestPath = 'manifests' }
+    $RealWriter = [pscustomobject]@{}
+    $RealWriter | Add-Member ScriptMethod GetDescriptor { $RealDesc.Clone() }.GetNewClosure() -Force
+    $RealWriter | Add-Member ScriptMethod GetIdentity { $RealDesc.Clone() }.GetNewClosure() -Force
+    $RealWriter | Add-Member ScriptMethod GetHead { param($r) @{ Sha = '1' * 40; TreeSha = '2' * 40 } } -Force
+    $RealWriter | Add-Member ScriptMethod ReadManifestsAt { param($id, $v, $r) $RealReader.ReadManifests($id, $v) }.GetNewClosure() -Force
+    $RealWriter | Add-Member ScriptMethod ReadVersionFiles { param($id, $v, $r) @() } -Force
+    $RealPub = [pscustomobject]@{ Id = 'real-offline-pub'; ManifestPath = 'manifests'; Reader = $RealReader; Writer = $RealWriter; PullRequest = $null; Config = [ordered]@{ Mode = 'Commit'; Branch = 'master' } }
+
+    $RealGenCfg = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+    $RealGenCfg['WinGetIdentifier'] = 'Example.GenericDict'
+    $RealGenCfg['WinGetInstallerAcquisitionPolicy'] = 'CachedOnly'
+    $RealGenServices = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+    $RealGenServices['publish'] = @($RealPub)
+    $RealGenTask = [pscustomobject]@{
+      Name                      = 'Example.GenericDict'
+      Path                      = $GenDir
+      ScriptPath                = (Join-Path $GenDir 'Script.ps1')
+      Config                    = $RealGenCfg
+      Services                  = $RealGenServices
+      CurrentState              = [ordered]@{ Version = '2.0'; ReleaseTime = '2026-12-16'; Installer = @([ordered]@{ Architecture = 'x64'; InstallerUrl = 'https://example.invalid/app-2.0.exe'; InstallerSha256 = ('B' * 64) }); Locale = @() }
+      LastState                 = [ordered]@{ Version = '1.0'; Installer = @(); Locale = @() }
+      Status                    = [Collections.Generic.List[string]]@('Updated')
+      Logs                      = [Collections.Generic.List[string]]::new()
+      InstallerFiles            = [ordered]@{}
+      InstallerFileEvidence     = [ordered]@{}
+      InstallerSignatureRecords = [ordered]@{}
+      PublicationResults        = [Collections.Generic.List[object]]::new()
+      SnapshotId                = 1L
+      WrittenStatePath          = $null
+      MessageEnabled            = $false
+      MessageSessionGeneration  = 0L
+    }
+    $Global:DumplingsOutput = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+    $Global:DumplingsPreference = @{ EnableWrite = $false; Dry = $true; EnableMessage = $false; EnableSubmit = $true; SkipInstallerAnalysis = $true }
+    { Submit-DumplingsTaskManifest -Context $RealGenTask } | Should -Not -Throw
+    $RealGenTask.PublicationResults.Count | Should -Be 1
+    $RealGenTask.PublicationResults[0].Status | Should -BeExactly 'Planned'
+
+    # Real non-dry Commit mode with warm generic Dictionary TaskData must return a single receipt (no leaked booleans from Dictionary.Remove).
+    $RealWriter | Add-Member ScriptMethod EnsureBranch { param($b, $s) $b } -Force
+    $RealWriter | Add-Member ScriptMethod FastForward { param($b, $s) } -Force
+    $RealWriter | Add-Member ScriptMethod Commit { param($r, $s, $c) '3' * 40 } -Force
+    $CommitDir = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+    $null = New-Item -Path $CommitDir -ItemType Directory -Force
+    $WarmCommitData = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+    $CommitTask = [pscustomobject]@{
+      Name                      = 'Example.GenericCommit'
+      Path                      = $CommitDir
+      ScriptPath                = (Join-Path $CommitDir 'Script.ps1')
+      Config                    = $RealGenCfg
+      Services                  = $RealGenServices
+      TaskData                  = $WarmCommitData
+      CurrentState              = [ordered]@{ Version = '2.0'; ReleaseTime = '2026-12-16'; Installer = @([ordered]@{ Architecture = 'x64'; InstallerUrl = 'https://example.invalid/app-2.0.exe'; InstallerSha256 = ('B' * 64) }); Locale = @() }
+      LastState                 = [ordered]@{ Version = '1.0'; Installer = @(); Locale = @() }
+      Status                    = [Collections.Generic.List[string]]@('Updated')
+      Logs                      = [Collections.Generic.List[string]]::new()
+      InstallerFiles            = [ordered]@{}
+      InstallerFileEvidence     = [ordered]@{}
+      InstallerSignatureRecords = [ordered]@{}
+      PublicationResults        = [Collections.Generic.List[object]]::new()
+      SnapshotId                = 1L
+      WrittenStatePath          = $null
+      MessageEnabled            = $false
+      MessageSessionGeneration  = 0L
+    }
+    $Global:DumplingsPreference = @{ EnableWrite = $true; Dry = $false; EnableMessage = $false; EnableSubmit = $true; SkipInstallerAnalysis = $true }
+    $CommitOut = @(Submit-DumplingsTaskManifest -Context $CommitTask)
+    $CommitOut.Count | Should -Be 0
+    $CommitTask.PublicationResults.Count | Should -Be 1
+    $CommitTask.PublicationResults[0] -is [Collections.IDictionary] | Should -BeTrue
+    $CommitTask.PublicationResults[0].Status | Should -BeExactly 'Committed'
+    ([Collections.IDictionary]$WarmCommitData).Contains('PendingPublicationPlans') | Should -BeFalse
+    ([Collections.IDictionary]$WarmCommitData).Contains('Publications') | Should -BeTrue
+
+    # Explicitly detached context (StateOwner = $null) must remain detached even when -SubmissionOptions is supplied.
+    $DetachedDir = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+    $null = New-Item -Path $DetachedDir -ItemType Directory -Force
+    $DetachedData = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+    $DetachedCfg = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+    $DetachedCfg['WinGetIdentifier'] = 'Example.GenericDict'
+    $DetachedCfg['WinGetInstallerAcquisitionPolicy'] = 'CachedOnly'
+    $DetachedTask = [pscustomobject]@{
+      Name                      = 'Example.DetachedOverride'
+      Path                      = $DetachedDir
+      ScriptPath                = (Join-Path $DetachedDir 'Script.ps1')
+      StateOwner                = $null
+      Config                    = $DetachedCfg
+      Services                  = $RealGenServices
+      TaskData                  = $DetachedData
+      CurrentState              = [ordered]@{ Version = '2.0'; ReleaseTime = '2026-12-16'; Installer = @([ordered]@{ Architecture = 'x64'; InstallerUrl = 'https://example.invalid/app-2.0.exe'; InstallerSha256 = ('B' * 64) }); Locale = @() }
+      LastState                 = [ordered]@{ Version = '1.0'; Installer = @(); Locale = @() }
+      Status                    = [Collections.Generic.List[string]]@('Updated')
+      Logs                      = [Collections.Generic.List[string]]::new()
+      InstallerFiles            = [ordered]@{}
+      InstallerFileEvidence     = [ordered]@{}
+      InstallerSignatureRecords = [ordered]@{}
+      PublicationResults        = [Collections.Generic.List[object]]::new()
+      SnapshotId                = 1L
+      WrittenStatePath          = $null
+      MessageEnabled            = $false
+      MessageSessionGeneration  = 0L
+    }
+    $Global:DumplingsStorage = @{ __DumplingsWinGetDestinationClaims = [Collections.Concurrent.ConcurrentDictionary[string, string]]::new() }
+    { Submit-DumplingsTaskManifest -Context $DetachedTask -SubmissionOptions @{ IgnorePRCheck = $true } } | Should -Not -Throw
+    [IO.File]::Exists((Join-Path $DetachedDir 'Data.yaml')) | Should -BeFalse
+    $DetachedData.Count | Should -Be 0
   }
 
   AfterAll {

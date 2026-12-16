@@ -13,7 +13,7 @@ $Content = ConvertTo-WinGetManifestYaml -Manifest $Manifest
 
 The logical model separates identity, authored installer defaults, effective installers, default localization, and additional localizations. Serialization compacts common installer values and returns document dictionaries or a YAML content bundle. Singleton input becomes a multi-file set. Runtime-generated WinGet switches and return codes stay in validation evidence and are never treated as authored values.
 
-`Optimize-WinGetManifest` returns a detached model with redundant locale and ARP fields removed. `Format-WinGetManifest` formats one physical dictionary without inferring or deleting metadata. Neither writes files. [WinGet.Authoring](../WinGet.Authoring/README.md) owns edits and validated local saves, [WinGet.Update](../WinGet.Update/README.md) owns release projection, and [WinGet.Submission](../WinGet.Submission/README.md) owns the ordinary submission path.
+`Optimize-WinGetManifest` returns a detached model with redundant locale and ARP fields removed. `Format-WinGetManifest` formats one physical dictionary without inferring or deleting metadata. Neither writes files. [WinGet.Authoring](../WinGet.Authoring/README.md) owns edits and validated local saves, [WinGet.Update](../WinGet.Update/README.md) owns release projection, and [WinGet.Publication](../WinGet.Publication/README.md) owns coordinated manifest publication.
 
 ## Schema selection and validation
 
