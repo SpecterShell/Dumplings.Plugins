@@ -3,16 +3,29 @@
 
 # Task settings and borrowed services are read by the factory after graph validation.
 @{
-  Requires = @{ publish = @{ Capability = 'winget.manifest.publication'; Multiple = $true; Optional = $true } }
+  Requires = @{
+    publish         = @{ Capability = 'winget.manifest.publication'; Multiple = $true; Optional = $true }
+    recoveryPublish = @{ Capability = 'winget.manifest.publication'; Multiple = $true; Optional = $true }
+  }
   Apply    = {
     param ($Context, $Config)
     $Context.On('task:before', {
       param ($EventContext)
-      $TaskConfig = $EventContext.Task.Config
+      $Task = $EventContext.Task
+      if ($null -eq $Task -or $Task.Type -cne 'PackageTask') { return }
+      $TaskConfig = $Task.Config
       $Pref = $EventContext.Preference
-      if ($TaskConfig['StateFormat'] -eq 2 -and $TaskConfig['Ice'] -and
-        (!$TaskConfig['Skip'] -or $Pref['Force'] -or $Pref['NoSkip'])) {
-        Invoke-DumplingsTaskIce -Context $EventContext.Task -RunId $EventContext.InvocationId
+      $Eligible = (-not $TaskConfig['Skip'] -or $Pref['Force'] -or $Pref['NoSkip'])
+      if ($TaskConfig['StateFormat'] -eq 2 -and $Eligible -and
+        -not [string]::IsNullOrWhiteSpace([string]$Task.ScriptPath) -and
+        $Pref['EnableSubmit'] -and $Pref['EnableWrite'] -and -not $Pref['Dry']) {
+        $PubProvider = Get-DumplingsTaskDeliveryProvider -Kind 'Publication'
+        if ($PubProvider -and $PubProvider.Contains('ResumePublicationPlan')) {
+          & $PubProvider['ResumePublicationPlan'] $Task
+        }
+      }
+      if ($TaskConfig['StateFormat'] -eq 2 -and $TaskConfig['Ice'] -and $Eligible) {
+        Invoke-DumplingsTaskIce -Context $Task -RunId $EventContext.InvocationId
       }
     })
     $Context.On('task:after', {

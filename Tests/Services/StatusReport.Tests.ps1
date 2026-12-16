@@ -225,7 +225,7 @@ Describe 'Task status registration and sanitization' -Tag Unit {
       Name       = 'Acme.TwoTargets'
       ScriptText = 'param($Context)'
       Config     = [ordered]@{ WinGetIdentifier = 'Acme.TwoTargets' }
-      Services   = @{ publish = @([pscustomobject]@{ Id = 'target-a' }, [pscustomobject]@{ Id = 'target-b' }) }
+      Services   = @{ publish = @([pscustomobject]@{ Id = 'target-a'; ManifestPath = 'manifests' }, [pscustomobject]@{ Id = 'target-b'; ManifestPath = 'manifests' }) }
     }
     $TaskMissingTarget = [pscustomobject]@{
       Name               = $BaseTaskProps.Name
@@ -253,7 +253,7 @@ Describe 'Task status registration and sanitization' -Tag Unit {
     # 8. Explicit publish binding (empty OR all targets failed with 0 receipts) must NEVER inherit stale legacy TaskData.Submissions receipt
     foreach ($PubSpec in @(
         @{ Name = 'Acme.PubDisabled'; Targets = @() }
-        @{ Name = 'Acme.AllPubFailed'; Targets = @([pscustomobject]@{ Id = 'target-a' }, [pscustomobject]@{ Id = 'target-b' }) }
+        @{ Name = 'Acme.AllPubFailed'; Targets = @([pscustomobject]@{ Id = 'target-a'; ManifestPath = 'manifests' }, [pscustomobject]@{ Id = 'target-b'; ManifestPath = 'manifests' }) }
       )) {
       $Ctx = New-DumplingsTaskContextData -Properties @{
         Name       = $PubSpec.Name
@@ -646,9 +646,9 @@ Describe 'Status history merging, compaction, streaks, and sanitization' -Tag Un
     }
     [IO.File]::WriteAllText((Join-Path $RunsDir "$($RunOld.runKey).json"), ($RunOld | ConvertTo-Json -Depth 8 -Compress))
 
-    # Run 2 (pre-v2 unsanitized legacy run -> raw logs must be dropped, error scrubbed, compacted when beyond MaxFullRuns = 1)
+    # Run 2 (pre-v2 unsanitized legacy run -> must be rejected/skipped cleanly by strict v2 enforcement!)
     $Run2 = [ordered]@{
-      generatedAt = '2026-12-15T10:00:00Z'; stopReason = 'Completed'; run = @{ runId = '200'; runNumber = '200' }
+      generatedAt = '2026-12-15T10-00-00Z'; stopReason = 'Completed'; run = @{ runId = '200'; runNumber = '200' }
       summary = @{ total = 3; failed = 1; succeeded = 2 }
       tasks = @(
         @{ name = 'Acme.Flaky'; state = 'Failed'; logs = @('raw secret ghp_1234567890abcdef123456'); error = 'err ghp_1234567890abcdef123456'; errorCategory = 'network' }
@@ -657,6 +657,19 @@ Describe 'Status history merging, compaction, streaks, and sanitization' -Tag Un
       )
     }
     [IO.File]::WriteAllText((Join-Path $RunsDir '2026-12-15T10-00-00Z_run-200.json'), ($Run2 | ConvertTo-Json -Depth 8 -Compress))
+
+    # Run 2b (valid v2 run -> retained, compacted when beyond MaxFullRuns = 1, and secret scrubbed)
+    $Run2v2 = [ordered]@{
+      schemaVersion = 2; sanitized = $true; runKey = '2026-12-15T10-30-00Z_run-200b-a1'
+      generatedAt = '2026-12-15T10:30:00Z'; stopReason = 'Completed'; run = @{ runId = '200b'; runNumber = '200'; runAttempt = '1' }
+      summary = @{ total = 3; failed = 2; succeeded = 1 }
+      tasks = @(
+        @{ name = 'Acme.Flaky'; state = 'Failed'; logs = @('log ghp_1234567890abcdef123456'); error = 'err ghp_1234567890abcdef123456'; errorCategory = 'network' }
+        @{ name = 'Acme.Recovered'; state = 'Failed'; logs = @('old fail'); error = 'fail once'; errorCategory = 'source' }
+        @{ name = 'Acme.Clean'; state = 'Succeeded'; statuses = @(); logs = @() }
+      )
+    }
+    [IO.File]::WriteAllText((Join-Path $RunsDir "$($Run2v2.runKey).json"), ($Run2v2 | ConvertTo-Json -Depth 8 -Compress))
 
     # Run 3 (Incomplete placeholder -> must NOT break streaks or count as observation)
     $Run3 = [ordered]@{
@@ -714,12 +727,13 @@ Describe 'Status history merging, compaction, streaks, and sanitization' -Tag Un
     @($Compacted4.cleanSucceededTasks) | Should -Contain 'Acme.Recovered'
     @($Compacted4.cleanSucceededTasks) | Should -Contain 'Acme.Clean'
 
-    # Legacy pre-v2 Run 2 dropped raw logs and scrubbed error
-    $Legacy2 = Get-Content -LiteralPath (Join-Path $OutDir 'history/runs/2026-12-15T10-00-00Z_run-200.json') -Raw | ConvertFrom-Json -DateKind String
-    $LegacyFlaky = $Legacy2.tasks | Where-Object name -EQ 'Acme.Flaky'
-    @($LegacyFlaky.logs).Count | Should -Be 0
-    $LegacyFlaky.error | Should -Not -Match 'ghp_1234567890'
-    $LegacyFlaky.error | Should -Match '<redacted>'
+    # Pre-v2 Run 2 was skipped cleanly; v2 Run 2b was retained with secrets scrubbed
+    (Test-Path -LiteralPath (Join-Path $OutDir 'history/runs/2026-12-15T10-00-00Z_run-200.json')) | Should -BeFalse
+    $V2Snap = Get-Content -LiteralPath (Join-Path $OutDir 'history/runs/2026-12-15T10-30-00Z_run-200b-a1.json') -Raw | ConvertFrom-Json -DateKind String
+    $V2Flaky = $V2Snap.tasks | Where-Object name -EQ 'Acme.Flaky'
+    $V2Flaky.error | Should -Not -Match 'ghp_1234567890'
+    $V2Flaky.error | Should -Match '<redacted>'
+    ($V2Flaky.logs -join "`n") | Should -Not -Match 'ghp_1234567890'
 
     # Failure streaks: Acme.Flaky = 2 consecutive (Failed -> Skipped -> Incomplete -> Failed), Acme.Recovered = 1 consecutive / 2 total (Failed -> Succeeded -> Incomplete -> Failed)
     $Failures = Get-Content -LiteralPath (Join-Path $OutDir 'history/failures.json') -Raw | ConvertFrom-Json -DateKind String
@@ -785,10 +799,21 @@ Describe 'Status history merging, compaction, streaks, and sanitization' -Tag Un
     $OutNoHtml = Join-Path $Work 'out-nohtml'
     $null = New-Item -Path $RunsDir -ItemType Directory -Force
 
-    # Older run with string "false" sanitized marker, secret in version & extra telemetry field, updated=true with empty statuses, AND colliding runKey with another runId
+    # Older run with string "false" sanitized marker -> must be REJECTED/skipped cleanly by strict v2 enforcement!
+    $RejectedKey = '2026-12-15T09-30-00Z_rejected-string-false'
+    $RejectedPrior = [ordered]@{
+      schemaVersion = 2; sanitized = 'false'; runKey = $RejectedKey
+      generatedAt = '2026-12-15T09:30:00Z'; stopReason = 'Completed'
+      run = @{ runId = '500'; runAttempt = '1' }
+      summary = @{ total = 1; succeeded = 1; failed = 0 }
+      tasks = @(@{ name = 'Acme.Rejected'; state = 'Succeeded'; logs = @('must-reject-string-false') })
+    }
+    [IO.File]::WriteAllText((Join-Path $RunsDir "${RejectedKey}.json"), ($RejectedPrior | ConvertTo-Json -Depth 8 -Compress))
+
+    # Valid v2 run with secret in version & extra telemetry field, updated=true with empty statuses, AND colliding runKey with another runId
     $SharedKey = '2026-12-15T10-00-00Z_shared-key'
     $Prior = [ordered]@{
-      schemaVersion = 2; sanitized = 'false'; runKey = $SharedKey
+      schemaVersion = 2; sanitized = $true; runKey = $SharedKey
       generatedAt = '2026-12-15T10:00:00Z'; stopReason = 'Completed'
       run = @{ runId = '501'; runAttempt = '1'; secretExtra = 'ghp_1111111111abcdef111111' }
       telemetry = @{ elapsedSeconds = 12.5; leakedExtra = 'ghp_2222222222abcdef222222' }
@@ -796,7 +821,7 @@ Describe 'Status history merging, compaction, streaks, and sanitization' -Tag Un
       tasks = @(
         @{
           name = 'Acme.UpdatedSilent'; state = 'Succeeded'; updated = $true; statuses = @()
-          version = '1.0-ghp_3333333333abcdef333333'; logs = @('must-drop-because-sanitized-is-string-false')
+          version = '1.0-ghp_3333333333abcdef333333'; logs = @('log-token ghp_3333333333abcdef333333')
         }
       )
     }
@@ -812,7 +837,7 @@ Describe 'Status history merging, compaction, streaks, and sanitization' -Tag Un
     }
     # Write a file whose embedded runKey collides with SharedKey but has a different runId
     $Collider2 = [ordered]@{
-      schemaVersion = 2; sanitized = 'false'; runKey = $SharedKey
+      schemaVersion = 2; sanitized = $true; runKey = $SharedKey
       generatedAt = '2026-12-15T10:00:00Z'; stopReason = 'Completed'
       run = @{ runId = '599'; runAttempt = '1'; secretExtra = 'ghp_1111111111abcdef111111' }
       telemetry = @{ elapsedSeconds = 12.5; leakedExtra = 'ghp_2222222222abcdef222222' }
@@ -820,7 +845,7 @@ Describe 'Status history merging, compaction, streaks, and sanitization' -Tag Un
       tasks = @(
         @{
           name = 'Acme.UpdatedSilent'; state = 'Succeeded'; updated = $true; statuses = @()
-          version = '1.0-ghp_3333333333abcdef333333'; logs = @('must-drop-because-sanitized-is-string-false')
+          version = '1.0-ghp_3333333333abcdef333333'; logs = @('log-token ghp_3333333333abcdef333333')
         }
       )
     }
@@ -841,7 +866,8 @@ Describe 'Status history merging, compaction, streaks, and sanitization' -Tag Un
     $ResHtml = Merge-DumplingsStatusHistory -CurrentStatusFile $CurFile -HistoryDirectory $HistDir -OutputDirectory $OutDir -MaxFullRuns 1 -MaxCompactRuns 5 -NowUtc $FixedNow
     $ResNoHtml = Merge-DumplingsStatusHistory -CurrentStatusFile $CurFile -HistoryDirectory $HistDir -OutputDirectory $OutNoHtml -MaxFullRuns 1 -MaxCompactRuns 5 -NowUtc $FixedNow -NoHtml
 
-    # Colliding runKey resolved to 1 entry (3 retained total, not 4)
+    # Rejected string-"false" run was skipped; colliding valid v2 runKey resolved to 1 entry (3 retained total)
+    (Test-Path -LiteralPath (Join-Path $OutDir "history/runs/${RejectedKey}.json")) | Should -BeFalse
     $ResHtml.RetainedRuns | Should -Be 3
     $Index = Get-Content -LiteralPath (Join-Path $OutDir 'history/index.json') -Raw | ConvertFrom-Json -DateKind String
     @($Index.runs | Where-Object runKey -EQ $SharedKey).Count | Should -Be 1
@@ -853,14 +879,15 @@ Describe 'Status history merging, compaction, streaks, and sanitization' -Tag Un
     ($Failures.tasks -is [array]) | Should -BeTrue
     $Failures.tasks.Count | Should -Be 0
 
-    # Compacted snapshot kept updated=true task, dropped logs from string "false" sanitized, scrubbed version, stripped extra keys
+    # Compacted snapshot kept updated=true task, scrubbed version/logs, stripped extra keys
     $CompRaw = Get-Content -LiteralPath (Join-Path $OutDir "history/runs/${SharedKey}.json") -Raw
-    $CompRaw | Should -Not -Match 'ghp_1111111111|ghp_2222222222|ghp_3333333333|must-drop-because-sanitized-is-string-false|secretExtra|leakedExtra'
+    $CompRaw | Should -Not -Match 'ghp_1111111111|ghp_2222222222|ghp_3333333333|must-reject-string-false|secretExtra|leakedExtra'
     $Comp = $CompRaw | ConvertFrom-Json -DateKind String
     $Comp.compacted | Should -BeTrue
     $Comp.tasks.Count | Should -Be 1
     $Comp.tasks[0].name | Should -BeExactly 'Acme.UpdatedSilent'
-    $Comp.tasks[0].logs.Count | Should -Be 0
+    $Comp.tasks[0].logs.Count | Should -Be 1
+    $Comp.tasks[0].logs[0] | Should -Match '<redacted>'
 
     # TotalBytes includes index.html bytes accurately
     $HtmlBytes = [IO.File]::ReadAllBytes((Join-Path $OutDir 'index.html')).Length

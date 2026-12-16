@@ -318,9 +318,24 @@ function Submit-DumplingsPublicationIceMetadata {
   if ($Target.PackageVersion -cne $Target.PackageVersion.Trim() -or $Target.PackageVersion.EndsWith('.')) { return 'Conflict' }
 
   $Services = if ($Context -is [Collections.IDictionary]) { $Context['Services'] } else { ($Context.PSObject.Properties['Services'])?.Value }
+  $AllPublications = [Collections.Generic.List[object]]::new()
+  foreach ($RoleName in 'publish', 'recoveryPublish') {
+    $BoundList = $null
+    if ($Services -is [Collections.Generic.IReadOnlyDictionary[string, object]]) {
+      $null = $Services.TryGetValue($RoleName, [ref]$BoundList)
+    } elseif ($Services -is [Collections.IDictionary] -and $Services.Contains($RoleName)) {
+      $BoundList = $Services[$RoleName]
+    }
+    foreach ($PubItem in @($BoundList)) {
+      if ($null -ne $PubItem) { $AllPublications.Add($PubItem) }
+    }
+  }
   $Available = @{}
+  $SeenIds = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
   $Unresolved = $false
-  foreach ($Publication in ${Services}?['publish']) {
+  foreach ($Publication in $AllPublications) {
+    $PubId = if ($Publication.PSObject.Properties['Id']) { [string]$Publication.Id } else { '' }
+    if (-not [string]::IsNullOrWhiteSpace($PubId) -and -not $SeenIds.Add($PubId)) { continue }
     try {
       $Key = Get-PublicationIceBindingKey (Get-WinGetPublicationIceBinding -Publication $Publication)
       # Two indistinguishable active bindings do not prove which service should receive the write.

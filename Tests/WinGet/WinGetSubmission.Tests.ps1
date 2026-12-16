@@ -309,7 +309,7 @@ Describe 'Send-WinGetManifest comparison failure policy' -Tag Unit {
     Mock Find-WinGetGitHubPullRequest -ModuleName WinGetSubmission { @{ items = @() } }
     Mock Read-WinGetGitHubManifests -ModuleName WinGetSubmission { 'reference manifests' }
     Mock ConvertFrom-WinGetManifestYaml -ModuleName WinGetSubmission { @{ Installers = @() } }
-    Mock Update-WinGetManifest -ModuleName WinGetSubmission { @{ Installers = @() } }
+    Mock Update-WinGetManifest -ModuleName WinGetPublicationManifest { @{ Installers = @() } }
     Mock ConvertTo-WinGetManifestYaml -ModuleName WinGetSubmission { @{ Version = 'candidate manifest'; Locale = @{} } }
     Mock Add-WinGetLocalManifests -ModuleName WinGetSubmission {}
     Mock Test-WinGetManifest -ModuleName WinGetSubmission {}
@@ -336,7 +336,7 @@ Describe 'Send-WinGetManifest comparison failure policy' -Tag Unit {
       [ordered]@{ Architecture = 'x86'; ReleaseDate = '2026-12-01' }
     )
     Send-WinGetManifest -Task $Script:SubmissionTask -Logger $Script:SubmissionLogger
-    Should -Invoke Update-WinGetManifest -ModuleName WinGetSubmission -Times 1 -Exactly -ParameterFilter {
+    Should -Invoke Update-WinGetManifest -ModuleName WinGetPublicationManifest -Times 1 -Exactly -ParameterFilter {
       ($InstallerEntries.ReleaseDate -join ',') -ceq '2026-12-03,2026-12-07,2026-12-01'
     }
     Should -Invoke New-WinGetGitHubBranch -ModuleName WinGetSubmission -Times 0 -Exactly
@@ -355,7 +355,7 @@ Describe 'Send-WinGetManifest comparison failure policy' -Tag Unit {
 
     Send-WinGetManifest -Task $Script:SubmissionTask -Logger $Script:SubmissionLogger
 
-    Should -Invoke Update-WinGetManifest -ModuleName WinGetSubmission -Times 1 -Exactly -ParameterFilter {
+    Should -Invoke Update-WinGetManifest -ModuleName WinGetPublicationManifest -Times 1 -Exactly -ParameterFilter {
       $InstallerAcquisitionPolicy -ceq 'Full'
     }
     Should -Invoke New-WinGetGitHubBranch -ModuleName WinGetSubmission -Times 0 -Exactly
@@ -366,7 +366,7 @@ Describe 'Send-WinGetManifest comparison failure policy' -Tag Unit {
     $Global:DumplingsPreference.WinGetManifestVersion = '1.28.0'
     $Script:SubmissionTask.Config.WinGetManifestVersion = '1.12.0'
     Send-WinGetManifest -Task $Script:SubmissionTask -Logger $Script:SubmissionLogger
-    Should -Invoke Update-WinGetManifest -ModuleName WinGetSubmission -Times 1 -Exactly -ParameterFilter { $ManifestVersion -ceq '1.12.0' }
+    Should -Invoke Update-WinGetManifest -ModuleName WinGetPublicationManifest -Times 1 -Exactly -ParameterFilter { $ManifestVersion -ceq '1.12.0' }
     Should -Invoke New-WinGetGitHubBranch -ModuleName WinGetSubmission -Times 0 -Exactly
   }
 
@@ -374,7 +374,7 @@ Describe 'Send-WinGetManifest comparison failure policy' -Tag Unit {
     $Global:DumplingsPreference.Dry = $true
     $Script:SubmissionTask.Config.WinGetManifestVersion = $null
     { Send-WinGetManifest -Task $Script:SubmissionTask -Logger $Script:SubmissionLogger } | Should -Throw '*authoring manifest version*'
-    Should -Invoke Update-WinGetManifest -ModuleName WinGetSubmission -Times 0 -Exactly
+    Should -Invoke Update-WinGetManifest -ModuleName WinGetPublicationManifest -Times 0 -Exactly
     Should -Invoke New-WinGetGitHubBranch -ModuleName WinGetSubmission -Times 0 -Exactly
   }
 
@@ -453,7 +453,7 @@ Describe 'Send-WinGetManifest comparison failure policy' -Tag Unit {
     Mock Get-WinGetGitHubPackageVersion -ModuleName WinGetSubmission { $null }
     Mock Get-WinGetPendingPackageReference -ModuleName WinGetSubmission { @{ PackageVersion = '3.0' } }
     { Send-WinGetManifest -Task $Script:SubmissionTask -Logger $Script:SubmissionLogger } | Should -Throw '*Refusing to downgrade*'
-    Should -Invoke Update-WinGetManifest -ModuleName WinGetSubmission -Exactly 0
+    Should -Invoke Update-WinGetManifest -ModuleName WinGetPublicationManifest -Exactly 0
   }
 
   It 'lets an explicit empty task allowlist disable inherited trust' {
@@ -515,7 +515,7 @@ Describe 'Send-WinGetManifest comparison failure policy' -Tag Unit {
     }
     Send-WinGetManifest -Task $Script:SubmissionTask -Logger $Script:SubmissionLogger
     Should -Invoke Get-WinGetPendingPackageReference -ModuleName WinGetSubmission -Exactly 1 -ParameterFilter { $PublishedPackageVersion -eq '1.0' -and $AllowMissing -and $TrustedUser[0] -eq 'TrustedBot' }
-    Should -Invoke Update-WinGetManifest -ModuleName WinGetSubmission -Exactly 1 -ParameterFilter { $Manifest.PackageVersion -eq '2.0' }
+    Should -Invoke Update-WinGetManifest -ModuleName WinGetPublicationManifest -Exactly 1 -ParameterFilter { $Manifest.PackageVersion -eq '2.0' }
     Should -Invoke Update-WinGetPendingPackagePullRequest -ModuleName WinGetSubmission -Exactly ($Dry ? 0 : 1) -ParameterFilter { $Title -ceq 'New version: Vendor.Package version 2.0' }
     Should -Invoke New-WinGetGitHubBranch -ModuleName WinGetSubmission -Exactly 0
     Should -Invoke New-WinGetGitHubPullRequest -ModuleName WinGetSubmission -Exactly 0
@@ -558,7 +558,7 @@ Describe 'Send-WinGetManifest comparison failure policy' -Tag Unit {
     $Script:SubmissionTask.Config.WinGetExistingPackageTrustedUsers = @('TrustedBot')
     Mock Get-WinGetPendingPackageReference -ModuleName WinGetSubmission { @{ PackageVersion = '3.0' } }
     { Send-WinGetManifest -Task $Script:SubmissionTask -Logger $Script:SubmissionLogger } | Should -Throw '*Refusing to downgrade*'
-    Should -Invoke Update-WinGetManifest -ModuleName WinGetSubmission -Exactly 0
+    Should -Invoke Update-WinGetManifest -ModuleName WinGetPublicationManifest -Exactly 0
   }
 
   It 'passes explicit and inferred published removals to the in-place updater: <Inferred>' -ForEach @(@{ Inferred = $false }, @{ Inferred = $true }) {

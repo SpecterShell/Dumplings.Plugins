@@ -186,7 +186,9 @@ Describe 'Deferred task metadata' -Tag Unit {
   }
 
   It 'links the original self-owned PR only to the matching accepted snapshot' {
-    $task | Add-Member SnapshotId 42
+    $task | Add-Member SnapshotId 42 -Force
+    $task | Add-Member ScriptPath (Join-Path $task.Path 'Script.ps1') -Force
+    $task | Add-Member TaskData $data -Force
     $target.Repository = Get-WinGetSubmissionRepository -Config $task.Config -IceBinding
     $older = @{ SnapshotId = 41; Target = $target }
     $data.PendingMetadata += $older

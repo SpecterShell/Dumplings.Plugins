@@ -181,7 +181,9 @@ Describe 'Publication policy transaction ordering' -Tag Unit, Offline {
 
   It 'retains historical receipts while superseding confirmed content within one snapshot' {
     $Task.Config.StateFormat = 2
-    $Task | Add-Member NoteProperty TaskData $null
+    $Task | Add-Member NoteProperty Path $TestDrive -Force
+    $Task | Add-Member NoteProperty ScriptPath (Join-Path $TestDrive 'Script.ps1') -Force
+    $Task | Add-Member NoteProperty TaskData $null -Force
     $Global:DumplingsPreference = @{ EnableWrite = $true }
     $Script:SavedData = [ordered]@{}
     Mock Get-DumplingsTaskData -ModuleName WinGet.Publication { $Script:SavedData }
@@ -201,7 +203,9 @@ Describe 'Publication policy transaction ordering' -Tag Unit, Offline {
 
   It 'does not recover deletions from a superseded removal policy' {
     $Task.Config.StateFormat = 2
-    $Task | Add-Member NoteProperty TaskData $null
+    $Task | Add-Member NoteProperty Path $TestDrive -Force
+    $Task | Add-Member NoteProperty ScriptPath (Join-Path $TestDrive 'Script.ps1') -Force
+    $Task | Add-Member NoteProperty TaskData $null -Force
     $Global:DumplingsPreference = @{ EnableWrite = $true }
     $Script:SavedData = [ordered]@{}
     Mock Get-DumplingsTaskData -ModuleName WinGet.Publication { $Script:SavedData }
@@ -222,7 +226,9 @@ Describe 'Publication policy transaction ordering' -Tag Unit, Offline {
 
   It 'verifies the full delta before recovering a previously committed PR attempt' {
     $Task.Config.StateFormat = 2
-    $Task | Add-Member NoteProperty TaskData $null
+    $Task | Add-Member NoteProperty Path $TestDrive -Force
+    $Task | Add-Member NoteProperty ScriptPath (Join-Path $TestDrive 'Script.ps1') -Force
+    $Task | Add-Member NoteProperty TaskData $null -Force
     $Global:DumplingsPreference = @{ EnableWrite = $true }
     $Script:SavedData = [ordered]@{}
     Mock Get-DumplingsTaskData -ModuleName WinGet.Publication { $Script:SavedData }
@@ -265,7 +271,9 @@ Describe 'Publication policy transaction ordering' -Tag Unit, Offline {
     $Script:PendingReference = [pscustomobject]@{ Manifest = @{ PackageIdentifier = 'Example.Package'; PackageVersion = '1.5' }; PackageVersion = '1.5'; PullRequest = $Pull; HeadSha = ('b' * 40); RemovedPaths = @(); Paths = @('manifests/e/Example/Package/1.5/Example.Package.yaml') }
     Mock Find-WinGetPublicationReference -ModuleName WinGet.Publication { $Script:PendingReference }
     $Task.Config.StateFormat = 2
-    $Task | Add-Member NoteProperty TaskData $null
+    $Task | Add-Member NoteProperty Path $TestDrive -Force
+    $Task | Add-Member NoteProperty ScriptPath (Join-Path $TestDrive 'Script.ps1') -Force
+    $Task | Add-Member NoteProperty TaskData $null -Force
     $Global:DumplingsPreference = @{ EnableWrite = $true }
     $Script:SavedData = [ordered]@{}
     Mock Get-DumplingsTaskData -ModuleName WinGet.Publication { $Script:SavedData }

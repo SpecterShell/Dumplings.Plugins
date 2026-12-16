@@ -177,22 +177,60 @@ function Resolve-TaskSubmissionEvidence {
     $PublishBindings = $Services['publish']
   }
   if ($null -ne $PublishBindings) {
-    foreach ($PubBinding in @($PublishBindings)) {
+    $AllBindings = @($PublishBindings | Where-Object { $null -ne $_ })
+    $SelectedBindings = [Collections.Generic.List[object]]::new()
+    $MissingRootMetadata = $false
+    if ($AllBindings.Count -gt 0) {
+      $TaskConfig = Get-TaskPropertyValue -Task $Task -Name 'Config'
+      $TargetRoot = if ($TaskConfig -is [Collections.IDictionary] -and $TaskConfig.Contains('WinGetRootPath') -and -not [string]::IsNullOrWhiteSpace([string]$TaskConfig['WinGetRootPath'])) {
+        ([string]$TaskConfig['WinGetRootPath']).Replace('\', '/').Trim('/')
+      } else {
+        'manifests'
+      }
+      foreach ($PubBinding in $AllBindings) {
+        $PubRoot = $null
+        if ($PubBinding.PSObject.Properties['ManifestPath'] -and $null -ne $PubBinding.ManifestPath) {
+          $PubRoot = ([string]$PubBinding.ManifestPath).Replace('\', '/').Trim('/')
+        } elseif ($PubBinding.PSObject.Properties['Descriptor'] -and $PubBinding.Descriptor -is [Collections.IDictionary] -and $PubBinding.Descriptor.Contains('ManifestPath')) {
+          $PubRoot = ([string]$PubBinding.Descriptor['ManifestPath']).Replace('\', '/').Trim('/')
+        } elseif ($PubBinding.PSObject.Properties['Writer'] -and $PubBinding.Writer -and $PubBinding.Writer.PSObject.Methods['GetDescriptor']) {
+          $Desc = $PubBinding.Writer.GetDescriptor()
+          if ($Desc -is [Collections.IDictionary] -and $Desc.Contains('ManifestPath')) {
+            $PubRoot = ([string]$Desc['ManifestPath']).Replace('\', '/').Trim('/')
+          }
+        }
+        if ($null -eq $PubRoot) {
+          # Fail closed: never disable root filtering for all bindings when one lacks offline metadata.
+          $MissingRootMetadata = $true
+          continue
+        }
+        if ($PubRoot -ceq $TargetRoot) {
+          $SelectedBindings.Add($PubBinding)
+        }
+      }
+    }
+    foreach ($PubBinding in $SelectedBindings) {
       $Tid = [string](Get-ReceiptField -Receipt $PubBinding -Name 'Id')
       if (-not [string]::IsNullOrWhiteSpace($Tid) -and -not $ExpectedTargets.Contains($Tid)) {
         $ExpectedTargets.Add($Tid)
       }
+    }
+    if ($MissingRootMetadata -and -not $ExpectedTargets.Contains('__invalid_metadata')) {
+      $ExpectedTargets.Add('__invalid_metadata')
     }
   }
 
   # Modern WinGet.Publication receipts stored on $Task.PublicationResults
   $PubResults = Get-TaskPropertyValue -Task $Task -Name 'PublicationResults'
   if ($HasPublishBinding -or ($null -ne $PubResults -and @($PubResults).Count -gt 0)) {
-    $ByTarget = [ordered]@{}
+    $ByOutcomeKey = [ordered]@{}
+    $SeenTargetIds = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $AnonIndex = 0
     foreach ($Receipt in @($PubResults)) {
       if ($null -eq $Receipt) { continue }
       $ReceiptId = [string](Get-ReceiptField -Receipt $Receipt -Name 'PackageIdentifier')
+      $ReceiptRefId = [string](Get-ReceiptField -Receipt $Receipt -Name 'ReferenceIdentifier')
+      $ReceiptTaskId = [string](Get-ReceiptField -Receipt $Receipt -Name 'TaskPackageIdentifier')
       $ReceiptVer = [string](Get-ReceiptField -Receipt $Receipt -Name 'PackageVersion')
       $ReceiptSourceVer = [string](Get-ReceiptField -Receipt $Receipt -Name 'SourceVersion')
       $ReceiptStatus = [string](Get-ReceiptField -Receipt $Receipt -Name 'Status')
@@ -201,10 +239,16 @@ function Resolve-TaskSubmissionEvidence {
       if ([string]::IsNullOrWhiteSpace($ReceiptId)) { continue }
       $EffectiveReceiptVer = if (-not [string]::IsNullOrWhiteSpace($ReceiptVer)) { $ReceiptVer } else { $ReceiptSourceVer }
       if ([string]::IsNullOrWhiteSpace($EffectiveReceiptVer)) { continue }
-      if (-not [string]::IsNullOrWhiteSpace($Identifier) -and $ReceiptId -ine $Identifier) {
-        continue
+      $ReceiptIsSecondary = [bool](Get-ReceiptField -Receipt $Receipt -Name 'IsSecondarySubmission')
+      $IsAssociatedSecondary = $ReceiptIsSecondary -and -not [string]::IsNullOrWhiteSpace($Identifier) -and -not [string]::IsNullOrWhiteSpace($ReceiptTaskId) -and ($ReceiptTaskId -ieq $Identifier)
+      if (-not [string]::IsNullOrWhiteSpace($Identifier)) {
+        $IdMatches = ($ReceiptId -ieq $Identifier) -or
+          (-not [string]::IsNullOrWhiteSpace($ReceiptRefId) -and $ReceiptRefId -ieq $Identifier) -or
+          (-not [string]::IsNullOrWhiteSpace($ReceiptTaskId) -and $ReceiptTaskId -ieq $Identifier)
+        if (-not $IdMatches) { continue }
       }
-      if (-not [string]::IsNullOrWhiteSpace($PackageVersion) -and $EffectiveReceiptVer -cne $PackageVersion) {
+      # Secondary submissions (e.g., Bluebeam OCR MSI) carry their own independent version.
+      if (-not $IsAssociatedSecondary -and -not [string]::IsNullOrWhiteSpace($PackageVersion) -and $EffectiveReceiptVer -cne $PackageVersion) {
         continue
       }
       $TargetKey = [string](Get-ReceiptField -Receipt $Receipt -Name 'TargetId')
@@ -212,20 +256,22 @@ function Resolve-TaskSubmissionEvidence {
         $TargetKey = "__anon_$AnonIndex"
         $AnonIndex++
       }
-      $ByTarget[$TargetKey] = $ReceiptStatus
+      $null = $SeenTargetIds.Add($TargetKey)
+      $OutcomeKey = "$TargetKey|$ReceiptId|$EffectiveReceiptVer"
+      $ByOutcomeKey[$OutcomeKey] = $ReceiptStatus
     }
 
-    # Account for every bound publication target when at least one receipt was produced.
-    if ($ByTarget.Count -gt 0 -and $ExpectedTargets.Count -gt 0) {
+    # Account for every selected publication target when at least one receipt was produced.
+    if ($ByOutcomeKey.Count -gt 0 -and $ExpectedTargets.Count -gt 0) {
       foreach ($Tid in $ExpectedTargets) {
-        if (-not $ByTarget.Contains($Tid)) {
-          $ByTarget[$Tid] = 'Missing'
+        if (-not $SeenTargetIds.Contains($Tid)) {
+          $ByOutcomeKey["$Tid|missing"] = 'Missing'
         }
       }
     }
 
-    if ($ByTarget.Count -gt 0) {
-      $FinalStatuses = [string[]]@($ByTarget.Values)
+    if ($ByOutcomeKey.Count -gt 0) {
+      $FinalStatuses = [string[]]@($ByOutcomeKey.Values)
       if ($FinalStatuses.Count -eq 1) {
         $Single = $FinalStatuses[0]
         $IsSubmitted = if ($Single -cin $SubmittedStatuses) { $true }

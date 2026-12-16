@@ -1,8 +1,11 @@
-# SPDX-License-Identifier: Apache-2.0
+﻿# SPDX-License-Identifier: Apache-2.0
 #Requires -Version 7.6
 
+Import-Module (Join-Path $PSScriptRoot 'Libraries/WinGetPublicationManifest.psm1') -Scope Local
 Import-Module (Join-Path $PSScriptRoot 'Libraries/WinGetPublicationPolicy.psm1') -Scope Local
 Import-Module (Join-Path $PSScriptRoot 'Libraries/WinGetPublicationReference.psm1') -Scope Local
+
+$Script:PublicationSettledStatuses = @('Submitted', 'AlreadyPublished', 'UpdatedPullRequest', 'ExistingPullRequest', 'Committed', 'Unchanged')
 
 function Get-WinGetPublicationContentHash {
   <#
@@ -42,7 +45,7 @@ function New-WinGetManifestPublicationDefinition {
   .SYNOPSIS
     Define a publisher with explicitly injected repository services.
   .OUTPUTS
-    A Core runtime definition. Activation borrows services and performs no writes.
+    A Core runtime definition. Activation borrows services and performs no writes or network requests.
   #>
   [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Constructs a service definition without activating it or writing files.')]
   [CmdletBinding()]
@@ -58,16 +61,26 @@ function New-WinGetManifestPublicationDefinition {
     Apply    = {
       param($Context, $Config)
       foreach ($Key in $Config.Keys) {
-        if ($Key -cnotin 'Mode', 'Branch', 'BaseRef', 'ForkBaseRef', 'ManifestVersion', 'PendingPackage', 'ExistingPackage', 'BlockingAuthors', 'RemoveLastVersion', 'CloseOldPullRequests') { throw "Unknown publication setting '$Key'." }
+        if ($Key -cnotin 'Mode', 'Branch', 'BaseRef', 'ForkBaseRef', 'ManifestVersion', 'PendingPackage', 'ExistingPackage', 'BlockingAuthors', 'RemoveLastVersion', 'CloseOldPullRequests', 'MaxRollbackRemovalPullRequests') { throw "Unknown publication setting '$Key'." }
       }
       if ($Config['Mode'] -cnotin 'Commit', 'PullRequest') { throw 'Publication Mode must be Commit or PullRequest.' }
       if ($Config['Mode'] -ceq 'Commit' -and [string]::IsNullOrWhiteSpace($Config['Branch'])) { throw 'Commit publication requires Branch.' }
       if ($Config['Mode'] -ceq 'PullRequest' -and (!$Context.Services['pullRequest'] -or [string]::IsNullOrWhiteSpace($Config['BaseRef']))) { throw 'PullRequest publication requires a target and BaseRef.' }
       if ($Config.Contains('ManifestVersion')) { $null = Get-WinGetAuthoringManifestVersion -ManifestVersion $Config['ManifestVersion'] }
       Assert-WinGetPublicationPolicy -Config $Config
+      $WriterSvc = $Context.Services['write']
+      $PrSvc = $Context.Services['pullRequest']
+      $WriterDesc = if ($WriterSvc -and $WriterSvc.PSObject.Methods['GetDescriptor']) { $WriterSvc.GetDescriptor() } else { $null }
+      $PrDesc = if ($PrSvc -and $PrSvc.PSObject.Methods['GetDescriptor']) { $PrSvc.GetDescriptor() } else { $null }
+      $ManifestPath = if ($WriterDesc -and $WriterDesc.Contains('ManifestPath')) { ([string]$WriterDesc['ManifestPath']).Replace('\', '/').Trim('/') } else { $null }
+      if ($null -ne $ManifestPath -and $PrDesc -and $PrDesc.Contains('ManifestPath')) {
+        if (([string]$PrDesc['ManifestPath']).Replace('\', '/').Trim('/') -cne $ManifestPath) {
+          throw 'The writer and PR target must use the same manifest root.'
+        }
+      }
       $Context.Provide('winget.manifest.publication', [pscustomobject]@{
-          Id = $Context.Id; Config = $Config
-          Reader = $Context.Services['read']; Writer = $Context.Services['write']; PullRequest = $Context.Services['pullRequest']
+          Id = $Context.Id; Config = $Config; ManifestPath = $ManifestPath; Descriptor = $WriterDesc
+          Reader = $Context.Services['read']; Writer = $WriterSvc; PullRequest = $PrSvc
         })
     }
   }
@@ -81,6 +94,71 @@ function Get-WinGetPublicationPlanHash {
   [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($Json))).ToLowerInvariant()
 }
 
+function Resolve-WinGetPublicationStateOwner {
+  param ($Task)
+  if ($null -eq $Task) { return $null }
+  $Owner = if ($Task.PSObject.Properties['StateOwner']) { $Task.StateOwner } else { $Task }
+  if ($null -eq $Owner) { return $null }
+  if (-not $Owner.PSObject.Properties['Config'] -or $Owner.Config['StateFormat'] -ne 2) { return $null }
+  if ($Owner.PSObject.Properties['IsDynamic'] -and [bool]$Owner.IsDynamic) { return $null }
+  if (-not $Owner.PSObject.Properties['ScriptPath'] -or [string]::IsNullOrWhiteSpace([string]$Owner.ScriptPath)) { return $null }
+  if (-not $Owner.PSObject.Properties['Path'] -or [string]::IsNullOrWhiteSpace([string]$Owner.Path)) { return $null }
+  if (-not $Owner.PSObject.Properties['TaskData']) { return $null }
+  return $Owner
+}
+
+function Request-WinGetPublicationClaim {
+  param (
+    [Parameter(Mandatory)]$Publication,
+    [Parameter(Mandatory)]$Task,
+    [Parameter(Mandatory)][Collections.IDictionary]$Target,
+    [Parameter(Mandatory)][string]$Identifier,
+    [Parameter(Mandatory)][string]$BaseRef
+  )
+
+  $ClaimKey = Get-WinGetDestinationClaimKey `
+    -Kind ([string]$Target['Kind']) `
+    -Owner ([string]$Target['Owner']) `
+    -Repository ([string]$Target['Repository']) `
+    -RepositoryId ([string]$Target['RepositoryId']) `
+    -ManifestPath ([string]$Target['ManifestPath']) `
+    -PackageIdentifier $Identifier `
+    -Mode ([string]$Publication.Config.Mode) `
+    -Branch $BaseRef
+  $IsDynamic = [bool]($Task.PSObject.Properties['IsDynamic'] -and $Task.IsDynamic)
+  $ParentTask = if ($Task.PSObject.Properties['ParentTask']) { [string]$Task.ParentTask } else { '' }
+  $AllowOwners = if ($IsDynamic -and -not [string]::IsNullOrWhiteSpace($ParentTask)) { @($ParentTask) } else { @() }
+
+  if (Get-Command -Name 'Request-DumplingsClaim' -ErrorAction Ignore) {
+    $Res = Request-DumplingsClaim -Namespace 'winget.destination' -Key $ClaimKey -Owner $Task.Name -AllowOwner $AllowOwners
+    return $Res
+  }
+  if ((Get-Command -Name 'Test-DumplingsCoordinatorRpc' -ErrorAction Ignore) -and (Test-DumplingsCoordinatorRpc)) {
+    $Res = Invoke-DumplingsCoordinatorRpc -Method 'core.claim.acquire' -Params @{
+      Namespace  = 'winget.destination'
+      Key        = $ClaimKey
+      Owner      = $Task.Name
+      AllowOwner = $AllowOwners
+    }
+    return @{ Acquired = [bool]$Res['Acquired']; Owner = [string]$Res['Owner'] }
+  }
+  $Storage = Get-Variable DumplingsStorage -Scope Global -ValueOnly -ErrorAction Ignore
+  if ($Storage -is [Collections.IDictionary]) {
+    if (-not $Storage.Contains('__DumplingsWinGetDestinationClaims') -or $Storage['__DumplingsWinGetDestinationClaims'] -isnot [Collections.Concurrent.ConcurrentDictionary[string, string]]) {
+      $Storage['__DumplingsWinGetDestinationClaims'] = [Collections.Concurrent.ConcurrentDictionary[string, string]]::new([StringComparer]::OrdinalIgnoreCase)
+    }
+    $Claims = $Storage['__DumplingsWinGetDestinationClaims']
+    [string]$ExistingOwner = $null
+    if ($Claims.TryAdd($ClaimKey, $Task.Name)) {
+      return @{ Acquired = $true; Owner = $Task.Name }
+    }
+    $null = $Claims.TryGetValue($ClaimKey, [ref]$ExistingOwner)
+    $Allowed = ($ExistingOwner -ceq $Task.Name) -or ($AllowOwners -ccontains $ExistingOwner)
+    return @{ Acquired = $Allowed; Owner = $ExistingOwner }
+  }
+  return @{ Acquired = $true; Owner = $Task.Name }
+}
+
 function Complete-WinGetPublicationInstanceId {
   param([string]$WordToComplete)
 
@@ -88,8 +166,8 @@ function Complete-WinGetPublicationInstanceId {
   $Ids = [ordered]@{}
   $BaseDir = try { (Get-Location -PSProvider FileSystem -ErrorAction Stop).ProviderPath } catch { $null }
   if ($BaseDir) {
-    foreach ($FileName in @('Preset.yaml', 'Preset.Local.yaml', 'Presets/core.yaml', 'Presets/parsers.yaml')) {
-          $PresetFile = [IO.Path]::Combine($BaseDir, $FileName)
+    foreach ($FileName in @('Preset.yaml', 'Preset.Local.yaml', 'Presets/core.yaml', 'Presets/winget-publication.yaml', 'Presets/parsers.yaml')) {
+      $PresetFile = [IO.Path]::Combine($BaseDir, $FileName)
       if (-not [IO.File]::Exists($PresetFile)) { continue }
       try {
         $Text = [IO.File]::ReadAllText($PresetFile)
@@ -110,6 +188,295 @@ function Complete-WinGetPublicationInstanceId {
   }
 }
 
+function Get-WinGetPublicationPendingPlanKey {
+  param (
+    [Collections.IDictionary]$TargetBinding,
+    [string]$PackageIdentifier,
+    [string]$PackageVersion,
+    [AllowNull()]$SnapshotId,
+    [string]$PlanHash
+  )
+  $Parts = @(
+    $TargetBinding.Mode
+    $TargetBinding.Writer.Kind
+    [string]$TargetBinding.Writer.RepositoryId
+    $TargetBinding.Writer.ManifestPath
+    $TargetBinding.Destination.Kind
+    [string]$TargetBinding.Destination.RepositoryId
+    $TargetBinding.Destination.ManifestPath
+    $TargetBinding.BaseRef
+    $PackageIdentifier
+    $PackageVersion
+    $SnapshotId
+    $PlanHash
+  )
+  $Json = ConvertTo-Json -InputObject $Parts -Compress
+  [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($Json))).ToLowerInvariant()
+}
+
+function Set-WinGetPublicationReceiptInData {
+  param (
+    [Parameter(Mandatory)][Collections.IDictionary]$Data,
+    [Parameter(Mandatory)][Collections.IDictionary]$Receipt
+  )
+
+  if ($Receipt.Status -in 'Planned', 'ClaimedByAnotherTask') { return }
+  if (!$Data.Contains('Publications')) { $Data.Publications = [ordered]@{} }
+  $Key = Get-WinGetPublicationReceiptKey $Receipt
+  $Saved = [ordered]@{}
+  foreach ($Name in $Receipt.Keys) { if ($Name -cnotin 'Content', 'OutputPath', 'RemovalReceipts') { $Saved[$Name] = Copy-Object $Receipt[$Name] } }
+  foreach ($Name in 'Writer', 'Destination') { $Saved[$Name] = ConvertTo-PublicationReceiptIdentity $Receipt[$Name] }
+  if ($Saved.Baseline -and $Saved.Baseline['Identity']) { $Saved.Baseline.Identity = ConvertTo-PublicationReceiptIdentity $Saved.Baseline.Identity }
+  if ($Saved['SnapshotId'] -and $Saved.Status -cin $Script:PublicationSettledStatuses) {
+    foreach ($OldKey in @($Data.Publications.Keys)) {
+      $Old = $Data.Publications[$OldKey]
+      if ($Old.SnapshotId -ne $Saved.SnapshotId -or $Old.PackageIdentifier -cne $Saved.PackageIdentifier -or $Old.PackageVersion -cne $Saved.PackageVersion) { continue }
+      $OldRoute = Copy-Object $Old
+      $OldRoute.ContentHash = $Saved.ContentHash
+      $OldRoute.PlanHash = $Saved['PlanHash']
+      if ((Get-WinGetPublicationReceiptKey $OldRoute) -ceq $Key -and $OldKey -cne $Key) { $Data.Publications.Remove($OldKey) }
+    }
+  }
+  $Data.Publications[$Key] = $Saved
+}
+
+function Save-WinGetPublicationStateAtomically {
+  param (
+    $Task,
+    [AllowNull()][Collections.IDictionary]$Receipt,
+    [AllowNull()][string]$PlanKey,
+    [AllowNull()][Collections.IDictionary]$PendingPlan,
+    [switch]$RemovePendingPlan
+  )
+
+  $Owner = Resolve-WinGetPublicationStateOwner -Task $Task
+  if ($null -eq $Owner) { return }
+  $Preference = Get-Variable DumplingsPreference -Scope Global -ValueOnly -ErrorAction Ignore
+  if (!$Preference -or !$Preference['EnableWrite'] -or $Preference['Dry']) { return }
+  $Data = Get-DumplingsTaskData -Context $Owner
+  $Changed = $false
+  if ($null -ne $Receipt -and $Receipt.Status -notin 'Planned', 'ClaimedByAnotherTask') {
+    Set-WinGetPublicationReceiptInData -Data $Data -Receipt $Receipt
+    $Changed = $true
+  }
+  if (-not [string]::IsNullOrWhiteSpace($PlanKey)) {
+    if ($RemovePendingPlan) {
+      if ($Data.Contains('PendingPublicationPlans') -and $Data['PendingPublicationPlans'] -is [Collections.IDictionary] -and $Data['PendingPublicationPlans'].Contains($PlanKey)) {
+        $Data['PendingPublicationPlans'].Remove($PlanKey)
+        if ($Data['PendingPublicationPlans'].Count -eq 0) {
+          $Data.Remove('PendingPublicationPlans')
+        }
+        $Changed = $true
+      }
+    } elseif ($null -ne $PendingPlan) {
+      if (!$Data.Contains('PendingPublicationPlans') -or $Data['PendingPublicationPlans'] -isnot [Collections.IDictionary]) {
+        $Data['PendingPublicationPlans'] = [ordered]@{}
+      }
+      $Data['PendingPublicationPlans'][$PlanKey] = Copy-Object $PendingPlan
+      $Changed = $true
+    }
+  }
+  if ($Changed) {
+    Save-DumplingsTaskData -Context $Owner
+  }
+}
+
+function Save-WinGetPendingPublicationPlan {
+  param ($Task, [Parameter(Mandatory)][string]$PlanKey, [Parameter(Mandatory)][Collections.IDictionary]$Plan)
+  Save-WinGetPublicationStateAtomically -Task $Task -PlanKey $PlanKey -PendingPlan $Plan
+}
+
+function Remove-WinGetPendingPublicationPlan {
+  param ($Task, [Parameter(Mandatory)][string]$PlanKey)
+  Save-WinGetPublicationStateAtomically -Task $Task -PlanKey $PlanKey -RemovePendingPlan
+}
+
+function ConvertTo-PublicationAdditionsBase64 {
+  param ([AllowNull()][Collections.IDictionary]$Additions)
+  $Out = [ordered]@{}
+  if ($Additions -is [Collections.IDictionary]) {
+    foreach ($Pair in $Additions.GetEnumerator()) {
+      $Out[[string]$Pair.Key] = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$Pair.Value))
+    }
+  }
+  return $Out
+}
+
+function ConvertFrom-PublicationAdditionsBase64 {
+  param ([AllowNull()][Collections.IDictionary]$ActionRecord)
+  $Out = [ordered]@{}
+  if ($ActionRecord -isnot [Collections.IDictionary]) { return $Out }
+  if ($ActionRecord.Contains('AdditionsBase64') -and $ActionRecord['AdditionsBase64'] -is [Collections.IDictionary]) {
+    foreach ($Pair in $ActionRecord['AdditionsBase64'].GetEnumerator()) {
+      $Out[[string]$Pair.Key] = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([string]$Pair.Value))
+    }
+    return $Out
+  }
+  if ($ActionRecord.Contains('Additions') -and $ActionRecord['Additions'] -is [Collections.IDictionary]) {
+    foreach ($Pair in $ActionRecord['Additions'].GetEnumerator()) {
+      $Out[[string]$Pair.Key] = [string]$Pair.Value
+    }
+  }
+  return $Out
+}
+
+function Invoke-WinGetBranchPlanAction {
+  param (
+    [Parameter(Mandatory)]$Publication,
+    [Parameter(Mandatory)]$Task,
+    [Parameter(Mandatory)][Collections.IDictionary]$Writer,
+    [Parameter(Mandatory)][Collections.IDictionary]$Target,
+    [Parameter(Mandatory)][string]$BaseRef,
+    [Parameter(Mandatory)][Collections.IDictionary]$ActionRecord,
+    [Parameter(Mandatory)][Collections.IDictionary]$Receipt,
+    [AllowNull()][string]$PlanKey,
+    [AllowNull()][Collections.IDictionary]$PendingPlan,
+    [AllowEmptyCollection()][object[]]$CloseCandidates = @(),
+    [scriptblock]$Logger = { param($Message, $Level) Write-Verbose "[$Level] $Message" },
+    [switch]$PersistReceipt
+  )
+
+  $Additions = ConvertFrom-PublicationAdditionsBase64 -ActionRecord $ActionRecord
+  $Deletions = [string[]]@($ActionRecord['Deletions'] | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+  $Branch = [string]$ActionRecord['Branch']
+  $BaseSha = [string]$ActionRecord['BaseSha']
+  $Message = [string]$ActionRecord['Message']
+  $Changes = @{ Message = $Message; Additions = $Additions; Deletions = $Deletions; BaseSha = $BaseSha }
+
+  $Recovered = $false
+  $Head = $null
+  if ($ActionRecord['Status'] -cin 'AwaitingPullRequest', 'Prepared' -and -not [string]::IsNullOrWhiteSpace([string]$ActionRecord['Commit']) -and $Publication.Writer.PSObject.Methods['GetPlanCommit']) {
+    $VerifiedHead = $Publication.Writer.GetPlanCommit($Branch, $Changes)
+    if ($VerifiedHead -cne [string]$ActionRecord['Commit']) {
+      throw 'The saved publication branch changed; refusing to overwrite it.'
+    }
+    $Head = $VerifiedHead
+    $Recovered = $true
+  }
+
+  if (-not $Recovered -and $Publication.Config.Mode -ceq 'PullRequest') {
+    if ($Writer.RepositoryId -cne $Target.RepositoryId) {
+      if ([string]::IsNullOrWhiteSpace($Publication.Config['ForkBaseRef'])) { throw 'Fork publication requires ForkBaseRef.' }
+      $WriterFastForward = $Publication.Writer.PSObject.Methods['FastForward']
+      if ($null -ne $WriterFastForward -and @($WriterFastForward.OverloadDefinitions | Where-Object { ($_ -split ',').Count -ge 4 }).Count -gt 0) {
+        $null = $Publication.Writer.FastForward($Publication.Config.ForkBaseRef, $Target, $BaseSha, $BaseRef)
+      } else {
+        $null = $Publication.Writer.FastForward($Publication.Config.ForkBaseRef, $Target, $BaseSha)
+      }
+    }
+    try {
+      if ($Writer.RepositoryId -cne $Target.RepositoryId -and $Publication.Writer.PSObject.Methods['CreateBranchFromTarget']) {
+        $Publication.Writer.CreateBranchFromTarget($Branch, $BaseSha, $Target, $BaseRef)
+      } else {
+        $Publication.Writer.CreateBranch($Branch, $BaseSha)
+      }
+    } catch {
+      $BranchError = $_
+      $BranchHandled = $false
+      if ($Publication.Writer.PSObject.Methods['GetPlanCommit']) {
+        try {
+          $Head = $Publication.Writer.GetPlanCommit($Branch, $Changes)
+          $Recovered = $true
+          $BranchHandled = $true
+        } catch { $null = $_ }
+      }
+      if (-not $BranchHandled -and $Publication.Writer.PSObject.Methods['GetHead']) {
+        try {
+          $ExistingHead = $Publication.Writer.GetHead($Branch)
+          if ($ExistingHead -and $ExistingHead.Sha -ceq $BaseSha) {
+            $BranchHandled = $true
+          }
+        } catch { $null = $_ }
+      }
+      if (-not $BranchHandled) { throw $BranchError }
+    }
+  }
+  if (-not $Recovered) {
+    try { $Head = $Publication.Writer.Commit($Branch, $BaseSha, $Changes) }
+    catch {
+      $CommitError = $_
+      if (!$Publication.Writer.PSObject.Methods['GetPlanCommit']) { throw }
+      try {
+        $Head = $Publication.Writer.GetPlanCommit($Branch, $Changes)
+      } catch {
+        throw $CommitError
+      }
+    }
+  }
+
+  $Receipt.Branch = $Branch
+  $Receipt.BaseCommit = $BaseSha
+  $Receipt.Commit = $Head
+  $ActionRecord['Commit'] = $Head
+
+  if ($Head -ceq $BaseSha) {
+    $Receipt.Status = 'Unchanged'
+    $ActionRecord['Status'] = 'Unchanged'
+    $ActionRecord.Remove('AdditionsBase64')
+    $ActionRecord.Remove('Additions')
+    $PlanDone = $PendingPlan -and @($PendingPlan.Actions | Where-Object { $_['Status'] -cnotin $Script:PublicationSettledStatuses }).Count -eq 0
+    Save-WinGetPublicationStateAtomically -Task $Task -Receipt $(if ($PersistReceipt) { $Receipt }) -PlanKey $PlanKey -PendingPlan $(if (-not $PlanDone) { $PendingPlan }) -RemovePendingPlan:$PlanDone
+    return $Receipt
+  }
+  if ($Publication.Config.Mode -ceq 'Commit') {
+    $Receipt.Status = 'Committed'
+    $ActionRecord['Status'] = 'Committed'
+    $ActionRecord.Remove('AdditionsBase64')
+    $ActionRecord.Remove('Additions')
+    $PlanDone = $PendingPlan -and @($PendingPlan.Actions | Where-Object { $_['Status'] -cnotin $Script:PublicationSettledStatuses }).Count -eq 0
+    Save-WinGetPublicationStateAtomically -Task $Task -Receipt $(if ($PersistReceipt) { $Receipt }) -PlanKey $PlanKey -PendingPlan $(if (-not $PlanDone) { $PendingPlan }) -RemovePendingPlan:$PlanDone
+    return $Receipt
+  }
+  if ($Publication.PullRequest.PSObject.Methods['IsPlanApplied']) {
+    $PlanAlreadyApplied = $false
+    try {
+      $PlanAlreadyApplied = [bool]$Publication.PullRequest.IsPlanApplied($BaseRef, $Changes)
+    } catch {
+      $null = & $Logger "Failed to compare candidate changes with the current target: $_. Continuing PR submission." 'Warning'
+    }
+    if ($PlanAlreadyApplied) {
+      $Receipt.Status = 'Unchanged'
+      $ActionRecord['Status'] = 'Unchanged'
+      $ActionRecord.Remove('AdditionsBase64')
+      $ActionRecord.Remove('Additions')
+      $PlanDone = $PendingPlan -and @($PendingPlan.Actions | Where-Object { $_['Status'] -cnotin $Script:PublicationSettledStatuses }).Count -eq 0
+      Save-WinGetPublicationStateAtomically -Task $Task -Receipt $(if ($PersistReceipt) { $Receipt }) -PlanKey $PlanKey -PendingPlan $(if (-not $PlanDone) { $PendingPlan }) -RemovePendingPlan:$PlanDone
+      return $Receipt
+    }
+  }
+
+  $Receipt.Status = 'AwaitingPullRequest'
+  $ActionRecord['Status'] = 'AwaitingPullRequest'
+  Save-WinGetPublicationStateAtomically -Task $Task -Receipt $(if ($PersistReceipt) { $Receipt }) -PlanKey $PlanKey -PendingPlan $PendingPlan
+
+  $Title = if (-not [string]::IsNullOrWhiteSpace($Message)) { $Message } else { "$($Receipt.PackageIdentifier) version $($Receipt.PackageVersion)" }
+  $Body = if ($ActionRecord['Shape'] -ceq 'Remove') {
+    "Remove $($Receipt.PackageIdentifier) version $($ActionRecord['RemoveVersion'])."
+  } else {
+    "Update $($Receipt.PackageIdentifier) to $($Receipt.PackageVersion)."
+  }
+  $Result = Complete-WinGetPublicationPullRequest -Publication $Publication -Receipt $Receipt -Title $Title -Body $Body
+  $ActionRecord['Status'] = $Result.Status
+  $ActionRecord['PullRequestNumber'] = $Result.PullRequestNumber
+  $ActionRecord['PullRequestUrl'] = $Result.PullRequestUrl
+  $ActionRecord.Remove('AdditionsBase64')
+  $ActionRecord.Remove('Additions')
+  $PlanDone = $PendingPlan -and @($PendingPlan.Actions | Where-Object { $_['Status'] -cnotin $Script:PublicationSettledStatuses }).Count -eq 0
+  Save-WinGetPublicationStateAtomically -Task $Task -Receipt $(if ($PersistReceipt) { $Result }) -PlanKey $PlanKey -PendingPlan $(if (-not $PlanDone) { $PendingPlan }) -RemovePendingPlan:$PlanDone
+
+  $Closed = [Collections.Generic.HashSet[int]]::new()
+  foreach ($Pull in $CloseCandidates) {
+    if ($Pull.number -eq $Result.PullRequestNumber -or !$Closed.Add([int]$Pull.number)) { continue }
+    try {
+      $Current = $Publication.PullRequest.GetPullRequest($Pull.number)
+      if ($Current.state -cne 'open') { continue }
+      if ($Current.head.sha -cne $Pull.head.sha) { throw 'The PR head changed after comparison.' }
+      $null = $Publication.PullRequest.ClosePullRequest($Pull.number)
+    } catch { $null = & $Logger "Could not close superseded PR #$($Pull.number): $_" 'Warning' }
+  }
+  return $Result
+}
+
 function Invoke-WinGetManifestPublication {
   <#
   .SYNOPSIS
@@ -124,6 +491,8 @@ function Invoke-WinGetManifestPublication {
     Optional output leaf. Without it the caller receives content without writing files.
   .PARAMETER SkipInstallerAnalysis
     Pass the task's explicit installer-analysis policy to manifest projection.
+  .PARAMETER IsRecovery
+    Enforce strict recovery semantics (forbids IgnorePRCheck/Force bypass, fails closed on incomplete PR checks).
   .PARAMETER Logger
     Message and severity callback. Does not receive credentials or transport objects.
   .OUTPUTS
@@ -143,32 +512,160 @@ function Invoke-WinGetManifestPublication {
     [switch]$Dry,
     [string]$OutputPath,
     [switch]$SkipInstallerAnalysis,
+    [switch]$IsRecovery,
     [scriptblock]$Logger = { param($Message, $Level) Write-Verbose "[$Level] $Message" }
   )
 
   $ReferenceId = $Task.Config['WinGetPackageIdentifier'] ?? $Task.Config['WinGetIdentifier']
   $Identifier = $Task.Config['WinGetNewPackageIdentifier'] ?? $Task.Config['WinGetNewIdentifier'] ?? $ReferenceId
   $Version = $Task.CurrentState.Contains('RealVersion') ? $Task.CurrentState.RealVersion : $Task.CurrentState.Version
-  $ReaderGetVersions = $Publication.Reader.PSObject.Methods['GetVersions']
-  $Versions = if (-not $Dry -and $null -ne $ReaderGetVersions -and @($ReaderGetVersions.OverloadDefinitions | Where-Object { $_ -match ',' }).Count -gt 0) {
-    $Publication.Reader.GetVersions($ReferenceId, @{ AllowUpstreamSync = $true })
-  } else {
-    $Publication.Reader.GetVersions($ReferenceId)
+  $IsHistorical = [bool]($Task.Config.Contains('HistoricalUpdate') -and $Task.Config['HistoricalUpdate'])
+  if ($Task.Config.Contains('HistoricalUpdate') -and $Task.Config['HistoricalUpdate'] -isnot [bool]) {
+    throw 'HistoricalUpdate must be a boolean.'
   }
-  $TraceText = if ($Versions -is [Collections.IDictionary] -and $Versions.Contains('Trace') -and $null -ne $Versions['Trace']) {
-    Format-WinGetRepositoryReadTrace -Trace $Versions['Trace']
+
+  $EffectiveExistingAction = if ($Task.Config.Contains('WinGetExistingPackageAction') -and -not [string]::IsNullOrWhiteSpace([string]$Task.Config['WinGetExistingPackageAction'])) {
+    $RawExistingAction = [string]$Task.Config['WinGetExistingPackageAction']
+    if ($RawExistingAction -cnotin 'NewPullRequest', 'UpdatePullRequest') {
+      throw "Invalid WinGetExistingPackageAction '$RawExistingAction'. Expected NewPullRequest or UpdatePullRequest."
+    }
+    $RawExistingAction
+  } elseif ($Publication.Config['ExistingPackage'] -and $Publication.Config.ExistingPackage['Action']) {
+    [string]$Publication.Config.ExistingPackage['Action']
   } else {
-    ''
+    'NewPullRequest'
   }
-  if ($TraceText) {
-    $null = & $Logger "WinGet baseline resolution ($ReferenceId): $TraceText" 'Verbose'
+  if ($EffectiveExistingAction -ceq 'UpdatePullRequest' -and (-not $Publication.Config['ExistingPackage'] -or -not @($Publication.Config.ExistingPackage['TrustedAuthors'] | Where-Object { $null -ne $_ }).Count)) {
+    throw 'WinGetExistingPackageAction UpdatePullRequest requires ExistingPackage.TrustedAuthors on the publication.'
+  }
+
+  Assert-WinGetPublicationPolicy -Config $Publication.Config
+
+  # For full-intent recovery, establish destination presence & latest published version directly on
+  # the pinned destination head for the EFFECTIVE identifier (including renames!) BEFORE consulting
+  # the (potentially stale/local-first) baseline reader, and carry that verified head through planning.
+  # For HistoricalUpdate recovery, require the exact version to exist at the pinned destination and
+  # generate the correction directly from those pinned destination documents!
+  $RecoveryVerifiedHead = $null
+  $RecoveryDestCheckedVersions = $false
+  $RecoveryDestVersions = [string[]]@()
+  $RecoveryHistoricalBaseline = $null
+  if ($IsRecovery) {
+    $RecoveryDest = if ($Publication.Config.Mode -ceq 'Commit') { $Publication.Writer } else { $Publication.PullRequest }
+    $RecoveryBaseRef = if ($Publication.Config.Mode -ceq 'Commit') { $Publication.Config.Branch } else { $Publication.Config.BaseRef }
+    $RecoveryVerifiedHead = $RecoveryDest.GetHead($RecoveryBaseRef)
+    if ($IsHistorical) {
+      if ($ReferenceId -cne $Identifier) {
+        throw 'HistoricalUpdate cannot change PackageIdentifier.'
+      }
+      $RecoveryHistoricalBaseline = $RecoveryDest.ReadManifestsAt($Identifier, $Version, $RecoveryVerifiedHead.Sha)
+      if ($RecoveryHistoricalBaseline.Status -cne 'Found') {
+        throw "HistoricalUpdate recovery requires exact published version '$Identifier/$Version' to exist at destination '$($Publication.Id)'."
+      }
+      if ($RecoveryDest.PSObject.Methods['GetVersionsAt']) {
+        $DestVersions = $RecoveryDest.GetVersionsAt($Identifier, $RecoveryVerifiedHead.Sha)
+        if ($DestVersions.Status -ceq 'Found' -and $DestVersions.Versions.Count -gt 0) {
+          $RecoveryDestCheckedVersions = $true
+          $RecoveryDestVersions = [string[]]@($DestVersions.Versions)
+        }
+      }
+    } else {
+      if ($RecoveryDest.PSObject.Methods['GetVersionsAt']) {
+        $DestVersions = $RecoveryDest.GetVersionsAt($Identifier, $RecoveryVerifiedHead.Sha)
+        $RecoveryDestCheckedVersions = $true
+        if ($DestVersions.Status -ceq 'Found' -and $DestVersions.Versions.Count -gt 0) {
+          $RecoveryDestVersions = [string[]]@($DestVersions.Versions)
+          if ($DestVersions.Versions -ccontains $Version) {
+            # Confirm exact valid manifest set at the same SHA (never settle on bare version filename alone).
+            $ConfirmedTarget = $RecoveryDest.ReadManifestsAt($Identifier, $Version, $RecoveryVerifiedHead.Sha)
+            if ($ConfirmedTarget.Status -ceq 'Found') {
+              $WriterIdentity = $Publication.Writer.GetIdentity()
+              $TargetIdentity = if ($Publication.Config.Mode -ceq 'PullRequest') { $Publication.PullRequest.GetIdentity() } else { $WriterIdentity }
+              return [ordered]@{
+                TargetId = $Publication.Id; Mode = $Publication.Config.Mode; PackageIdentifier = $Identifier; PackageVersion = $Version
+                Writer = $WriterIdentity; Destination = $TargetIdentity; BaseRef = $RecoveryBaseRef; ContentHash = ''
+                BaseCommit = $RecoveryVerifiedHead.Sha; Commit = $RecoveryVerifiedHead.Sha
+                Baseline = $null; Status = 'Unchanged'; Content = $null
+                SourceVersion = $Task.CurrentState.Version; SnapshotId = $(if ($Task.PSObject.Properties['SnapshotId']) { $Task.SnapshotId })
+              }
+            }
+          }
+          $DestLatest = $DestVersions.Versions | Sort-Object { [WinGetVersion]$_ } -Stable | Select-Object -Last 1
+          if ([WinGetVersion]$DestLatest -gt [WinGetVersion]$Version) {
+            throw "Refusing to recover '$Identifier/$Version': a newer version '$DestLatest' is already published."
+          }
+        }
+      } else {
+        $RecoveryTargetRead = $RecoveryDest.ReadManifestsAt($Identifier, $Version, $RecoveryVerifiedHead.Sha)
+        if ($RecoveryTargetRead.Status -ceq 'Found') {
+          $WriterIdentity = $Publication.Writer.GetIdentity()
+          $TargetIdentity = if ($Publication.Config.Mode -ceq 'PullRequest') { $Publication.PullRequest.GetIdentity() } else { $WriterIdentity }
+          return [ordered]@{
+            TargetId = $Publication.Id; Mode = $Publication.Config.Mode; PackageIdentifier = $Identifier; PackageVersion = $Version
+            Writer = $WriterIdentity; Destination = $TargetIdentity; BaseRef = $RecoveryBaseRef; ContentHash = ''
+            BaseCommit = $RecoveryVerifiedHead.Sha; Commit = $RecoveryVerifiedHead.Sha
+            Baseline = $null; Status = 'Unchanged'; Content = $null
+            SourceVersion = $Task.CurrentState.Version; SnapshotId = $(if ($Task.PSObject.Properties['SnapshotId']) { $Task.SnapshotId })
+          }
+        }
+        throw "Recovery for '$Identifier/$Version' requires a destination service supporting GetVersionsAt to confirm no newer version is published."
+      }
+    }
+  }
+
+  # Keep baseline discovery strictly side-effect-free (never trigger POST /merge-upstream
+  # before validation, destination claim acquisition, and durable Prepared persistence).
+  # Skip unused Reader.GetVersions when HistoricalUpdate recovery already pinned destination documents!
+  $Versions = $null
+  $TraceText = ''
+  if ($null -eq $RecoveryHistoricalBaseline) {
+    $Versions = $Publication.Reader.GetVersions($ReferenceId)
+    $TraceText = if ($Versions -is [Collections.IDictionary] -and $Versions.Contains('Trace') -and $null -ne $Versions['Trace']) {
+      Format-WinGetRepositoryReadTrace -Trace $Versions['Trace']
+    } else {
+      ''
+    }
+    if ($TraceText) {
+      $null = & $Logger "WinGet baseline resolution ($ReferenceId): $TraceText" 'Verbose'
+    }
   }
   $TraceSuffix = if ($TraceText) { " ($TraceText)" } else { '' }
-  Assert-WinGetPublicationPolicy -Config $Publication.Config
+
+  $PublishedVersions = [string[]]@()
   $PublishedManifest = $null
+  $ExactPublishedManifest = $null
   $Reference = $null
-  if ($Versions.Status -ceq 'Found' -and $Versions.Versions.Count) {
+  $PreserveReleaseNotes = $false
+
+  if ($IsHistorical) {
+    if ($ReferenceId -cne $Identifier) {
+      throw 'HistoricalUpdate cannot change PackageIdentifier.'
+    }
+    if ($null -ne $RecoveryHistoricalBaseline) {
+      $PublishedVersions = if ($RecoveryDestCheckedVersions) { $RecoveryDestVersions } else { [string[]]@($Version) }
+      $Baseline = $RecoveryHistoricalBaseline
+    } else {
+      if ($Versions.Status -cne 'Found' -or -not $Versions.Versions.Count -or $Versions.Versions -cnotcontains $Version) {
+        throw "HistoricalUpdate requires exact published version '$ReferenceId/$Version' to exist in publication '$($Publication.Id)'$TraceSuffix."
+      }
+      $PublishedVersions = [string[]]@($Versions.Versions)
+      $Baseline = if ($Versions['Snapshot']) {
+        $Publication.Reader.ReadManifests($ReferenceId, $Version, $Versions.Snapshot)
+      } else {
+        $Publication.Reader.ReadManifests($ReferenceId, $Version)
+      }
+      if ($Baseline.Status -cne 'Found') { throw "The exact historical baseline '$ReferenceId/$Version' is unavailable." }
+    }
+    $PublishedManifest = ConvertFrom-WinGetManifestYaml -Content $Baseline.Documents
+    $ExactPublishedManifest = $PublishedManifest
+    $Manifest = Copy-Object $PublishedManifest
+    $PreserveReleaseNotes = $true
+  } elseif ($Versions.Status -ceq 'Found' -and $Versions.Versions.Count) {
+    $PublishedVersions = [string[]]@($Versions.Versions)
     $ReferenceVersion = $Versions.Versions | Sort-Object { [WinGetVersion]$_ } -Stable | Select-Object -Last 1
+    if ($IsRecovery -and -not $RecoveryDestCheckedVersions -and -not $IsHistorical -and $ReferenceId -ceq $Identifier -and [WinGetVersion]$ReferenceVersion -gt [WinGetVersion]$Version) {
+      throw "Refusing to recover '$Identifier/$Version': a newer version '$ReferenceVersion' is already published."
+    }
     $Baseline = if ($Versions['Snapshot']) {
       $Publication.Reader.ReadManifests($ReferenceId, $ReferenceVersion, $Versions.Snapshot)
     } else {
@@ -176,16 +673,31 @@ function Invoke-WinGetManifestPublication {
     }
     if ($Baseline.Status -cne 'Found') { throw "The selected baseline '$ReferenceId/$ReferenceVersion' is unavailable." }
     $PublishedManifest = ConvertFrom-WinGetManifestYaml -Content $Baseline.Documents
+    if ($ReferenceId -ceq $Identifier -and $PublishedVersions -ccontains $Version) {
+      if ($ReferenceVersion -ceq $Version) {
+        $ExactPublishedManifest = $PublishedManifest
+      } else {
+        $ExactRead = if ($Versions['Snapshot']) {
+          $Publication.Reader.ReadManifests($ReferenceId, $Version, $Versions.Snapshot)
+        } else {
+          $Publication.Reader.ReadManifests($ReferenceId, $Version)
+        }
+        if ($ExactRead.Status -ceq 'Found') {
+          $ExactPublishedManifest = ConvertFrom-WinGetManifestYaml -Content $ExactRead.Documents
+        }
+      }
+    }
     $Manifest = Copy-Object $PublishedManifest
-    if ($Publication.Config['ExistingPackage'] -and $Publication.Config.ExistingPackage['Action'] -ceq 'UpdatePullRequest') {
+    if (-not $IsRecovery -and $EffectiveExistingAction -ceq 'UpdatePullRequest') {
       $Reference = Find-WinGetPublicationReference -Publication $Publication -PackageIdentifier $ReferenceId -PublishedVersion $ReferenceVersion -Logger $Logger
     }
-  } elseif ($Versions.Status -in 'PackageNotFound', 'MissingLocalRoot' -and $Publication.Config['PendingPackage'] -and $Publication.Config.PendingPackage['Enabled']) {
+  } elseif (-not $IsRecovery -and $Versions.Status -in 'PackageNotFound', 'MissingLocalRoot' -and $Publication.Config['PendingPackage'] -and $Publication.Config.PendingPackage['Enabled']) {
     $Reference = Find-WinGetPublicationReference -Publication $Publication -PackageIdentifier $ReferenceId -Logger $Logger
     if (!$Reference) { throw "No trusted pending baseline was found for '$ReferenceId'$TraceSuffix." }
   } else {
     throw "No baseline manifests were found for '$ReferenceId' in publication '$($Publication.Id)'$TraceSuffix."
   }
+
   if ($Reference) {
     if ([WinGetVersion]$Version -lt [WinGetVersion]$Reference.PackageVersion) { throw 'The candidate version sorts below the trusted pending baseline.' }
     $Manifest = Copy-Object $Reference.Manifest
@@ -193,7 +705,7 @@ function Invoke-WinGetManifestPublication {
   }
   $Options = @{}
   if ($Publication.Config.Contains('ManifestVersion')) { $Options.ManifestVersion = $Publication.Config['ManifestVersion'] }
-  $Updated = New-WinGetPublicationManifest -Task $Task -Manifest $Manifest @Options -SkipInstallerAnalysis:$SkipInstallerAnalysis -Logger $Logger
+  $Updated = New-WinGetPublicationManifest -Task $Task -Manifest $Manifest @Options -SkipInstallerAnalysis:$SkipInstallerAnalysis -PreserveReleaseNotes:$PreserveReleaseNotes -Logger $Logger
   $Validation = Get-WinGetManifestValidationResult -Manifest $Updated
   if (!$Validation.IsValid) { throw "Manifest validation failed: $($Validation.Errors.Message -join '; ')" }
   $Content = ConvertTo-WinGetManifestYaml -Manifest $Updated
@@ -202,62 +714,214 @@ function Invoke-WinGetManifestPublication {
   $Target = if ($Publication.Config.Mode -ceq 'PullRequest') { $Publication.PullRequest.GetIdentity() } else { $Writer }
   if ($Writer.ManifestPath -cne $Target.ManifestPath) { throw 'The writer and PR target must use the same manifest root.' }
   $BaseRef = if ($Publication.Config.Mode -ceq 'Commit') { $Publication.Config.Branch } else { $Publication.Config.BaseRef }
+
   $Receipt = [ordered]@{
     TargetId = $Publication.Id; Mode = $Publication.Config.Mode; PackageIdentifier = $Identifier; PackageVersion = $Version
     Writer = $Writer; Destination = $Target; BaseRef = $BaseRef; ContentHash = $ContentHash
     Baseline = $Baseline.Provenance; Status = 'Planned'; Content = $Content
     SourceVersion = $Task.CurrentState.Version; SnapshotId = $(if ($Task.PSObject.Properties['SnapshotId']) { $Task.SnapshotId })
   }
-  $Open = if ($Publication.Config.Mode -ceq 'PullRequest') { Get-WinGetPublicationOpenPullRequests -Publication $Publication -Identifier $Identifier -Logger $Logger } else { @{ SelfPullRequests = @(); BlockingPullRequests = @() } }
-  # A trusted reference is intentionally handled by its selected policy, not as
-  # an unrelated competing PR from another author.
+
+  $Preference = Get-Variable DumplingsPreference -Scope Global -ValueOnly -ErrorAction Ignore
+  # Ordinary legacy PR bypass is Force OR global IgnorePRCheck OR task IgnorePRCheck. Never bypassed in recovery.
+  $BypassBlockingPrs = (-not $IsRecovery) -and (
+    [bool](${Preference}?['Force']) -or
+    [bool](${Preference}?['IgnorePRCheck']) -or
+    [bool]($Task.Config.Contains('IgnorePRCheck') -and $Task.Config['IgnorePRCheck'])
+  )
+
+  $Open = if ($Publication.Config.Mode -ceq 'PullRequest') {
+    Get-WinGetPublicationOpenPullRequests -Publication $Publication -Identifier $Identifier -Logger $Logger -CandidateVersion $Version -FailOnSearchError:$IsRecovery
+  } else {
+    @{ SelfPullRequests = @(); BlockingPullRequests = @() }
+  }
   $Blocking = @($Open.BlockingPullRequests | Where-Object { !$Reference -or $_.number -ne $Reference.PullRequest.number })
   if ($Blocking.Count) {
-    $Receipt.Status = 'BlockedByPullRequest'
-    $Receipt.BlockingPullRequests = @($Blocking.number)
-    return $Receipt
+    if ($BypassBlockingPrs) {
+      $null = & $Logger "Ignoring blocking pull request(s) #$($Blocking.number -join ', #') for '$Identifier/$Version' as configured." 'Warning'
+    } else {
+      $Receipt.Status = 'BlockedByPullRequest'
+      $Receipt.BlockingPullRequests = @($Blocking.number)
+      if ($IsRecovery) {
+        throw "Recovery for '$Identifier/$Version' is blocked by open pull request(s): #$($Blocking.number -join ', #')."
+      }
+      return $Receipt
+    }
   }
-  $Removal = @{ Deletions = @(); Reason = $null }
-  $NeedsRemoval = $PublishedManifest -and $PublishedManifest.PackageVersion -cne $Updated.PackageVersion -and (
-    $Publication.Config['RemoveLastVersion'] -or ('RemoveLastVersion' -notin $Publication.Config.Keys -and $ReferenceId -ceq $Identifier -and $PublishedManifest.Installers.Count))
+
+  $Removal = @{ Deletions = @(); Reason = $null; Inferred = $false; RemoveVersion = $null }
   $Destination = $Publication.Config.Mode -ceq 'Commit' ? $Publication.Writer : $Publication.PullRequest
-  $Base = $null
-  if ($NeedsRemoval) {
-    $Base = $Destination.GetHead($BaseRef)
-    $Removal = Get-WinGetPublicationRemoval -Publication $Publication -Identifier $Identifier -ReferenceIdentifier $ReferenceId -ReferenceManifest $PublishedManifest -UpdatedManifest $Updated -Revision $Base.Sha -Logger $Logger
+  $Base = $RecoveryVerifiedHead
+  $TaskHasRemoveLastVersion = $Task.Config.Contains('RemoveLastVersion')
+  $PubHasRemoveLastVersion = 'RemoveLastVersion' -in $Publication.Config.Keys
+  $NeedsRemovalCheck = (-not $IsHistorical) -and $PublishedManifest -and (
+    ($TaskHasRemoveLastVersion -and [bool]$Task.Config['RemoveLastVersion']) -or
+    (-not $TaskHasRemoveLastVersion -and $PubHasRemoveLastVersion -and [bool]$Publication.Config['RemoveLastVersion']) -or
+    (-not $TaskHasRemoveLastVersion -and -not $PubHasRemoveLastVersion -and $ReferenceId -ceq $Identifier -and $PublishedManifest.Installers.Count)
+  )
+  if ($TaskHasRemoveLastVersion -and $Task.Config['RemoveLastVersion'] -isnot [bool]) {
+    throw 'Task RemoveLastVersion must be a boolean.'
   }
+  if ($NeedsRemovalCheck) {
+    if (-not $Base) { $Base = $Destination.GetHead($BaseRef) }
+    $RemovalTargetVersion = if ($RecoveryDestCheckedVersions -and $ReferenceId -ceq $Identifier) {
+      if ($RecoveryDestVersions.Count -gt 0) {
+        $RecoveryDestVersions | Sort-Object { [WinGetVersion]$_ } -Stable | Select-Object -Last 1
+      } else { '' }
+    } else {
+      [string]$PublishedManifest.PackageVersion
+    }
+    if (-not [string]::IsNullOrWhiteSpace($RemovalTargetVersion) -and $RemovalTargetVersion -cne $Updated.PackageVersion) {
+      $Removal = Get-WinGetPublicationRemoval -Publication $Publication -Identifier $Identifier -ReferenceIdentifier $ReferenceId -ReferenceManifest $PublishedManifest -UpdatedManifest $Updated -Revision $Base.Sha -Logger $Logger -TaskConfig $Task.Config -ReferenceVersion $RemovalTargetVersion
+    }
+  }
+
+  $RequestedRemovals = [Collections.Generic.List[string]]::new()
+  if ($Removal.RemoveVersion) { $RequestedRemovals.Add([string]$Removal.RemoveVersion) }
+  $MaxRollbackRemovals = if ($Publication.Config.Contains('MaxRollbackRemovalPullRequests')) { [int]$Publication.Config['MaxRollbackRemovalPullRequests'] } else { 2 }
+  $PlanPublishedVersions = if ($RecoveryDestCheckedVersions) { $RecoveryDestVersions } else { $PublishedVersions }
+  $SubmissionPlan = New-WinGetSubmissionPlan `
+    -PackageIdentifier $Identifier `
+    -TargetVersion $Version `
+    -PublishedVersions $PlanPublishedVersions `
+    -RemoveVersions ([string[]]$RequestedRemovals.ToArray()) `
+    -MaxRollbackRemovalPullRequests $MaxRollbackRemovals `
+    -PackageIsMissing:($null -eq $PublishedManifest) `
+    -IsIdentifierChange:($ReferenceId -cne $Identifier) `
+    -HistoricalUpdate:$IsHistorical
+
+  $PrimaryAction = $SubmissionPlan.Actions[0]
+  $StandaloneRemovalActions = @($SubmissionPlan.Actions | Where-Object { $_.Shape -ceq 'Remove' })
+
+  # Resolve primary-action deletions: pending reference removal, AddAndRemove version removal, or stale locales on Update.
+  $PrimaryDeletions = [Collections.Generic.List[string]]::new()
+  $PrimaryRemovalReason = $Removal.Reason
   if ($Reference -and $Reference.RemovedPaths.Count) {
     if (!$Base) { $Base = $Destination.GetHead($BaseRef) }
-    $Paths = [string[]]@($Destination.ReadVersionFiles($ReferenceId, $Reference.RemovedPackageVersion, $Base.Sha))
-    $Expected = [Collections.Generic.HashSet[string]]::new([string[]]$Reference.RemovedPaths, [StringComparer]::Ordinal)
-    if (!$Expected.SetEquals($Paths)) { throw 'The pending reference removal no longer matches the complete published version.' }
+    $RefPaths = [string[]]@($Destination.ReadVersionFiles($ReferenceId, $Reference.RemovedPackageVersion, $Base.Sha))
+    $ExpectedRef = [Collections.Generic.HashSet[string]]::new([string[]]$Reference.RemovedPaths, [StringComparer]::Ordinal)
+    if (!$ExpectedRef.SetEquals($RefPaths)) { throw 'The pending reference removal no longer matches the complete published version.' }
     if ($Removal.Deletions.Count) {
       $CurrentRemoval = [Collections.Generic.HashSet[string]]::new([string[]]$Removal.Deletions, [StringComparer]::Ordinal)
-      if (!$CurrentRemoval.SetEquals($Paths)) { throw 'The publication policy and pending reference remove different versions; choose one removal before publishing.' }
+      if (!$CurrentRemoval.SetEquals($RefPaths)) { throw 'The publication policy and pending reference remove different versions; choose one removal before publishing.' }
     }
-    $Removal.Deletions = $Paths
-    $Removal.Reason = $Removal.Reason ?? 'Preserve the pending reference version removal'
+    foreach ($P in $RefPaths) { $PrimaryDeletions.Add($P) }
+    $PrimaryRemovalReason = $PrimaryRemovalReason ?? 'Preserve the pending reference version removal'
+  } elseif ($PrimaryAction.Shape -ceq 'AddAndRemove' -and -not [string]::IsNullOrWhiteSpace([string]$PrimaryAction.RemoveVersion)) {
+    if ($Removal.RemoveVersion -ceq $PrimaryAction.RemoveVersion -and $Removal.Deletions.Count -gt 0) {
+      foreach ($P in $Removal.Deletions) { $PrimaryDeletions.Add([string]$P) }
+    } else {
+      if (!$Base) { $Base = $Destination.GetHead($BaseRef) }
+      $RemFiles = [string[]]@($Destination.ReadVersionFiles($Identifier, $PrimaryAction.RemoveVersion, $Base.Sha))
+      if ($RemFiles.Count -lt 3) { throw "A complete manifest set for version '$Identifier/$($PrimaryAction.RemoveVersion)' was not returned." }
+      foreach ($P in $RemFiles) { $PrimaryDeletions.Add($P) }
+      $PrimaryRemovalReason = $PrimaryRemovalReason ?? "Rollback removal of higher version $($PrimaryAction.RemoveVersion)"
+    }
+  } elseif ($PrimaryAction.Shape -ceq 'Update' -and -not $Reference -and $null -ne $ExactPublishedManifest) {
+    # Detect stale published locales on in-place update and schedule their removal in the Update PR.
+    $NewLocaleSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($LocKey in $Content.Locale.Keys) {
+      if (-not [string]::IsNullOrWhiteSpace([string]$LocKey)) { $null = $NewLocaleSet.Add([string]$LocKey) }
+    }
+    $StaleLocales = [Collections.Generic.List[string]]::new()
+    $SeenLocale = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $AllPubLocales = [Collections.Generic.List[string]]::new()
+    if ($ExactPublishedManifest.DefaultLocalization -is [Collections.IDictionary] -and $ExactPublishedManifest.DefaultLocalization['PackageLocale']) {
+      $AllPubLocales.Add([string]$ExactPublishedManifest.DefaultLocalization['PackageLocale'])
+    }
+    foreach ($PubLoc in @($ExactPublishedManifest.Localizations)) {
+      if ($PubLoc -is [Collections.IDictionary] -and $PubLoc['PackageLocale']) {
+        $AllPubLocales.Add([string]$PubLoc['PackageLocale'])
+      }
+    }
+    foreach ($Tag in $AllPubLocales) {
+      if (-not $NewLocaleSet.Contains($Tag) -and $SeenLocale.Add($Tag)) { $StaleLocales.Add($Tag) }
+    }
+    if ($StaleLocales.Count -gt 0) {
+      if (!$Base) { $Base = $Destination.GetHead($BaseRef) }
+      $ExactPrefix = Get-WinGetGitHubPackagePath -PackageIdentifier $Identifier -PackageVersion $Version -RootPath $Writer.ManifestPath
+      $ExistingVersionFiles = [Collections.Generic.HashSet[string]]::new([string[]]@($Destination.ReadVersionFiles($Identifier, $Version, $Base.Sha)), [StringComparer]::Ordinal)
+      foreach ($StaleTag in $StaleLocales) {
+        $StalePath = "$ExactPrefix/$Identifier.locale.$StaleTag.yaml"
+        if ($ExistingVersionFiles.Contains($StalePath)) { $PrimaryDeletions.Add($StalePath) }
+      }
+      if ($IsHistorical -and $PrimaryDeletions.Count -gt 0) {
+        throw "HistoricalUpdate cannot delete existing locale file(s): $($PrimaryDeletions -join ', ')."
+      }
+    }
   }
-  $Receipt.Deletions = @($Removal.Deletions)
-  $Receipt.RemovalReason = $Removal.Reason
+
+  $Receipt.Deletions = @($PrimaryDeletions.ToArray() | Select-Object -Unique)
+  $Receipt.RemovalReason = $PrimaryRemovalReason
   $Receipt.PlanHash = Get-WinGetPublicationPlanHash -ContentHash $ContentHash -Deletions $Receipt.Deletions
+  $Receipt.ActionShape = $PrimaryAction.Shape
+  if ($StandaloneRemovalActions.Count -gt 0) {
+    $Receipt.PlannedStandaloneRemovals = [string[]]@($StandaloneRemovalActions | ForEach-Object { [string]$_.RemoveVersion })
+  }
+
   $CloseCandidates = [Collections.Generic.List[object]]::new()
-  if (!('CloseOldPullRequests' -in $Publication.Config.Keys) -or $Publication.Config.CloseOldPullRequests) {
-    foreach ($Pull in $Open.SelfPullRequests) {
-      try {
-        if (Test-WinGetPublicationPullRequestEquality -Publication $Publication -PullRequest $Pull -Identifier $Identifier -Version $Version -Content $Content -Deletions $Receipt.Deletions) {
-          $Receipt.Status = 'ExistingPullRequest'
-          $Receipt.PullRequestNumber = $Pull.number
-          $Receipt.PullRequestUrl = $Pull.html_url
-          $Receipt.Branch = $Pull.head.ref
-          $Receipt.Commit = $Pull.head.sha
-          $Receipt.BaseCommit = $Pull.base.sha
-          return $Receipt
+  $MatchedSelfPr = $null
+  $ShouldCloseOld = !('CloseOldPullRequests' -in $Publication.Config.Keys) -or $Publication.Config.CloseOldPullRequests
+  $PlannedDelSet = [Collections.Generic.HashSet[string]]::new([string[]]@($Receipt.Deletions), [StringComparer]::Ordinal)
+
+  # When a rename plan deletes files under $ReferenceId, also check open PRs touching $ReferenceId!
+  $RefExtraSelfPrs = [Collections.Generic.List[object]]::new()
+  if ($Publication.Config.Mode -ceq 'PullRequest' -and $ReferenceId -cne $Identifier -and $PlannedDelSet.Count -gt 0) {
+    $RefOpen = Get-WinGetPublicationOpenPullRequests -Publication $Publication -Identifier $ReferenceId -Logger $Logger -FailOnSearchError:$IsRecovery
+    $RefSeen = [Collections.Generic.HashSet[int]]::new()
+    foreach ($P in @($Open.BlockingPullRequests) + @($Open.SelfPullRequests)) { $null = $RefSeen.Add([int]$P.number) }
+    $RefDelBlockers = [Collections.Generic.List[int]]::new()
+    foreach ($RefPull in @($RefOpen.BlockingPullRequests)) {
+      if (-not $RefSeen.Add([int]$RefPull.number)) { continue }
+      $TouchesDel = @($RefPull.Files | Where-Object {
+          $PlannedDelSet.Contains($_.filename) -or ($_.previous_filename -and $PlannedDelSet.Contains($_.previous_filename))
+        }).Count -gt 0
+      if ($TouchesDel) { $RefDelBlockers.Add([int]$RefPull.number) }
+    }
+    if ($RefDelBlockers.Count -gt 0) {
+      if ($BypassBlockingPrs) {
+        $null = & $Logger "Ignoring blocking pull request(s) #$($RefDelBlockers -join ', #') touching '$ReferenceId' deletions as configured." 'Warning'
+      } else {
+        $Receipt.Status = 'BlockedByPullRequest'
+        $Receipt.BlockingPullRequests = @($RefDelBlockers.ToArray())
+        if ($IsRecovery) {
+          throw "Recovery for '$Identifier/$Version' is blocked by open pull request(s) touching '$ReferenceId' deletions: #$($RefDelBlockers -join ', #')."
         }
-        $PackagePrefix = (Get-WinGetGitHubPackagePath -PackageIdentifier $Identifier -RootPath $Target.ManifestPath) + '/'
-        $PackageFile = '\A' + [regex]::Escape($PackagePrefix) + '[^/]+/' + [regex]::Escape($Identifier) + '(?:\.installer|\.locale\.[A-Za-z0-9-]+)?\.yaml\z'
+        return $Receipt
+      }
+    }
+    foreach ($RefSelf in @($RefOpen.SelfPullRequests)) {
+      if ($RefSeen.Add([int]$RefSelf.number)) { $RefExtraSelfPrs.Add($RefSelf) }
+    }
+  }
+
+  if ($ShouldCloseOld -or $IsRecovery) {
+    $PackagePrefix = (Get-WinGetGitHubPackagePath -PackageIdentifier $Identifier -RootPath $Target.ManifestPath) + '/'
+    $PackageFile = '\A' + [regex]::Escape($PackagePrefix) + '[^/]+/' + [regex]::Escape($Identifier) + '(?:\.installer|\.locale\.[A-Za-z0-9-]+)?\.yaml\z'
+    $VersionPrefix = "$PackagePrefix$Version/"
+    $AllSelfPrs = @($Open.SelfPullRequests) + @($RefExtraSelfPrs.ToArray())
+    foreach ($Pull in $AllSelfPrs) {
+      try {
+        $MatchesConfiguredWriter = ($null -ne $Pull.head -and $null -ne $Pull.head.repo -and [string]$Pull.head.repo.id -ceq [string]$Writer.RepositoryId)
+        if (-not $MatchedSelfPr -and $MatchesConfiguredWriter -and (Test-WinGetPublicationPullRequestEquality -Publication $Publication -PullRequest $Pull -Identifier $Identifier -Version $Version -Content $Content -Deletions $Receipt.Deletions)) {
+          $MatchedSelfPr = $Pull
+          if (-not $IsRecovery) { break }
+          continue
+        }
+        $TouchesCandidate = @($Pull.Files | Where-Object {
+            $_.filename.StartsWith($VersionPrefix, [StringComparison]::Ordinal) -or
+            ($_.previous_filename -and $_.previous_filename.StartsWith($VersionPrefix, [StringComparison]::Ordinal)) -or
+            $PlannedDelSet.Contains($_.filename) -or
+            ($_.previous_filename -and $PlannedDelSet.Contains($_.previous_filename))
+          }).Count -gt 0
+        if ($IsRecovery) {
+          if ($TouchesCandidate) {
+            throw "Conflicting open self pull request #$($Pull.number) exists for '$Identifier/$Version' during recovery."
+          }
+          continue
+        }
+        if (-not $ShouldCloseOld) { continue }
         $OtherFiles = @($Pull.Files | Where-Object { $_.filename -cnotmatch $PackageFile -or ($_.previous_filename -and $_.previous_filename -cnotmatch $PackageFile) })
-        $VersionPrefix = "$PackagePrefix$Version/"
         $SameVersion = @($Pull.Files | Where-Object { $_.filename.StartsWith($VersionPrefix, [StringComparison]::Ordinal) }).Count -gt 0
         $Newer = @($Pull.Files | Where-Object {
             if ($_.filename -cmatch $PackageFile) {
@@ -265,10 +929,24 @@ function Invoke-WinGetManifestPublication {
               [WinGetVersion]$Leaf -gt [WinGetVersion]$Version
             }
           }).Count -gt 0
-        if (!$OtherFiles.Count -and !$Newer -and ($SameVersion -or $Removal.Reason)) { $CloseCandidates.Add($Pull) }
-      } catch { $null = & $Logger "Failed to compare candidate changes with PR #$($Pull.number): $_. Submission will continue and that PR will remain open." 'Warning' }
+        if (!$OtherFiles.Count -and !$Newer -and ($SameVersion -or $PrimaryRemovalReason)) { $CloseCandidates.Add($Pull) }
+      } catch {
+        if ($IsRecovery) { throw }
+        $null = & $Logger "Failed to compare candidate changes with PR #$($Pull.number): $_. Submission will continue and that PR will remain open." 'Warning'
+      }
     }
   }
+
+  if ($MatchedSelfPr -and $StandaloneRemovalActions.Count -eq 0) {
+    $Receipt.Status = 'ExistingPullRequest'
+    $Receipt.PullRequestNumber = $MatchedSelfPr.number
+    $Receipt.PullRequestUrl = $MatchedSelfPr.html_url
+    $Receipt.Branch = $MatchedSelfPr.head.ref
+    $Receipt.Commit = $MatchedSelfPr.head.sha
+    $Receipt.BaseCommit = $MatchedSelfPr.base.sha
+    return $Receipt
+  }
+
   if ($OutputPath) {
     $null = Add-WinGetLocalManifests -PackageIdentifier $Identifier -Manifest $Content -Path $OutputPath
     $Receipt.OutputPath = [IO.Path]::GetFullPath($OutputPath)
@@ -277,150 +955,672 @@ function Invoke-WinGetManifestPublication {
 
   $Prior = Get-WinGetPublicationReceipt -Task $Task -Receipt $Receipt
 
-  # Claims are scoped to the actual publication destination, never to the fork or token.
-  $KeyParts = @($Target.Kind, $Target.RepositoryId, $Target.ManifestPath, $Identifier)
-  if ($Publication.Config.Mode -ceq 'Commit') { $KeyParts += $BaseRef }
-  $ClaimKey = ConvertTo-Json -InputObject $KeyParts -Compress
-  if ((Get-Command -Name Test-DumplingsCoordinatorRpc -ErrorAction Ignore) -and (Test-DumplingsCoordinatorRpc)) {
-    $ClaimResult = Invoke-DumplingsCoordinatorRpc -Method 'core.claim.acquire' -Params @{
-      Namespace  = 'winget.submission'
-      Key        = $ClaimKey
-      Owner      = $Task.Name
-      AllowOwner = @()
-    }
-    if (-not [bool]$ClaimResult['Acquired']) {
-      $Owner = [string]$ClaimResult['Owner']
-      $Receipt.Status = 'ClaimedByAnotherTask'
-      $null = & $Logger "Skipping '$Identifier' for '$($Publication.Id)'; task '$Owner' owns the destination claim." 'Warning'
-      return $Receipt
-    }
-  } else {
-    $Storage = Get-Variable DumplingsStorage -Scope Global -ValueOnly -ErrorAction Ignore
-    $Claims = if ($Storage -and (Get-Command -Name Get-WinGetSubmissionClaimRegistry -ErrorAction Ignore)) {
-      Get-WinGetSubmissionClaimRegistry -Storage $Storage -Create
-    } elseif ($Storage) {
-      $Storage['__DumplingsWinGetSubmissionClaims']
-    } else { $null }
-    if ($Claims -is [Collections.Concurrent.ConcurrentDictionary[string, string]]) {
-      $Owner = $null
-      if (!$Claims.TryAdd($ClaimKey, $Task.Name)) {
-        $null = $Claims.TryGetValue($ClaimKey, [ref]$Owner)
-        if ($Owner -cne $Task.Name) {
-          $Receipt.Status = 'ClaimedByAnotherTask'
-          $null = & $Logger "Skipping '$Identifier' for '$($Publication.Id)'; task '$Owner' owns the destination claim." 'Warning'
-          return $Receipt
-        }
-      }
-    }
+  $ClaimResult = Request-WinGetPublicationClaim -Publication $Publication -Task $Task -Target $Target -Identifier $Identifier -BaseRef $BaseRef
+  if (-not [bool]$ClaimResult['Acquired']) {
+    $Owner = [string]$ClaimResult['Owner']
+    $Receipt.Status = 'ClaimedByAnotherTask'
+    $null = & $Logger "Skipping '$Identifier' for '$($Publication.Id)'; task '$Owner' owns the destination claim." 'Warning'
+    return $Receipt
   }
 
   if (!$Base) { $Base = $Destination.GetHead($BaseRef) }
   if ($Base.Sha -notmatch '\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z') { throw 'The publication base did not return a valid commit.' }
-  $Branch = $BaseRef
-  if ($Publication.Config.Mode -ceq 'PullRequest') {
-    if ($Writer.RepositoryId -cne $Target.RepositoryId) {
-      if ([string]::IsNullOrWhiteSpace($Publication.Config['ForkBaseRef'])) { throw 'Fork publication requires ForkBaseRef.' }
-      $WriterFastForward = $Publication.Writer.PSObject.Methods['FastForward']
-      if ($null -ne $WriterFastForward -and @($WriterFastForward.OverloadDefinitions | Where-Object { ($_ -split ',').Count -ge 4 }).Count -gt 0) {
-        $null = $Publication.Writer.FastForward($Publication.Config.ForkBaseRef, $Target, $Base.Sha, $BaseRef)
-      } else {
-        $null = $Publication.Writer.FastForward($Publication.Config.ForkBaseRef, $Target, $Base.Sha)
-      }
-      # Keep the pinned target revision used to validate version removals.
-    }
-    $Branch = "dumplings/$Identifier-$Version-" + $Receipt.PlanHash.Substring(0, 16)
-  }
+
   $Prefix = Get-WinGetGitHubPackagePath -PackageIdentifier $Identifier -PackageVersion $Version -RootPath $Writer.ManifestPath
   $Additions = [ordered]@{}
   $Additions["$Prefix/$Identifier.yaml"] = $Content.Version
   if ($Content.Installer) { $Additions["$Prefix/$Identifier.installer.yaml"] = $Content.Installer }
   foreach ($Locale in $Content.Locale.Keys) { $Additions["$Prefix/$Identifier.locale.$Locale.yaml"] = $Content.Locale[$Locale] }
-  $Recoverable = $Prior -and $Prior.Status -cin 'Prepared', 'AwaitingPullRequest', 'Submitted', 'AlreadyPublished'
-  $SourceBase = if ($Recoverable -and $Prior['BaseCommit']) { $Prior.BaseCommit } else { $Base.Sha }
-  $Changes = @{ Message = "$Identifier version $Version"; Additions = $Additions; Deletions = $Receipt.Deletions; BaseSha = $SourceBase }
-  $Recovered = $false
-  if ($Recoverable -and $Publication.Config.Mode -ceq 'PullRequest' -and $Prior['Commit']) {
-    # A confirmed commit is reusable only if its entire delta still matches
-    # this plan, including deletion paths. A branch-name match is insufficient.
-    $Head = $Publication.Writer.GetPlanCommit($Prior.Branch, $Changes)
-    if ($Head -cne $Prior.Commit) { throw 'The saved publication branch changed; refusing to overwrite it.' }
-    $Branch = $Prior.Branch
-    $Recovered = $true
+
+  $TargetBinding = Get-WinGetPublicationBinding -Publication $Publication
+  $PendingAction = if ($PublishedManifest) { $EffectiveExistingAction } else {
+    if ($Publication.Config['PendingPackage'] -and $Publication.Config.PendingPackage['Action']) { $Publication.Config.PendingPackage.Action } else { 'UpdatePullRequest' }
   }
-  $Policy = if ($PublishedManifest) { $Publication.Config['ExistingPackage'] } else { $Publication.Config['PendingPackage'] }
-  $Action = if ($Policy -and $Policy['Action']) { $Policy.Action } elseif (!$PublishedManifest) { 'UpdatePullRequest' } else { 'NewPullRequest' }
-  if ($Reference -and $Action -ceq 'UpdatePullRequest') {
-    # A bound writer may only amend its own configured repository. Trusted
-    # authorship never grants permission to write a different fork.
+
+  # Path 1: In-place PR update (single-action) — persist Prepared BEFORE Writer.Commit!
+  if ($Reference -and $PendingAction -ceq 'UpdatePullRequest' -and $StandaloneRemovalActions.Count -eq 0) {
     $Pull = $Publication.PullRequest.GetPullRequest($Reference.PullRequest.number)
     if ($Pull.state -cne 'open' -or $Pull.head.sha -cne $Reference.HeadSha -or $Pull.head.repo.id -ne $Writer.RepositoryId -or $Pull.base.ref -cne $BaseRef -or
       $Pull.base.repo.id -ne $Target.RepositoryId -or $Pull.base.sha -cne $Reference.PullRequest.base.sha -or $Pull.changed_files -ne $Reference.PullRequest.changed_files) { throw 'The pending PR no longer matches the captured head and configured writer.' }
     if ($Pull.head.ref -ceq $Pull.head.repo.default_branch -or $Pull.head.ref -ceq $BaseRef -or $Pull.head.ref -ceq $Publication.Config['ForkBaseRef'] -or $Pull.head.ref -ceq $Writer['Ref']) { throw 'An in-place pending update cannot write a default or configured base branch.' }
     if ($Identifier -cne $Reference.Manifest.PackageIdentifier) { throw 'In-place pending PR updates cannot change package identity.' }
-    $Changes.Deletions = @($Changes.Deletions) + @($Reference.Paths | Where-Object { $_ -cnotin $Additions.Keys })
-    $Changes.Deletions = @($Changes.Deletions | Select-Object -Unique)
+    $InPlaceDeletions = @($Receipt.Deletions) + @($Reference.Paths | Where-Object { $_ -cnotin $Additions.Keys })
+    $InPlaceDeletions = [string[]]@($InPlaceDeletions | Select-Object -Unique)
+    $ExpectedTitle = "$Identifier version $Version"
+    $InPlaceChanges = @{ Message = $ExpectedTitle; Additions = $Additions; Deletions = $InPlaceDeletions; BaseSha = $Reference.HeadSha }
+
+    $PlanKey = Get-WinGetPublicationPendingPlanKey -TargetBinding $TargetBinding -PackageIdentifier $Identifier -PackageVersion $Version -SnapshotId $Receipt.SnapshotId -PlanHash $Receipt.PlanHash
+    $InPlaceActionRec = [ordered]@{
+      ActionIndex       = 0
+      Kind              = 'InPlaceUpdate'
+      Shape             = $PrimaryAction.Shape
+      TargetVersion     = $Version
+      PullRequestNumber = [int]$Pull.number
+      PullRequestUrl    = [string]$Pull.html_url
+      Branch            = [string]$Pull.head.ref
+      OriginalHeadSha   = [string]$Reference.HeadSha
+      BaseSha           = [string]$Reference.HeadSha
+      ExpectedTitle     = $ExpectedTitle
+      Message           = $ExpectedTitle
+      AdditionsBase64   = ConvertTo-PublicationAdditionsBase64 -Additions $Additions
+      Deletions         = $InPlaceDeletions
+      PlanHash          = $Receipt.PlanHash
+      ContentHash       = $ContentHash
+      Status            = 'Prepared'
+      Commit            = $null
+    }
+    $PendingPlan = [ordered]@{
+      PlanKey           = $PlanKey
+      SnapshotId        = $Receipt.SnapshotId
+      PackageIdentifier = $Identifier
+      PackageVersion    = $Version
+      SourceVersion     = $Task.CurrentState.Version
+      TargetBinding     = $TargetBinding
+      Actions           = @($InPlaceActionRec)
+    }
     $Receipt.Branch = $Pull.head.ref
     $Receipt.BaseCommit = $Reference.HeadSha
-    $Receipt.Commit = $Publication.Writer.Commit($Pull.head.ref, $Reference.HeadSha, $Changes)
     $Receipt.PullRequestNumber = $Pull.number
     $Receipt.PullRequestUrl = $Pull.html_url
+    $Receipt.Status = 'Prepared'
+    # Persist Prepared BEFORE calling Writer.Commit so a lost commit response is fully recoverable on the next unchanged poll!
+    Save-WinGetPublicationStateAtomically -Task $Task -Receipt $Receipt -PlanKey $PlanKey -PendingPlan $PendingPlan
+
+    $Receipt.Commit = $Publication.Writer.Commit($Pull.head.ref, $Reference.HeadSha, $InPlaceChanges)
     $Receipt.Status = 'AwaitingTitle'
-    Save-WinGetPublicationReceipt -Task $Task -Receipt $Receipt
-    try { $null = $Publication.PullRequest.SetPullRequestTitle($Pull.number, $Changes.Message) }
+    $InPlaceActionRec['Commit'] = $Receipt.Commit
+    $InPlaceActionRec['Status'] = 'AwaitingTitle'
+    $InPlaceActionRec.Remove('AdditionsBase64')
+    $InPlaceActionRec.Remove('Additions')
+    Save-WinGetPublicationStateAtomically -Task $Task -Receipt $Receipt -PlanKey $PlanKey -PendingPlan $PendingPlan
+
+    try { $null = $Publication.PullRequest.SetPullRequestTitle($Pull.number, $ExpectedTitle) }
     catch { throw "Manifest commit '$($Receipt.Commit)' reached PR #$($Pull.number), but its title could not be updated: $_. Retry the title through the selected pending-PR policy." }
     $Receipt.Status = 'UpdatedPullRequest'
+    Save-WinGetPublicationStateAtomically -Task $Task -Receipt $Receipt -PlanKey $PlanKey -RemovePendingPlan
     return $Receipt
   }
-  $Receipt.Branch = $Branch
-  $Receipt.BaseCommit = $Changes.BaseSha
-  $Receipt.Status = 'Prepared'
-  Save-WinGetPublicationReceipt -Task $Task -Receipt $Receipt
-  if (!$Recovered -and $Publication.Config.Mode -ceq 'PullRequest') {
-    try {
-      if ($Writer.RepositoryId -cne $Target.RepositoryId -and $Publication.Writer.PSObject.Methods['CreateBranchFromTarget']) {
-        $Publication.Writer.CreateBranchFromTarget($Branch, $Changes.BaseSha, $Target, $BaseRef)
-      } else { $Publication.Writer.CreateBranch($Branch, $Changes.BaseSha) }
-    } catch {
-      # A branch or commit response can be lost. Recovery must prove the exact
-      # file payload and exclude unrelated changes, not merely find the branch.
-      if (!$Publication.Writer.PSObject.Methods['GetPlanCommit']) { throw }
-      $Head = $Publication.Writer.GetPlanCommit($Branch, $Changes)
-      $Recovered = $true
-    }
+
+  # Path 2: Single-action or multi-action branch-to-PR / commit plan — persist Prepared with full Additions BEFORE first remote mutation!
+  $Recoverable = $Prior -and $Prior.Status -cin 'Prepared', 'AwaitingPullRequest', 'Submitted', 'AlreadyPublished'
+  $SourceBase = if ($MatchedSelfPr) { [string]$MatchedSelfPr.base.sha }
+  elseif ($Recoverable -and $Prior['BaseCommit']) { $Prior.BaseCommit }
+  else { $Base.Sha }
+  $PrimaryBranch = if ($MatchedSelfPr) { [string]$MatchedSelfPr.head.ref }
+  elseif ($Publication.Config.Mode -ceq 'Commit') { $BaseRef }
+  elseif ($Recoverable -and $Prior['Branch']) { [string]$Prior.Branch }
+  else { "dumplings/$Identifier-$Version-" + $Receipt.PlanHash.Substring(0, 16) }
+
+  $PlanActions = [Collections.Generic.List[object]]::new()
+  $PrimaryActionRec = [ordered]@{
+    ActionIndex   = 0
+    Kind          = 'BranchAction'
+    Shape         = $PrimaryAction.Shape
+    TargetVersion = $Version
+    RemoveVersion = $PrimaryAction.RemoveVersion
+    Branch        = $PrimaryBranch
+    BaseSha       = $SourceBase
+    Message       = "$Identifier version $Version"
+    AdditionsBase64 = if ($MatchedSelfPr) { $null } else { ConvertTo-PublicationAdditionsBase64 -Additions $Additions }
+    Deletions     = $Receipt.Deletions
+    ContentHash   = $ContentHash
+    PlanHash      = $Receipt.PlanHash
+    Status        = if ($MatchedSelfPr) { 'ExistingPullRequest' } else { 'Prepared' }
+    Commit        = if ($MatchedSelfPr) { [string]$MatchedSelfPr.head.sha } elseif ($Recoverable -and $Prior['Commit']) { [string]$Prior.Commit } else { $null }
+    PullRequestNumber = if ($MatchedSelfPr) { [int]$MatchedSelfPr.number } else { $null }
+    PullRequestUrl    = if ($MatchedSelfPr) { [string]$MatchedSelfPr.html_url } else { $null }
   }
-  if (!$Recovered) {
-    try { $Head = $Publication.Writer.Commit($Branch, $Changes.BaseSha, $Changes) }
-    catch {
-      if ($Publication.Config.Mode -ceq 'Commit' -or !$Publication.Writer.PSObject.Methods['GetPlanCommit']) { throw }
-      $Head = $Publication.Writer.GetPlanCommit($Branch, $Changes)
-    }
-  }
-  $Receipt.Branch = $Branch
-  $Receipt.Commit = $Head
-  if ($Head -ceq $Base.Sha) { $Receipt.Status = 'Unchanged'; return $Receipt }
-  if ($Publication.Config.Mode -ceq 'Commit') { $Receipt.Status = 'Committed'; return $Receipt }
-  if ($Publication.PullRequest.PSObject.Methods['IsPlanApplied']) {
-    try {
-      if ($Publication.PullRequest.IsPlanApplied($BaseRef, $Changes)) { $Receipt.Status = 'Unchanged'; return $Receipt }
-    } catch {
-      $null = & $Logger "Failed to compare candidate changes with the current target: $_. Continuing PR submission." 'Warning'
-    }
+  if ($MatchedSelfPr) { $PrimaryActionRec.Remove('AdditionsBase64') }
+  $PlanActions.Add($PrimaryActionRec)
+
+  $ActionIdx = 1
+  foreach ($RemAction in $StandaloneRemovalActions) {
+    $RemVer = [string]$RemAction.RemoveVersion
+    $RemFiles = [string[]]@($Destination.ReadVersionFiles($Identifier, $RemVer, $Base.Sha))
+    if ($RemFiles.Count -lt 3) { throw "A complete manifest set for rollback removal '$Identifier/$RemVer' was not returned." }
+    $RemPlanHash = Get-WinGetPublicationPlanHash -ContentHash '' -Deletions $RemFiles
+    $RemBranch = if ($Publication.Config.Mode -ceq 'Commit') { $BaseRef } else { "dumplings/remove-$Identifier-$RemVer-" + $RemPlanHash.Substring(0, 16) }
+    $PlanActions.Add([ordered]@{
+        ActionIndex   = $ActionIdx
+        Kind          = 'BranchAction'
+        Shape         = 'Remove'
+        TargetVersion = $null
+        RemoveVersion = $RemVer
+        Branch        = $RemBranch
+        BaseSha       = $Base.Sha
+        Message       = "Remove $Identifier version $RemVer"
+        Additions     = [ordered]@{}
+        Deletions     = $RemFiles
+        ContentHash   = ''
+        PlanHash      = $RemPlanHash
+        Status        = 'Prepared'
+        Commit        = $null
+      })
+    $ActionIdx++
   }
 
-  $Receipt.Status = 'AwaitingPullRequest'
-  Save-WinGetPublicationReceipt -Task $Task -Receipt $Receipt
-  $Result = Complete-WinGetPublicationPullRequest -Publication $Publication -Receipt $Receipt
-  $Closed = [Collections.Generic.HashSet[int]]::new()
-  foreach ($Pull in $CloseCandidates) {
-    if ($Pull.number -eq $Result.PullRequestNumber -or !$Closed.Add([int]$Pull.number)) { continue }
-    try {
-      $Current = $Publication.PullRequest.GetPullRequest($Pull.number)
-      if ($Current.state -cne 'open') { continue }
-      if ($Current.head.sha -cne $Pull.head.sha) { throw 'The PR head changed after comparison.' }
-      $null = $Publication.PullRequest.ClosePullRequest($Pull.number)
-    } catch { $null = & $Logger "Could not close superseded PR #$($Pull.number): $_" 'Warning' }
+  $PlanKey = Get-WinGetPublicationPendingPlanKey -TargetBinding $TargetBinding -PackageIdentifier $Identifier -PackageVersion $Version -SnapshotId $Receipt.SnapshotId -PlanHash $Receipt.PlanHash
+  $PendingPlan = [ordered]@{
+    PlanKey             = $PlanKey
+    SnapshotId          = $Receipt.SnapshotId
+    ReferenceIdentifier = $ReferenceId
+    PackageIdentifier   = $Identifier
+    PackageVersion      = $Version
+    SourceVersion       = $Task.CurrentState.Version
+    TargetBinding       = $TargetBinding
+    Actions             = @($PlanActions.ToArray())
   }
-  return $Result
+
+  $Receipt.Branch = $PrimaryBranch
+  $Receipt.BaseCommit = $SourceBase
+  $Receipt.Status = if ($MatchedSelfPr) { 'ExistingPullRequest' } else { 'Prepared' }
+  if ($MatchedSelfPr) {
+    $Receipt.PullRequestNumber = $MatchedSelfPr.number
+    $Receipt.PullRequestUrl = $MatchedSelfPr.html_url
+    $Receipt.Commit = $MatchedSelfPr.head.sha
+  }
+  # Persist Prepared plan with full Additions BEFORE the first remote mutation!
+  Save-WinGetPublicationStateAtomically -Task $Task -Receipt $Receipt -PlanKey $PlanKey -PendingPlan $PendingPlan
+
+  if (-not $MatchedSelfPr) {
+    $Receipt = Invoke-WinGetBranchPlanAction `
+      -Publication $Publication -Task $Task -Writer $Writer -Target $Target -BaseRef $BaseRef `
+      -ActionRecord $PrimaryActionRec -Receipt $Receipt -PlanKey $PlanKey -PendingPlan $PendingPlan `
+      -CloseCandidates $CloseCandidates.ToArray() -Logger $Logger -PersistReceipt
+  }
+
+  # Execute any standalone rollback removal actions sequentially, chaining Commit-mode BaseSha!
+  $RemovalReceipts = [Collections.Generic.List[object]]::new()
+  $LastCommittedSha = if ($Publication.Config.Mode -ceq 'Commit' -and -not [string]::IsNullOrWhiteSpace([string]$Receipt.Commit)) { [string]$Receipt.Commit } else { $null }
+  for ($i = 1; $i -lt $PendingPlan.Actions.Count; $i++) {
+    $RemAct = $PendingPlan.Actions[$i]
+    if ($Publication.Config.Mode -ceq 'Commit' -and -not [string]::IsNullOrWhiteSpace($LastCommittedSha) -and $RemAct['BaseSha'] -cne $LastCommittedSha) {
+      $RemAct['BaseSha'] = $LastCommittedSha
+      Save-WinGetPendingPublicationPlan -Task $Task -PlanKey $PlanKey -Plan $PendingPlan
+    }
+    $RemReceipt = [ordered]@{
+      TargetId = $Publication.Id; Mode = $Publication.Config.Mode; PackageIdentifier = $Identifier; PackageVersion = [string]$RemAct.RemoveVersion
+      Writer = $Writer; Destination = $Target; BaseRef = $BaseRef; ContentHash = ''
+      Baseline = $Baseline.Provenance; Status = 'Prepared'; Content = $null
+      Deletions = [string[]]@($RemAct.Deletions); PlanHash = [string]$RemAct.PlanHash; ActionShape = 'Remove'
+      SourceVersion = $Task.CurrentState.Version; SnapshotId = $Receipt.SnapshotId
+    }
+    $SettledRem = Invoke-WinGetBranchPlanAction `
+      -Publication $Publication -Task $Task -Writer $Writer -Target $Target -BaseRef $BaseRef `
+      -ActionRecord $RemAct -Receipt $RemReceipt -PlanKey $PlanKey -PendingPlan $PendingPlan `
+      -Logger $Logger -PersistReceipt
+    if ($Publication.Config.Mode -ceq 'Commit' -and -not [string]::IsNullOrWhiteSpace([string]$SettledRem.Commit)) {
+      $LastCommittedSha = [string]$SettledRem.Commit
+    }
+    $RemovalReceipts.Add($SettledRem)
+  }
+  if ($RemovalReceipts.Count -gt 0) {
+    $Receipt.RemovalReceipts = $RemovalReceipts.ToArray()
+  }
+
+  # Clear pending plan once every action has settled (idempotent guard).
+  $AllSettled = @($PendingPlan.Actions | Where-Object { $_['Status'] -cnotin $Script:PublicationSettledStatuses }).Count -eq 0
+  if ($AllSettled) {
+    Remove-WinGetPendingPublicationPlan -Task $Task -PlanKey $PlanKey
+  }
+  return $Receipt
+}
+
+function Resume-DumplingsTaskPublicationPlan {
+  <#
+  .SYNOPSIS
+    Automatically resume unfinished durable publication plans (in-place updates, branch-to-PR,
+    or multi-PR rollback removals) on the next run, even when discovery returns Unchanged.
+  .PARAMETER Context
+    Disk-backed StateFormat 2 PackageTask owning Data.yaml and bound publication services.
+  #>
+  [CmdletBinding()]
+  param ([Parameter(Mandatory)]$Context)
+
+  $Owner = Resolve-WinGetPublicationStateOwner -Task $Context
+  if ($null -eq $Owner) { return }
+  $Preference = Get-Variable DumplingsPreference -Scope Global -ValueOnly -ErrorAction Ignore
+  if (-not $Preference -or -not $Preference['EnableWrite'] -or -not $Preference['EnableSubmit'] -or $Preference['Dry']) { return }
+
+  $Data = Get-DumplingsTaskData -Context $Owner
+  if (-not $Data.Contains('PendingPublicationPlans') -or $Data['PendingPublicationPlans'] -isnot [Collections.IDictionary] -or $Data['PendingPublicationPlans'].Count -eq 0) {
+    return
+  }
+
+  # Resolve against ALL bound publication services (publish + recoveryPublish) so a preset rollback never strands pending work!
+  $Services = if ($Context.PSObject.Properties['Services']) { $Context.Services } else { $null }
+  $AllPubs = [Collections.Generic.List[object]]::new()
+  foreach ($RoleName in 'publish', 'recoveryPublish') {
+    $BoundList = $null
+    if ($Services -is [Collections.Generic.IReadOnlyDictionary[string, object]]) {
+      $null = $Services.TryGetValue($RoleName, [ref]$BoundList)
+    } elseif ($Services -is [Collections.IDictionary] -and $Services.Contains($RoleName)) {
+      $BoundList = $Services[$RoleName]
+    }
+    foreach ($P in @($BoundList)) { if ($null -ne $P) { $AllPubs.Add($P) } }
+  }
+  if ($AllPubs.Count -eq 0) { return }
+
+  $PubByBindingKey = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+  $AmbiguousKeys = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  foreach ($Pub in $AllPubs) {
+    try {
+      $B = Get-WinGetPublicationBinding -Publication $Pub
+      $BKey = ConvertTo-Json -InputObject @($B.Mode, $B.Writer.Kind, [string]$B.Writer.RepositoryId, $B.Writer.ManifestPath, $B.Destination.Kind, [string]$B.Destination.RepositoryId, $B.Destination.ManifestPath, $B.BaseRef) -Compress
+      if ($PubByBindingKey.ContainsKey($BKey)) {
+        if (-not [object]::ReferenceEquals($PubByBindingKey[$BKey], $Pub) -and [string]$PubByBindingKey[$BKey].Id -cne [string]$Pub.Id) {
+          $null = $AmbiguousKeys.Add($BKey)
+        }
+      } else {
+        $PubByBindingKey[$BKey] = $Pub
+      }
+    } catch { $null = $_ }
+  }
+
+  $Logger = if (Get-Command -Name 'New-DumplingsTaskLogger' -ErrorAction Ignore) {
+    New-DumplingsTaskLogger -Context $Owner
+  } else {
+    { param($Message, $Level) Write-Verbose "[$Level] $Message" }
+  }
+
+  foreach ($PlanKey in @($Data['PendingPublicationPlans'].Keys)) {
+    $Plan = $Data['PendingPublicationPlans'][$PlanKey]
+    if ($Plan -isnot [Collections.IDictionary] -or -not $Plan['TargetBinding'] -or -not $Plan['Actions']) { continue }
+    $TB = $Plan['TargetBinding']
+    $BKey = ConvertTo-Json -InputObject @($TB.Mode, $TB.Writer.Kind, [string]$TB.Writer.RepositoryId, $TB.Writer.ManifestPath, $TB.Destination.Kind, [string]$TB.Destination.RepositoryId, $TB.Destination.ManifestPath, $TB.BaseRef) -Compress
+    if ($AmbiguousKeys.Contains($BKey)) {
+      $null = & $Logger "Pending publication plan '$PlanKey' matches multiple bound publications; retaining for manual resolution." 'Warning'
+      continue
+    }
+    if (-not $PubByBindingKey.ContainsKey($BKey)) {
+      $null = & $Logger "Pending publication plan '$PlanKey' has no matching bound publication service; retaining for later recovery." 'Warning'
+      continue
+    }
+    $Publication = $PubByBindingKey[$BKey]
+    $Writer = $Publication.Writer.GetIdentity()
+    $Target = if ($Publication.Config.Mode -ceq 'PullRequest') { $Publication.PullRequest.GetIdentity() } else { $Writer }
+    $BaseRef = [string]$TB.BaseRef
+    $Identifier = [string]$Plan['PackageIdentifier']
+
+    $Claim = Request-WinGetPublicationClaim -Publication $Publication -Task $Owner -Target $Target -Identifier $Identifier -BaseRef $BaseRef
+    if (-not [bool]$Claim['Acquired']) {
+      $null = & $Logger "Deferring pending publication plan '$PlanKey' for '$Identifier'; task '$($Claim.Owner)' owns the destination claim." 'Warning'
+      continue
+    }
+
+    $Destination = if ($Publication.Config.Mode -ceq 'Commit') { $Publication.Writer } else { $Publication.PullRequest }
+    $PlanComplete = $true
+    $LastCommittedSha = $null
+    foreach ($Act in @($Plan['Actions'])) {
+      if ($Act['Status'] -cin $Script:PublicationSettledStatuses) {
+        if ($Publication.Config.Mode -ceq 'Commit' -and -not [string]::IsNullOrWhiteSpace([string]$Act['Commit'])) {
+          $LastCommittedSha = [string]$Act['Commit']
+        }
+        # Crash-safety: ensure a settled action's receipt was persisted before skipping or deleting the plan.
+        $RecVerSettled = if ($Act['Shape'] -ceq 'Remove') { [string]$Act['RemoveVersion'] } else { [string]$Plan['PackageVersion'] }
+        $Reconstructed = [ordered]@{
+          TargetId = $Publication.Id; Mode = $Publication.Config.Mode; PackageIdentifier = $Identifier; PackageVersion = $RecVerSettled
+          Writer = $Writer; Destination = $Target; BaseRef = $BaseRef; ContentHash = [string]$Act['ContentHash']
+          PlanHash = [string]$Act['PlanHash']; Deletions = [string[]]@($Act['Deletions']); ActionShape = [string]$Act['Shape']
+          Branch = [string]$Act['Branch']; BaseCommit = [string]($Act['OriginalHeadSha'] ?? $Act['BaseSha']); Commit = $Act['Commit']
+          PullRequestNumber = $Act['PullRequestNumber']; PullRequestUrl = $Act['PullRequestUrl']
+          Status = [string]$Act['Status']; SourceVersion = [string]$Plan['SourceVersion']; SnapshotId = $Plan['SnapshotId']
+        }
+        $ExistingRec = Get-WinGetPublicationReceipt -Task $Owner -Receipt $Reconstructed
+        if (-not $ExistingRec -or $ExistingRec['Status'] -cnotin $Script:PublicationSettledStatuses) {
+          Save-WinGetPublicationReceipt -Task $Owner -Receipt $Reconstructed
+        }
+        continue
+      }
+      try {
+        if ($Act['Kind'] -ceq 'InPlaceUpdate') {
+          $PrNum = [int]$Act['PullRequestNumber']
+          $Branch = [string]$Act['Branch']
+          $ExpectedTitle = [string]$Act['ExpectedTitle']
+          $Pull = $Publication.PullRequest.GetPullRequest($PrNum)
+          if ($Pull.state -cne 'open' -or $Pull.head.ref -cne $Branch -or $Pull.head.repo.id -ne $Writer.RepositoryId -or $Pull.base.repo.id -ne $Target.RepositoryId -or $Pull.base.ref -cne $BaseRef) {
+            throw "Pending in-place PR #$PrNum is no longer open on expected branch '$Branch'."
+          }
+          $CommitSha = [string]$Act['Commit']
+          if ($Act['Status'] -ceq 'Prepared') {
+            $AddMap = ConvertFrom-PublicationAdditionsBase64 -ActionRecord $Act
+            $DelList = [string[]]@($Act['Deletions'] | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+            $InPlaceChanges = @{ Message = $ExpectedTitle; Additions = $AddMap; Deletions = $DelList; BaseSha = [string]$Act['OriginalHeadSha'] }
+            if ($Pull.head.sha -ceq [string]$Act['OriginalHeadSha']) {
+              # Require a clean candidate-version PR conflict check before any outstanding mutation (never bypassed by Force/IgnorePRCheck).
+              $OpenPrs = Get-WinGetPublicationOpenPullRequests -Publication $Publication -Identifier $Identifier -Logger $Logger -CandidateVersion ([string]$Plan['PackageVersion']) -FailOnSearchError:$true
+              $BlockingPrs = @($OpenPrs.BlockingPullRequests | Where-Object { [int]$_.number -ne $PrNum })
+              if ($BlockingPrs.Count -gt 0) {
+                throw "Pending in-place update for '$Identifier/$($Plan['PackageVersion'])' is blocked by open pull request(s): #$($BlockingPrs.number -join ', #')."
+              }
+              $IpPrefix = (Get-WinGetGitHubPackagePath -PackageIdentifier $Identifier -PackageVersion ([string]$Plan['PackageVersion']) -RootPath $Target.ManifestPath) + '/'
+              $IpDelSet = [Collections.Generic.HashSet[string]]::new([string[]]@($DelList), [StringComparer]::Ordinal)
+              $IpConflictingSelf = @($OpenPrs.SelfPullRequests | Where-Object {
+                  [int]$_.number -ne $PrNum -and
+                  @($_.Files | Where-Object {
+                      $_.filename.StartsWith($IpPrefix, [StringComparison]::Ordinal) -or
+                      ($_.previous_filename -and $_.previous_filename.StartsWith($IpPrefix, [StringComparison]::Ordinal)) -or
+                      $IpDelSet.Contains($_.filename) -or
+                      ($_.previous_filename -and $IpDelSet.Contains($_.previous_filename))
+                    }).Count -gt 0
+                })
+              if ($IpConflictingSelf.Count -gt 0) {
+                throw "Pending in-place update for '$Identifier/$($Plan['PackageVersion'])' conflicts with open self pull request(s): #$($IpConflictingSelf.number -join ', #')."
+              }
+              $CommitSha = $Publication.Writer.Commit($Branch, [string]$Act['OriginalHeadSha'], $InPlaceChanges)
+            } else {
+              # Lost commit response: verify exact commit landed on branch without creating a second commit!
+              $Verified = $Publication.Writer.GetPlanCommit($Branch, $InPlaceChanges)
+              if ([string]::IsNullOrWhiteSpace($Verified) -or $Verified -cne $Pull.head.sha) {
+                throw "Pending in-place PR #$PrNum head '$($Pull.head.sha)' does not match the saved update delta."
+              }
+              $CommitSha = $Verified
+            }
+            $Act['Commit'] = $CommitSha
+            $Act['Status'] = 'AwaitingTitle'
+            $Act.Remove('AdditionsBase64')
+            $Act.Remove('Additions')
+            Save-WinGetPendingPublicationPlan -Task $Owner -PlanKey $PlanKey -Plan $Plan
+          } elseif ($Act['Status'] -ceq 'AwaitingTitle') {
+            if (-not [string]::IsNullOrWhiteSpace($CommitSha) -and $Pull.head.sha -cne $CommitSha) {
+              throw "Pending in-place PR #$PrNum head changed from '$CommitSha' to '$($Pull.head.sha)' before title update."
+            }
+          }
+          if ($Pull.title -cne $ExpectedTitle) {
+            # Check candidate-version PR blockers AND overlapping self PRs before any outstanding title write (never bypassed by Force/IgnorePRCheck).
+            $OpenPrsTitle = Get-WinGetPublicationOpenPullRequests -Publication $Publication -Identifier $Identifier -Logger $Logger -CandidateVersion ([string]$Plan['PackageVersion']) -FailOnSearchError:$true
+            $BlockingPrsTitle = @($OpenPrsTitle.BlockingPullRequests | Where-Object { [int]$_.number -ne $PrNum })
+            if ($BlockingPrsTitle.Count -gt 0) {
+              throw "Pending in-place title update for '$Identifier/$($Plan['PackageVersion'])' is blocked by open pull request(s): #$($BlockingPrsTitle.number -join ', #')."
+            }
+            $TitlePrefix = (Get-WinGetGitHubPackagePath -PackageIdentifier $Identifier -PackageVersion ([string]$Plan['PackageVersion']) -RootPath $Target.ManifestPath) + '/'
+            $TitleDelSet = [Collections.Generic.HashSet[string]]::new([string[]]@($Act['Deletions'] | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) }), [StringComparer]::Ordinal)
+            $TitleConflictingSelf = @($OpenPrsTitle.SelfPullRequests | Where-Object {
+                [int]$_.number -ne $PrNum -and
+                @($_.Files | Where-Object {
+                    $_.filename.StartsWith($TitlePrefix, [StringComparison]::Ordinal) -or
+                    ($_.previous_filename -and $_.previous_filename.StartsWith($TitlePrefix, [StringComparison]::Ordinal)) -or
+                    $TitleDelSet.Contains($_.filename) -or
+                    ($_.previous_filename -and $TitleDelSet.Contains($_.previous_filename))
+                  }).Count -gt 0
+              })
+            if ($TitleConflictingSelf.Count -gt 0) {
+              throw "Pending in-place title update for '$Identifier/$($Plan['PackageVersion'])' conflicts with open self pull request(s): #$($TitleConflictingSelf.number -join ', #')."
+            }
+            $null = $Publication.PullRequest.SetPullRequestTitle($PrNum, $ExpectedTitle)
+          }
+          $Act['Status'] = 'UpdatedPullRequest'
+          $Act.Remove('AdditionsBase64')
+          $Act.Remove('Additions')
+          $ResReceipt = [ordered]@{
+            TargetId = $Publication.Id; Mode = $Publication.Config.Mode; PackageIdentifier = $Identifier; PackageVersion = [string]$Plan['PackageVersion']
+            Writer = $Writer; Destination = $Target; BaseRef = $BaseRef; ContentHash = [string]$Act['ContentHash']
+            PlanHash = [string]$Act['PlanHash']; Branch = $Branch; BaseCommit = [string]$Act['OriginalHeadSha']; Commit = $CommitSha
+            PullRequestNumber = $PrNum; PullRequestUrl = [string]$Pull.html_url; Status = 'UpdatedPullRequest'
+            SourceVersion = [string]$Plan['SourceVersion']; SnapshotId = $Plan['SnapshotId']
+          }
+          $PlanDone = @($Plan['Actions'] | Where-Object { $_['Status'] -cnotin $Script:PublicationSettledStatuses }).Count -eq 0
+          Save-WinGetPublicationStateAtomically -Task $Owner -Receipt $ResReceipt -PlanKey $PlanKey -PendingPlan $(if (-not $PlanDone) { $Plan }) -RemovePendingPlan:$PlanDone
+          if ($Owner.PSObject.Properties['PublicationResults'] -and $null -ne $Owner.PublicationResults) {
+            $Owner.PublicationResults.Add($ResReceipt)
+          }
+        } else {
+          # BranchAction (primary or standalone Remove)
+          $RecVer = if ($Act['Shape'] -ceq 'Remove') { [string]$Act['RemoveVersion'] } else { [string]$Plan['PackageVersion'] }
+          if ($Publication.Config.Mode -ceq 'Commit' -and -not [string]::IsNullOrWhiteSpace($LastCommittedSha) -and $Act['Status'] -ceq 'Prepared' -and [string]::IsNullOrWhiteSpace([string]$Act['Commit'])) {
+            $Act['BaseSha'] = $LastCommittedSha
+            Save-WinGetPendingPublicationPlan -Task $Owner -PlanKey $PlanKey -Plan $Plan
+          }
+          $SavedAdditions = ConvertFrom-PublicationAdditionsBase64 -ActionRecord $Act
+          $SavedDeletions = [string[]]@($Act['Deletions'] | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+          $SavedChanges = @{ Message = [string]$Act['Message']; Additions = $SavedAdditions; Deletions = $SavedDeletions; BaseSha = [string]$Act['BaseSha'] }
+
+          # Reconcile our own already-committed branch or already-opened/merged PR FIRST without overwriting a recorded commit SHA.
+          $RecordedCommitSha = if (-not [string]::IsNullOrWhiteSpace([string]$Act['Commit'])) { [string]$Act['Commit'] } else { $null }
+          $LiveMatchedSha = $null
+          if ($Publication.Writer.PSObject.Methods['GetPlanCommit']) {
+            try {
+              $CandidateSha = $Publication.Writer.GetPlanCommit([string]$Act['Branch'], $SavedChanges)
+              if (-not [string]::IsNullOrWhiteSpace($CandidateSha) -and $CandidateSha -cne [string]$Act['BaseSha']) {
+                $LiveMatchedSha = $CandidateSha
+              }
+            } catch { $null = $_ }
+          }
+          if ($RecordedCommitSha -and $LiveMatchedSha -and $LiveMatchedSha -cne $RecordedCommitSha) {
+            throw "Saved publication branch '$($Act['Branch'])' head '$LiveMatchedSha' conflicts with recorded commit '$RecordedCommitSha'."
+          }
+          $EffectiveCommitSha = if ($RecordedCommitSha) { $RecordedCommitSha } else { $LiveMatchedSha }
+          if (-not $RecordedCommitSha -and $LiveMatchedSha) {
+            $Act['Commit'] = $LiveMatchedSha
+          }
+          $ExistingOwnPr = $null
+          if ($Publication.Config.Mode -ceq 'PullRequest' -and $EffectiveCommitSha -and $Publication.PullRequest.PSObject.Methods['FindPullRequests']) {
+            # Propagate transient FindPullRequests failures so we never falsely settle Unchanged and drop a merged PR receipt!
+            # Require matching writer RepositoryId as well as head SHA so another fork with the same branch name is never mistaken for ours.
+            $OwnPrs = @($Publication.PullRequest.FindPullRequests($Writer.Owner, [string]$Act['Branch'], $BaseRef) | Where-Object {
+                $_.head.sha -ceq $EffectiveCommitSha -and
+                [string]$_.head.repo.id -ceq [string]$Writer.RepositoryId -and
+                ($_.state -ceq 'open' -or $_.merged -or $_.merged_at)
+              })
+            if ($OwnPrs.Count -gt 0) { $ExistingOwnPr = $OwnPrs[0] }
+          }
+
+          if ($ExistingOwnPr) {
+            $OwnStatus = if ($ExistingOwnPr.merged -or $ExistingOwnPr.merged_at) { 'AlreadyPublished' } else { 'Submitted' }
+            $Act['Status'] = $OwnStatus
+            $Act['PullRequestNumber'] = [int]$ExistingOwnPr.number
+            $Act['PullRequestUrl'] = [string]$ExistingOwnPr.html_url
+            $Act.Remove('AdditionsBase64')
+            $Act.Remove('Additions')
+            $OwnReceipt = [ordered]@{
+              TargetId = $Publication.Id; Mode = $Publication.Config.Mode; PackageIdentifier = $Identifier; PackageVersion = $RecVer
+              Writer = $Writer; Destination = $Target; BaseRef = $BaseRef; ContentHash = [string]$Act['ContentHash']
+              PlanHash = [string]$Act['PlanHash']; Deletions = $SavedDeletions; ActionShape = [string]$Act['Shape']
+              Branch = [string]$Act['Branch']; BaseCommit = [string]$Act['BaseSha']; Commit = $EffectiveCommitSha
+              PullRequestNumber = [int]$ExistingOwnPr.number; PullRequestUrl = [string]$ExistingOwnPr.html_url
+              Status = $OwnStatus; SourceVersion = [string]$Plan['SourceVersion']; SnapshotId = $Plan['SnapshotId']
+            }
+            $PlanDone = @($Plan['Actions'] | Where-Object { $_['Status'] -cnotin $Script:PublicationSettledStatuses }).Count -eq 0
+            Save-WinGetPublicationStateAtomically -Task $Owner -Receipt $OwnReceipt -PlanKey $PlanKey -PendingPlan $(if (-not $PlanDone) { $Plan }) -RemovePendingPlan:$PlanDone
+            if ($Owner.PSObject.Properties['PublicationResults'] -and $null -ne $Owner.PublicationResults -and $Act['Shape'] -cne 'Remove') {
+              $Owner.PublicationResults.Add($OwnReceipt)
+            }
+            continue
+          }
+
+          # Standalone Remove with an already-committed branch awaiting its PR: verify the saved deletion set
+          # still matches current upstream files so merging the PR can never leave an orphan locale behind!
+          if ($Act['Shape'] -ceq 'Remove' -and $EffectiveCommitSha -and $Publication.Config.Mode -ceq 'PullRequest') {
+            $CurCheckHead = $Destination.GetHead($BaseRef)
+            $LiveRemFiles = [string[]]@($Destination.ReadVersionFiles($Identifier, [string]$Act['RemoveVersion'], $CurCheckHead.Sha))
+            if ($LiveRemFiles.Count -eq 0) {
+              $Act['Status'] = 'Unchanged'
+              $UnchangedRec = [ordered]@{
+                TargetId = $Publication.Id; Mode = $Publication.Config.Mode; PackageIdentifier = $Identifier; PackageVersion = [string]$Act['RemoveVersion']
+                Writer = $Writer; Destination = $Target; BaseRef = $BaseRef; ContentHash = ''
+                PlanHash = [string]$Act['PlanHash']; Deletions = [string[]]@($Act['Deletions']); ActionShape = 'Remove'
+                Status = 'Unchanged'; SourceVersion = [string]$Plan['SourceVersion']; SnapshotId = $Plan['SnapshotId']
+              }
+              $PlanDone = @($Plan['Actions'] | Where-Object { $_['Status'] -cnotin $Script:PublicationSettledStatuses }).Count -eq 0
+              Save-WinGetPublicationStateAtomically -Task $Owner -Receipt $UnchangedRec -PlanKey $PlanKey -PendingPlan $(if (-not $PlanDone) { $Plan }) -RemovePendingPlan:$PlanDone
+              continue
+            }
+            $SavedRemSet = [Collections.Generic.HashSet[string]]::new([string[]]@($SavedDeletions), [StringComparer]::Ordinal)
+            $LiveRemSet = [Collections.Generic.HashSet[string]]::new([string[]]@($LiveRemFiles), [StringComparer]::Ordinal)
+            if (-not $SavedRemSet.SetEquals($LiveRemSet)) {
+              throw "Committed removal branch '$($Act['Branch'])' deletion set no longer matches current upstream files for '$Identifier/$($Act['RemoveVersion'])'; retaining pending plan for reconciliation."
+            }
+          }
+
+          # Standalone Remove in Prepared without an already-landed commit: propagate ReadVersionFiles failures!
+          if ($Act['Shape'] -ceq 'Remove' -and $Act['Status'] -ceq 'Prepared' -and -not $EffectiveCommitSha) {
+            $CheckSha = if ($Publication.Config.Mode -ceq 'Commit') { [string]$Act['BaseSha'] } else { ($Destination.GetHead($BaseRef)).Sha }
+            $CurrentRemFiles = [string[]]@($Destination.ReadVersionFiles($Identifier, [string]$Act['RemoveVersion'], $CheckSha))
+            if ($CurrentRemFiles.Count -eq 0) {
+              $Act['Status'] = 'Unchanged'
+              $UnchangedRec = [ordered]@{
+                TargetId = $Publication.Id; Mode = $Publication.Config.Mode; PackageIdentifier = $Identifier; PackageVersion = [string]$Act['RemoveVersion']
+                Writer = $Writer; Destination = $Target; BaseRef = $BaseRef; ContentHash = ''
+                PlanHash = [string]$Act['PlanHash']; Deletions = [string[]]@($Act['Deletions']); ActionShape = 'Remove'
+                Status = 'Unchanged'; SourceVersion = [string]$Plan['SourceVersion']; SnapshotId = $Plan['SnapshotId']
+              }
+              $PlanDone = @($Plan['Actions'] | Where-Object { $_['Status'] -cnotin $Script:PublicationSettledStatuses }).Count -eq 0
+              Save-WinGetPublicationStateAtomically -Task $Owner -Receipt $UnchangedRec -PlanKey $PlanKey -PendingPlan $(if (-not $PlanDone) { $Plan }) -RemovePendingPlan:$PlanDone
+              continue
+            }
+            # In PullRequest mode only, refresh BaseSha/Deletions ONLY when branch absence is confirmed via
+            # structured HTTP 404 or explicit ref-not-found text (never matching a version number like 2.0.404.0!).
+            # Keep divergence check outside the lookup catch, and if the existing branch's deletion set is stale
+            # (e.g., upstream added a locale), reject instead of leaving an orphan locale!
+            if ($Publication.Config.Mode -ceq 'PullRequest' -and $Publication.Writer.PSObject.Methods['GetHead']) {
+              $BranchConfirmedAbsent = $false
+              $BranchHead = $null
+              try {
+                $BranchHead = $Publication.Writer.GetHead([string]$Act['Branch'])
+              } catch {
+                $LookupErr = $_
+                $StatusCode = 0
+                for ($Cause = $LookupErr.Exception; $Cause; $Cause = $Cause.InnerException) {
+                  $Resp = ($Cause.PSObject.Properties['Response'])?.Value
+                  $Sc = if ($Resp) { ($Resp.PSObject.Properties['StatusCode'])?.Value }
+                  $Sc = $Sc ?? ($Cause.PSObject.Properties['StatusCode'])?.Value
+                  if ($null -ne $Sc) { $StatusCode = [int]$Sc; break }
+                }
+                $ErrMsg = [string]$LookupErr.Exception.Message
+                if ($StatusCode -eq 404 -or $ErrMsg -match '(?i)(?:git )?ref(?:erence)? not found|404 Not Found|StatusCode:\s*404|\bHTTP 404\b') {
+                  $BranchConfirmedAbsent = $true
+                } else {
+                  throw $LookupErr
+                }
+              }
+              if (-not $BranchConfirmedAbsent) {
+                if ($BranchHead -and $BranchHead.Sha -cne [string]$Act['BaseSha']) {
+                  throw "Removal branch '$($Act['Branch'])' already exists at unexpected commit '$($BranchHead.Sha)'."
+                }
+                $SavedSet = [Collections.Generic.HashSet[string]]::new([string[]]@($SavedDeletions), [StringComparer]::Ordinal)
+                $CurrentSet = [Collections.Generic.HashSet[string]]::new([string[]]@($CurrentRemFiles), [StringComparer]::Ordinal)
+                if (-not $SavedSet.SetEquals($CurrentSet)) {
+                  throw "Removal branch '$($Act['Branch'])' deletion set no longer matches current upstream files for '$Identifier/$($Act['RemoveVersion'])'; retaining pending plan for reconciliation."
+                }
+              } else {
+                $NewRemPlanHash = Get-WinGetPublicationPlanHash -ContentHash '' -Deletions $CurrentRemFiles
+                $Act['BaseSha'] = $CheckSha
+                $Act['Deletions'] = $CurrentRemFiles
+                $Act['PlanHash'] = $NewRemPlanHash
+                Save-WinGetPendingPublicationPlan -Task $Owner -PlanKey $PlanKey -Plan $Plan
+              }
+            } elseif ($Publication.Config.Mode -ceq 'Commit' -and -not (Test-ObjectValueEqual $CurrentRemFiles $SavedDeletions)) {
+              $Act['Deletions'] = $CurrentRemFiles
+              $Act['PlanHash'] = Get-WinGetPublicationPlanHash -ContentHash '' -Deletions $CurrentRemFiles
+              Save-WinGetPendingPublicationPlan -Task $Owner -PlanKey $PlanKey -Plan $Plan
+            }
+          }
+
+          # Require a clean candidate-version PR conflict check (blocking AND ALL overlapping self PRs, including across rename reference deletions!)
+          # Any positively reconciled PR for our own writer+branch+SHA already settled and continued above, so do NOT exclude by branch name here.
+          if ($Publication.Config.Mode -ceq 'PullRequest') {
+            $OpenPrs = Get-WinGetPublicationOpenPullRequests -Publication $Publication -Identifier $Identifier -Logger $Logger -CandidateVersion $RecVer -FailOnSearchError:$true
+            $ActPrefix = (Get-WinGetGitHubPackagePath -PackageIdentifier $Identifier -PackageVersion $RecVer -RootPath $Target.ManifestPath) + '/'
+            $ActDelSet = [Collections.Generic.HashSet[string]]::new([string[]]@($Act['Deletions'] | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) }), [StringComparer]::Ordinal)
+            $CombinedBlockers = [Collections.Generic.List[object]]::new()
+            $CombinedSelf = [Collections.Generic.List[object]]::new()
+            $SeenPrNums = [Collections.Generic.HashSet[int]]::new()
+            foreach ($P in @($OpenPrs.BlockingPullRequests)) { if ($SeenPrNums.Add([int]$P.number)) { $CombinedBlockers.Add($P) } }
+            foreach ($P in @($OpenPrs.SelfPullRequests)) { if ($SeenPrNums.Add([int]$P.number)) { $CombinedSelf.Add($P) } }
+            $ExtraSearchIds = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+            $PlanRefId = [string]$Plan['ReferenceIdentifier']
+            if (-not [string]::IsNullOrWhiteSpace($PlanRefId) -and $PlanRefId -cne $Identifier -and $ActDelSet.Count -gt 0) {
+              $null = $ExtraSearchIds.Add($PlanRefId)
+            }
+            if ($ActDelSet.Count -gt 0) {
+              $TargetRootNorm = ([string]$Target.ManifestPath).Replace('\', '/').Trim('/')
+              foreach ($DelPath in $ActDelSet) {
+                $RelPath = $DelPath.Replace('\', '/').TrimStart('/')
+                if (-not [string]::IsNullOrWhiteSpace($TargetRootNorm)) {
+                  if (-not $RelPath.StartsWith("$TargetRootNorm/", [StringComparison]::Ordinal)) {
+                    throw "Pending publication recovery for '$Identifier/$RecVer' deletes path '$DelPath' outside manifest root '$TargetRootNorm'; retaining plan."
+                  }
+                  $RelPath = $RelPath.Substring($TargetRootNorm.Length + 1)
+                }
+                $Segs = $RelPath.Split('/')
+                # Layout: <initial>/<Publisher>/<PkgPart...>/<Version>/<Filename> -> minimum 5 segments (at least 2 ID parts)
+                $DerivedId = $null
+                if ($Segs.Count -ge 5) {
+                  $CandId = ($Segs[1..($Segs.Count - 3)] -join '.')
+                  $CandVer = $Segs[$Segs.Count - 2]
+                  $CandFile = $Segs[$Segs.Count - 1]
+                  try {
+                    $ExpectedDir = Get-WinGetGitHubPackagePath -PackageIdentifier $CandId -PackageVersion $CandVer -RootPath $TargetRootNorm
+                    $ExpectedFileRe = '\A' + [regex]::Escape($CandId) + '(?:\.installer|\.locale\.[A-Za-z0-9-]+)?\.yaml\z'
+                    if ($DelPath -ceq "$ExpectedDir/$CandFile" -and $CandFile -cmatch $ExpectedFileRe) {
+                      $DerivedId = $CandId
+                    }
+                  } catch { $DerivedId = $null }
+                }
+                if ([string]::IsNullOrWhiteSpace($DerivedId)) {
+                  throw "Pending publication recovery for '$Identifier/$RecVer' deletes path '$DelPath' whose owning package identifier cannot be verified; retaining plan."
+                }
+                if ($DerivedId -cne $Identifier) {
+                  $null = $ExtraSearchIds.Add($DerivedId)
+                }
+              }
+            }
+            foreach ($ExtraId in $ExtraSearchIds) {
+              $RefOpenPrs = Get-WinGetPublicationOpenPullRequests -Publication $Publication -Identifier $ExtraId -Logger $Logger -FailOnSearchError:$true
+              foreach ($P in @($RefOpenPrs.BlockingPullRequests)) {
+                if (-not $SeenPrNums.Add([int]$P.number)) { continue }
+                if (@($P.Files | Where-Object { $ActDelSet.Contains($_.filename) -or ($_.previous_filename -and $ActDelSet.Contains($_.previous_filename)) }).Count -gt 0) {
+                  $CombinedBlockers.Add($P)
+                }
+              }
+              foreach ($P in @($RefOpenPrs.SelfPullRequests)) {
+                if ($SeenPrNums.Add([int]$P.number)) { $CombinedSelf.Add($P) }
+              }
+            }
+            if ($CombinedBlockers.Count -gt 0) {
+              throw "Pending publication recovery for '$Identifier/$RecVer' is blocked by open pull request(s): #$($CombinedBlockers.number -join ', #')."
+            }
+            $ConflictingSelfPrs = @($CombinedSelf | Where-Object {
+                @($_.Files | Where-Object {
+                    $_.filename.StartsWith($ActPrefix, [StringComparison]::Ordinal) -or
+                    ($_.previous_filename -and $_.previous_filename.StartsWith($ActPrefix, [StringComparison]::Ordinal)) -or
+                    $ActDelSet.Contains($_.filename) -or
+                    ($_.previous_filename -and $ActDelSet.Contains($_.previous_filename))
+                  }).Count -gt 0
+              })
+            if ($ConflictingSelfPrs.Count -gt 0) {
+              throw "Pending publication recovery for '$Identifier/$RecVer' conflicts with open self pull request(s): #$($ConflictingSelfPrs.number -join ', #')."
+            }
+          }
+
+          $ActReceipt = [ordered]@{
+            TargetId = $Publication.Id; Mode = $Publication.Config.Mode; PackageIdentifier = $Identifier; PackageVersion = $RecVer
+            Writer = $Writer; Destination = $Target; BaseRef = $BaseRef; ContentHash = [string]$Act['ContentHash']
+            PlanHash = [string]$Act['PlanHash']; Deletions = [string[]]@($Act['Deletions']); ActionShape = [string]$Act['Shape']
+            Branch = [string]$Act['Branch']; BaseCommit = [string]$Act['BaseSha']; Commit = $Act['Commit']
+            Status = [string]$Act['Status']; SourceVersion = [string]$Plan['SourceVersion']; SnapshotId = $Plan['SnapshotId']
+          }
+          $Settled = Invoke-WinGetBranchPlanAction `
+            -Publication $Publication -Task $Owner -Writer $Writer -Target $Target -BaseRef $BaseRef `
+            -ActionRecord $Act -Receipt $ActReceipt -PlanKey $PlanKey -PendingPlan $Plan `
+            -Logger $Logger -PersistReceipt
+          if ($Publication.Config.Mode -ceq 'Commit' -and -not [string]::IsNullOrWhiteSpace([string]$Settled.Commit)) {
+            $LastCommittedSha = [string]$Settled.Commit
+          }
+          if ($Owner.PSObject.Properties['PublicationResults'] -and $null -ne $Owner.PublicationResults -and $Act['Shape'] -cne 'Remove') {
+            $Owner.PublicationResults.Add($Settled)
+          }
+        }
+      } catch {
+        $PlanComplete = $false
+        $null = & $Logger "Failed to resume pending publication action #$($Act.ActionIndex) for '$Identifier': $_" 'Warning'
+        break
+      }
+    }
+    if ($PlanComplete) {
+      Remove-WinGetPendingPublicationPlan -Task $Owner -PlanKey $PlanKey
+    }
+  }
 }
 
 function Get-WinGetPublicationBinding {
@@ -445,12 +1645,17 @@ function Get-WinGetPublicationBinding {
 }
 
 function Complete-WinGetPublicationPullRequest {
-  param ($Publication, [Collections.IDictionary]$Receipt)
+  param (
+    $Publication,
+    [Collections.IDictionary]$Receipt,
+    [string]$Title = "$($Receipt.PackageIdentifier) version $($Receipt.PackageVersion)",
+    [string]$Body = "Update $($Receipt.PackageIdentifier) to $($Receipt.PackageVersion)."
+  )
 
   $Writer = $Receipt.Writer
   # Keep the branch on ambiguous PR failures so the next attempt can reconcile it.
   $PullRequest = $Publication.PullRequest.OpenPullRequest(@{
-      Title = "$($Receipt.PackageIdentifier) version $($Receipt.PackageVersion)"; Body = "Update $($Receipt.PackageIdentifier) to $($Receipt.PackageVersion)."
+      Title = $Title; Body = $Body
       HeadOwner = $Writer.Owner; HeadRepository = $Writer.Repository; HeadBranch = $Receipt.Branch; HeadSha = $Receipt.Commit; BaseRef = $Receipt.BaseRef
     })
   $Receipt.PullRequestNumber = $PullRequest.number
@@ -467,8 +1672,9 @@ function Get-WinGetPublicationReceiptKey {
 
 function Get-WinGetPublicationReceipt {
   param ($Task, [Collections.IDictionary]$Receipt)
-  if ($Task.Config['StateFormat'] -ne 2 -or !$Task.PSObject.Properties['TaskData']) { return }
-  $Data = Get-DumplingsTaskData -Context $Task
+  $Owner = Resolve-WinGetPublicationStateOwner -Task $Task
+  if ($null -eq $Owner) { return }
+  $Data = Get-DumplingsTaskData -Context $Owner
   if ($Data['Publications']) { return $Data.Publications[(Get-WinGetPublicationReceiptKey $Receipt)] }
 }
 
@@ -491,48 +1697,34 @@ function Save-WinGetPublicationReceipt {
   .SYNOPSIS
     Persist a target-scoped receipt without embedding manifest content or providers.
   .PARAMETER Task
-    The owning StateFormat 2 context. Explicit-state views without a data owner do not persist.
+    The owning StateFormat 2 context (or view referencing StateOwner). Diskless children and
+    explicit-state views without a disk-backed owner do not persist.
   .PARAMETER Receipt
     Detached outcome from Invoke-WinGetManifestPublication.
   #>
   [CmdletBinding()]
   param ([Parameter(Mandatory)]$Task, [Parameter(Mandatory)][Collections.IDictionary]$Receipt)
 
-  if ($Task.Config['StateFormat'] -ne 2 -or !$Task.PSObject.Properties['TaskData'] -or $Receipt.Status -in 'Planned', 'ClaimedByAnotherTask') { return }
-  $Preference = Get-Variable DumplingsPreference -Scope Global -ValueOnly -ErrorAction Ignore
-  if (!$Preference -or !$Preference['EnableWrite'] -or $Preference['Dry']) { return }
-  $Data = Get-DumplingsTaskData -Context $Task
-  if (!$Data.Contains('Publications')) { $Data.Publications = [ordered]@{} }
-  $Key = Get-WinGetPublicationReceiptKey $Receipt
-  $Saved = [ordered]@{}
-  foreach ($Name in $Receipt.Keys) { if ($Name -cnotin 'Content', 'OutputPath') { $Saved[$Name] = Copy-Object $Receipt[$Name] } }
-  foreach ($Name in 'Writer', 'Destination') { $Saved[$Name] = ConvertTo-PublicationReceiptIdentity $Receipt[$Name] }
-  if ($Saved.Baseline -and $Saved.Baseline['Identity']) { $Saved.Baseline.Identity = ConvertTo-PublicationReceiptIdentity $Saved.Baseline.Identity }
-  # Keep all historical snapshots, but one confirmed result per route within a
-  # snapshot. A forced re-publication can replace its content without creating
-  # two competing destinations for the same deferred metadata item.
-  if ($Saved['SnapshotId'] -and $Saved.Status -cin 'Submitted', 'AlreadyPublished', 'UpdatedPullRequest', 'ExistingPullRequest', 'Committed', 'Unchanged') {
-    foreach ($OldKey in @($Data.Publications.Keys)) {
-      $Old = $Data.Publications[$OldKey]
-      if ($Old.SnapshotId -ne $Saved.SnapshotId -or $Old.PackageIdentifier -cne $Saved.PackageIdentifier -or $Old.PackageVersion -cne $Saved.PackageVersion) { continue }
-      $OldRoute = Copy-Object $Old
-      $OldRoute.ContentHash = $Saved.ContentHash
-      $OldRoute.PlanHash = $Saved['PlanHash']
-      if ((Get-WinGetPublicationReceiptKey $OldRoute) -ceq $Key -and $OldKey -cne $Key) { $Data.Publications.Remove($OldKey) }
-    }
-  }
-  $Data.Publications[$Key] = $Saved
-  Save-DumplingsTaskData -Context $Task
+  Save-WinGetPublicationStateAtomically -Task $Task -Receipt $Receipt
 }
 
 if (Get-Command -Name Register-DumplingsTaskDeliveryProvider -ErrorAction Ignore) {
   Register-DumplingsTaskDeliveryProvider -Kind 'Publication' -Handlers @{
-    InvokePublication = {
-      param($Publication, $Task, [bool]$Dry, [string]$OutputPath, [bool]$SkipInstallerAnalysis, $Logger)
-      Invoke-WinGetManifestPublication -Publication $Publication -Task $Task -Dry:$Dry -OutputPath $OutputPath -SkipInstallerAnalysis:$SkipInstallerAnalysis -Logger $Logger
+    SelectPublications     = {
+      param($Publications, $Config)
+      Select-WinGetTaskPublications -Publications $Publications -Config $Config
     }
-    SaveReceipt       = { param($Task, $Receipt) Save-WinGetPublicationReceipt -Task $Task -Receipt $Receipt }
+    InvokePublication      = {
+      param($Publication, $Task, [bool]$Dry, [string]$OutputPath, [bool]$SkipInstallerAnalysis, $Logger, [bool]$IsRecovery = $false)
+      Invoke-WinGetManifestPublication -Publication $Publication -Task $Task -Dry:$Dry -OutputPath $OutputPath -SkipInstallerAnalysis:$SkipInstallerAnalysis -IsRecovery:$IsRecovery -Logger $Logger
+    }
+    SaveReceipt            = { param($Task, $Receipt) Save-WinGetPublicationReceipt -Task $Task -Receipt $Receipt }
+    ResumePublicationPlan  = { param($Context) Resume-DumplingsTaskPublicationPlan -Context $Context }
+    GetDestinationClaimKey = {
+      param($Kind, $Owner, $Repository, $RepositoryId, $ManifestPath, $PackageIdentifier, $Mode, $Branch)
+      Get-WinGetDestinationClaimKey -Kind $Kind -Owner $Owner -Repository $Repository -RepositoryId $RepositoryId -ManifestPath $ManifestPath -PackageIdentifier $PackageIdentifier -Mode $Mode -Branch $Branch
+    }
   }
 }
 
-Export-ModuleMember -Function Get-WinGetPublicationContentHash, New-WinGetManifestPublicationDefinition, Invoke-WinGetManifestPublication, Save-WinGetPublicationReceipt, Get-WinGetPublicationBinding
+Export-ModuleMember -Function Get-WinGetPublicationContentHash, New-WinGetManifestPublicationDefinition, Invoke-WinGetManifestPublication, Resume-DumplingsTaskPublicationPlan, Save-WinGetPublicationReceipt, Get-WinGetPublicationBinding

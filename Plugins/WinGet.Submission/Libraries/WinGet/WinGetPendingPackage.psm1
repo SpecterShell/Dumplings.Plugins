@@ -4,34 +4,6 @@
 # prove one added version, optionally removing one older published version.
 # API reference: https://docs.github.com/en/rest/pulls/pulls
 
-function ConvertTo-WinGetPendingPackageFileChange {
-  <#
-  .SYNOPSIS
-    Expand GitHub rename records into their added and removed paths.
-  .DESCRIPTION
-    GitHub can report a version replacement as renames based on file similarity.
-    Normalize discovery and pre-write reads alike. Callers still validate both
-    paths against the permitted package, versions, and complete manifest sets.
-  .PARAMETER File
-    Complete changed-file records returned by the GitHub PR files endpoint.
-  .OUTPUTS
-    File records with filename and status. Each rename emits two records.
-  #>
-  param ([Parameter(Mandatory)][object[]]$File)
-
-  foreach ($Change in $File) {
-    if ($Change.status -ceq 'renamed') {
-      if ([string]::IsNullOrWhiteSpace($Change.previous_filename) -or $Change.previous_filename -ceq $Change.filename) {
-        throw "The renamed file '$($Change.filename)' does not identify a distinct source path."
-      }
-      [pscustomobject]@{ filename = $Change.filename; status = 'added' }
-      [pscustomobject]@{ filename = $Change.previous_filename; status = 'removed' }
-    } else {
-      $Change
-    }
-  }
-}
-
 function Get-WinGetPendingPackageReference {
   <#
   .SYNOPSIS

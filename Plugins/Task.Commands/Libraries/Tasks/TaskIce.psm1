@@ -244,8 +244,13 @@ function Register-DumplingsTaskIce {
     if (-not $PubProvider -or -not $PubProvider.Contains('GetIceBinding')) {
       throw 'No publication Ice delivery provider is registered.'
     }
+    $selectedPublish = if ($PubProvider.Contains('SelectPublications')) {
+      @(& $PubProvider['SelectPublications'] @($publishBindings) $config)
+    } else {
+      @($publishBindings | Where-Object { $null -ne $_ })
+    }
     # TaskStateStore carries Target through both the immutable log and the retry queue.
-    $registeredTarget.PublicationBindings = @(foreach ($publication in @($publishBindings)) {
+    $registeredTarget.PublicationBindings = @(foreach ($publication in $selectedPublish) {
         if ($null -ne $publication) { & $PubProvider['GetIceBinding'] $publication }
       })
     if (!$registeredTarget.PublicationBindings.Count) { $budget = 0 }

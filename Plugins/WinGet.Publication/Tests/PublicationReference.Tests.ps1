@@ -3,8 +3,11 @@
 
 Describe 'Bound publication reference policy' -Tag Unit, Offline {
   BeforeAll {
-    . (Join-Path $PSScriptRoot '../../../Tests/Support/Import-TestPluginSelection.ps1') -Plugin WinGet.Submission
-    Import-Module (Join-Path $PSScriptRoot '../Libraries/WinGetPublicationReference.psm1') -ErrorAction Stop
+    if (-not (Get-Command -Name 'Get-WinGetGitHubPackagePath' -ErrorAction Ignore)) {
+      . (Join-Path $PSScriptRoot '../../../Tests/Support/Import-TestPluginSelection.ps1') -Plugin WinGet.Repository
+    }
+    Import-Module (Join-Path $PSScriptRoot '../Libraries/WinGetPublicationPolicy.psm1') -Force -ErrorAction Stop
+    Import-Module (Join-Path $PSScriptRoot '../Libraries/WinGetPublicationReference.psm1') -Force -ErrorAction Stop
 
     function New-ReferenceContent([string]$Version, [switch]$AdditionalLocale) {
       $Model = New-WinGetManifestModel -PackageIdentifier 'Vendor.Package' -PackageVersion $Version -ManifestVersion '1.12.0' -InstallerDefaults @{} -Installers @(@{

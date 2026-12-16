@@ -344,9 +344,14 @@ function Complete-DumplingsTaskUpdate {
     [Parameter(Mandatory)]$Update,
     [ValidateNotNull()][Collections.IDictionary]$CurrentState = $Update.CandidateState,
     [switch]$RecoverableSubmission,
+    [switch]$SkipSubmit,
+    [switch]$ForceSubmit,
     [AllowNull()][Collections.IDictionary]$SubmissionOptions,
     [DateTimeOffset]$NowUtc = [DateTimeOffset]::UtcNow
   )
+  if ($SkipSubmit -and $ForceSubmit) {
+    throw 'Specify either -SkipSubmit or -ForceSubmit, not both.'
+  }
   if (-not [object]::ReferenceEquals($Context.PendingTaskUpdate, $Update)) { throw 'Task update belongs to another task or has been superseded by a newer check.' }
   if ($Update.Completed) { return }
   if ($Update.TrackingOwner -and (-not [object]::ReferenceEquals($Context.ArtifactOwner, $Update.TrackingOwner) -or $Update.TrackingOwner.IsDisposed)) {
@@ -400,7 +405,9 @@ function Complete-DumplingsTaskUpdate {
         }
       }
 
-      if ($Update.ShouldWrite -or $Update.ShouldMessage -or $Update.ShouldSubmit) {
+      $WillSubmit = if ($SkipSubmit) { $false } elseif ($ForceSubmit) { $true } else { [bool]$Update.ShouldSubmit }
+
+      if ($Update.ShouldWrite -or $Update.ShouldMessage -or $WillSubmit) {
         if ($null -ne $TaskVerConfig -or $MergedVerifications.Count -gt 0) {
           $RawAcq = if ($TaskConfig -is [Collections.IDictionary] -and $TaskConfig.Contains('WinGetInstallerAcquisitionPolicy')) {
             [string]$TaskConfig['WinGetInstallerAcquisitionPolicy']
@@ -442,18 +449,63 @@ function Complete-DumplingsTaskUpdate {
         }
       }
 
-      if ($RecoverableSubmission -and $Context.Config.StateFormat -eq 2 -and $Update.ShouldWrite -and $Update.ShouldSubmit -and
+      if ($RecoverableSubmission -and $Context.Config.StateFormat -eq 2 -and $Update.ShouldWrite -and $WillSubmit -and
         $Global:DumplingsPreference['EnableWrite'] -and $Global:DumplingsPreference['EnableSubmit'] -and !$Global:DumplingsPreference['Dry'] -and
         $Update.LastState.Version -and [ChunkVersion]$Snapshot.Version -gt [ChunkVersion]$Update.LastState.Version) {
-        $LegacyProvider = Get-DumplingsTaskDeliveryProvider -Kind 'Legacy'
-        if (-not $LegacyProvider -or -not $LegacyProvider.Contains('GetRepository')) {
-          throw 'No legacy manifest submission provider is registered.'
+        $EffectiveConfigForIntent = if ($null -ne $SubmissionOptions -and $SubmissionOptions.Count -gt 0) {
+          Get-TaskEffectConfigView -Context $Context -SubmissionOptions $SubmissionOptions
+        } else {
+          $Context.Config
         }
-        $Snapshot.FullSubmissionIntent = [ordered]@{
-          Repository          = & $LegacyProvider['GetRepository'] $Context.Config $true
-          ReferenceIdentifier = $Context.Config['WinGetPackageIdentifier'] ?? $Context.Config['WinGetIdentifier']
-          PackageIdentifier   = Get-PackageTaskIdentifier -Config $Context.Config
-          PackageVersion      = [string]($Snapshot.RealVersion ?? $Snapshot.Version)
+        $IntentServices = Get-TaskUpdateField $Context Services
+        $HasPublishForIntent = $false
+        $IntentPublishBindings = $null
+        if ($IntentServices -is [Collections.Generic.IReadOnlyDictionary[string, object]]) {
+          [object]$FoundIntentPub = $null
+          if ($IntentServices.TryGetValue('publish', [ref]$FoundIntentPub)) {
+            $HasPublishForIntent = $true
+            $IntentPublishBindings = $FoundIntentPub
+          }
+        } elseif ($IntentServices -is [Collections.IDictionary] -and $IntentServices.Contains('publish')) {
+          $HasPublishForIntent = $true
+          $IntentPublishBindings = $IntentServices['publish']
+        }
+        if ($HasPublishForIntent) {
+          $PubProvider = Get-DumplingsTaskDeliveryProvider -Kind 'Publication'
+          if (-not $PubProvider -or -not $PubProvider.Contains('GetIceBinding')) {
+            throw 'No publication delivery provider is registered.'
+          }
+          $SelectedIntentPubs = if ($PubProvider.Contains('SelectPublications')) {
+            @(& $PubProvider['SelectPublications'] @($IntentPublishBindings) $EffectiveConfigForIntent)
+          } else {
+            @($IntentPublishBindings | Where-Object { $null -ne $_ })
+          }
+          if ($SelectedIntentPubs.Count -gt 0) {
+            $Snapshot.FullSubmissionIntent = [ordered]@{
+              PublicationBindings = @(foreach ($Pub in $SelectedIntentPubs) { & $PubProvider['GetIceBinding'] $Pub })
+              ReferenceIdentifier = $EffectiveConfigForIntent['WinGetPackageIdentifier'] ?? $EffectiveConfigForIntent['WinGetIdentifier']
+              PackageIdentifier   = Get-PackageTaskIdentifier -Config $EffectiveConfigForIntent
+              PackageVersion      = [string]($Snapshot.RealVersion ?? $Snapshot.Version)
+              SourceVersion       = [string]$Snapshot.Version
+            }
+            if ($null -ne $SubmissionOptions -and $SubmissionOptions.Count -gt 0) {
+              $Snapshot.FullSubmissionIntent['SubmissionOptions'] = Copy-Object $SubmissionOptions
+            }
+          }
+        } else {
+          $LegacyProvider = Get-DumplingsTaskDeliveryProvider -Kind 'Legacy'
+          if (-not $LegacyProvider -or -not $LegacyProvider.Contains('GetRepository')) {
+            throw 'No legacy manifest submission provider is registered.'
+          }
+          $Snapshot.FullSubmissionIntent = [ordered]@{
+            Repository          = & $LegacyProvider['GetRepository'] $EffectiveConfigForIntent $true
+            ReferenceIdentifier = $EffectiveConfigForIntent['WinGetPackageIdentifier'] ?? $EffectiveConfigForIntent['WinGetIdentifier']
+            PackageIdentifier   = Get-PackageTaskIdentifier -Config $EffectiveConfigForIntent
+            PackageVersion      = [string]($Snapshot.RealVersion ?? $Snapshot.Version)
+          }
+          if ($null -ne $SubmissionOptions -and $SubmissionOptions.Count -gt 0) {
+            $Snapshot.FullSubmissionIntent['SubmissionOptions'] = Copy-Object $SubmissionOptions
+          }
         }
       }
     }
@@ -521,7 +573,7 @@ function Complete-DumplingsTaskUpdate {
       # Submission logs update the state notification in the same queue session.
       Send-DumplingsTaskMessage -Context $Context -FollowLog
     }
-    if ($Update.ShouldSubmit) {
+    if ($WillSubmit) {
       if ($null -ne $SubmissionOptions -and $SubmissionOptions.Count -gt 0) {
         Submit-DumplingsTaskManifest -Context $Context -SubmissionOptions $SubmissionOptions
       } else {

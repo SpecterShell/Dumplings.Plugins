@@ -280,6 +280,22 @@ class WinGetGitHubRepositoryClient : IDisposable {
     return $this.ReadAt($PackageIdentifier, $PackageVersion, $Head)
   }
 
+  [hashtable] GetVersionsAt([string]$PackageIdentifier, [string]$Revision) {
+    $this.AssertSha($Revision)
+    $Path = Get-WinGetGitHubPackagePath -PackageIdentifier $PackageIdentifier
+    $Identity = $this.GetIdentity()
+    $Head = $this.GetCommit($Revision)
+    if ($Head.Sha -cne $Revision) { throw 'GitHub did not return the requested manifest revision.' }
+    $Cache = @{}
+    $Sha = $this.FindPackage($Head.TreeSha, $Path, $Cache)
+    $Versions = $this.ListPackage($Sha, $PackageIdentifier, $Cache)
+    if (!$Versions.Count) { return @{ Status = 'PackageNotFound'; Versions = [string[]]@(); Provenance = $null } }
+    return @{
+      Status = 'Found'; Versions = $Versions
+      Provenance = @{ Identity = $Identity; PackageIdentifier = $PackageIdentifier; Revision = $Head.Sha }
+    }
+  }
+
   [string[]] ReadVersionFiles([string]$PackageIdentifier, [string]$PackageVersion, [string]$Revision) {
     # Establish the complete document set before offering any deletion paths.
     $Result = $this.ReadManifestsAt($PackageIdentifier, $PackageVersion, $Revision)
@@ -628,6 +644,10 @@ class WinGetGitHubRepositoryClient : IDisposable {
   }
 
   [object[]] FindPackagePullRequests([string]$PackageIdentifier, [string]$PackageVersion, [int]$Limit) {
+    return $this.FindPackagePullRequests($PackageIdentifier, $PackageVersion, $Limit, $false)
+  }
+
+  [object[]] FindPackagePullRequests([string]$PackageIdentifier, [string]$PackageVersion, [int]$Limit, [bool]$FailOnTruncation) {
     if ($Limit -lt 1 -or $Limit -gt 100) { throw 'The pull request search limit must be between 1 and 100.' }
     $null = Get-WinGetGitHubPackagePath -PackageIdentifier $PackageIdentifier
     # Titles are search hints only; the caller must check exact changed paths.
@@ -641,6 +661,9 @@ class WinGetGitHubRepositoryClient : IDisposable {
       $null -eq $Search.total_count -or $Search.total_count -lt 0 -or $Search.items -isnot [array] -or
       $Search.items.Count -ne [Math]::Min($Limit, [long]$Search.total_count)) {
       throw 'GitHub returned incomplete package pull request search results.'
+    }
+    if ($FailOnTruncation -and [long]$Search.total_count -gt $Search.items.Count) {
+      throw "GitHub pull request search results for '$PackageIdentifier' were truncated ($($Search.items.Count)/$($Search.total_count)); cannot confirm absence of blocking pull requests."
     }
     # Search hits can become stale between indexing and this read.
     $Seen = [Collections.Generic.HashSet[int]]::new()
@@ -873,11 +896,15 @@ class WinGetGitHubRepositoryReader {
 class WinGetGitHubRepositoryWriter {
   hidden [WinGetGitHubRepositoryClient]$Client
   WinGetGitHubRepositoryWriter([WinGetGitHubRepositoryClient]$Client) { $this.Client = $Client }
+  [hashtable] GetDescriptor() { return $this.Client.GetDescriptor() }
   [hashtable] GetIdentity() { return $this.Client.GetIdentity() }
   [hashtable] GetHead([string]$Reference) { return $this.Client.GetHead($Reference) }
   [bool] IsPlanApplied([string]$Reference, [Collections.IDictionary]$Changes) { return $this.Client.IsPlanApplied($Reference, $Changes) }
   [hashtable] ReadManifestsAt([string]$PackageIdentifier, [string]$PackageVersion, [string]$Revision) {
     return $this.Client.ReadManifestsAt($PackageIdentifier, $PackageVersion, $Revision)
+  }
+  [hashtable] GetVersionsAt([string]$PackageIdentifier, [string]$Revision) {
+    return $this.Client.GetVersionsAt($PackageIdentifier, $Revision)
   }
   [string[]] ReadVersionFiles([string]$PackageIdentifier, [string]$PackageVersion, [string]$Revision) {
     return $this.Client.ReadVersionFiles($PackageIdentifier, $PackageVersion, $Revision)
@@ -896,12 +923,16 @@ class WinGetGitHubRepositoryWriter {
 class WinGetGitHubRepositoryPullRequests {
   hidden [WinGetGitHubRepositoryClient]$Client
   WinGetGitHubRepositoryPullRequests([WinGetGitHubRepositoryClient]$Client) { $this.Client = $Client }
+  [hashtable] GetDescriptor() { return $this.Client.GetDescriptor() }
   [hashtable] GetIdentity() { return $this.Client.GetIdentity() }
   [hashtable] GetHead([string]$Reference) { return $this.Client.GetHead($Reference) }
   [bool] IsPlanApplied([string]$Reference, [Collections.IDictionary]$Changes) { return $this.Client.IsPlanApplied($Reference, $Changes) }
   [hashtable] GetAuthenticatedUser() { return $this.Client.GetAuthenticatedUser() }
   [object[]] FindPackagePullRequests([string]$PackageIdentifier, [string]$PackageVersion, [int]$Limit) {
     return $this.Client.FindPackagePullRequests($PackageIdentifier, $PackageVersion, $Limit)
+  }
+  [object[]] FindPackagePullRequests([string]$PackageIdentifier, [string]$PackageVersion, [int]$Limit, [bool]$FailOnTruncation) {
+    return $this.Client.FindPackagePullRequests($PackageIdentifier, $PackageVersion, $Limit, $FailOnTruncation)
   }
   [object] GetPullRequest([int]$Number) { return $this.Client.GetPullRequest($Number) }
   [object[]] GetPullRequestFiles([int]$Number) { return $this.Client.GetPullRequestFiles($Number) }
@@ -910,6 +941,9 @@ class WinGetGitHubRepositoryPullRequests {
   }
   [hashtable] ReadManifestsAt([string]$PackageIdentifier, [string]$PackageVersion, [string]$Revision) {
     return $this.Client.ReadManifestsAt($PackageIdentifier, $PackageVersion, $Revision)
+  }
+  [hashtable] GetVersionsAt([string]$PackageIdentifier, [string]$Revision) {
+    return $this.Client.GetVersionsAt($PackageIdentifier, $Revision)
   }
   [string[]] ReadVersionFiles([string]$PackageIdentifier, [string]$PackageVersion, [string]$Revision) {
     return $this.Client.ReadVersionFiles($PackageIdentifier, $PackageVersion, $Revision)

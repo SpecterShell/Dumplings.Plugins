@@ -109,6 +109,7 @@ Describe 'Repository-bound manifest publication' -Tag Unit, Offline {
     $Task.Name = 'Another.Task'
     (Invoke-WinGetManifestPublication -Publication $Publication -Task $Task).Status | Should -BeExactly ClaimedByAnotherTask
     $Target.Identity.RepositoryId = 'other-target'
+    $Target.Identity.Owner = 'other-owner'
     (Invoke-WinGetManifestPublication -Publication $Publication -Task $Task).Status | Should -BeExactly Submitted
   }
 
@@ -131,7 +132,9 @@ Describe 'Repository-bound manifest publication' -Tag Unit, Offline {
   It 'persists scoped evidence without raw manifest content or local host paths' {
     $Global:DumplingsPreference = @{ EnableWrite = $true }
     $Task.Config.StateFormat = 2
-    $Task | Add-Member NoteProperty TaskData $null
+    $Task | Add-Member NoteProperty Path $TestDrive -Force
+    $Task | Add-Member NoteProperty ScriptPath (Join-Path $TestDrive 'Script.ps1') -Force
+    $Task | Add-Member NoteProperty TaskData $null -Force
     $Script:ReceiptData = [ordered]@{}
     Mock Get-DumplingsTaskData -ModuleName WinGet.Publication { $Script:ReceiptData }
     Mock Save-DumplingsTaskData -ModuleName WinGet.Publication {}

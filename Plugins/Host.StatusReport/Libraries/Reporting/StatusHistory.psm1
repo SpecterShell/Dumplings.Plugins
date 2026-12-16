@@ -666,12 +666,26 @@ function ConvertTo-SanitizedTelemetryMetadata {
 function Get-StatusNormalizedSnapshot {
   <#
   .SYNOPSIS
-    Normalize and sanitize a raw status snapshot dictionary (v1, v2, or placeholder).
+    Normalize and sanitize a v2 status snapshot dictionary. Rejects pre-v2 or unsanitized snapshots.
   #>
   param (
     [Parameter(Mandatory)][Collections.IDictionary]$Raw,
     [AllowNull()][string]$FallbackRunKey
   )
+
+  $RawSchemaVersion = $null
+  $HasIntegralSchemaVersion = $false
+  if ($Raw.Contains('schemaVersion') -and $null -ne $Raw['schemaVersion']) {
+    $CandidateVer = $Raw['schemaVersion']
+    if ($CandidateVer -is [int] -or $CandidateVer -is [long] -or $CandidateVer -is [int16] -or $CandidateVer -is [byte]) {
+      $RawSchemaVersion = [long]$CandidateVer
+      $HasIntegralSchemaVersion = $true
+    }
+  }
+  # Require integral schemaVersion >= 2 and an actual JSON boolean true sanitized marker.
+  if (-not $HasIntegralSchemaVersion -or $RawSchemaVersion -lt 2 -or -not $Raw.Contains('sanitized') -or ($Raw['sanitized'] -isnot [bool]) -or (-not $Raw['sanitized'])) {
+    throw "Status snapshot must use integral schemaVersion >= 2 with boolean sanitized=true (got schemaVersion=$($Raw['schemaVersion']))."
+  }
 
   $TimestampUtc = Get-StatusReportTimestampUtc -Report $Raw
   $GeneratedAt = if ($Raw.Contains('generatedAt') -and -not [string]::IsNullOrWhiteSpace([string]$Raw['generatedAt'])) {
@@ -689,15 +703,9 @@ function Get-StatusNormalizedSnapshot {
   } elseif (-not [string]::IsNullOrWhiteSpace($FallbackRunKey) -and (Test-DumplingsStatusRunKey -RunKey $FallbackRunKey)) {
     $FallbackRunKey
   } else {
-    New-DumplingsStatusRunKey -TimestampUtc $TimestampUtc -RunId $RunId -RunAttempt $RunAttempt -LocalSuffix 'legacy'
+    New-DumplingsStatusRunKey -TimestampUtc $TimestampUtc -RunId $RunId -RunAttempt $RunAttempt
   }
 
-  $RawSchemaVersion = 1
-  if ($Raw.Contains('schemaVersion') -and $null -ne $Raw['schemaVersion']) {
-    try { $RawSchemaVersion = [int]$Raw['schemaVersion'] } catch { $RawSchemaVersion = 1 }
-  }
-  # Require an actual JSON boolean true so string values like "false" never satisfy the check.
-  $WasSanitized = ($RawSchemaVersion -ge 2) -and $Raw.Contains('sanitized') -and ($Raw['sanitized'] -is [bool]) -and ($Raw['sanitized'] -eq $true)
   $StopReason = if ($Raw.Contains('stopReason') -and -not [string]::IsNullOrWhiteSpace([string]$Raw['stopReason'])) {
     Protect-DumplingsStatusText -Text ([string]$Raw['stopReason']) -MaximumLength 128
   } else {
@@ -716,10 +724,8 @@ function Get-StatusNormalizedSnapshot {
           Protect-DumplingsStatusText -Text ([string]$_) -MaximumLength 128
         })
     }
-    # Historical sanitization policy: pre-v2 unsanitized reports drop raw logs and scrub all remaining strings
-    # so extending public retention never amplifies pre-sanitization credential leaks.
     [string[]]$SanitizedLogs = @()
-    if ($WasSanitized -and $TaskObj.Contains('logs') -and $null -ne $TaskObj['logs']) {
+    if ($TaskObj.Contains('logs') -and $null -ne $TaskObj['logs']) {
       $SanitizedLogs = [string[]]@($TaskObj['logs'] | Where-Object { $null -ne $_ } | ForEach-Object { Protect-DumplingsStatusText -Text ([string]$_) })
     }
     $SanitizedError = if ($TaskObj.Contains('error') -and -not [string]::IsNullOrWhiteSpace([string]$TaskObj['error'])) {

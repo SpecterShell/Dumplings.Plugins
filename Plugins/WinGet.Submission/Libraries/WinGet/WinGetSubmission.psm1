@@ -62,95 +62,6 @@ function Invoke-WinGetSubmissionFailureBranchCleanup {
   Invoke-WinGetSubmissionCandidateBranchCleanup -Logger $Logger -BranchName $BranchName -RepoOwner $OriginRepoOwner -RepoName $OriginRepoName
 }
 
-function New-WinGetSubmissionPlan {
-  <#
-  .SYNOPSIS
-    Build an ordered list of winget-pkgs PR actions enforcing the 4 legal PR shapes.
-  .DESCRIPTION
-    Enforces winget-pkgs's 4 legal PR shapes per pull request:
-      1. Add: add 1 new version
-      2. Remove: remove 1 existing version
-      3. Update: update 1 existing version in place
-      4. AddAndRemove: add 1 new version + remove 1 existing version
-    Never combines Update + Remove or Remove >1 version in a single PR, and enforces
-    MaxRollbackRemovalPullRequests against standalone 'Remove version' PRs.
-  .OUTPUTS
-    Plan object with TargetVersionExists, IsRollback, LatestPublishedVersion,
-    HigherPublishedVersions, Removals, and ordered Actions.
-  #>
-  [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Pure planning helper with no external side effects.')]
-  [OutputType([pscustomobject])]
-  param (
-    [Parameter(Mandatory)][string]$PackageIdentifier,
-    [Parameter(Mandatory)][string]$TargetVersion,
-    [AllowEmptyCollection()][string[]]$PublishedVersions = @(),
-    [AllowEmptyCollection()][string[]]$RemoveVersions = @(),
-    [ValidateRange(0, [int]::MaxValue)][int]$MaxRollbackRemovalPullRequests = 2,
-    [switch]$PackageIsMissing,
-    [switch]$IsIdentifierChange
-  )
-
-  [string[]]$PublishedList = @(if (-not $PackageIsMissing -and -not $IsIdentifierChange) {
-      $PublishedVersions | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Sort-Object -Property { [WinGetVersion]$_ }
-    })
-  $PublishedSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-  foreach ($Ver in $PublishedList) { $null = $PublishedSet.Add($Ver) }
-
-  $TargetVersionExists = $PublishedSet.Contains($TargetVersion)
-  $LatestPublished = if ($PublishedList.Length -gt 0) { $PublishedList[$PublishedList.Length - 1] } else { $null }
-  $IsRollback = $null -ne $LatestPublished -and (([WinGetVersion]$TargetVersion).CompareTo([WinGetVersion]$LatestPublished) -lt 0)
-
-  [string[]]$HigherPublished = @(if ($IsRollback) {
-      $PublishedList | Where-Object { ([WinGetVersion]$_).CompareTo([WinGetVersion]$TargetVersion) -gt 0 } | Sort-Object -Property { [WinGetVersion]$_ } -Descending
-    })
-
-  $RemovalSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-  $CombinedRemovals = [Collections.Generic.List[string]]::new()
-  foreach ($Candidate in (@($RemoveVersions) + @($HigherPublished))) {
-    if ([string]::IsNullOrWhiteSpace($Candidate) -or $Candidate -ceq $TargetVersion) { continue }
-    if ($PublishedSet.Count -gt 0 -and -not $PublishedSet.Contains($Candidate)) { continue }
-    if ($RemovalSet.Add($Candidate)) { $CombinedRemovals.Add($Candidate) }
-  }
-  [string[]]$OrderedRemovals = @($CombinedRemovals | Sort-Object -Property { [WinGetVersion]$_ } -Descending)
-
-  $Actions = [Collections.Generic.List[object]]::new()
-  if (-not $TargetVersionExists) {
-    if ($OrderedRemovals.Length -eq 0) {
-      $Actions.Add([pscustomobject]@{ Shape = 'Add'; PackageIdentifier = $PackageIdentifier; TargetVersion = $TargetVersion; RemoveVersion = $null })
-    } elseif ($OrderedRemovals.Length -eq 1) {
-      $Actions.Add([pscustomobject]@{ Shape = 'AddAndRemove'; PackageIdentifier = $PackageIdentifier; TargetVersion = $TargetVersion; RemoveVersion = $OrderedRemovals[0] })
-    } else {
-      $StandaloneRemovalCount = $OrderedRemovals.Length - 1
-      if ($StandaloneRemovalCount -gt $MaxRollbackRemovalPullRequests) {
-        throw "Refusing to create ${StandaloneRemovalCount} standalone 'Remove version' pull requests for ${PackageIdentifier} (target ${TargetVersion}); exceeds MaxRollbackRemovalPullRequests (${MaxRollbackRemovalPullRequests})."
-      }
-      $Actions.Add([pscustomobject]@{ Shape = 'AddAndRemove'; PackageIdentifier = $PackageIdentifier; TargetVersion = $TargetVersion; RemoveVersion = $OrderedRemovals[0] })
-      for ($i = 1; $i -lt $OrderedRemovals.Length; $i++) {
-        $Actions.Add([pscustomobject]@{ Shape = 'Remove'; PackageIdentifier = $PackageIdentifier; TargetVersion = $null; RemoveVersion = $OrderedRemovals[$i] })
-      }
-    }
-  } else {
-    if ($OrderedRemovals.Length -gt $MaxRollbackRemovalPullRequests) {
-      throw "Refusing to create $($OrderedRemovals.Length) standalone 'Remove version' pull requests for ${PackageIdentifier} (target ${TargetVersion}); exceeds MaxRollbackRemovalPullRequests (${MaxRollbackRemovalPullRequests})."
-    }
-    $Actions.Add([pscustomobject]@{ Shape = 'Update'; PackageIdentifier = $PackageIdentifier; TargetVersion = $TargetVersion; RemoveVersion = $null })
-    foreach ($RemVer in $OrderedRemovals) {
-      $Actions.Add([pscustomobject]@{ Shape = 'Remove'; PackageIdentifier = $PackageIdentifier; TargetVersion = $null; RemoveVersion = $RemVer })
-    }
-  }
-
-  return [pscustomobject]@{
-    PackageIdentifier       = $PackageIdentifier
-    TargetVersion           = $TargetVersion
-    TargetVersionExists     = $TargetVersionExists
-    IsRollback              = $IsRollback
-    LatestPublishedVersion  = $LatestPublished
-    HigherPublishedVersions = $HigherPublished
-    Removals                = $OrderedRemovals
-    Actions                 = [object[]]$Actions.ToArray()
-  }
-}
-
 function Get-WinGetLocalRepoPath {
   <#
   .SYNOPSIS
@@ -241,84 +152,6 @@ function Get-WinGetLocalPackageVersionsStrict {
   if (-not $Versions.Count) { return @{ Status = 'PackageNotFound'; Versions = [string[]]@() } }
   $SortedVersions = [string[]]@($Versions | Sort-Object -Property { [WinGetVersion]$_ } -Stable)
   return @{ Status = 'Found'; Versions = $SortedVersions }
-}
-
-function Get-WinGetPullRequestConflictInfo {
-  <#
-  .SYNOPSIS
-    Classify matching WinGet pull requests for duplicate-submission handling.
-  .DESCRIPTION
-    Pull requests created by the GitHub token owner are always classified as
-    self-authored and never block submission. When a blocking-user list is in
-    use, only other authors in that case-insensitive list block submission.
-    Without a configured list, every other pull request blocks as before.
-  .PARAMETER PullRequest
-    Matching open pull request objects returned by the GitHub search API.
-  .PARAMETER TokenUsername
-    Login associated with the GitHub API token. Matching pull requests are
-    excluded from blocking even if the login also appears in BlockingUsername.
-  .PARAMETER BlockingUsername
-    Optional GitHub logins whose pull requests should block submission.
-  .PARAMETER UseConfiguredBlockingUsers
-    Apply BlockingUsername as an allowlist of blocking authors. Without this
-    switch, all authors other than TokenUsername are considered blocking.
-  .OUTPUTS
-    An object containing SelfPullRequests, BlockingPullRequests,
-    IgnoredPullRequests, and the normalized configured usernames.
-  #>
-  [OutputType([pscustomobject])]
-  param (
-    [Parameter(ValueFromPipeline)]
-    [AllowNull()]
-    [object[]]$PullRequest,
-    [AllowNull()]
-    [string]$TokenUsername,
-    [AllowNull()]
-    [AllowEmptyCollection()]
-    [object[]]$BlockingUsername,
-    [switch]$UseConfiguredBlockingUsers
-  )
-
-  begin {
-    # GitHub logins are case-insensitive, so normalize membership through an
-    # ordinal-ignore-case set while retaining the API objects for diagnostics.
-    $ConfiguredUsers = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    foreach ($Username in @($BlockingUsername)) {
-      if (-not [string]::IsNullOrWhiteSpace([string]$Username)) {
-        $null = $ConfiguredUsers.Add(([string]$Username).Trim())
-      }
-    }
-    $SelfPullRequests = [System.Collections.Generic.List[object]]::new()
-    $BlockingPullRequests = [System.Collections.Generic.List[object]]::new()
-    $IgnoredPullRequests = [System.Collections.Generic.List[object]]::new()
-  }
-
-  process {
-    foreach ($Item in @($PullRequest)) {
-      if ($null -eq $Item) { continue }
-      $Author = [string]$Item.user.login
-
-      # The token owner's PRs are managed after submission and never represent
-      # a competing submission, regardless of the configured blocking list.
-      if (-not [string]::IsNullOrWhiteSpace($TokenUsername) -and $Author -ieq $TokenUsername) {
-        $SelfPullRequests.Add($Item)
-      } elseif (-not $UseConfiguredBlockingUsers -or $ConfiguredUsers.Contains($Author)) {
-        $BlockingPullRequests.Add($Item)
-      } else {
-        $IgnoredPullRequests.Add($Item)
-      }
-    }
-  }
-
-  end {
-    [pscustomobject]@{
-      SelfPullRequests        = $SelfPullRequests.ToArray()
-      BlockingPullRequests    = $BlockingPullRequests.ToArray()
-      IgnoredPullRequests     = $IgnoredPullRequests.ToArray()
-      ConfiguredBlockingUsers = @($ConfiguredUsers | Sort-Object)
-      UsesConfiguredUserList  = [bool]$UseConfiguredBlockingUsers
-    }
-  }
 }
 
 function ConvertTo-WinGetGitHubFileChangeFingerprint {
@@ -561,70 +394,6 @@ function Invoke-WinGetSubmissionCandidateBranchCleanup {
   }
 }
 
-function Test-WinGetInstallerUrlIntersection {
-  <#
-  .SYNOPSIS
-    Test whether two installer collections contain an identical installer URL.
-  .DESCRIPTION
-    Reads InstallerUrl explicitly from dictionary-backed or object-backed
-    installer entries and performs an ordinal set comparison. Compare-Object's
-    -Property adapter cannot read keys from OrderedDictionary instances and
-    therefore incorrectly treats every missing adapted property as equal.
-  .PARAMETER ReferenceInstaller
-    Installer entries from the existing manifest version.
-  .PARAMETER DifferenceInstaller
-    Installer entries from the newly generated manifest version.
-  .OUTPUTS
-    True when at least one non-empty InstallerUrl occurs in both collections;
-    otherwise false.
-  #>
-  [OutputType([bool])]
-  param (
-    [AllowNull()]
-    [object[]]$ReferenceInstaller,
-    [AllowNull()]
-    [object[]]$DifferenceInstaller
-  )
-
-  # URL paths and query strings can be case-sensitive. Compare the authored
-  # manifest values exactly instead of applying culture or URI normalization.
-  $ReferenceUrls = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-  foreach ($Installer in @($ReferenceInstaller)) {
-    if ($null -eq $Installer) { continue }
-
-    # Logical WinGet models normally use ordered dictionaries, while callers
-    # and tests may provide PSCustomObject entries. Read both representations.
-    $InstallerUrl = if ($Installer -is [System.Collections.IDictionary]) {
-      if ($Installer.Contains('InstallerUrl')) { [string]$Installer['InstallerUrl'] }
-    } else {
-      $Property = $Installer.PSObject.Properties['InstallerUrl']
-      if ($null -ne $Property) { [string]$Property.Value }
-    }
-
-    if (-not [string]::IsNullOrWhiteSpace($InstallerUrl)) {
-      $null = $ReferenceUrls.Add($InstallerUrl)
-    }
-  }
-
-  if ($ReferenceUrls.Count -eq 0) { return $false }
-
-  foreach ($Installer in @($DifferenceInstaller)) {
-    if ($null -eq $Installer) { continue }
-    $InstallerUrl = if ($Installer -is [System.Collections.IDictionary]) {
-      if ($Installer.Contains('InstallerUrl')) { [string]$Installer['InstallerUrl'] }
-    } else {
-      $Property = $Installer.PSObject.Properties['InstallerUrl']
-      if ($null -ne $Property) { [string]$Property.Value }
-    }
-
-    if (-not [string]::IsNullOrWhiteSpace($InstallerUrl) -and $ReferenceUrls.Contains($InstallerUrl)) {
-      return $true
-    }
-  }
-
-  return $false
-}
-
 function Invoke-WinGetSubmissionManifestRemoval {
   <#
   .SYNOPSIS
@@ -739,106 +508,34 @@ function Get-WinGetSubmissionRepository {
   return $Repository
 }
 
-function ConvertTo-SubmissionReleaseDate {
-  param ($Time)
-
-  $Culture = [Globalization.CultureInfo]::InvariantCulture
-  $Date = [datetimeoffset]::MinValue
-  if ($Time -is [DateOnly]) { return $Time.ToString('yyyy-MM-dd', $Culture) }
-  if ($Time -is [datetimeoffset] -or $Time -is [datetime]) { return $Time.ToUniversalTime().ToString('yyyy-MM-dd', $Culture) }
-  if ($Time -is [string] -and [datetimeoffset]::TryParse($Time, $Culture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$Date)) {
-    return $Date.ToUniversalTime().ToString('yyyy-MM-dd', $Culture)
-  }
-}
-
-function New-WinGetPublicationManifest {
-  <#
-  .SYNOPSIS
-    Project a candidate release onto a repository's logical manifest baseline.
-  .PARAMETER Task
-    Task context containing candidate state and borrowed installer files.
-  .PARAMETER Manifest
-    Logical baseline from the selected reader. No repository operations occur here.
-  .PARAMETER ManifestVersion
-    Optional authoring policy supplied by the publication instance.
-  .PARAMETER Services
-    Optional installer update services, separate from repository bindings.
-  .PARAMETER SkipInstallerAnalysis
-    Preserve the caller's explicit analysis policy.
-  .PARAMETER Logger
-    Task logger receiving a message and level.
-  .OUTPUTS
-    One updated logical manifest. Candidate installer entries are not mutated.
-  #>
-  [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Projects in-memory data and delegates installer acquisition to the existing updater.')]
-  [CmdletBinding()]
-  param (
-    [Parameter(Mandatory)]$Task,
-    [Parameter(Mandatory)]$Manifest,
-    [string]$ManifestVersion,
-    [Collections.IDictionary]$Services,
-    [switch]$SkipInstallerAnalysis,
-    [switch]$PreserveReleaseNotes,
-    [scriptblock]$Logger = { param($Message, $Level) Write-Verbose "[$Level] $Message" }
-  )
-
-  $Identifier = $Task.Config['WinGetNewPackageIdentifier'] ?? $Task.Config['WinGetNewIdentifier'] ?? $Task.Config['WinGetPackageIdentifier'] ?? $Task.Config['WinGetIdentifier']
-  $Version = $Task.CurrentState.Contains('RealVersion') ? $Task.CurrentState.RealVersion : $Task.CurrentState.Version
-  $Installers = Copy-Object $Task.CurrentState.Installer
-  if ($Task.CurrentState['ReleaseTime']) {
-    $Date = (ConvertTo-SubmissionReleaseDate $Task.CurrentState.ReleaseTime) ?? (throw 'Invalid WinGet ReleaseTime.')
-    foreach ($Installer in $Installers) {
-      $Installer.ReleaseDate = if ($null -eq $Installer['ReleaseDate']) { $Date } else {
-        (ConvertTo-SubmissionReleaseDate $Installer['ReleaseDate']) ?? (throw 'Invalid installer ReleaseDate.')
-      }
-    }
-  }
-  $Options = @{}
-  if ($Task.PSObject.Properties['InstallerFileEvidence']) { $Options.InstallerFileEvidence = $Task.InstallerFileEvidence }
-  if ($Task.PSObject.Properties['InstallerVerifications'] -and $null -ne $Task.InstallerVerifications) { $Options.InstallerVerifications = $Task.InstallerVerifications }
-  if ($Task.Config.Contains('InstallerVerification') -and $null -ne $Task.Config['InstallerVerification']) { $Options.InstallerVerificationConfig = $Task.Config['InstallerVerification'] }
-  if ($Task.PSObject.Properties['Path'] -and -not [string]::IsNullOrWhiteSpace([string]$Task.Path)) { $Options.TaskRootPath = [string]$Task.Path }
-  if ($Task.PSObject.Properties['InstallerSignatureRecords']) { $Options.SignatureTask = $Task }
-  if ($Task.Config.Contains('WinGetInstallerAcquisitionPolicy')) { $Options.InstallerAcquisitionPolicy = $Task.Config['WinGetInstallerAcquisitionPolicy'] }
-  if ($PSBoundParameters.ContainsKey('ManifestVersion')) {
-    $Options.ManifestVersion = Get-WinGetAuthoringManifestVersion -ManifestVersion $ManifestVersion
-  } elseif ($Task.Config.Contains('WinGetManifestVersion')) {
-    $Options.ManifestVersion = Get-WinGetAuthoringManifestVersion -ManifestVersion $Task.Config['WinGetManifestVersion']
-  }
-  $EffectiveServices = @{}
-  $TaskServices = if ($Task.PSObject.Properties['Services']) { $Task.Services } else { $null }
-  if ($TaskServices -is [Collections.IDictionary]) {
-    foreach ($SvcKey in 'WinGet.Download', 'Network.Web', 'WinGet.Update.Parser', 'WinGet.Update.Partial', 'Network.InstallerTracking.SidecarFetcher') {
-      if ($TaskServices.Keys -ccontains $SvcKey) { $EffectiveServices[$SvcKey] = $TaskServices[$SvcKey] }
-    }
-  }
-  if ($Services) {
-    foreach ($SvcKey in $Services.Keys) { $EffectiveServices[$SvcKey] = $Services[$SvcKey] }
-  }
-  if ($EffectiveServices.Count -gt 0) { $Options.Services = $EffectiveServices }
-  if ($SkipInstallerAnalysis) { $null = & $Logger 'Skipping installer analysis while generating WinGet manifests as configured' 'Info' }
-  Update-WinGetManifest -Manifest $Manifest -NewPackageIdentifier $Identifier -PackageVersion $Version -InstallerEntries $Installers -LocaleEntries $Task.CurrentState.Locale -InstallerFiles $Task.InstallerFiles @Options -ReplaceInstallers:$Task.Config['WinGetReplaceMode'] -SkipInstallerAnalysis:$SkipInstallerAnalysis -PreserveReleaseNotes:$PreserveReleaseNotes -Logger $Logger
-}
-
 function Save-TaskReleaseReceipt {
   param($Task, [string]$Identifier, [string]$Version, [long]$PullRequestNumber, [string]$Status = 'Submitted')
 
-  if ($Task.Config['StateFormat'] -ne 2 -or !($Task.PSObject.Properties['SnapshotId'])?.Value -or !$Global:DumplingsPreference['EnableWrite'] -or $Global:DumplingsPreference['Dry']) { return }
-  $data = Get-DumplingsTaskData -Context $Task
+  # Never overwrite the parent snapshot's single legacy receipt slot from a diskless child
+  # or a secondary/overridden package submission (e.g., Bluebeam secondary or Mozilla locales).
+  if ($Task.PSObject.Properties['IsSecondarySubmission'] -and [bool]$Task.IsSecondarySubmission) { return }
+  $Owner = if ($Task.PSObject.Properties['StateOwner']) { $Task.StateOwner } else { $Task }
+  if ($null -eq $Owner) { return }
+  if ($Owner.PSObject.Properties['IsDynamic'] -and [bool]$Owner.IsDynamic) { return }
+  if (-not $Owner.PSObject.Properties['ScriptPath'] -or [string]::IsNullOrWhiteSpace([string]$Owner.ScriptPath)) { return }
+  if (-not $Owner.PSObject.Properties['Path'] -or [string]::IsNullOrWhiteSpace([string]$Owner.Path)) { return }
+  if (-not $Owner.PSObject.Properties['TaskData']) { return }
+  if ($Owner.Config['StateFormat'] -ne 2 -or !($Owner.PSObject.Properties['SnapshotId'])?.Value -or !$Global:DumplingsPreference['EnableWrite'] -or $Global:DumplingsPreference['Dry']) { return }
+  $data = Get-DumplingsTaskData -Context $Owner
   if (!$data.Contains('Submissions')) { $data.Submissions = [ordered]@{} }
   $receipt = [ordered]@{ PackageIdentifier = $Identifier; PackageVersion = $Version; Status = $Status }
   if ($PullRequestNumber -gt 0) {
     $receipt.PullRequestNumber = $PullRequestNumber
-    $Binding = try { Get-WinGetSubmissionRepository -Config $Task.Config -IceBinding } catch [ArgumentException] { $null }
+    $Binding = try { Get-WinGetSubmissionRepository -Config $Owner.Config -IceBinding } catch [ArgumentException] { $null }
     foreach ($item in $data.PendingMetadata) {
-      if ($Binding -and $item.SnapshotId -eq $Task.SnapshotId -and $item.Target.PackageIdentifier -ieq $Identifier -and $item.Target.PackageVersion -ceq $Version -and
+      if ($Binding -and $item.SnapshotId -eq $Owner.SnapshotId -and $item.Target.PackageIdentifier -ieq $Identifier -and $item.Target.PackageVersion -ceq $Version -and
         (Test-ObjectValueEqual -Left $item.Target['Repository'] -Right $Binding)) {
         $item.PullRequestNumber = $PullRequestNumber
       }
     }
   }
-  $data.Submissions["Log_$($Task.SnapshotId)"] = $receipt
-  Save-DumplingsTaskData -Context $Task
+  $data.Submissions["Log_$($Owner.SnapshotId)"] = $receipt
+  Save-DumplingsTaskData -Context $Owner
 }
 
 function Confirm-TaskFullPullRequestAttempt {
@@ -913,16 +610,21 @@ function Send-WinGetManifest {
     if (-not (Test-YamlObject -InputObject $NewPackageIdentifier -Schema (Get-WinGetManifestSchema -ManifestType version).properties.PackageIdentifier)) { throw "The PackageIdentifier `"${NewPackageIdentifier}`" is invalid" }
     [string]$NewPackageVersion = $Task.CurrentState.Contains('RealVersion') ? $Task.CurrentState.RealVersion : $Task.CurrentState.Version
     if (-not (Test-YamlObject -InputObject $NewPackageVersion -Schema (Get-WinGetManifestSchema -ManifestType version).properties.PackageVersion)) { throw "The PackageVersion `"${NewPackageVersion}`" is invalid" }
+    $HistoricalUpdateSetting = if ($Task.Config.Contains('HistoricalUpdate')) { $Task.Config['HistoricalUpdate'] } else { $false }
+    if ($HistoricalUpdateSetting -isnot [bool]) { throw 'HistoricalUpdate must be a boolean.' }
+    $IsHistoricalUpdate = [bool]$HistoricalUpdateSetting
     $FullIntent = $Task.CurrentState['FullSubmissionIntent']
+    $StateOwner = if ($Task.PSObject.Properties['StateOwner']) { $Task.StateOwner } else { $Task }
     if ($FullIntent) {
       $Binding = Get-WinGetSubmissionRepository -Config $Task.Config -IceBinding
+      $OwnerSnapshotId = if ($StateOwner -and $StateOwner.PSObject.Properties['SnapshotId']) { $StateOwner.SnapshotId } else { $null }
       if (!$Global:DumplingsPreference['EnableWrite'] -or !$Global:DumplingsPreference['EnableSubmit'] -or $Global:DumplingsPreference['Dry'] -or
-        !$Task.SnapshotId -or $FullIntent.ReferenceIdentifier -cne $RefPackageIdentifier -or $FullIntent.PackageIdentifier -cne $NewPackageIdentifier -or
+        !$OwnerSnapshotId -or $FullIntent.ReferenceIdentifier -cne $RefPackageIdentifier -or $FullIntent.PackageIdentifier -cne $NewPackageIdentifier -or
         $FullIntent.PackageVersion -cne $NewPackageVersion -or !(Test-ObjectValueEqual -Left $FullIntent.Repository -Right $Binding)) {
         throw 'The saved full submission intent does not match the enabled WinGet profile.'
       }
-      $Data = Get-DumplingsTaskData -Context $Task
-      $ReceiptKey = "Log_$($Task.SnapshotId)"
+      $Data = Get-DumplingsTaskData -Context $StateOwner
+      $ReceiptKey = "Log_${OwnerSnapshotId}"
       $Attempts = $Data['FullSubmissionAttempts']
       if ($Attempt = ${Attempts}?[$ReceiptKey]) {
         $Number = Confirm-TaskFullPullRequestAttempt $Binding $Attempt
@@ -932,17 +634,31 @@ function Send-WinGetManifest {
       }
 
       # A local checkout or fork can lag upstream. Never recover a full PR for an older release.
+      # For renamed identifiers (NewPackageIdentifier != RefPackageIdentifier), confirmed absence
+      # of the new identifier is expected on its first submission. For HistoricalUpdate, never
+      # short-circuit on mere version presence: verify the intended manifest diff instead.
       $Upstream = @{ RepoOwner = $UpstreamRepoOwner; RepoName = $UpstreamRepoName }
       $UpstreamSha = (Get-WinGetGitHubBranch @Upstream -RepoBranch $UpstreamRepoBranch).object.sha
       if (!$UpstreamSha) { throw 'Could not confirm the upstream revision for the saved submission intent.' }
-      $UpstreamVersion = Get-WinGetGitHubPackageVersion @Upstream -PackageIdentifier $NewPackageIdentifier -RepoBranch $UpstreamSha -RootPath $RootPath |
-        Select-Object -Last 1
-      if (!$UpstreamVersion -or [WinGetVersion]$UpstreamVersion -gt [WinGetVersion]$NewPackageVersion) {
-        throw 'The saved submission is older than upstream or the published version could not be confirmed.'
-      }
-      if ($UpstreamVersion -ceq $NewPackageVersion) {
-        Save-TaskReleaseReceipt $Task $NewPackageIdentifier $NewPackageVersion 0 'AlreadyPublished'
-        return
+      $IsIdentifierRename = $NewPackageIdentifier -cne $RefPackageIdentifier
+      $UpstreamVersions = @(Get-WinGetGitHubPackageVersion @Upstream -PackageIdentifier $NewPackageIdentifier -RepoBranch $UpstreamSha -RootPath $RootPath -AllowMissing:($IsIdentifierRename -or $IsHistoricalUpdate))
+      $UpstreamVersion = $UpstreamVersions | Select-Object -Last 1
+      if ($IsHistoricalUpdate) {
+        if ($UpstreamVersions -cnotcontains $NewPackageVersion) {
+          throw "HistoricalUpdate recovery requires exact published version '${NewPackageIdentifier}/${NewPackageVersion}' to exist upstream."
+        }
+      } elseif (-not $UpstreamVersion) {
+        if (-not $IsIdentifierRename) {
+          throw 'The saved submission is older than upstream or the published version could not be confirmed.'
+        }
+      } else {
+        if ([WinGetVersion]$UpstreamVersion -gt [WinGetVersion]$NewPackageVersion) {
+          throw 'The saved submission is older than upstream or the published version could not be confirmed.'
+        }
+        if ($UpstreamVersion -ceq $NewPackageVersion) {
+          Save-TaskReleaseReceipt $Task $NewPackageIdentifier $NewPackageVersion 0 'AlreadyPublished'
+          return
+        }
       }
     }
     $PendingFallbackSetting = Get-WinGetSubmissionOption -Name 'PendingPackageFallback' -TaskConfig $Task.Config
@@ -950,7 +666,7 @@ function Send-WinGetManifest {
     $PendingFallbackEnabled = $PendingFallbackSetting
     $UseExactPublishedSetting = Get-WinGetSubmissionOption -Name 'UseExactPublishedVersionAsReference' -TaskConfig $Task.Config
     if ($null -ne $UseExactPublishedSetting -and $UseExactPublishedSetting -isnot [bool]) { throw 'UseExactPublishedVersionAsReference must be a boolean.' }
-    $UseExactPublishedVersionAsReference = [bool]$UseExactPublishedSetting
+    $UseExactPublishedVersionAsReference = $IsHistoricalUpdate -or [bool]$UseExactPublishedSetting
     $AllowLowerPendingSetting = Get-WinGetSubmissionOption -Name 'AllowLowerVersionPendingPullRequestUpdate' -TaskConfig $Task.Config
     if ($null -ne $AllowLowerPendingSetting -and $AllowLowerPendingSetting -isnot [bool]) { throw 'AllowLowerVersionPendingPullRequestUpdate must be a boolean.' }
     $AllowLowerVersionPendingPullRequestUpdate = [bool]$AllowLowerPendingSetting
@@ -968,7 +684,12 @@ function Send-WinGetManifest {
     $ReferenceSource = $null
     $HasLocalRepo = $LocalRepoPath -and (Test-Path -Path $LocalRepoPath)
     $ReferenceVersions = $null
-    if ($HasLocalRepo) {
+    $UseUpstreamHistoricalBaseline = $FullIntent -and $IsHistoricalUpdate -and $UpstreamSha
+    if ($UseUpstreamHistoricalBaseline) {
+      $ReferenceRevision = $UpstreamSha
+      $ReferenceVersions = $UpstreamVersions
+      $ReferenceSource = 'Upstream'
+    } elseif ($HasLocalRepo) {
       $LocalLookup = Get-WinGetLocalPackageVersionsStrict -PackageIdentifier $RefPackageIdentifier -RootPath $LocalRepoPath
       if ($LocalLookup.Status -ceq 'Found') {
         $ReferenceVersions = $LocalLookup.Versions
@@ -993,7 +714,10 @@ function Send-WinGetManifest {
     $PublishedPackageVersion = $RefPackageVersion
     $PackageIsMissing = -not $RefPackageVersion
     $TargetVersionExists = (-not $PackageIsMissing) -and ($NewPackageIdentifier -ceq $RefPackageIdentifier) -and (@($ReferenceVersions | Where-Object { $_ -ceq $NewPackageVersion }).Count -gt 0)
-    if (-not $RefPackageVersion) {
+    if ($IsHistoricalUpdate) {
+      if ($NewPackageIdentifier -cne $RefPackageIdentifier) { throw 'HistoricalUpdate cannot change PackageIdentifier.' }
+      if (-not $TargetVersionExists) { throw "HistoricalUpdate requires exact published version '${RefPackageIdentifier}/${NewPackageVersion}' to exist." }
+    } elseif (-not $RefPackageVersion) {
       if (-not $PendingFallbackEnabled) { throw "Could not find any version of the package ${RefPackageIdentifier}" }
       if ($NewPackageIdentifier -cne $RefPackageIdentifier) { throw 'Pending-package fallback cannot change the package identifier.' }
       $PendingAction = [string](Get-WinGetSubmissionOption -Name 'PendingPackageAction' -TaskConfig $Task.Config)
@@ -1140,6 +864,13 @@ function Send-WinGetManifest {
             Read-WinGetLocalManifests -PackageIdentifier $RefPackageIdentifier -PackageVersion $NewPackageVersion -RootPath $LocalRepoPath | ConvertFrom-WinGetManifestYaml
           }
         }
+      } elseif ($ReferenceSource -ceq 'Upstream') {
+        $PublishedManifest = Read-WinGetGitHubManifests -PackageIdentifier $RefPackageIdentifier -PackageVersion $ReadPublishedVersion -RepoOwner $UpstreamRepoOwner -RepoName $UpstreamRepoName -RepoBranch $ReferenceRevision -RootPath $RootPath | ConvertFrom-WinGetManifestYaml
+        if ($TargetVersionExists -and -not $PendingReference) {
+          $ExactPublishedManifest = if ($ReadPublishedVersion -ceq $NewPackageVersion) { $PublishedManifest } else {
+            Read-WinGetGitHubManifests -PackageIdentifier $RefPackageIdentifier -PackageVersion $NewPackageVersion -RepoOwner $UpstreamRepoOwner -RepoName $UpstreamRepoName -RepoBranch $ReferenceRevision -RootPath $RootPath | ConvertFrom-WinGetManifestYaml
+          }
+        }
       } else {
         $PublishedManifest = Read-WinGetGitHubManifests -PackageIdentifier $RefPackageIdentifier -PackageVersion $ReadPublishedVersion -RepoOwner $OriginRepoOwner -RepoName $OriginRepoName -RepoBranch $ReferenceRevision -RootPath $RootPath | ConvertFrom-WinGetManifestYaml
         if ($TargetVersionExists -and -not $PendingReference) {
@@ -1159,6 +890,40 @@ function Send-WinGetManifest {
     $null = $NewManifests | Add-WinGetLocalManifests -PackageIdentifier $NewPackageIdentifier -Path $NewManifestsPath
     Test-WinGetManifest -Path $NewManifestsPath
 
+    # Validate option types and historical zero-deletion contract BEFORE dry-mode exit!
+    if ($Task.Config.Contains('RemoveLastVersion') -and $Task.Config.RemoveLastVersion -isnot [bool]) {
+      throw 'Task RemoveLastVersion must be a boolean.'
+    }
+    $ReplacedLocalePaths = [Collections.Generic.List[string]]::new()
+    if (-not $PackageIsMissing -and -not $PendingReference -and $TargetVersionExists -and $null -ne $ExactPublishedManifest) {
+      $NewLocaleSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+      if ($NewManifests -is [Collections.IDictionary] -and $NewManifests.Contains('Locale') -and $NewManifests['Locale'] -is [Collections.IDictionary]) {
+        foreach ($LocKey in $NewManifests['Locale'].Keys) {
+          if (-not [string]::IsNullOrWhiteSpace([string]$LocKey)) { $null = $NewLocaleSet.Add([string]$LocKey) }
+        }
+      }
+      $PublishedLocales = [Collections.Generic.List[string]]::new()
+      if ($ExactPublishedManifest.DefaultLocalization -is [Collections.IDictionary] -and $ExactPublishedManifest.DefaultLocalization.Contains('PackageLocale') -and -not [string]::IsNullOrWhiteSpace([string]$ExactPublishedManifest.DefaultLocalization['PackageLocale'])) {
+        $PublishedLocales.Add([string]$ExactPublishedManifest.DefaultLocalization['PackageLocale'])
+      }
+      if ($null -ne $ExactPublishedManifest.Localizations) {
+        foreach ($PubLoc in @($ExactPublishedManifest.Localizations)) {
+          if ($PubLoc -is [Collections.IDictionary] -and $PubLoc.Contains('PackageLocale') -and -not [string]::IsNullOrWhiteSpace([string]$PubLoc['PackageLocale'])) {
+            $PublishedLocales.Add([string]$PubLoc['PackageLocale'])
+          }
+        }
+      }
+      $SeenStaleLocale = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+      foreach ($PubLocaleTag in $PublishedLocales) {
+        if (-not $NewLocaleSet.Contains($PubLocaleTag) -and $SeenStaleLocale.Add($PubLocaleTag)) {
+          $ReplacedLocalePaths.Add((Get-WinGetGitHubPackagePath -PackageIdentifier $NewPackageIdentifier -PackageVersion $NewPackageVersion -ManifestType locale -Locale $PubLocaleTag -RootPath $RootPath))
+        }
+      }
+      if ($IsHistoricalUpdate -and $ReplacedLocalePaths.Count -gt 0) {
+        throw "HistoricalUpdate cannot delete existing locale file(s): $($ReplacedLocalePaths -join ', ')."
+      }
+    }
+
     # Do not upload manifests in dry mode
     if ($Global:DumplingsPreference['Dry']) {
       $null = & $Logger 'Running in dry mode. Exiting...' 'Info'
@@ -1171,8 +936,11 @@ function Send-WinGetManifest {
     $RemoveLastVersionIsInferred = $false
     $RemoveLastVersionChangeApplied = $false
     $RequestedRemovalVersions = [Collections.Generic.List[string]]::new()
-    if (-not $PackageIsMissing) {
+    if (-not $PackageIsMissing -and -not $IsHistoricalUpdate) {
       if ($Task.Config.Contains('RemoveLastVersion')) {
+        if ($Task.Config.RemoveLastVersion -isnot [bool]) {
+          throw 'Task RemoveLastVersion must be a boolean.'
+        }
         if ($Task.Config.RemoveLastVersion) {
           $RemoveLastVersionReason = 'This task is configured to remove the last version'
           if ($PublishedPackageVersion -cne $NewPackageVersion) { $RequestedRemovalVersions.Add($PublishedPackageVersion) }
@@ -1211,38 +979,11 @@ function Send-WinGetManifest {
       -RemoveVersions ([string[]]$RequestedRemovalVersions.ToArray()) `
       -MaxRollbackRemovalPullRequests $MaxRollbackRemovalPullRequests `
       -PackageIsMissing:$PackageIsMissing `
-      -IsIdentifierChange:($NewPackageIdentifier -cne $RefPackageIdentifier)
+      -IsIdentifierChange:($NewPackageIdentifier -cne $RefPackageIdentifier) `
+      -HistoricalUpdate:$IsHistoricalUpdate
 
     $PrimaryAction = $SubmissionPlan.Actions[0]
     $StandaloneRemovalActions = @($SubmissionPlan.Actions | Where-Object { $_.Shape -ceq 'Remove' })
-
-    # Detect stale published locales on in-place update (#36) and schedule their removal.
-    $ReplacedLocalePaths = [Collections.Generic.List[string]]::new()
-    if (-not $PackageIsMissing -and -not $PendingReference -and $TargetVersionExists -and $null -ne $ExactPublishedManifest) {
-      $NewLocaleSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-      if ($NewManifests -is [Collections.IDictionary] -and $NewManifests.Contains('Locale') -and $NewManifests['Locale'] -is [Collections.IDictionary]) {
-        foreach ($LocKey in $NewManifests['Locale'].Keys) {
-          if (-not [string]::IsNullOrWhiteSpace([string]$LocKey)) { $null = $NewLocaleSet.Add([string]$LocKey) }
-        }
-      }
-      $PublishedLocales = [Collections.Generic.List[string]]::new()
-      if ($ExactPublishedManifest.DefaultLocalization -is [Collections.IDictionary] -and $ExactPublishedManifest.DefaultLocalization.Contains('PackageLocale') -and -not [string]::IsNullOrWhiteSpace([string]$ExactPublishedManifest.DefaultLocalization['PackageLocale'])) {
-        $PublishedLocales.Add([string]$ExactPublishedManifest.DefaultLocalization['PackageLocale'])
-      }
-      if ($null -ne $ExactPublishedManifest.Localizations) {
-        foreach ($PubLoc in @($ExactPublishedManifest.Localizations)) {
-          if ($PubLoc -is [Collections.IDictionary] -and $PubLoc.Contains('PackageLocale') -and -not [string]::IsNullOrWhiteSpace([string]$PubLoc['PackageLocale'])) {
-            $PublishedLocales.Add([string]$PubLoc['PackageLocale'])
-          }
-        }
-      }
-      $SeenStaleLocale = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-      foreach ($PubLocaleTag in $PublishedLocales) {
-        if (-not $NewLocaleSet.Contains($PubLocaleTag) -and $SeenStaleLocale.Add($PubLocaleTag)) {
-          $ReplacedLocalePaths.Add((Get-WinGetGitHubPackagePath -PackageIdentifier $NewPackageIdentifier -PackageVersion $NewPackageVersion -ManifestType locale -Locale $PubLocaleTag -RootPath $RootPath))
-        }
-      }
-    }
 
     # Create a new branch in the origin repo
     # Base the new branch on the origin repository's default branch.
@@ -1363,7 +1104,7 @@ function Send-WinGetManifest {
             # Persist the exact head before POST so a lost response cannot create another PR.
             if (!$Data.Contains('FullSubmissionAttempts')) { $Data.FullSubmissionAttempts = [ordered]@{} }
             $Data.FullSubmissionAttempts[$ReceiptKey] = [ordered]@{ Branch = $NewBranchName; Commit = $NewCommitSha }
-            Save-DumplingsTaskData -Context $Task
+            Save-DumplingsTaskData -Context $StateOwner
           }
           $NewPullRequest = New-WinGetGitHubPullRequest -Title $NewCommitName -Body $NewPullRequestBody -Head "${OriginRepoOwner}:${NewBranchName}" -Base $UpstreamRepoBranch -RepoOwner $UpstreamRepoOwner -RepoName $UpstreamRepoName
           if ($FullIntent) {
@@ -1681,7 +1422,7 @@ function Submit-DumplingsIceMetadata {
   }
   $InstallerValues = [ordered]@{}
   if ($Values.Contains('ReleaseTime')) {
-    $InstallerValues.ReleaseDate = ConvertTo-SubmissionReleaseDate $Values['ReleaseTime']
+    $InstallerValues.ReleaseDate = ConvertTo-WinGetPublicationReleaseDate $Values['ReleaseTime']
     if (-not $InstallerValues.ReleaseDate) { return 'Conflict' }
   }
 

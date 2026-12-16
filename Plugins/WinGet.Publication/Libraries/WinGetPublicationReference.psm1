@@ -19,15 +19,13 @@ function Assert-PublicationReferencePullRequest {
 }
 
 function Get-PublicationReferenceDelta {
-  param ([object[]]$Files, [regex]$FilePattern, [string]$PublishedVersion, [System.Management.Automation.PSModuleInfo]$Normalizer)
+  param ([object[]]$Files, [regex]$FilePattern, [string]$PublishedVersion)
 
   $Paths = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
   $RemovedPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
   $Version = $null
   $RemovedVersion = $null
-  # The legacy submission dependency owns this API-record normalization. Keep
-  # rename interpretation identical without calling the legacy discovery code.
-  $Changes = & $Normalizer { param($InputFiles) ConvertTo-WinGetPendingPackageFileChange -File $InputFiles } $Files
+  $Changes = ConvertTo-WinGetPendingPackageFileChange -File $Files
   foreach ($Change in $Changes) {
     $Match = $FilePattern.Match([string]$Change.filename)
     if (!$Match.Success) { throw 'The pull request contains unrelated or unrecognized files.' }
@@ -107,8 +105,6 @@ function Find-WinGetPublicationReference {
   $Prefix = Get-WinGetGitHubPackagePath -PackageIdentifier $PackageIdentifier -RootPath $Destination.ManifestPath -ErrorAction Stop
   $FilePattern = [regex]::new('\A' + [regex]::Escape($Prefix) + '/(?<Version>[^/]+)/' +
     [regex]::Escape($PackageIdentifier) + '(?:\.installer|\.locale\.[A-Za-z0-9-]+)?\.yaml\z')
-  $Normalizer = Get-Module -Name WinGetPendingPackage | Select-Object -First 1
-  if (!$Normalizer) { throw 'Reference discovery requires the WinGet pending-package file normalizer.' }
 
   $Seen = [Collections.Generic.HashSet[int]]::new()
   $Best = $null
@@ -126,7 +122,7 @@ function Find-WinGetPublicationReference {
       if ($Files.Count -lt 3 -or $Files.Count -ne $PullRequest.changed_files) {
         throw 'The complete multi-file addition could not be established.'
       }
-      $Delta = Get-PublicationReferenceDelta -Files $Files -FilePattern $FilePattern -PublishedVersion $PublishedVersion -Normalizer $Normalizer
+      $Delta = Get-PublicationReferenceDelta -Files $Files -FilePattern $FilePattern -PublishedVersion $PublishedVersion
       $Version = $Delta.Version
       if ($Delta.RemovedPaths.Count) {
         $BaseFiles = [string[]]@($Service.ReadVersionFiles($PackageIdentifier, $Delta.RemovedVersion, $PullRequest.base.sha))
