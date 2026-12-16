@@ -20,7 +20,9 @@ Describe 'Native task context factories' {
     $disk.Config.Skip | Should -BeTrue
     $disk.InvocationSucceeded | Should -BeFalse
     $disk.InvocationSkipped | Should -BeFalse
+    $disk.Logs | Should -Be @('loaded from YAML')
     $disk.PSObject.Properties['ArtifactOwner'] | Should -BeNullOrEmpty
+    $disk.PSObject.Properties['MessageEnabled'] | Should -BeNullOrEmpty
     $disk.PSObject.Methods.Where({ $_.MemberType -eq 'ScriptMethod' }) | Should -BeNullOrEmpty
     $dictionary = [Collections.Generic.Dictionary[string, object]]::new()
     $dictionary.Add('Name', $properties.Name)
@@ -28,6 +30,9 @@ Describe 'Native task context factories' {
     $dictionary.Add('Config', @{})
     $explicit = New-DumplingsSimpleTaskContext -Properties $dictionary
     $explicit.Config.Count | Should -Be 0
+    $explicit.Logs.Count | Should -Be 0
+    $explicit.Logs.Add('isolated simple log')
+    $disk.Logs | Should -Be @('loaded from YAML')
   }
 
   It 'requires a named directory with a script and a dictionary config for <Constructor>' -ForEach @(
@@ -99,6 +104,9 @@ Describe 'Native task context factories' {
     $simple.IsDynamic | Should -BeTrue
     $simple.ParentTask | Should -BeExactly 'Fixture.Parent'
     $simple.Data.Count | Should -Be 3
+    $simple.Logs.Count | Should -Be 0
+    $simple.Logs.Add('dyn log')
+    $simple.Logs | Should -Be @('dyn log')
 
     $pkg = New-DumplingsPackageTaskContext -Properties @{
       Name         = 'Fixture.DynamicPackage#archive-1.0'

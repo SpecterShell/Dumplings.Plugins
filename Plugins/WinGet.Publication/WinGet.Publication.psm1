@@ -149,7 +149,21 @@ function Invoke-WinGetManifestPublication {
   $ReferenceId = $Task.Config['WinGetPackageIdentifier'] ?? $Task.Config['WinGetIdentifier']
   $Identifier = $Task.Config['WinGetNewPackageIdentifier'] ?? $Task.Config['WinGetNewIdentifier'] ?? $ReferenceId
   $Version = $Task.CurrentState.Contains('RealVersion') ? $Task.CurrentState.RealVersion : $Task.CurrentState.Version
-  $Versions = $Publication.Reader.GetVersions($ReferenceId)
+  $ReaderGetVersions = $Publication.Reader.PSObject.Methods['GetVersions']
+  $Versions = if (-not $Dry -and $null -ne $ReaderGetVersions -and @($ReaderGetVersions.OverloadDefinitions | Where-Object { $_ -match ',' }).Count -gt 0) {
+    $Publication.Reader.GetVersions($ReferenceId, @{ AllowUpstreamSync = $true })
+  } else {
+    $Publication.Reader.GetVersions($ReferenceId)
+  }
+  $TraceText = if ($Versions -is [Collections.IDictionary] -and $Versions.Contains('Trace') -and $null -ne $Versions['Trace']) {
+    Format-WinGetRepositoryReadTrace -Trace $Versions['Trace']
+  } else {
+    ''
+  }
+  if ($TraceText) {
+    $null = & $Logger "WinGet baseline resolution ($ReferenceId): $TraceText" 'Verbose'
+  }
+  $TraceSuffix = if ($TraceText) { " ($TraceText)" } else { '' }
   Assert-WinGetPublicationPolicy -Config $Publication.Config
   $PublishedManifest = $null
   $Reference = $null
@@ -168,9 +182,9 @@ function Invoke-WinGetManifestPublication {
     }
   } elseif ($Versions.Status -in 'PackageNotFound', 'MissingLocalRoot' -and $Publication.Config['PendingPackage'] -and $Publication.Config.PendingPackage['Enabled']) {
     $Reference = Find-WinGetPublicationReference -Publication $Publication -PackageIdentifier $ReferenceId -Logger $Logger
-    if (!$Reference) { throw "No trusted pending baseline was found for '$ReferenceId'." }
+    if (!$Reference) { throw "No trusted pending baseline was found for '$ReferenceId'$TraceSuffix." }
   } else {
-    throw "No baseline manifests were found for '$ReferenceId' in publication '$($Publication.Id)'."
+    throw "No baseline manifests were found for '$ReferenceId' in publication '$($Publication.Id)'$TraceSuffix."
   }
   if ($Reference) {
     if ([WinGetVersion]$Version -lt [WinGetVersion]$Reference.PackageVersion) { throw 'The candidate version sorts below the trusted pending baseline.' }
@@ -306,7 +320,12 @@ function Invoke-WinGetManifestPublication {
   if ($Publication.Config.Mode -ceq 'PullRequest') {
     if ($Writer.RepositoryId -cne $Target.RepositoryId) {
       if ([string]::IsNullOrWhiteSpace($Publication.Config['ForkBaseRef'])) { throw 'Fork publication requires ForkBaseRef.' }
-      $null = $Publication.Writer.FastForward($Publication.Config.ForkBaseRef, $Target, $Base.Sha)
+      $WriterFastForward = $Publication.Writer.PSObject.Methods['FastForward']
+      if ($null -ne $WriterFastForward -and @($WriterFastForward.OverloadDefinitions | Where-Object { ($_ -split ',').Count -ge 4 }).Count -gt 0) {
+        $null = $Publication.Writer.FastForward($Publication.Config.ForkBaseRef, $Target, $Base.Sha, $BaseRef)
+      } else {
+        $null = $Publication.Writer.FastForward($Publication.Config.ForkBaseRef, $Target, $Base.Sha)
+      }
       # Keep the pinned target revision used to validate version removals.
     }
     $Branch = "dumplings/$Identifier-$Version-" + $Receipt.PlanHash.Substring(0, 16)

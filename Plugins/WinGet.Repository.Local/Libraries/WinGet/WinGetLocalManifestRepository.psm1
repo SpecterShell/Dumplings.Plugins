@@ -116,10 +116,13 @@ class WinGetLocalRepositoryReader : IDisposable {
   hidden [string]$Root
   hidden [hashtable]$Identity
   hidden [guid]$SnapshotOwner = [guid]::NewGuid()
+  hidden [int]$StaleWarningDays = 0
+  hidden [object]$StalenessLock = [object]::new()
+  hidden [bool]$StalenessChecked = $false
 
   WinGetLocalRepositoryReader([Collections.IDictionary]$Config, [string]$BasePath) {
     foreach ($Key in $Config.get_Keys()) {
-      if ($Key -cnotin 'Path', 'ManifestPath') { throw "Unknown local repository setting '$Key'." }
+      if ($Key -cnotin 'Path', 'ManifestPath', 'StaleWarningDays') { throw "Unknown local repository setting '$Key'." }
     }
     $Path = $Config['Path']
     if ($Path -isnot [string] -or [string]::IsNullOrWhiteSpace($Path)) { throw 'A local repository requires Path.' }
@@ -130,14 +133,81 @@ class WinGetLocalRepositoryReader : IDisposable {
     if ($ManifestPath -match '\A/|//|[<>:"|?*\p{Cc}]|(?:\A|/)(?:\.{1,2}|[^/]*[. ])(?:/|\z)|/\z') {
       throw 'ManifestPath must be relative to the repository and contain no traversal segments.'
     }
+    if ($Config.Contains('StaleWarningDays')) {
+      $RawDays = $Config['StaleWarningDays']
+      if ($null -eq $RawDays -or $RawDays -is [bool] -or
+        -not ($RawDays -is [int] -or $RawDays -is [long] -or $RawDays -is [short] -or $RawDays -is [byte]) -or
+        [long]$RawDays -lt 1 -or [long]$RawDays -gt 36500) {
+        throw 'StaleWarningDays must be an integer between 1 and 36500.'
+      }
+      $this.StaleWarningDays = [int]$RawDays
+    }
     $Path = [IO.Path]::GetFullPath($Path, $BasePath)
     $this.Root = if ($ManifestPath) { [IO.Path]::GetFullPath($ManifestPath, $Path) } else { $Path }
     $this.Identity = @{ Kind = 'Local'; RepositoryId = $Path; Path = $Path; ManifestPath = $ManifestPath }
   }
 
+  [hashtable] GetDescriptor() {
+    if (!$this.Root) { throw [ObjectDisposedException]::new('Local WinGet repository') }
+    return $this.Identity.Clone()
+  }
+
   [hashtable] GetIdentity() {
     if (!$this.Root) { throw [ObjectDisposedException]::new('Local WinGet repository') }
     return $this.Identity.Clone()
+  }
+
+  hidden [void] WarnIfStale() {
+    if ($this.StaleWarningDays -le 0) { return }
+    $Self = $this
+    $Claim = {
+      if ($Self.StalenessChecked) { return $false }
+      $Self.StalenessChecked = $true
+      return $true
+    }
+    $ShouldCheck = if (Get-Command Use-Monitor -ErrorAction Ignore) {
+      Use-Monitor -InputObject $this.StalenessLock -ScriptBlock $Claim
+    } else {
+      [Threading.Monitor]::Enter($this.StalenessLock)
+      try { & $Claim } finally { [Threading.Monitor]::Exit($this.StalenessLock) }
+    }
+    if (-not $ShouldCheck) { return }
+    $RepoPath = [string]$this.Identity.Path
+    if ([string]::IsNullOrWhiteSpace($RepoPath) -or -not (Test-Path -LiteralPath (Join-Path $RepoPath '.git'))) { return }
+    $Proc = $null
+    try {
+      $Psi = [Diagnostics.ProcessStartInfo]::new()
+      $Psi.FileName = 'git'
+      $Psi.UseShellExecute = $false
+      $Psi.RedirectStandardOutput = $true
+      $Psi.RedirectStandardError = $true
+      $Psi.CreateNoWindow = $true
+      $Psi.Environment['GIT_NO_LAZY_FETCH'] = '1'
+      $Psi.Environment['GIT_TERMINAL_PROMPT'] = '0'
+      foreach ($Arg in @('-C', $RepoPath, 'log', '-1', '--format=%ct')) { $null = $Psi.ArgumentList.Add($Arg) }
+      $Proc = [Diagnostics.Process]::Start($Psi)
+      if ($null -eq $Proc) { return }
+      $OutTask = $Proc.StandardOutput.ReadToEndAsync()
+      $ErrTask = $Proc.StandardError.ReadToEndAsync()
+      if (-not $Proc.WaitForExit(5000)) {
+        try { $Proc.Kill($true) } catch { $null = $_ }
+        return
+      }
+      $null = $OutTask.Wait(1000)
+      $null = $ErrTask.Wait(1000)
+      if ($Proc.ExitCode -ne 0) { return }
+      $Epoch = 0L
+      if ([long]::TryParse($OutTask.Result.Trim(), [Globalization.NumberStyles]::Integer, [Globalization.CultureInfo]::InvariantCulture, [ref]$Epoch)) {
+        $AgeDays = ([DateTimeOffset]::UtcNow - [DateTimeOffset]::FromUnixTimeSeconds($Epoch)).TotalDays
+        if ($AgeDays -gt $this.StaleWarningDays) {
+          Write-Warning "Local WinGet repository '$RepoPath' HEAD is $([Math]::Floor($AgeDays)) day(s) old (threshold: $($this.StaleWarningDays) day(s)); run 'git -C `"$RepoPath`" pull' to refresh."
+        }
+      }
+    } catch {
+      $null = $_
+    } finally {
+      if ($null -ne $Proc) { $Proc.Dispose() }
+    }
   }
 
   hidden [IO.DirectoryInfo] Directory([string]$Path) {
@@ -163,17 +233,22 @@ class WinGetLocalRepositoryReader : IDisposable {
     return $Item
   }
 
+  [hashtable] GetVersions([string]$PackageIdentifier, [Collections.IDictionary]$Options) {
+    return $this.GetVersions($PackageIdentifier)
+  }
+
   [hashtable] GetVersions([string]$PackageIdentifier) {
     $RepositoryIdentity = $this.GetIdentity()
     $null = Get-WinGetLocalPackagePath -PackageIdentifier $PackageIdentifier
     if (!$this.Directory($this.Root)) { return @{ Status = 'MissingLocalRoot'; Versions = [string[]]@(); Provenance = $null } }
+    $this.WarnIfStale()
     $Package = $this.Package($PackageIdentifier)
     if (!$Package) { return @{ Status = 'PackageNotFound'; Versions = [string[]]@(); Provenance = $null } }
     $Versions = @(foreach ($Entry in (Get-ChildItem -LiteralPath $Package.FullName -Directory -Force -ErrorAction Stop)) {
         # A child namespace for a longer identifier is not a release directory.
         $null = $this.Directory($Entry.FullName)
         $Files = @(Get-WinGetLocalManifests -PackageIdentifier $PackageIdentifier -Path $Entry.FullName)
-        if ($Files.Name -ccontains "${PackageIdentifier}.yaml") { $Entry.Name }
+        if ($Files.Count -and (@($Files | ForEach-Object Name) -ccontains "${PackageIdentifier}.yaml")) { $Entry.Name }
         elseif ($Files.Count) { throw "Incomplete local manifest set for '$PackageIdentifier' in '$($Entry.Name)'." }
       })
     if (!$Versions.Count) { return @{ Status = 'PackageNotFound'; Versions = [string[]]@(); Provenance = $null } }
@@ -204,6 +279,7 @@ class WinGetLocalRepositoryReader : IDisposable {
     }
     $null = Get-WinGetLocalPackagePath -PackageIdentifier $PackageIdentifier -PackageVersion $PackageVersion
     if (!$this.Directory($this.Root)) { return @{ Status = 'MissingLocalRoot'; Documents = $null; Provenance = $null } }
+    $this.WarnIfStale()
     $Package = $this.Package($PackageIdentifier)
     if (!$Package) { return @{ Status = 'PackageNotFound'; Documents = $null; Provenance = $null } }
     $Version = $this.Directory([IO.Path]::Combine($Package.FullName, $PackageVersion))

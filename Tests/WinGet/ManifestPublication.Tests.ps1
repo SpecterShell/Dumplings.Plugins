@@ -4,6 +4,9 @@
 BeforeAll {
   . (Join-Path $PSScriptRoot '../Support/Import-TestPluginSelection.ps1') -Plugin Task.Package
   Import-Module (Join-Path $PSScriptRoot '../../Plugins/WinGet.Publication/WinGet.Publication.psm1') -Force
+  Import-Module (Join-Path $PSScriptRoot '../../Plugins/WinGet.Repository.Local/Libraries/WinGet/WinGetLocalManifestRepository.psm1') -Global -ErrorAction Stop
+  Import-Module (Join-Path $PSScriptRoot '../../Plugins/WinGet.Repository.GitHub/WinGet.Repository.GitHub.psm1') -Global -ErrorAction Stop
+  Import-Module (Join-Path $PSScriptRoot '../../Plugins/WinGet.Repository.ReadChain/WinGet.Repository.ReadChain.psm1') -Global -ErrorAction Stop
   function New-TestRepository {
     param([string]$Id, [string]$Owner)
     $Service = [pscustomobject]@{
@@ -142,5 +145,64 @@ Describe 'Repository-bound manifest publication' -Tag Unit, Offline {
     $Saved.Contains('OutputPath') | Should -BeFalse
     $Saved.Baseline.Identity.RepositoryId | Should -Match '^sha256:[0-9a-f]{64}$'
     ($Saved | ConvertTo-Json -Depth 12) | Should -Not -Match 'host-private'
+  }
+
+  It 'performs zero POST or PATCH mutations during -Dry even through a real ReadChain with SyncUpstream: true and valid token' {
+    $MissingLocal = Join-Path $TestDrive 'missing-winget-pkgs'
+    $Cred = [pscustomobject]@{}
+    $Cred | Add-Member ScriptMethod GetToken { ConvertTo-SecureString 'synthetic-dry-token' -AsPlainText -Force }
+    $Attempts = [Collections.Concurrent.ConcurrentDictionary[string, object]]::new([StringComparer]::Ordinal)
+
+    $Local = & (Get-Module WinGetLocalManifestRepository) { param($p) [WinGetLocalRepositoryReader]::new(@{ Path = $p; ManifestPath = 'manifests' }, $p) } $MissingLocal
+    $GhClient = & (Get-Module WinGet.Repository.GitHub) { param($c, $a) [WinGetGitHubRepositoryClient]::new(@{ Owner = 'SpecterShell'; Repository = 'winget-pkgs'; Ref = 'master'; ManifestPath = 'manifests'; SyncUpstream = $true }, $c, $a) } $Cred $Attempts
+    $GhReader = & (Get-Module WinGet.Repository.GitHub) { param($cl) [WinGetGitHubRepositoryReader]::new($cl) } $GhClient
+    $Chain = & (Get-Module WinGet.Repository.ReadChain) {
+      param($a, $b)
+      [WinGetRepositoryReadChain]::new(@($a, $b), @{ ListingMode = 'FirstFound'; FallbackOn = @('MissingLocalRoot', 'PackageNotFound', 'VersionNotFound') })
+    } $Local $GhReader
+
+    try {
+      $Script:DryMutations = [Collections.Generic.List[string]]::new()
+      Mock -ModuleName Network.GitHub Initialize-GitHubApiRequest { throw 'Real GitHub transport is disabled in manifest publication tests.' }
+      $DryReply = {
+        param($Uri, $Method)
+        if ($Method -cin 'Post', 'Patch', 'Put', 'Delete') {
+          $Script:DryMutations.Add("$Method $Uri")
+          throw "Mutation forbidden during dry run: $Method $Uri"
+        }
+        if ($Uri -eq 'https://api.github.com/repos/SpecterShell/winget-pkgs') {
+          return [pscustomobject]@{ id = 101; full_name = 'SpecterShell/winget-pkgs'; fork = $true; parent = [pscustomobject]@{ id = 202; full_name = 'microsoft/winget-pkgs'; owner = [pscustomobject]@{ login = 'microsoft' } } }
+        }
+        if ($Uri -like 'https://api.github.com/repos/SpecterShell/winget-pkgs/commits/*') {
+          return [pscustomobject]@{ sha = ('1' * 40); commit = [pscustomobject]@{ tree = [pscustomobject]@{ sha = ('2' * 40) } } }
+        }
+        if ($Uri -eq "https://api.github.com/repos/SpecterShell/winget-pkgs/git/trees/$('2' * 40)") {
+          return [pscustomobject]@{ truncated = $false; tree = @([pscustomobject]@{ path = 'manifests'; type = 'tree'; sha = ('3' * 40); mode = '040000' }) }
+        }
+        if ($Uri -like 'https://api.github.com/repos/SpecterShell/winget-pkgs/git/trees/*') {
+          return [pscustomobject]@{ truncated = $false; tree = @() }
+        }
+        throw "Unexpected call: $Method $Uri"
+      }
+      Mock Invoke-GitHubApi $DryReply
+      Mock -ModuleName WinGet.Repository.GitHub Invoke-GitHubApi $DryReply
+      Mock -ModuleName WinGet.Publication Invoke-GitHubApi $DryReply
+
+      $Publication.Reader = $Chain
+      $LoggedLines = [Collections.Generic.List[string]]::new()
+      {
+        Invoke-WinGetManifestPublication -Publication $Publication -Task $Task -Dry -Logger {
+          param($Msg, $Level)
+          $LoggedLines.Add("[$Level] $Msg")
+          'noisy-stdout-must-not-leak'
+        }
+      } | Should -Throw '*Local(missing-winget-pkgs)=MissingLocalRoot -> GitHub(SpecterShell/winget-pkgs@master)=PackageNotFound*'
+      $Script:DryMutations.Count | Should -Be 0
+      ($LoggedLines -join "`n") | Should -Match 'WinGet baseline resolution'
+    } finally {
+      $Chain.Dispose()
+      $GhClient.Dispose()
+      $Local.Dispose()
+    }
   }
 }

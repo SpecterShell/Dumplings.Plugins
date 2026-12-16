@@ -21,7 +21,7 @@ if ($Listing.Status -cne 'Found') { throw 'No package versions were found.' }
 $Baseline = $Reader.ReadManifests($PackageIdentifier, $Listing.Versions[-1], $Listing.Snapshot)
 ```
 
-A listing snapshot retains source order, membership, and each reader's revision evidence. A pinned read does not substitute another source after a failure or discover a source that became available later. Local files can still change between listing and reading. Direct Core hosts use `New-WinGetRepositoryReadChainDefinition`.
+A listing snapshot retains source order, membership, and each reader's revision evidence. A pinned read does not substitute another source after a failure or discover a source that became available later. Local files can still change between listing and reading. Every `GetVersions` and `ReadManifests` result also includes a scalar-only `Trace` array (`Index`, `Kind`, `Source`, `Status`, `Revision`) constructed without extra network calls; format it for diagnostics with `Format-WinGetRepositoryReadTrace` from [WinGet.Repository](../WinGet.Repository/README.md). Direct Core hosts use `New-WinGetRepositoryReadChainDefinition`.
 
 ## License
 

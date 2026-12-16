@@ -7,15 +7,19 @@ class WinGetGitHubRepositoryClient : IDisposable {
   hidden [string]$Repository
   hidden [string]$Ref
   hidden [string]$ManifestPath
+  hidden [bool]$SyncUpstream = $false
   hidden [string]$Endpoint
   hidden [long]$RepositoryId
+  hidden [bool]$MetadataLoaded = $false
+  hidden [bool]$IsFork = $false
+  hidden [object]$ForkParent = $null
   hidden [guid]$SnapshotOwner = [guid]::NewGuid()
   hidden [object]$Credential
   hidden [Collections.Concurrent.ConcurrentDictionary[string, object]]$SyncAttempts
 
   WinGetGitHubRepositoryClient([Collections.IDictionary]$Config, [object]$TokenProvider, [Collections.Concurrent.ConcurrentDictionary[string, object]]$SyncAttempts) {
     foreach ($Key in $Config.get_Keys()) {
-      if ($Key -cnotin 'Owner', 'Repository', 'Ref', 'ManifestPath') { throw "Unknown GitHub repository setting '$Key'." }
+      if ($Key -cnotin 'Owner', 'Repository', 'Ref', 'ManifestPath', 'SyncUpstream') { throw "Unknown GitHub repository setting '$Key'." }
     }
     $ConfiguredOwner = $Config['Owner']
     $ConfiguredRepository = $Config['Repository']
@@ -25,6 +29,16 @@ class WinGetGitHubRepositoryClient : IDisposable {
     }
     $this.Ref = $Config['Ref']
     if ($Config.Contains('Ref')) { $this.AssertRef($this.Ref) }
+    if ($Config.Contains('SyncUpstream')) {
+      $ConfiguredSync = $Config['SyncUpstream']
+      if ($ConfiguredSync -isnot [bool]) { throw 'GitHub repository SyncUpstream must be a Boolean.' }
+      $this.SyncUpstream = $ConfiguredSync
+    }
+    if ($this.SyncUpstream) {
+      if ([string]::IsNullOrWhiteSpace($this.Ref) -or $this.Ref -imatch '\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z' -or $this.Ref -ilike 'refs/*') {
+        throw 'GitHub repository SyncUpstream requires an explicit unqualified branch Ref.'
+      }
+    }
     $Root = $Config['ManifestPath']
     if ($Root -isnot [string]) { throw 'A GitHub repository requires ManifestPath, which may be empty.' }
     if ($Root -ceq '.') { $Root = '' }
@@ -84,7 +98,18 @@ class WinGetGitHubRepositoryClient : IDisposable {
       throw 'GitHub did not resolve the configured repository identity.'
     }
     $this.RepositoryId = $Metadata.id
+    $this.MetadataLoaded = $true
+    $this.IsFork = ($Metadata.PSObject.Properties['fork']?.Value -is [bool] -and [bool]$Metadata.PSObject.Properties['fork'].Value)
+    $this.ForkParent = ($Metadata.PSObject.Properties['parent'])?.Value
     return $Metadata
+  }
+
+  [hashtable] GetDescriptor() {
+    if (!$this.Credential) { throw [ObjectDisposedException]::new('GitHub WinGet repository') }
+    return @{
+      Kind = 'GitHub'; Owner = $this.Owner; Repository = $this.Repository
+      Ref = $this.Ref; ManifestPath = $this.ManifestPath
+    }
   }
 
   [hashtable] GetIdentity() {
@@ -201,9 +226,25 @@ class WinGetGitHubRepositoryClient : IDisposable {
   }
 
   [hashtable] GetVersions([string]$PackageIdentifier) {
+    return $this.GetVersions($PackageIdentifier, $null)
+  }
+
+  [hashtable] GetVersions([string]$PackageIdentifier, [Collections.IDictionary]$Options) {
     $Path = Get-WinGetGitHubPackagePath -PackageIdentifier $PackageIdentifier
-    $Identity = $this.GetIdentity()
-    $Head = $this.GetCommit($this.Ref)
+    $AllowSync = $false
+    if ($null -ne $Options -and $Options.Contains('AllowUpstreamSync')) {
+      $RawAllow = $Options['AllowUpstreamSync']
+      if ($RawAllow -is [bool] -and $RawAllow) { $AllowSync = $true }
+    }
+    $Head = $null
+    if ($this.SyncUpstream -and $AllowSync) {
+      $null = $this.SyncUpstreamOnce()
+      $Identity = $this.GetIdentity()
+      $Head = $this.GetHead($this.Ref)
+    } else {
+      $Identity = $this.GetIdentity()
+      $Head = $this.GetCommit($this.Ref)
+    }
     $Cache = @{}
     $Sha = $this.FindPackage($Head.TreeSha, $Path, $Cache)
     $Versions = $this.ListPackage($Sha, $PackageIdentifier, $Cache)
@@ -445,21 +486,98 @@ class WinGetGitHubRepositoryClient : IDisposable {
     return $Sha
   }
 
+  hidden [hashtable] GetForkSyncEntry([long]$RepoId, [string]$Branch) {
+    $Key = "fork-sync:${RepoId}:${Branch}"
+    return $this.SyncAttempts.GetOrAdd($Key, [hashtable]@{
+        MergeResult = $null; MergeError = $null; ParentRepositoryId = 0L; ParentBranch = $null
+        FastForwards = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+      })
+  }
+
+  hidden [string] SyncUpstreamOnce() {
+    if (!$this.MetadataLoaded) { $null = $this.ReadRepositoryMetadata() }
+    $Parent = $this.ForkParent
+    $ParentId = if ($null -ne $Parent) { [long](($Parent.PSObject.Properties['id'])?.Value ?? 0L) } else { 0L }
+    if (!$this.IsFork -or $ParentId -le 0 -or $ParentId -eq $this.RepositoryId) {
+      throw 'GitHub repository SyncUpstream requires a fork repository with an upstream parent.'
+    }
+    $Entry = $this.GetForkSyncEntry($this.RepositoryId, $this.Ref)
+    $Operation = { $this.ExecuteMergeUpstream($Entry, $Parent, $ParentId) }
+    if (Get-Command Use-Monitor -ErrorAction Ignore) { return (Use-Monitor -InputObject $Entry -ScriptBlock $Operation) }
+    [Threading.Monitor]::Enter($Entry)
+    try { return (& $Operation) } finally { [Threading.Monitor]::Exit($Entry) }
+  }
+
+  hidden [string] ExecuteMergeUpstream([hashtable]$Entry, [object]$Parent, [long]$ParentId) {
+    if ($Entry.MergeError) { throw $Entry.MergeError }
+    if ($Entry.MergeResult) { return $Entry.MergeResult }
+    # Reserve before I/O so a failed or interrupted merge cannot be repeated.
+    $Entry.MergeError = [InvalidOperationException]::new('The one-time upstream fork synchronization did not complete.')
+    try {
+      $null = $this.GetHead($this.Ref)
+      $Resp = $this.Request("$($this.Endpoint)/merge-upstream", 'Post', @{ branch = $this.Ref }, 0)
+      $VerifiedParentBranch = $null
+      $RawBaseBranch = if ($null -ne $Resp) { [string](($Resp.PSObject.Properties['base_branch'])?.Value ?? '') } else { '' }
+      $ColonIndex = $RawBaseBranch.IndexOf(':')
+      if ($ColonIndex -gt 0 -and $ColonIndex -lt ($RawBaseBranch.Length - 1)) {
+        $RespOwner = $RawBaseBranch.Substring(0, $ColonIndex)
+        $RespBranch = $RawBaseBranch.Substring($ColonIndex + 1)
+        $ParentOwnerObj = ($Parent.PSObject.Properties['owner'])?.Value
+        $ParentOwnerLogin = if ($null -ne $ParentOwnerObj) { [string](($ParentOwnerObj.PSObject.Properties['login'])?.Value ?? '') } else { '' }
+        $ParentFullName = [string](($Parent.PSObject.Properties['full_name'])?.Value ?? '')
+        $OwnerMatches = ($ParentOwnerLogin -and $RespOwner -ieq $ParentOwnerLogin) -or
+          ($ParentFullName -and $ParentFullName.StartsWith("$RespOwner/", [StringComparison]::OrdinalIgnoreCase))
+        if ($OwnerMatches -and -not [string]::IsNullOrWhiteSpace($RespBranch)) {
+          $VerifiedParentBranch = $RespBranch
+        }
+      }
+      $Entry.ParentRepositoryId = $ParentId
+      $Entry.ParentBranch = $VerifiedParentBranch
+      $Entry.MergeResult = 'Synced'
+      $Entry.MergeError = $null
+    } catch {
+      $Ex = $_.Exception
+      $Entry.MergeError = $Ex
+      if ([WinGetGitHubRepositoryClient]::IsMergeUpstreamBenignRefusal($Ex)) {
+        $Entry.MergeResult = 'Skipped'
+        $Entry.MergeError = $null
+        Write-Warning "GitHub could not merge upstream into '$($this.Owner)/$($this.Repository):$($this.Ref)'; continuing with current fork state for this run."
+      } else {
+        throw
+      }
+    }
+    return $Entry.MergeResult
+  }
+
   [string] FastForward([string]$Reference, [Collections.IDictionary]$Upstream, [string]$BaseCommit) {
+    $UpstreamBranch = if ($null -ne $Upstream -and $Upstream.Contains('Ref')) { [string]$Upstream['Ref'] } else { '' }
+    return $this.FastForward($Reference, $Upstream, $BaseCommit, $UpstreamBranch)
+  }
+
+  [string] FastForward([string]$Reference, [Collections.IDictionary]$Upstream, [string]$BaseCommit, [string]$UpstreamBranch) {
     $this.AssertRef($Reference)
     $this.AssertSha($BaseCommit)
     $Identity = $this.GetIdentity()
     if ($Upstream['Kind'] -cne 'GitHub' -or !$Upstream['RepositoryId'] -or $Upstream['RepositoryId'] -eq $Identity.RepositoryId) {
       throw 'Fork synchronization requires a different GitHub upstream repository.'
     }
-    $this.AssertRef($Upstream['Ref'])
+    $this.AssertRef($UpstreamBranch)
     if ($Upstream['ManifestPath'] -cne $this.ManifestPath) { throw 'The fork and upstream must use the same manifest root.' }
-    $Key = "$($Identity.RepositoryId):$Reference>$($Upstream['RepositoryId']):$($Upstream['Ref'])"
-    $Attempt = $this.SyncAttempts.GetOrAdd($Key, [hashtable]@{ Result = $null; Error = $null })
-    $Operation = { $this.SyncFork($Attempt, $Reference, $BaseCommit) }
-    if (Get-Command Use-Monitor -ErrorAction Ignore) { return (Use-Monitor -InputObject $Attempt -ScriptBlock $Operation) }
-    [Threading.Monitor]::Enter($Attempt)
-    try { return (& $Operation) } finally { [Threading.Monitor]::Exit($Attempt) }
+    $Entry = $this.GetForkSyncEntry($Identity.RepositoryId, $Reference)
+    $TargetKey = "$($Upstream['RepositoryId']):$UpstreamBranch"
+    $Operation = {
+      if ($Entry.MergeResult -ceq 'Synced' -and $Entry.ParentRepositoryId -eq [long]$Upstream['RepositoryId'] -and
+        -not [string]::IsNullOrWhiteSpace($Entry.ParentBranch) -and $Entry.ParentBranch -ceq $UpstreamBranch) {
+        return 'Synced'
+      }
+      if (-not $Entry.FastForwards.ContainsKey($TargetKey)) {
+        $Entry.FastForwards[$TargetKey] = @{ Result = $null; Error = $null }
+      }
+      return $this.SyncFork($Entry.FastForwards[$TargetKey], $Reference, $BaseCommit)
+    }
+    if (Get-Command Use-Monitor -ErrorAction Ignore) { return (Use-Monitor -InputObject $Entry -ScriptBlock $Operation) }
+    [Threading.Monitor]::Enter($Entry)
+    try { return (& $Operation) } finally { [Threading.Monitor]::Exit($Entry) }
   }
 
   hidden [string] SyncFork([hashtable]$Attempt, [string]$Reference, [string]$BaseCommit) {
@@ -672,6 +790,49 @@ class WinGetGitHubRepositoryClient : IDisposable {
     return 0
   }
 
+  hidden static [object] GetErrorField([object]$Object, [string]$Name) {
+    if ($null -eq $Object) { return $null }
+    if ($Object -is [Collections.IDictionary]) {
+      if ($Object.Contains($Name)) { return $Object[$Name] }
+      return $null
+    }
+    $Prop = $Object.PSObject.Properties[$Name]
+    if ($null -ne $Prop) { return $Prop.Value }
+    return $null
+  }
+
+  hidden static [bool] IsMergeUpstreamBenignRefusal([Exception]$Exception) {
+    $Status = [WinGetGitHubRepositoryClient]::GetHttpStatus($Exception)
+    $Messages = [Collections.Generic.List[string]]::new()
+    for ($Cause = $Exception; $Cause; $Cause = $Cause.InnerException) {
+      if ($Cause -is [OperationCanceledException]) { return $false }
+      if (-not [string]::IsNullOrWhiteSpace($Cause.Message)) { $Messages.Add($Cause.Message) }
+      if ($null -ne $Cause.Data -and $Cause.Data.Contains('GitHubError')) {
+        $GhErr = $Cause.Data['GitHubError']
+        if ($null -ne $GhErr) {
+          $IsRate = [bool]([WinGetGitHubRepositoryClient]::GetErrorField($GhErr, 'IsRateLimited') ?? $false) -or
+            [bool]([WinGetGitHubRepositoryClient]::GetErrorField($GhErr, 'IsPrimaryRateLimit') ?? $false) -or
+            [bool]([WinGetGitHubRepositoryClient]::GetErrorField($GhErr, 'IsSecondaryRateLimit') ?? $false)
+          if ($IsRate) { return $false }
+          if ($Status -eq 0) {
+            $GhStatus = [WinGetGitHubRepositoryClient]::GetErrorField($GhErr, 'StatusCode')
+            if ($null -ne $GhStatus) { $Status = [int]$GhStatus }
+          }
+          $GhMsg = [string]([WinGetGitHubRepositoryClient]::GetErrorField($GhErr, 'Message') ?? '')
+          if (-not [string]::IsNullOrWhiteSpace($GhMsg)) { $Messages.Add($GhMsg) }
+        }
+      }
+    }
+    if ($Status -eq 409) { return $true }
+    if ($Status -eq 422) {
+      $Combined = $Messages -join ' '
+      if ($Combined -match '(?i)merge conflict|cannot be synced|could not be synced|not a fork|cannot fast-forward|already up to date|no such branch') {
+        return $true
+      }
+    }
+    return $false
+  }
+
   hidden static [bool] IsAmbiguousRequest([Exception]$Exception) {
     $Status = [WinGetGitHubRepositoryClient]::GetHttpStatus($Exception)
     if ($Status) { return ($Status -eq 408 -or ($Status -ge 500 -and $Status -lt 600)) }
@@ -689,8 +850,10 @@ class WinGetGitHubRepositoryClient : IDisposable {
 class WinGetGitHubRepositoryReader {
   hidden [WinGetGitHubRepositoryClient]$Client
   WinGetGitHubRepositoryReader([WinGetGitHubRepositoryClient]$Client) { $this.Client = $Client }
+  [hashtable] GetDescriptor() { return $this.Client.GetDescriptor() }
   [hashtable] GetIdentity() { return $this.Client.GetIdentity() }
   [hashtable] GetVersions([string]$PackageIdentifier) { return $this.Client.GetVersions($PackageIdentifier) }
+  [hashtable] GetVersions([string]$PackageIdentifier, [Collections.IDictionary]$Options) { return $this.Client.GetVersions($PackageIdentifier, $Options) }
   [hashtable] ReadManifests([string]$PackageIdentifier, [string]$PackageVersion) { return $this.Client.ReadManifests($PackageIdentifier, $PackageVersion) }
   [hashtable] ReadManifests([string]$PackageIdentifier, [string]$PackageVersion, [Collections.IDictionary]$Snapshot) {
     return $this.Client.ReadManifests($PackageIdentifier, $PackageVersion, $Snapshot)
@@ -717,6 +880,7 @@ class WinGetGitHubRepositoryWriter {
   [string] GetPlanCommit([string]$Reference, [Collections.IDictionary]$Changes) { return $this.Client.GetPlanCommit($Reference, $Changes) }
   [string] Commit([string]$Reference, [string]$ExpectedSha, [Collections.IDictionary]$Changes) { return $this.Client.Commit($Reference, $ExpectedSha, $Changes) }
   [string] FastForward([string]$Reference, [Collections.IDictionary]$Upstream, [string]$BaseCommit) { return $this.Client.FastForward($Reference, $Upstream, $BaseCommit) }
+  [string] FastForward([string]$Reference, [Collections.IDictionary]$Upstream, [string]$BaseCommit, [string]$UpstreamBranch) { return $this.Client.FastForward($Reference, $Upstream, $BaseCommit, $UpstreamBranch) }
 }
 
 [NoRunspaceAffinity()]

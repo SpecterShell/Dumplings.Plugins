@@ -668,6 +668,260 @@ Describe 'PackageTask installer tracking lifecycle' -Tag Unit {
   AfterAll { Remove-Item Function:\Write-Log -ErrorAction Ignore }
 }
 
+Describe 'Value validator installer tracking' -Tag Unit, Offline {
+  BeforeEach {
+    $Global:TrackingBytes = [byte[]](10, 20, 30)
+    $Global:TrackingHeaders = ''
+    $Global:TrackingProbeHeaders = @{}
+    $Global:TrackingVersion = '1.0.0'
+    $Global:TrackingVersions = @{}
+    $Global:TrackingReadCalls = [Collections.Generic.List[string]]::new()
+    $Task = New-TrackingTask
+    $ReadVersion = {
+      param ($Path, $Installer)
+      $null = $Path
+      $Global:TrackingReadCalls.Add($Installer.Architecture)
+      if ($Global:TrackingVersions.Contains($Installer.Architecture)) { return $Global:TrackingVersions[$Installer.Architecture] }
+      return $Global:TrackingVersion
+    }
+    Mock New-TempFile -ModuleName InstallerTracking { Join-Path $TestDrive ([guid]::NewGuid().ToString('N')) }
+    Mock Invoke-HttpInstallerHeaderProbe -ModuleName InstallerTracking { throw 'Value validator must not probe HTTP headers.' }
+    Mock Invoke-HttpInstallerDownload -ModuleName InstallerTracking {
+      param ($Uri, $DestinationPath)
+      [IO.File]::WriteAllBytes($DestinationPath, $Global:TrackingBytes)
+      [pscustomobject]@{
+        DestinationPath = $DestinationPath; FinalUri = [string]$Uri; HttpStatusCode = 200
+        ResponseHeaders = "HTTP/1.1 200 OK`r`n"
+        Sha256          = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Global:TrackingBytes))
+      }
+    }
+  }
+
+  It 'skips HTTP probes, fast-matches unchanged ValidatorValue, and reacts to changed bytes' {
+    $Opts = @{ Validator = 'Value'; ValidatorValue = 'sha256:aaa'; ReadVersion = $ReadVersion }
+    $First = Save-TrackingBaseline $Task $Opts
+    $First.Outcome | Should -Be 'New'
+    @($First.CandidateState.InstallerTracking.Artifacts.Values)[0].ValidatorKind | Should -BeExactly 'Value'
+    @($First.CandidateState.InstallerTracking.Artifacts.Values)[0].AcceptedValues | Should -Be @('sha256:aaa')
+
+    $Second = Get-PackageTaskInstallerUpdate -Task $Task -Options $Opts
+    $Second.Outcome | Should -Be 'Unchanged'
+    $Second.ShouldWrite | Should -BeFalse
+    Should -Invoke Invoke-HttpInstallerHeaderProbe -ModuleName InstallerTracking -Times 0 -Exactly
+    Should -Invoke Invoke-HttpInstallerDownload -ModuleName InstallerTracking -Times 1 -Exactly
+
+    $Global:TrackingBytes = [byte[]](40, 50, 60)
+    $Global:TrackingVersion = '1.1.0'
+    $Third = Get-PackageTaskInstallerUpdate -Task $Task -Options @{ Validator = 'Value'; ValidatorValue = 'sha256:bbb'; ReadVersion = $ReadVersion }
+    $Third.Outcome | Should -Be 'Updated'
+    $Third.ShouldSubmit | Should -BeTrue
+    @($Third.CandidateState.InstallerTracking.Artifacts.Values)[0].AcceptedValues | Should -Be @('sha256:bbb')
+    Should -Invoke Invoke-HttpInstallerHeaderProbe -ModuleName InstallerTracking -Times 0 -Exactly
+    Should -Invoke Invoke-HttpInstallerDownload -ModuleName InstallerTracking -Times 2 -Exactly
+  }
+
+  It 'prevents CDN-lag blindness by refusing to cache a new ValidatorValue against unchanged bytes' {
+    $OptsA = @{ Validator = 'Value'; ValidatorValue = 'token-A'; ReadVersion = $ReadVersion }
+    $null = Save-TrackingBaseline $Task $OptsA
+
+    # Upstream publishes token-B while CDN still serves bytes A
+    $OptsB = @{ Validator = 'Value'; ValidatorValue = 'token-B'; ReadVersion = $ReadVersion }
+    $Lagged = Get-PackageTaskInstallerUpdate -Task $Task -Options $OptsB
+    $Lagged.Outcome | Should -Be 'Unchanged'
+    @($Lagged.CandidateState.InstallerTracking.Artifacts.Values)[0].AcceptedValues | Should -Be @('token-A')
+    ($Lagged.Warnings -join "`n") | Should -Match 'ValidatorValue changed while downloaded bytes were unchanged'
+    $Global:TrackingReadCalls.Count | Should -Be 1 # unchanged bytes + same reader skips ReadVersion
+
+    # Next run: CDN now serves bytes B -> must NOT fast-match token-B; must download and publish!
+    $Task.LastState = Copy-Object $Lagged.CandidateState
+    $Global:TrackingBytes = [byte[]](99, 98, 97)
+    $Global:TrackingVersion = '2.0.0'
+    $Updated = Get-PackageTaskInstallerUpdate -Task $Task -Options $OptsB
+    $Updated.Outcome | Should -Be 'Updated'
+    $Updated.ShouldSubmit | Should -BeTrue
+    @($Updated.CandidateState.InstallerTracking.Artifacts.Values)[0].AcceptedValues | Should -Be @('token-B')
+    Should -Invoke Invoke-HttpInstallerDownload -ModuleName InstallerTracking -Times 3 -Exactly
+  }
+
+  It 'does not prematurely cache an unconfirmed ValidatorValue when migrating from ETag on unchanged bytes' {
+    Mock Invoke-HttpInstallerHeaderProbe -ModuleName InstallerTracking {
+      [pscustomobject]@{ StatusCode = 200; Headers = @{ ETag = @('"v1"') }; RequestUri = 'https://example.test/setup.exe' }
+    }
+    Mock Invoke-HttpInstallerDownload -ModuleName InstallerTracking {
+      param ($Uri, $DestinationPath)
+      [IO.File]::WriteAllBytes($DestinationPath, $Global:TrackingBytes)
+      [pscustomobject]@{
+        DestinationPath = $DestinationPath; FinalUri = [string]$Uri; HttpStatusCode = 200
+        ResponseHeaders = "HTTP/1.1 200 OK`r`nETag: `"v1`"`r`n"
+        Sha256          = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Global:TrackingBytes))
+      }
+    }
+    $null = Save-TrackingBaseline $Task @{ Validator = 'ETag'; ReadVersion = $ReadVersion }
+
+    $Migrated = Get-PackageTaskInstallerUpdate -Task $Task -Options @{ Validator = 'Value'; ValidatorValue = 'token-unconfirmed'; ReadVersion = $ReadVersion }
+    $Migrated.Outcome | Should -Be 'EvidenceChanged'
+    @($Migrated.CandidateState.InstallerTracking.Artifacts.Values)[0].ValidatorKind | Should -BeExactly 'Value'
+    @($Migrated.CandidateState.InstallerTracking.Artifacts.Values)[0].AcceptedValues | Should -HaveCount 0
+
+    # Because token-unconfirmed was not cached, once CDN finishes propagating bytes, the next run catches it
+    $Task.LastState = Copy-Object $Migrated.CandidateState
+    $Global:TrackingBytes = [byte[]](77, 88)
+    $Global:TrackingVersion = '2.0.0'
+    $Next = Get-PackageTaskInstallerUpdate -Task $Task -Options @{ Validator = 'Value'; ValidatorValue = 'token-unconfirmed'; ReadVersion = $ReadVersion }
+    $Next.Outcome | Should -Be 'Updated'
+    @($Next.CandidateState.InstallerTracking.Artifacts.Values)[0].AcceptedValues | Should -Be @('token-unconfirmed')
+  }
+
+  It 'uses ordinal equality so soft-hyphens and decomposed Unicode never false-match' {
+    $null = Save-TrackingBaseline $Task @{ Validator = 'Value'; ValidatorValue = "ab`u{00E9}"; ReadVersion = $ReadVersion }
+    # Soft-hyphen variant and NFD decomposed variant must miss fast-match and download
+    $SoftHyphen = Get-PackageTaskInstallerUpdate -Task $Task -Options @{ Validator = 'Value'; ValidatorValue = "a`u{00AD}b`u{00E9}"; ReadVersion = $ReadVersion }
+    $SoftHyphen.Artifacts[0].Downloaded | Should -BeTrue
+    $Decomposed = Get-PackageTaskInstallerUpdate -Task $Task -Options @{ Validator = 'Value'; ValidatorValue = "abe`u{0301}"; ReadVersion = $ReadVersion }
+    $Decomposed.Artifacts[0].Downloaded | Should -BeTrue
+  }
+
+  It 'validates ValidatorValue strictly and supports per-installer override switching' {
+    { Get-PackageTaskInstallerUpdate -Task $Task -Options @{ Validator = 'Value'; ReadVersion = $ReadVersion } } | Should -Throw '*ValidatorValue*'
+    { Get-PackageTaskInstallerUpdate -Task $Task -Options @{ Validator = 'Value'; ValidatorValue = '   '; ReadVersion = $ReadVersion } } | Should -Throw '*ValidatorValue*'
+    { Get-PackageTaskInstallerUpdate -Task $Task -Options @{ Validator = 'Value'; ValidatorValue = "bad`nval"; ReadVersion = $ReadVersion } } | Should -Throw '*ValidatorValue*'
+    { Get-PackageTaskInstallerUpdate -Task $Task -Options @{ Validator = 'Value'; ValidatorValue = "bad`u{0085}val"; ReadVersion = $ReadVersion } } | Should -Throw '*ValidatorValue*'
+    { Get-PackageTaskInstallerUpdate -Task $Task -Options @{ Validator = 'Value'; ValidatorValue = ('x' * 4097); ReadVersion = $ReadVersion } } | Should -Throw '*ValidatorValue*'
+    { Get-PackageTaskInstallerUpdate -Task $Task -Options @{ Validator = 'Value'; ValidatorValue = 12345; ReadVersion = $ReadVersion } } | Should -Throw '*ValidatorValue*'
+    { Get-PackageTaskInstallerUpdate -Task $Task -Options @{ Validator = 'Value'; ValidatorValue = @('arr'); ReadVersion = $ReadVersion } } | Should -Throw '*ValidatorValue*'
+    { Get-PackageTaskInstallerUpdate -Task $Task -Options @{ Validator = 'ETag'; ValidatorValue = 'nope'; ReadVersion = $ReadVersion } } | Should -Throw "*Validator = 'Value'*"
+    { Get-PackageTaskInstallerUpdate -Task $Task -Options @{ Validator = 'Value'; ValidatorValue = 'ok'; HeaderName = 'X-Test'; ReadVersion = $ReadVersion } } | Should -Throw '*cannot be combined*'
+    { Get-PackageTaskInstallerUpdate -Task $Task -Options @{ Validator = 'Value'; ValidatorValue = 'ok'; Probe = { @{} }; RequestKey = 'k'; ReadVersion = $ReadVersion } } | Should -Throw '*cannot be combined*'
+
+    # Multi-installer overrides switching into and out of Value
+    $MultiTask = New-TrackingTask -Installers @(
+      [ordered]@{ InstallerUrl = 'https://example.test/a.exe'; Architecture = 'x64' }
+      [ordered]@{ InstallerUrl = 'https://example.test/b.exe'; Architecture = 'arm64' }
+    )
+    $Mixed = Get-PackageTaskInstallerUpdate -Task $MultiTask -Options @{
+      Validator      = 'Value'
+      ValidatorValue = 'root-token'
+      ReadVersion    = $ReadVersion
+      Installers     = @(
+        @{ InstallerIndex = 0; ValidatorValue = 'x64-token' }
+        @{ InstallerIndex = 1; Validator = 'Hash' }
+      )
+    }
+    $Mixed.Outcome | Should -Be 'New'
+    $Vals = @($Mixed.CandidateState.InstallerTracking.Artifacts.Values)
+    $Vals[0].ValidatorKind | Should -BeExactly 'Value'
+    $Vals[0].AcceptedValues | Should -Be @('x64-token')
+    $Vals[1].ValidatorKind | Should -BeExactly 'Hash'
+  }
+
+  It 'supports LegacyState migration with non-string rejection and YAML string round-trip' {
+    $Task.LastState = [ordered]@{
+      Version        = '1.0.0'
+      UpstreamDigest = '0123'
+      Installer      = @([ordered]@{
+          InstallerUrl    = 'https://example.test/setup.exe'
+          Architecture    = 'x64'
+          InstallerSha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Global:TrackingBytes))
+        })
+      Locale         = @()
+    }
+    $Migrated = Get-PackageTaskInstallerUpdate -Task $Task -Options @{
+      Validator      = 'Value'
+      ValidatorValue = '0123'
+      ReadVersion    = $ReadVersion
+      LegacyState    = @{ ValidatorField = 'UpstreamDigest'; InstallerIndex = 0 }
+    }
+    $Migrated.Outcome | Should -Be 'EvidenceChanged'
+    $Migrated.CandidateState.Contains('UpstreamDigest') | Should -BeFalse
+    @($Migrated.CandidateState.InstallerTracking.Artifacts.Values)[0].AcceptedValues | Should -Be @('0123')
+
+    # Round-trip through powershell-yaml preserves numeric/boolean-looking strings
+    $Yaml = ConvertTo-Yaml $Migrated.CandidateState
+    $RoundTripped = ConvertFrom-Yaml -Yaml $Yaml -Ordered
+    $Task.LastState = $RoundTripped
+    $Fast = Get-PackageTaskInstallerUpdate -Task $Task -Options @{ Validator = 'Value'; ValidatorValue = '0123'; ReadVersion = $ReadVersion }
+    $Fast.Outcome | Should -Be 'Unchanged'
+    $Fast.Artifacts[0].Downloaded | Should -BeFalse
+
+    # Non-string scalar in LegacyState.ValidatorField is ignored (not coerced to string)
+    $Task.LastState = [ordered]@{
+      Version        = '1.0.0'
+      UpstreamDigest = 123
+      Installer      = @([ordered]@{
+          InstallerUrl    = 'https://example.test/setup.exe'
+          Architecture    = 'x64'
+          InstallerSha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Global:TrackingBytes))
+        })
+      Locale         = @()
+    }
+    $NonStr = Get-PackageTaskInstallerUpdate -Task $Task -Options @{
+      Validator      = 'Value'
+      ValidatorValue = '123'
+      ReadVersion    = $ReadVersion
+      LegacyState    = @{ ValidatorField = 'UpstreamDigest'; InstallerIndex = 0 }
+    }
+    @($NonStr.CandidateState.InstallerTracking.Artifacts.Values)[0].AcceptedValues | Should -HaveCount 0
+
+    # HashSet[string] and nested singleton list are NOT unwrapped into valid legacy Value tokens
+    $HashSetVal = [Collections.Generic.HashSet[string]]::new([string[]]@('0123'))
+    $Task.LastState['UpstreamDigest'] = $HashSetVal
+    $FromSet = Get-PackageTaskInstallerUpdate -Task $Task -Options @{
+      Validator      = 'Value'
+      ValidatorValue = '0123'
+      ReadVersion    = $ReadVersion
+      LegacyState    = @{ ValidatorField = 'UpstreamDigest'; InstallerIndex = 0 }
+    }
+    @($FromSet.CandidateState.InstallerTracking.Artifacts.Values)[0].AcceptedValues | Should -HaveCount 0
+
+    $Task.LastState['UpstreamDigest'] = @(,@('0123'))
+    $FromNested = Get-PackageTaskInstallerUpdate -Task $Task -Options @{
+      Validator      = 'Value'
+      ValidatorValue = '0123'
+      ReadVersion    = $ReadVersion
+      LegacyState    = @{ ValidatorField = 'UpstreamDigest'; InstallerIndex = 0 }
+    }
+    @($FromNested.CandidateState.InstallerTracking.Artifacts.Values)[0].AcceptedValues | Should -HaveCount 0
+
+    # Public Get-DumplingsTaskUpdate also rejects HashSet[string] BEFORE Copy-Object normalizes it into Object[]
+    $PubDir = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+    $null = New-Item -Path $PubDir -ItemType Directory -Force
+    Set-Content -LiteralPath (Join-Path $PubDir 'Script.ps1') -Value ''
+    $PubTask = New-DumplingsPackageTaskContext -Properties @{ Name = 'Example.HashSetLegacy'; Path = $PubDir; Config = @{ Type = 'PackageTask' } }
+    try {
+      $PubTask.Status.Clear()
+      $PubTask.CurrentState.Installer = @([ordered]@{ InstallerUrl = 'https://example.test/setup.exe'; Architecture = 'x64' })
+      $PubLast = [ordered]@{
+        Version        = '1.0.0'
+        UpstreamDigest = [Collections.Generic.HashSet[string]]::new([string[]]@('0123'))
+        Installer      = @([ordered]@{
+            InstallerUrl    = 'https://example.test/setup.exe'
+            Architecture    = 'x64'
+            InstallerSha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Global:TrackingBytes))
+          })
+        Locale         = @()
+      }
+      $PubUpdate = Get-DumplingsTaskUpdate -Context $PubTask -LastState $PubLast -InstallerTracking @{
+        Validator      = 'Value'
+        ValidatorValue = '0123'
+        ReadVersion    = $ReadVersion
+        LegacyState    = @{ ValidatorField = 'UpstreamDigest'; InstallerIndex = 0 }
+      }
+      @($PubUpdate.CandidateState.InstallerTracking.Artifacts.Values)[0].AcceptedValues | Should -HaveCount 0
+
+      # Inherited LegacyState when an installer override switches to Validator = 'Value'
+      $PubUpdateOv = Get-DumplingsTaskUpdate -Context $PubTask -LastState $PubLast -InstallerTracking @{
+        Validator   = 'Hash'
+        ReadVersion = $ReadVersion
+        LegacyState = @{ ValidatorField = 'UpstreamDigest'; InstallerIndex = 0 }
+        Installers  = @(@{ InstallerIndex = 0; Validator = 'Value'; ValidatorValue = '0123' })
+      }
+      @($PubUpdateOv.CandidateState.InstallerTracking.Artifacts.Values)[0].AcceptedValues | Should -HaveCount 0
+    } finally {
+      $PubTask.ArtifactOwner.Dispose()
+    }
+  }
+}
+
 AfterAll {
   Remove-Variable TrackingBytes, TrackingHeaders, TrackingProbeHeaders, TrackingVersion, TrackingVersions, TrackingReadCalls -Scope Global -ErrorAction Ignore
 }

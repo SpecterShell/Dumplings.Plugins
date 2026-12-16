@@ -245,3 +245,128 @@ Describe 'Ice delivery across process restarts' -Tag Offline {
     }
   }
 }
+
+Describe 'Ice auto-targeting, decision ownership, and dictionary contexts' -Tag Unit, Offline {
+  BeforeEach {
+    $Script:IceDir = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+    $null = New-Item -Path $Script:IceDir -ItemType Directory -Force
+    Set-Content -LiteralPath (Join-Path $Script:IceDir 'Script.ps1') -Value ''
+    Set-Content -LiteralPath (Join-Path $Script:IceDir 'Ice.ps1') -Value 'param($Target, $Lookup, $Fields, $Response) return @{ ReleaseNotes = "Notes for $($Target.PackageVersion)" }'
+  }
+
+  It 'automatically targets PendingTaskUpdate.CandidateState when -CurrentState is omitted and supports explicit -Update' {
+    $config = [ordered]@{
+      StateFormat      = 2
+      WinGetIdentifier = 'Example.AutoIce'
+      Ice              = [ordered]@{ Fields = @('ReleaseNotes'); RetryRuns = 2 }
+    }
+    $ctx = New-DumplingsPackageTaskContext -Properties @{ Name = 'Example.AutoIce'; Path = $Script:IceDir; Config = $config }
+    try {
+      $ctx.CurrentState.Version = '2.0.0'
+      $ctx.CurrentState.Installer += [ordered]@{ InstallerUrl = 'https://example.test/app-2.0.0.exe' }
+      $update = Get-DumplingsTaskUpdate -Context $ctx
+
+      $target = [ordered]@{ PackageIdentifier = 'Example.AutoIce'; PackageVersion = '2.0.0'; SourceVersion = '2.0.0'; PackageLocale = 'en-US' }
+      Register-DumplingsTaskIce -Context $ctx -Target $target -Lookup @{ Tag = 'v2.0.0' }
+      # Must enrich detached CandidateState, NOT untouched CurrentState
+      @($update.CandidateState.Locale | Where-Object { $_.Key -eq 'ReleaseNotes' })[0].Value | Should -BeExactly 'Notes for 2.0.0'
+      @($ctx.CurrentState.Locale | Where-Object { $_.Key -eq 'ReleaseNotes' }).Count | Should -Be 0
+
+      # Explicit -Update works and rejects conflicting -CurrentState
+      $update.CandidateState.Locale = @()
+      Register-DumplingsTaskIce -Context $ctx -Target $target -Lookup @{ Tag = 'v2.0.0' } -Update $update
+      @($update.CandidateState.Locale | Where-Object { $_.Key -eq 'ReleaseNotes' })[0].Value | Should -BeExactly 'Notes for 2.0.0'
+      { Register-DumplingsTaskIce -Context $ctx -Target $target -Lookup @{ Tag = 'v2.0.0' } -Update $update -CurrentState $update.CandidateState } | Should -Throw '*not both*'
+
+      # Superseding decision clears prior IceSnapshot and rejects stale -Update
+      $ctx.IceSnapshot | Should -Not -BeNullOrEmpty
+      $ctx.CurrentState.Version = '3.0.0'
+      $update2 = Get-DumplingsTaskUpdate -Context $ctx
+      $ctx.IceSnapshot | Should -BeNullOrEmpty
+      { Register-DumplingsTaskIce -Context $ctx -Target $target -Lookup @{ Tag = 'v2.0.0' } -Update $update } | Should -Throw '*superseded*'
+
+      # Rejected pending update blocks BOTH implicit and explicit -CurrentState registration
+      $ctx.LastState.Version = '4.0.0'
+      $ctx.Status.Clear()
+      $ctx.CurrentState.Version = '3.5.0'
+      $rejected = Get-DumplingsTaskUpdate -Context $ctx
+      $rejected.Accepted | Should -BeFalse
+      $rejTarget = [ordered]@{ PackageIdentifier = 'Example.AutoIce'; PackageVersion = '3.5.0'; SourceVersion = '3.5.0'; PackageLocale = 'en-US' }
+      { Register-DumplingsTaskIce -Context $ctx -Target $rejTarget -Lookup @{} -Update $rejected } | Should -Throw '*rejected*'
+      { Register-DumplingsTaskIce -Context $ctx -Target $rejTarget -Lookup @{} } | Should -Throw '*rejected*'
+      { Register-DumplingsTaskIce -Context $ctx -Target $rejTarget -Lookup @{} -CurrentState $rejected.CandidateState } | Should -Throw '*rejected*'
+
+      # Explicit -Update against completed update throws
+      $update2.Completed = $true
+      $ctx.PendingTaskUpdate = $update2
+      { Register-DumplingsTaskIce -Context $ctx -Target $target -Lookup @{} -Update $update2 } | Should -Throw '*completed*'
+    } finally {
+      $ctx.ArtifactOwner.Dispose()
+    }
+  }
+
+  It 'honors Services.publish on dictionary contexts (populated, empty, and absent) and handles GitHubReleaseBody under StrictMode' {
+    Set-StrictMode -Version 3.0
+    try {
+      $pubTarget = [pscustomobject]@{ Id = 'pub-1' }
+      Mock Get-DumplingsTaskDeliveryProvider -ModuleName TaskIce {
+        param($Kind)
+        if ($Kind -eq 'Publication') {
+          return @{ GetIceBinding = { param($p) [ordered]@{ TargetId = $p.Id } } }
+        }
+        return @{ GetRepository = { param($c, $ice) 'legacy-repo' } }
+      }
+      $baseConfig = [ordered]@{
+        StateFormat      = 2
+        WinGetIdentifier = 'Example.DictIce'
+        Ice              = [ordered]@{ Handler = 'GitHubReleaseBody'; Repository = 'example/app'; Locale = 'en-US'; Fields = @('ReleaseNotes'); RetryRuns = 2 }
+      }
+      $release = [pscustomobject]@{ tag_name = 'v1.2.3'; draft = $false; body = 'Hello **world**' }
+
+      # Populated publish binding on hashtable context
+      $dictPop = [ordered]@{
+        Name              = 'Example.DictIce'
+        Path              = $Script:IceDir
+        Config            = $baseConfig
+        Services          = @{ publish = @($pubTarget) }
+        CurrentState      = [ordered]@{ Version = '1.2.3'; Installer = @(); Locale = @() }
+        PendingTaskUpdate = $null
+        IceSnapshot       = $null
+      }
+      Register-DumplingsTaskIce -Context $dictPop -GitHubRelease $release
+      $dictPop.IceSnapshot.Target.PublicationBindings[0].TargetId | Should -BeExactly 'pub-1'
+      $dictPop.IceSnapshot.RetryRuns | Should -Be 2
+      $dictPop.CurrentState.Locale[0].Value | Should -BeLike '*Hello*world*'
+
+      # Explicitly empty publish binding disables delivery (budget 0) without falling back to legacy
+      $dictEmpty = [ordered]@{
+        Name              = 'Example.DictIce'
+        Path              = $Script:IceDir
+        Config            = $baseConfig
+        Services          = @{ publish = @() }
+        CurrentState      = [ordered]@{ Version = '1.2.3'; Installer = @(); Locale = @() }
+        PendingTaskUpdate = $null
+        IceSnapshot       = $null
+      }
+      Register-DumplingsTaskIce -Context $dictEmpty -GitHubRelease $release
+      $dictEmpty.IceSnapshot.Target.Contains('PublicationBindings') | Should -BeTrue
+      $dictEmpty.IceSnapshot.Target.PublicationBindings.Count | Should -Be 0
+      $dictEmpty.IceSnapshot.RetryRuns | Should -Be 0
+
+      # Absent publish binding uses legacy provider
+      $dictAbsent = [ordered]@{
+        Name              = 'Example.DictIce'
+        Path              = $Script:IceDir
+        Config            = $baseConfig
+        Services          = @{}
+        CurrentState      = [ordered]@{ Version = '1.2.3'; Installer = @(); Locale = @() }
+        PendingTaskUpdate = $null
+        IceSnapshot       = $null
+      }
+      Register-DumplingsTaskIce -Context $dictAbsent -GitHubRelease $release
+      $dictAbsent.IceSnapshot.Target.Repository | Should -BeExactly 'legacy-repo'
+    } finally {
+      Set-StrictMode -Off
+    }
+  }
+}

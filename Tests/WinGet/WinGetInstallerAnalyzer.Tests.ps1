@@ -1032,6 +1032,37 @@ Describe 'WinGet installer analyzer content detection' {
     }
     ($DualSuggestion.SuggestedNextSteps -join ' ') | Should -BeLike '*-Scope user*-Scope machine*'
   }
+
+  It 'Should preserve full AuthenticodeEvidence alongside null-safe AuthenticodeSigner' {
+    $Unsigned = Join-Path $Script:FixtureDirectory 'unsigned-auth-evidence.ps1'
+    [IO.File]::WriteAllText($Unsigned, "Write-Output 'unsigned'")
+
+    $Analysis = Get-InstallerAnalysis -Path $Unsigned
+    $Analysis.PSObject.Properties['AuthenticodeEvidence'] | Should -Not -BeNullOrEmpty
+    $Analysis.AuthenticodeEvidence | Should -Not -BeNullOrEmpty
+    $Analysis.AuthenticodeEvidence.IsTrusted | Should -BeFalse
+    $Analysis.AuthenticodeEvidence.Status | Should -BeExactly 'NotSigned'
+    $Analysis.AuthenticodeSigner | Should -BeNullOrEmpty
+
+    # Mocked trusted signer evidence populates both AuthenticodeSigner and AuthenticodeEvidence
+    InModuleScope InstallerAnalyzer -Parameters @{ Unsigned = $Unsigned } {
+      param($Unsigned)
+      Mock Get-InstallerAuthenticodeEvidence {
+        [pscustomobject]@{
+          Status                = 'Valid'
+          IsTrusted             = $true
+          SignerCertificate     = [pscustomobject]@{ Subject = 'CN=Contoso Software, O=Contoso Ltd.' }
+          TimeStamperCertificate = [pscustomobject]@{ Subject = 'CN=Contoso Timestamp' }
+          StatusMessage         = 'Signature verified.'
+        }
+      }
+      $SignedAnalysis = Get-InstallerAnalysis -Path $Unsigned
+      $SignedAnalysis.AuthenticodeSigner | Should -BeExactly 'CN=Contoso Software, O=Contoso Ltd.'
+      $SignedAnalysis.AuthenticodeEvidence.Status | Should -BeExactly 'Valid'
+      $SignedAnalysis.AuthenticodeEvidence.IsTrusted | Should -BeTrue
+      $SignedAnalysis.AuthenticodeEvidence.TimeStamperCertificate.Subject | Should -BeExactly 'CN=Contoso Timestamp'
+    }
+  }
 }
 
 AfterAll {

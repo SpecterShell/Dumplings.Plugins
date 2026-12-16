@@ -680,3 +680,330 @@ ManifestVersion: 1.12.0
     $Script:Server.Posts | Should -Be 2
   }
 }
+
+Describe 'Phase 5 repository SyncUpstream, Local staleness, and ReadChain trace' -Tag Unit, Offline {
+  It 'validates SyncUpstream config, keeps 1-arg reads side-effect-free, syncs once when write-authorized, and coordinates FastForward' {
+    $Cred = [pscustomobject]@{}
+    $Cred | Add-Member ScriptMethod GetToken { ConvertTo-SecureString 'synthetic-token' -AsPlainText -Force }
+    $Attempts = [Collections.Concurrent.ConcurrentDictionary[string, object]]::new([StringComparer]::Ordinal)
+
+    # Reject non-boolean SyncUpstream and SHA (lowercase or uppercase)/refs Ref
+    { & (Get-Module WinGet.Repository.GitHub) { param($c, $a) [WinGetGitHubRepositoryClient]::new(@{ Owner = 'fork'; Repository = 'pkgs'; Ref = 'master'; ManifestPath = 'manifests'; SyncUpstream = 'true' }, $c, $a) } $Cred $Attempts } | Should -Throw '*Boolean*'
+    { & (Get-Module WinGet.Repository.GitHub) { param($c, $a) [WinGetGitHubRepositoryClient]::new(@{ Owner = 'fork'; Repository = 'pkgs'; Ref = ('a' * 40); ManifestPath = 'manifests'; SyncUpstream = $true }, $c, $a) } $Cred $Attempts } | Should -Throw '*unqualified branch Ref*'
+    { & (Get-Module WinGet.Repository.GitHub) { param($c, $a) [WinGetGitHubRepositoryClient]::new(@{ Owner = 'fork'; Repository = 'pkgs'; Ref = ('A' * 40); ManifestPath = 'manifests'; SyncUpstream = $true }, $c, $a) } $Cred $Attempts } | Should -Throw '*unqualified branch Ref*'
+    { & (Get-Module WinGet.Repository.GitHub) { param($c, $a) [WinGetGitHubRepositoryClient]::new(@{ Owner = 'fork'; Repository = 'pkgs'; Ref = 'refs/heads/master'; ManifestPath = 'manifests'; SyncUpstream = $true }, $c, $a) } $Cred $Attempts } | Should -Throw '*unqualified branch Ref*'
+
+    $Client = & (Get-Module WinGet.Repository.GitHub) { param($c, $a) [WinGetGitHubRepositoryClient]::new(@{ Owner = 'fork'; Repository = 'pkgs'; Ref = 'master'; ManifestPath = 'manifests'; SyncUpstream = $true }, $c, $a) } $Cred $Attempts
+    $Reader = & (Get-Module WinGet.Repository.GitHub) { param($cl) [WinGetGitHubRepositoryReader]::new($cl) } $Client
+    $Writer = & (Get-Module WinGet.Repository.GitHub) { param($cl) [WinGetGitHubRepositoryWriter]::new($cl) } $Client
+    try {
+      # Zero-network GetDescriptor
+      $Desc = $Reader.GetDescriptor()
+      $Desc.Kind | Should -BeExactly 'GitHub'
+      $Desc.Owner | Should -BeExactly 'fork'
+      $Desc.Repository | Should -BeExactly 'pkgs'
+      $Desc.Ref | Should -BeExactly 'master'
+
+      $Script:MergeCalls = [Collections.Generic.List[string]]::new()
+      $Script:PatchCalls = [Collections.Generic.List[string]]::new()
+      Mock -ModuleName Network.GitHub Initialize-GitHubApiRequest { throw 'Real GitHub transport is disabled in repository tests.' }
+      Mock Invoke-GitHubApi {
+        param($Uri, $Method, $Token, $Body, $MaximumRetryCount)
+        if ($Method -eq 'Get' -and $Uri -eq 'https://api.github.com/repos/fork/pkgs') {
+          return [pscustomobject]@{ id = 101; full_name = 'fork/pkgs'; fork = $true; parent = [pscustomobject]@{ id = 202; full_name = 'microsoft/winget-pkgs'; owner = [pscustomobject]@{ login = 'microsoft' }; default_branch = 'master' } }
+        }
+        if ($Method -eq 'Get' -and $Uri -eq 'https://api.github.com/repos/fork/pkgs/git/ref/heads/master') {
+          return [pscustomobject]@{ ref = 'refs/heads/master'; object = [pscustomobject]@{ type = 'commit'; sha = ('2' * 40) } }
+        }
+        if ($Method -eq 'Post' -and $Uri -eq 'https://api.github.com/repos/fork/pkgs/merge-upstream') {
+          $Script:MergeCalls.Add($Body.branch)
+          return [pscustomobject]@{ base_branch = 'microsoft:master'; merge_type = 'fast-forward' }
+        }
+        if ($Method -eq 'Patch' -and $Uri -eq 'https://api.github.com/repos/fork/pkgs/git/refs/heads/master') {
+          $Script:PatchCalls.Add($Body.sha)
+          return [pscustomobject]@{ object = [pscustomobject]@{ sha = $Body.sha } }
+        }
+        if ($Method -eq 'Get' -and $Uri -like 'https://api.github.com/repos/fork/pkgs/commits/*') {
+          return [pscustomobject]@{ sha = ('2' * 40); commit = [pscustomobject]@{ tree = [pscustomobject]@{ sha = ('3' * 40) } } }
+        }
+        if ($Method -eq 'Get' -and $Uri -eq "https://api.github.com/repos/fork/pkgs/git/trees/$('3' * 40)") {
+          return [pscustomobject]@{ truncated = $false; tree = @([pscustomobject]@{ path = 'manifests'; type = 'tree'; sha = ('5' * 40); mode = '040000' }) }
+        }
+        if ($Method -eq 'Get' -and $Uri -like 'https://api.github.com/repos/fork/pkgs/git/trees/*') {
+          return [pscustomobject]@{ truncated = $false; tree = @() }
+        }
+        throw "Unexpected API call: $Method $Uri"
+      }
+
+      # 1-arg read and non-boolean AllowUpstreamSync NEVER trigger merge-upstream
+      $null = $Reader.GetVersions('Acme.App')
+      $null = $Reader.GetVersions('Acme.App', @{ AllowUpstreamSync = 'true' })
+      $null = $Reader.GetVersions('Acme.App', @{ AllowUpstreamSync = 1 })
+      $Script:MergeCalls.Count | Should -Be 0
+
+      # Write-authorized boolean $true triggers merge-upstream ONCE
+      $null = $Reader.GetVersions('Acme.App', @{ AllowUpstreamSync = $true })
+      $null = $Reader.GetVersions('Acme.App', @{ AllowUpstreamSync = $true })
+      $Script:MergeCalls.Count | Should -Be 1
+
+      # FastForward skips redundant PATCH when parent repo AND publication BaseRef match
+      $Upstream = @{ Kind = 'GitHub'; RepositoryId = 202; Owner = 'microsoft'; Repository = 'winget-pkgs'; Ref = 'master'; ManifestPath = 'manifests' }
+      $Writer.FastForward('master', $Upstream, ('4' * 40), 'master') | Should -BeExactly 'Synced'
+      $Script:PatchCalls.Count | Should -Be 0
+
+      # FastForward STILL issues PATCH when publication BaseRef differs from synced parent branch,
+      # and uses ordinal keys so case-distinct upstream branches ('Release' vs 'release') are tracked separately.
+      $Writer.FastForward('master', $Upstream, ('4' * 40), 'Release') | Should -BeExactly 'Updated'
+      $Writer.FastForward('master', $Upstream, ('4' * 40), 'release') | Should -BeExactly 'Updated'
+      $Script:PatchCalls.Count | Should -Be 2
+    } finally {
+      $Client.Dispose()
+    }
+  }
+
+  It 'handles merge-upstream 409/positive-422 as skip-once warnings and fails closed on 403/404/ambiguous-422' {
+    $Cred = [pscustomobject]@{}
+    $Cred | Add-Member ScriptMethod GetToken { ConvertTo-SecureString 'synthetic-token' -AsPlainText -Force }
+
+    foreach ($Case in @(
+        @{ Name = '409 conflict'; Status = 409; Msg = 'Merge conflict'; ShouldSkip = $true; RateLimit = $false }
+        @{ Name = '422 sync refusal'; Status = 422; Msg = 'Branch cannot be synced cleanly'; ShouldSkip = $true; RateLimit = $false }
+        @{ Name = '403 permission'; Status = 403; Msg = 'Resource not accessible by integration'; ShouldSkip = $false; RateLimit = $false }
+        @{ Name = '403 rate limit'; Status = 403; Msg = 'secondary rate limit'; ShouldSkip = $false; RateLimit = $true }
+        @{ Name = '404 ambiguous'; Status = 404; Msg = 'Not Found'; ShouldSkip = $false; RateLimit = $false }
+        @{ Name = '422 ambiguous'; Status = 422; Msg = 'Validation Failed'; ShouldSkip = $false; RateLimit = $false }
+      )) {
+      $Attempts = [Collections.Concurrent.ConcurrentDictionary[string, object]]::new([StringComparer]::Ordinal)
+      $Client = & (Get-Module WinGet.Repository.GitHub) { param($c, $a) [WinGetGitHubRepositoryClient]::new(@{ Owner = 'fork'; Repository = 'pkgs'; Ref = 'master'; ManifestPath = 'manifests'; SyncUpstream = $true }, $c, $a) } $Cred $Attempts
+      $Reader = & (Get-Module WinGet.Repository.GitHub) { param($cl) [WinGetGitHubRepositoryReader]::new($cl) } $Client
+      $Script:PostCount = 0
+      $Script:CaseInfo = $Case
+      try {
+        Mock -ModuleName Network.GitHub Initialize-GitHubApiRequest { throw 'Real GitHub transport is disabled in repository tests.' }
+        Mock Invoke-GitHubApi {
+          param($Uri, $Method)
+          if ($Method -eq 'Get' -and $Uri -eq 'https://api.github.com/repos/fork/pkgs') {
+            return [pscustomobject]@{ id = 101; full_name = 'fork/pkgs'; fork = $true; parent = [pscustomobject]@{ id = 202; full_name = 'microsoft/winget-pkgs'; owner = [pscustomobject]@{ login = 'microsoft' } } }
+          }
+          if ($Method -eq 'Get' -and $Uri -eq 'https://api.github.com/repos/fork/pkgs/git/ref/heads/master') {
+            return [pscustomobject]@{ ref = 'refs/heads/master'; object = [pscustomobject]@{ type = 'commit'; sha = ('2' * 40) } }
+          }
+          if ($Method -eq 'Post' -and $Uri -eq 'https://api.github.com/repos/fork/pkgs/merge-upstream') {
+            $Script:PostCount++
+            $Ex = [InvalidOperationException]::new($Script:CaseInfo.Msg)
+            # Use a hashtable matching Network.GitHub.psm1's actual Exception.Data['GitHubError'] shape
+            $Ex.Data['GitHubError'] = @{
+              StatusCode           = $Script:CaseInfo.Status
+              Message              = $Script:CaseInfo.Msg
+              IsRateLimited        = $Script:CaseInfo.RateLimit
+              IsSecondaryRateLimit = $Script:CaseInfo.RateLimit
+              IsPrimaryRateLimit   = $false
+              IsPermissionDenied   = ($Script:CaseInfo.Status -eq 403 -and -not $Script:CaseInfo.RateLimit)
+            }
+            throw $Ex
+          }
+          if ($Method -eq 'Get' -and $Uri -like 'https://api.github.com/repos/fork/pkgs/commits/*') {
+            return [pscustomobject]@{ sha = ('2' * 40); commit = [pscustomobject]@{ tree = [pscustomobject]@{ sha = ('3' * 40) } } }
+          }
+          if ($Method -eq 'Get' -and $Uri -eq "https://api.github.com/repos/fork/pkgs/git/trees/$('3' * 40)") {
+            return [pscustomobject]@{ truncated = $false; tree = @([pscustomobject]@{ path = 'manifests'; type = 'tree'; sha = ('5' * 40); mode = '040000' }) }
+          }
+          if ($Method -eq 'Get' -and $Uri -like 'https://api.github.com/repos/fork/pkgs/git/trees/*') {
+            return [pscustomobject]@{ truncated = $false; tree = @() }
+          }
+          throw "Unexpected: $Method $Uri"
+        }
+
+        if ($Case.ShouldSkip) {
+          $Stream = @(& { $Reader.GetVersions('Acme.App', @{ AllowUpstreamSync = $true }) } 3>&1)
+          $Warn = @($Stream | Where-Object { $_ -is [Management.Automation.WarningRecord] } | ForEach-Object Message)
+          $Res = @($Stream | Where-Object { $_ -isnot [Management.Automation.WarningRecord] })[0]
+          $Res.Status | Should -BeExactly 'PackageNotFound'
+          ($Warn -join "`n") | Should -Match 'could not merge upstream'
+          $null = $Reader.GetVersions('Acme.App', @{ AllowUpstreamSync = $true })
+          $Script:PostCount | Should -Be 1
+        } else {
+          { $Reader.GetVersions('Acme.App', @{ AllowUpstreamSync = $true }) } | Should -Throw "*$($Case.Msg)*"
+          { $Reader.GetVersions('Acme.App', @{ AllowUpstreamSync = $true }) } | Should -Throw "*$($Case.Msg)*"
+          $Script:PostCount | Should -Be 1
+        }
+      } finally {
+        $Client.Dispose()
+      }
+    }
+  }
+
+  It 'warns once for stale local git repos, validates StaleWarningDays, fixes StrictMode v3 child dirs, and produces privacy-safe ReadChain traces' {
+    Import-Module (Join-Path $PSScriptRoot '../../WinGet.Repository.Local/Libraries/WinGet/WinGetLocalManifestRepository.psm1') -ErrorAction Stop
+    Import-Module (Join-Path $PSScriptRoot '../../WinGet.Repository.ReadChain/WinGet.Repository.ReadChain.psm1') -ErrorAction Stop
+
+    $BaseDir = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+    $RepoDir = Join-Path $BaseDir 'winget-pkgs'
+    $ManifestDir = Join-Path $RepoDir 'manifests/a/Acme/App/ChildNamespace'
+    $null = New-Item -Path $ManifestDir -ItemType Directory -Force
+
+    # Invalid StaleWarningDays values
+    foreach ($Bad in @($null, 0, -5, '7', $true, 1.5, 40000)) {
+      { & (Get-Module WinGetLocalManifestRepository) { param($r, $b) [WinGetLocalRepositoryReader]::new(@{ Path = $r; ManifestPath = 'manifests'; StaleWarningDays = $b }, $r) } $RepoDir $Bad } | Should -Throw '*StaleWarningDays*'
+    }
+
+    # Initialize a stale git repo (commit dated 30 days ago)
+    $null = & git init -q $RepoDir 2>&1
+    $null = & git -C $RepoDir config user.name 'Test' 2>&1
+    $null = & git -C $RepoDir config user.email 'test@example.invalid' 2>&1
+    [IO.File]::WriteAllText((Join-Path $RepoDir 'README.md'), 'seed')
+    $OldDate = [DateTimeOffset]::UtcNow.AddDays(-30).ToString('o')
+    $env:GIT_AUTHOR_DATE = $OldDate
+    $env:GIT_COMMITTER_DATE = $OldDate
+    try {
+      $null = & git -C $RepoDir add README.md 2>&1
+      $null = & git -C $RepoDir -c commit.gpgsign=false commit -q -m 'seed' 2>&1
+    } finally {
+      Remove-Item Env:GIT_AUTHOR_DATE, Env:GIT_COMMITTER_DATE -ErrorAction Ignore
+    }
+
+    $LocalReader = & (Get-Module WinGetLocalManifestRepository) { param($r) [WinGetLocalRepositoryReader]::new(@{ Path = $r; ManifestPath = 'manifests'; StaleWarningDays = 7 }, $r) } $RepoDir
+    try {
+      Set-StrictMode -Version 3.0
+      try {
+        $Stream1 = @(& { $LocalReader.GetVersions('Acme.App') } 3>&1)
+        $Warn1 = @($Stream1 | Where-Object { $_ -is [Management.Automation.WarningRecord] } | ForEach-Object Message)
+        $LocalRes = @($Stream1 | Where-Object { $_ -isnot [Management.Automation.WarningRecord] })[0]
+        $LocalRes.Status | Should -BeExactly 'PackageNotFound'
+        $Warn1.Count | Should -Be 1
+        $Warn1[0] | Should -Match 'HEAD is .* day\(s\) old'
+
+        # Second call MUST NOT warn again (H2)
+        $Stream2 = @(& { $LocalReader.GetVersions('Acme.App') } 3>&1)
+        $Warn2 = @($Stream2 | Where-Object { $_ -is [Management.Automation.WarningRecord] } | ForEach-Object Message)
+        $Warn2.Count | Should -Be 0
+      } finally {
+        Set-StrictMode -Off
+      }
+
+      # ReadChain trace with zero GetIdentity calls on unqueried/mock readers and privacy-safe Local leaf name
+      $RemoteStub = [pscustomobject]@{}
+      $RemoteStub | Add-Member ScriptMethod GetDescriptor { @{ Kind = 'GitHub'; Owner = 'SpecterShell'; Repository = 'winget-pkgs'; Ref = 'master' } }
+      $RemoteStub | Add-Member ScriptMethod GetIdentity { throw 'ReadChain must never call GetIdentity just to build Trace!' }
+      $RemoteStub | Add-Member ScriptMethod GetVersions {
+        param($Id)
+        @{
+          Status     = 'Found'
+          Versions   = [string[]]@('2.0.0')
+          Provenance = @{ Identity = @{ Kind = 'GitHub'; Owner = 'SpecterShell'; Repository = 'winget-pkgs'; Ref = 'master' }; Revision = 'abcdef1234567890abcdef1234567890abcdef12' }
+          Snapshot   = @{ Tag = 'snap-1' }
+        }
+      }
+      $RemoteStub | Add-Member ScriptMethod ReadManifests {
+        param($Id, $Ver, $Snap)
+        @{ Status = 'Found'; Documents = @{ Version = 'v'; Locale = @{} }; Provenance = @{ Identity = @{ Kind = 'GitHub'; Owner = 'SpecterShell'; Repository = 'winget-pkgs'; Ref = 'master' }; Revision = 'abcdef1234567890abcdef1234567890abcdef12' } }
+      }
+
+      $Chain = & (Get-Module WinGet.Repository.ReadChain) {
+        param($a, $b)
+        [WinGetRepositoryReadChain]::new(@($a, $b), @{ ListingMode = 'FirstFound'; FallbackOn = @('MissingLocalRoot', 'PackageNotFound', 'VersionNotFound') })
+      } $LocalReader $RemoteStub
+
+      $Listing = $Chain.GetVersions('Acme.App')
+      $Listing.Status | Should -BeExactly 'Found'
+      $Listing.Trace.Count | Should -Be 2
+      $Listing.Trace[0].Kind | Should -BeExactly 'Local'
+      $Listing.Trace[0].Source | Should -BeExactly 'winget-pkgs' # leaf only, no full host path
+      $Listing.Trace[0].Status | Should -BeExactly 'PackageNotFound'
+      $Listing.Trace[1].Kind | Should -BeExactly 'GitHub'
+      $Listing.Trace[1].Source | Should -BeExactly 'SpecterShell/winget-pkgs@abcdef1'
+      $Listing.Trace[1].Status | Should -BeExactly 'Found'
+
+      $Formatted = Format-WinGetRepositoryReadTrace -Trace $Listing
+      $Formatted | Should -BeExactly 'Local(winget-pkgs)=PackageNotFound -> GitHub(SpecterShell/winget-pkgs@abcdef1)=Found'
+
+      $Pinned = $Chain.ReadManifests('Acme.App', '2.0.0', $Listing.Snapshot)
+      $Pinned.Status | Should -BeExactly 'Found'
+      (Format-WinGetRepositoryReadTrace -Trace $Pinned) | Should -BeExactly 'Local(winget-pkgs)=PackageNotFound -> GitHub(SpecterShell/winget-pkgs@abcdef1)=Found'
+
+      # Pinned trace preserves captured listing descriptor on BOTH successful reads (even when
+      # live GetDescriptor throws and result Provenance is absent) and missing-version reads.
+      $RemoteStub | Add-Member ScriptMethod GetDescriptor { throw 'Pinned read must never call live GetDescriptor!' } -Force
+      $RemoteStub | Add-Member ScriptMethod ReadManifests {
+        param($Id, $Ver, $Snap)
+        @{ Status = 'Found'; Documents = @{ Version = 'v'; Locale = @{} }; Provenance = $null }
+      } -Force
+      $PinnedNoProv = $Chain.ReadManifests('Acme.App', '2.0.0', $Listing.Snapshot)
+      $PinnedNoProv.Status | Should -BeExactly 'Found'
+      (Format-WinGetRepositoryReadTrace -Trace $PinnedNoProv) | Should -BeExactly 'Local(winget-pkgs)=PackageNotFound -> GitHub(SpecterShell/winget-pkgs@abcdef1)=Found'
+
+      $PinnedMiss = $Chain.ReadManifests('Acme.App', '9.9.9', $Listing.Snapshot)
+      $PinnedMiss.Status | Should -BeExactly 'VersionNotFound'
+      (Format-WinGetRepositoryReadTrace -Trace $PinnedMiss) | Should -BeExactly 'Local(winget-pkgs)=PackageNotFound -> GitHub(SpecterShell/winget-pkgs@abcdef1)=VersionNotFound'
+    } finally {
+      $LocalReader.Dispose()
+    }
+  }
+
+  It 'serializes concurrent write-authorized SyncUpstream reads under the monitor without sentinel failures' {
+    $MergeCalls = [Collections.Concurrent.ConcurrentQueue[string]]::new()
+    $Storage = [hashtable]::Synchronized(@{})
+    $StoreRoot = (Resolve-Path (Join-Path $PSScriptRoot '../../..')).ProviderPath
+    $CoreRoot = & (Join-Path $StoreRoot 'Utilities/Resolve-CoreCheckout.ps1')
+    $Jobs = @(foreach ($Worker in 1..2) {
+        Start-ThreadJob -ScriptBlock {
+          $ErrorActionPreference = 'Stop'
+          $Global:DumplingsStorage = $using:Storage
+          $Global:DumplingsSyncTestCalls = $using:MergeCalls
+          Import-Module (Join-Path $using:CoreRoot 'Libraries/Synchronization.psm1') -Global
+          $null = . (Join-Path $using:StoreRoot 'Plugins/Data.Versioning/Initialize.ps1')
+          Import-Module (Join-Path $using:StoreRoot 'Plugins/WinGet.Repository/Libraries/WinGet/WinGetGitHubRepo.psm1') -Global
+          Import-Module (Join-Path $using:StoreRoot 'Plugins/WinGet.Repository.GitHub/WinGet.Repository.GitHub.psm1') -Global
+          function global:Invoke-GitHubApi {
+            [CmdletBinding()]
+            param($Uri, $Method, $Token, $Body, $MaximumRetryCount)
+            if ($Method -eq 'Get' -and $Uri -eq 'https://api.github.com/repos/fork/pkgs') {
+              return [pscustomobject]@{ id = 101; full_name = 'fork/pkgs'; fork = $true; parent = [pscustomobject]@{ id = 202; full_name = 'microsoft/winget-pkgs'; owner = [pscustomobject]@{ login = 'microsoft' } } }
+            }
+            if ($Method -eq 'Get' -and $Uri -eq 'https://api.github.com/repos/fork/pkgs/git/ref/heads/master') {
+              return [pscustomobject]@{ ref = 'refs/heads/master'; object = [pscustomobject]@{ type = 'commit'; sha = ('2' * 40) } }
+            }
+            if ($Method -eq 'Post' -and $Uri -eq 'https://api.github.com/repos/fork/pkgs/merge-upstream') {
+              $Global:DumplingsSyncTestCalls.Enqueue($Body.branch)
+              Start-Sleep -Milliseconds 250
+              return [pscustomobject]@{ base_branch = 'microsoft:master'; merge_type = 'fast-forward' }
+            }
+            if ($Method -eq 'Get' -and $Uri -like 'https://api.github.com/repos/fork/pkgs/commits/*') {
+              return [pscustomobject]@{ sha = ('2' * 40); commit = [pscustomobject]@{ tree = [pscustomobject]@{ sha = ('3' * 40) } } }
+            }
+            if ($Method -eq 'Get' -and $Uri -eq "https://api.github.com/repos/fork/pkgs/git/trees/$('3' * 40)") {
+              return [pscustomobject]@{ truncated = $false; tree = @([pscustomobject]@{ path = 'manifests'; type = 'tree'; sha = ('5' * 40); mode = '040000' }) }
+            }
+            if ($Method -eq 'Get' -and $Uri -like 'https://api.github.com/repos/fork/pkgs/git/trees/*') {
+              return [pscustomobject]@{ truncated = $false; tree = @() }
+            }
+            throw "Unexpected API call: $Method $Uri"
+          }
+          $Cred = [pscustomobject]@{}
+          $Cred | Add-Member ScriptMethod GetToken { ConvertTo-SecureString 'tok' -AsPlainText -Force }
+          $Key = '__DumplingsWinGetForkSync'
+          $Attempts = Use-Monitor -InputObject $Global:DumplingsStorage.SyncRoot -ScriptBlock {
+            if (-not $Global:DumplingsStorage.ContainsKey($Key)) {
+              $Global:DumplingsStorage[$Key] = [Collections.Concurrent.ConcurrentDictionary[string, object]]::new([StringComparer]::Ordinal)
+            }
+            $Global:DumplingsStorage[$Key]
+          }
+          $Client = & (Get-Module WinGet.Repository.GitHub) { param($c, $a) [WinGetGitHubRepositoryClient]::new(@{ Owner = 'fork'; Repository = 'pkgs'; Ref = 'master'; ManifestPath = 'manifests'; SyncUpstream = $true }, $c, $a) } $Cred $Attempts
+          $Reader = & (Get-Module WinGet.Repository.GitHub) { param($cl) [WinGetGitHubRepositoryReader]::new($cl) } $Client
+          try {
+            ($Reader.GetVersions('Acme.App', @{ AllowUpstreamSync = $true })).Status
+          } finally {
+            $Client.Dispose()
+          }
+        }
+      })
+    try {
+      $null = $Jobs | Wait-Job -Timeout 30
+      $Jobs.State | Should -Be @('Completed', 'Completed')
+      @($Jobs | Receive-Job -ErrorAction Stop) | Should -Be @('PackageNotFound', 'PackageNotFound')
+      $MergeCalls.ToArray() | Should -Be @('master')
+    } finally {
+      $Jobs | Remove-Job -Force
+    }
+  }
+}

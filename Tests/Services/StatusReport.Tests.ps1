@@ -561,6 +561,73 @@ Describe 'Task status report export' -Tag Unit {
     $Plain.realVersion | Should -BeNullOrEmpty
     $Plain.packageVersion | Should -BeExactly '3.4.5'
   }
+
+  It 'exports SimpleTask logs, respects InvocationError precedence, and handles info-only failed tasks under StrictMode v3' {
+    Set-StrictMode -Version 3.0
+    try {
+      $Script:TaskStates['Simple.InfoOnlyFail'] = 'Failed'
+      $Script:TaskStates['Simple.ThrownAndLogged'] = 'Failed'
+      $Script:TaskStates['Simple.Succeeded'] = 'Succeeded'
+      $Script:TaskStates['Simple.Skipped'] = 'Skipped'
+
+      $InfoOnly = [pscustomobject]@{
+        Type                = 'SimpleTask'
+        Config              = [ordered]@{ Type = 'SimpleTask' }
+        Logs                = [Collections.Generic.List[string]]@('Starting provider sync', '⚠️ Minor warning')
+        InvocationSucceeded = $false
+        InvocationSkipped   = $false
+      }
+      $ThrownAndLogged = [pscustomobject]@{
+        Type                = 'SimpleTask'
+        Config              = [ordered]@{ Type = 'SimpleTask' }
+        Logs                = [Collections.Generic.List[string]]@('Step 1', '❌ Logged secondary error', 'secret ghp_1234567890abcdef123456')
+        InvocationSucceeded = $false
+        InvocationSkipped   = $false
+      }
+      $SucceededSimple = [pscustomobject]@{
+        Type                = 'SimpleTask'
+        Config              = [ordered]@{ Type = 'SimpleTask' }
+        Logs                = [Collections.Generic.List[string]]@('Fetched 42 entries')
+        InvocationSucceeded = $true
+        InvocationSkipped   = $false
+      }
+      $SkippedSimple = [pscustomobject]@{
+        Type                = 'SimpleTask'
+        Config              = [ordered]@{ Type = 'SimpleTask' }
+        Logs                = [Collections.Generic.List[string]]::new()
+        InvocationSucceeded = $false
+        InvocationSkipped   = $true
+      }
+
+      Register-DumplingsTaskStatus -Storage $Script:Storage -TaskName 'Simple.InfoOnlyFail' -Task $InfoOnly
+      Register-DumplingsTaskStatus -Storage $Script:Storage -TaskName 'Simple.ThrownAndLogged' -Task $ThrownAndLogged -InvocationError 'Primary thrown failure'
+      Register-DumplingsTaskStatus -Storage $Script:Storage -TaskName 'Simple.Succeeded' -Task $SucceededSimple
+      Register-DumplingsTaskStatus -Storage $Script:Storage -TaskName 'Simple.Skipped' -Task $SkippedSimple
+
+      $ReportPath = Export-DumplingsTaskStatusReport -TaskStates $Script:TaskStates -Storage $Script:Storage -OutputPath $Script:OutputPath -StopReason 'Completed'
+      $Json = Get-Content -LiteralPath (Join-Path $ReportPath 'status.json') -Raw | ConvertFrom-Json
+
+      $InfoEntry = $Json.tasks | Where-Object name -EQ 'Simple.InfoOnlyFail'
+      $InfoEntry.logs | Should -Be @('Starting provider sync', '⚠️ Minor warning')
+      $InfoEntry.error | Should -BeNullOrEmpty
+      $InfoEntry.errorCategory | Should -BeExactly 'task'
+
+      $ThrownEntry = $Json.tasks | Where-Object name -EQ 'Simple.ThrownAndLogged'
+      $ThrownEntry.error | Should -BeExactly 'Primary thrown failure'
+      ($ThrownEntry.logs -join "`n") | Should -Not -Match 'ghp_1234567890'
+      ($ThrownEntry.logs -join "`n") | Should -Match '<redacted>'
+
+      $OkEntry = $Json.tasks | Where-Object name -EQ 'Simple.Succeeded'
+      $OkEntry.logs | Should -Be @('Fetched 42 entries')
+      $OkEntry.error | Should -BeNullOrEmpty
+
+      $SkipEntry = $Json.tasks | Where-Object name -EQ 'Simple.Skipped'
+      @($SkipEntry.logs).Count | Should -Be 0
+      $SkipEntry.error | Should -BeNullOrEmpty
+    } finally {
+      Set-StrictMode -Off
+    }
+  }
 }
 
 Describe 'Status history merging, compaction, streaks, and sanitization' -Tag Unit {

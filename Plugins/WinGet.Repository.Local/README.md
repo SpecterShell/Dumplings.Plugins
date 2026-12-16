@@ -10,7 +10,7 @@ Publish a read-only `winget.repository.read` service for a local working tree. U
     ManifestPath: manifests
 ```
 
-`Path` resolves relative to the configuration file that supplied it. An empty `ManifestPath` reads from the repository root. The service reads modified and untracked working-tree files directly without inspecting Git commit objects. It does not write manifests.
+`Path` resolves relative to the configuration file that supplied it. An empty `ManifestPath` reads from the repository root. Optionally set `StaleWarningDays` (an integer between `1` and `36500`; omit to disable) to emit one local-only warning per reader instance when the checkout's Git `HEAD` commit is older than that threshold (never performs network calls and stays silent for missing or non-Git directories). The service reads modified and untracked working-tree files directly without inspecting Git commit objects. It does not write manifests.
 
 `GetVersions` and `ReadManifests` return `Found` or typed absence such as `MissingLocalRoot`. Malformed or incomplete documents throw. Successful reads include document hashes in provenance.
 

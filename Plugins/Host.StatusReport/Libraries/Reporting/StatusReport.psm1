@@ -517,7 +517,7 @@ function Register-DumplingsTaskStatus {
     $Succeeded = Get-TaskPropertyValue -Task $Task -Name 'InvocationSucceeded'
     $Skipped = Get-TaskPropertyValue -Task $Task -Name 'InvocationSkipped'
     if ($Succeeded -eq $false -and $Skipped -ne $true) {
-      $LastErrorLog = @($RawRecord.Logs | Where-Object { $_ -like "`u{274C} *" } | Select-Object -Last 1)[0]
+      $LastErrorLog = $RawRecord.Logs | Where-Object { $_ -like "`u{274C} *" } | Select-Object -Last 1
       if ($LastErrorLog) {
         $FallbackText = $LastErrorLog.Substring(2).Trim()
         if ($FallbackText) { $RawRecord.Error = $FallbackText }
@@ -769,7 +769,7 @@ function Export-DumplingsTaskStatusReport {
     $State = [string]$TaskState.Value
     $ErrorText = $null -ne $Record ? $Record['Error'] : $null
     if ($State -eq 'Failed' -and [string]::IsNullOrWhiteSpace([string]$ErrorText) -and $null -ne $Record -and $Record['Logs'] -and $Record['Logs'].Count -gt 0) {
-      $LastErrorLog = @($Record['Logs'] | Where-Object { $_ -like "`u{274C} *" } | Select-Object -Last 1)[0]
+      $LastErrorLog = $Record['Logs'] | Where-Object { $_ -like "`u{274C} *" } | Select-Object -Last 1
       if ($LastErrorLog) {
         $FallbackText = $LastErrorLog.Substring(2).Trim()
         if ($FallbackText) {

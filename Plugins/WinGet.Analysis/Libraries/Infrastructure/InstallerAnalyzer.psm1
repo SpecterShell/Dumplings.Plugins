@@ -2364,6 +2364,12 @@ function Invoke-InstallerAnalysisCore {
     $Installer = Get-Item -LiteralPath $Path -Force
     $Extension = $Installer.Extension.ToLowerInvariant()
     $FileType = Get-InstallerFileTypeEvidence -File $Installer
+    $AuthenticodeEvidence = Get-InstallerAuthenticodeEvidence -Path $Installer.FullName
+    $AuthenticodeSigner = if ($null -ne $AuthenticodeEvidence -and $null -ne $AuthenticodeEvidence.SignerCertificate) {
+      $AuthenticodeEvidence.SignerCertificate.Subject
+    } else {
+      $null
+    }
     $Analysis = [ordered]@{
       Path                   = $Installer.FullName
       FileName               = $Installer.Name
@@ -2371,7 +2377,8 @@ function Invoke-InstallerAnalysisCore {
       Sha256                 = (Get-FileHash -LiteralPath $Installer.FullName -Algorithm SHA256).Hash
       Extension              = $Extension
       DetectedFileType       = $FileType
-      AuthenticodeSigner     = (Get-InstallerAuthenticodeEvidence -Path $Installer.FullName).SignerCertificate.Subject
+      AuthenticodeSigner     = $AuthenticodeSigner
+      AuthenticodeEvidence   = $AuthenticodeEvidence
       VersionInfo            = Get-InstallerFileVersionEvidence -File $Installer -ErrorAction SilentlyContinue
       ParserResults          = @()
       DetectedFamilies       = @()

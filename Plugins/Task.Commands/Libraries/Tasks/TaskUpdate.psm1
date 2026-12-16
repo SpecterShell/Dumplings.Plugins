@@ -102,6 +102,27 @@ function Get-DumplingsTaskStatus {
   return ($Context.Status -join '|')
 }
 
+function Get-TaskUpdateField {
+  param ($Target, [Parameter(Mandatory)][string]$Name)
+  if ($null -eq $Target) { return $null }
+  if ($Target -is [Collections.IDictionary]) {
+    if ($Target.Contains($Name)) { return , $Target[$Name] }
+    return $null
+  }
+  $Prop = $Target.PSObject.Properties[$Name]
+  if ($null -ne $Prop) { return , $Prop.Value }
+  return $null
+}
+
+function Set-TaskUpdateField {
+  param ($Target, [Parameter(Mandatory)][string]$Name, $Value)
+  if ($Target -is [Collections.IDictionary]) {
+    $Target[$Name] = $Value
+  } else {
+    $Target | Add-Member -NotePropertyName $Name -NotePropertyValue $Value -Force -ErrorAction Stop
+  }
+}
+
 function Get-TaskUpdateArtifactOwner {
   param ($Context, [switch]$Required)
 
@@ -152,15 +173,53 @@ function Get-DumplingsTaskUpdate {
 
   # PackageTask initializes a placeholder LastState when State.yaml is absent.
   if (-not $PSBoundParameters.ContainsKey('LastState') -and 'New' -in $Context.Status -and [string]::IsNullOrWhiteSpace($LastState.Version)) { $LastState = $null }
+  $RawLastState = $LastState
   $LastState = Copy-Object $LastState
   $Result = $null
   $Flags = [Collections.Generic.List[string]]::new()
   $Warnings = [Collections.Generic.List[string]]::new()
   $LogEntries = [Collections.Generic.List[object]]::new()
   $Tracked = $PSCmdlet.ParameterSetName -eq 'Tracked'
+  if ($Tracked -and $RawLastState -is [Collections.IDictionary] -and $LastState -is [Collections.IDictionary] -and $InstallerTracking -is [Collections.IDictionary]) {
+    # Copy-Object normalizes arbitrary IEnumerable (e.g. HashSet[string]) into Object[], which
+    # would bypass Value tracking's strict scalar/IList check on LegacyState.ValidatorField.
+    $InvalidLegacyFields = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $TopValidator = if ($InstallerTracking.Contains('Validator')) { [string]$InstallerTracking['Validator'] } else { 'Auto' }
+    $TopLegacy = if ($InstallerTracking.Contains('LegacyState') -and $InstallerTracking['LegacyState'] -is [Collections.IDictionary]) { $InstallerTracking['LegacyState'] } else { $null }
+    $CheckEntries = [Collections.Generic.List[hashtable]]::new()
+    if ($null -ne $TopLegacy) {
+      $CheckEntries.Add(@{ Validator = $TopValidator; LegacyState = $TopLegacy })
+    }
+    if ($InstallerTracking.Contains('Installers')) {
+      foreach ($Ov in @($InstallerTracking['Installers'])) {
+        if ($Ov -isnot [Collections.IDictionary]) { continue }
+        $EffVal = if ($Ov.Contains('Validator')) { [string]$Ov['Validator'] } else { $TopValidator }
+        $EffLeg = if ($Ov.Contains('LegacyState') -and $Ov['LegacyState'] -is [Collections.IDictionary]) { $Ov['LegacyState'] } else { $TopLegacy }
+        if ($null -ne $EffLeg) {
+          $CheckEntries.Add(@{ Validator = $EffVal; LegacyState = $EffLeg })
+        }
+      }
+    }
+    foreach ($Entry in $CheckEntries) {
+      if ($Entry.Validator -ne 'Value') { continue }
+      $Leg = $Entry.LegacyState
+      if (-not $Leg.Contains('ValidatorField')) { continue }
+      $FieldName = [string]$Leg['ValidatorField']
+      if ([string]::IsNullOrWhiteSpace($FieldName) -or -not $RawLastState.Contains($FieldName)) { continue }
+      $OrigVal = $RawLastState[$FieldName]
+      if ($OrigVal -isnot [string] -and $OrigVal -isnot [Collections.IList]) {
+        $null = $InvalidLegacyFields.Add($FieldName)
+      }
+    }
+    foreach ($BadField in $InvalidLegacyFields) {
+      if ($LastState.Contains($BadField)) { $LastState[$BadField] = $null }
+    }
+  }
   $Owner = Get-TaskUpdateArtifactOwner -Context $Context -Required:$Tracked
-  $PreviousUpdate = $Context.PendingTaskUpdate
-  $Registered = $false
+  $PreviousUpdate = Get-TaskUpdateField $Context PendingTaskUpdate
+  $PreviousIceSnapshot = Get-TaskUpdateField $Context IceSnapshot
+  $PendingMutated = $false
+  $IceMutated = $false
   if ($Tracked) {
     # The tracker copies discovery data and needs no live task, signature cache or logger.
     $View = @{ CurrentState = $CurrentState; LastState = $LastState ?? @{}; Status = @() }
@@ -224,10 +283,15 @@ function Get-DumplingsTaskUpdate {
     } -Force -ErrorAction Stop
     if ($Context -is [Collections.IDictionary]) {
       $Context['PendingTaskUpdate'] = $Result
+      $PendingMutated = $true
+      $Context['IceSnapshot'] = $null
+      $IceMutated = $true
     } else {
       $Context | Add-Member -NotePropertyName PendingTaskUpdate -NotePropertyValue $Result -Force -ErrorAction Stop
+      $PendingMutated = $true
+      $Context | Add-Member -NotePropertyName IceSnapshot -NotePropertyValue $null -Force -ErrorAction Stop
+      $IceMutated = $true
     }
-    $Registered = $true
     if ($Tracked -and $Result.Accepted) {
       $Owner.Track($Result.Files, [string[]]$Result.OwnedFiles)
     } elseif ($Owner) {
@@ -235,11 +299,12 @@ function Get-DumplingsTaskUpdate {
     }
     return $Result
   } catch {
-    if ($Registered) {
-      if ($Context -is [Collections.IDictionary]) { $Context['PendingTaskUpdate'] = $PreviousUpdate }
-      else { $Context.PendingTaskUpdate = $PreviousUpdate }
+    try {
+      if ($IceMutated) { Set-TaskUpdateField -Target $Context -Name IceSnapshot -Value $PreviousIceSnapshot }
+      if ($PendingMutated) { Set-TaskUpdateField -Target $Context -Name PendingTaskUpdate -Value $PreviousUpdate }
+    } finally {
+      if ($Tracked -and $null -ne $Result -and $Result.OwnedFiles.Count) { $Owner.Rollback([string[]]$Result.OwnedFiles) }
     }
-    if ($Tracked -and $Result.OwnedFiles.Count) { $Owner.Rollback([string[]]$Result.OwnedFiles) }
     throw
   }
 }

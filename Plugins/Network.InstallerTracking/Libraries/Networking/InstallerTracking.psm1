@@ -108,8 +108,22 @@ function Get-InstallerTrackingRequestIdentity {
   return Get-InstallerTrackingDigest ($Identity | ConvertTo-Json -Depth 8 -Compress)
 }
 
+function Test-InstallerTrackingAcceptedValue {
+  param ([AllowNull()]$AcceptedValues, [AllowNull()][string]$Candidate)
+  if ($null -eq $Candidate -or $null -eq $AcceptedValues) { return $false }
+  foreach ($Item in @($AcceptedValues)) {
+    if ($Item -is [string] -and [StringComparer]::Ordinal.Equals($Item, $Candidate)) { return $true }
+  }
+  return $false
+}
+
 function ConvertTo-InstallerTrackingValidator {
   param ([string]$Kind, [AllowNull()]$Value)
+  if ($Kind -eq 'Value') {
+    if ($Value -isnot [string]) { return $null }
+    if ([string]::IsNullOrWhiteSpace($Value) -or $Value -cmatch '\p{Cc}' -or $Value.Length -gt 4096) { return $null }
+    return $Value
+  }
   if ($null -eq $Value -or @($Value).Count -ne 1) { return $null }
   if ($Kind -eq 'LastModified') {
     if ($Value -is [DateTimeOffset]) { return $Value.ToUniversalTime().ToString('o') }
@@ -137,6 +151,10 @@ function ConvertTo-InstallerTrackingValidator {
 
 function Get-InstallerTrackingValidator {
   param ($Response, [Collections.IDictionary]$Options)
+  if ($Options.Validator -eq 'Value') {
+    $Val = if ($Options.Contains('ValidatorValue')) { ConvertTo-InstallerTrackingValidator 'Value' $Options['ValidatorValue'] } else { $null }
+    return [ordered]@{ Kind = 'Value'; Name = 'Value'; Value = $Val }
+  }
   $Headers = [hashtable]::new([StringComparer]::OrdinalIgnoreCase)
   $InputHeaders = Get-InstallerTrackingValue $Response Headers
   if ($InputHeaders) { foreach ($Name in $InputHeaders.Keys) { $Headers[$Name] = $InputHeaders[$Name] } }
@@ -199,9 +217,23 @@ function Get-InstallerTrackingLegacyRecord {
   $Kind = $Options.Validator
   $Values = [Collections.Generic.List[string]]::new()
   if ($Mapping.Contains('ValidatorField')) {
-    foreach ($Raw in @($Task.LastState[$Mapping.ValidatorField])) {
-      $Value = ConvertTo-InstallerTrackingValidator $Kind $Raw
-      if ($null -ne $Value) { $Values.Add($Value) }
+    $RawField = $null
+    if ($Task.LastState.Contains($Mapping.ValidatorField)) { $RawField = $Task.LastState[$Mapping.ValidatorField] }
+    if ($Kind -eq 'Value') {
+      if ($RawField -is [string]) {
+        $Value = ConvertTo-InstallerTrackingValidator 'Value' $RawField
+        if ($null -ne $Value) { $Values.Add($Value) }
+      } elseif ($RawField -is [Collections.IList]) {
+        foreach ($Raw in $RawField) {
+          $Value = ConvertTo-InstallerTrackingValidator 'Value' $Raw
+          if ($null -ne $Value) { $Values.Add($Value) }
+        }
+      }
+    } else {
+      foreach ($Raw in @($RawField)) {
+        $Value = ConvertTo-InstallerTrackingValidator $Kind $Raw
+        if ($null -ne $Value) { $Values.Add($Value) }
+      }
     }
   }
   $Validator = Get-InstallerTrackingValidator $null $Options
@@ -223,8 +255,9 @@ function Get-PackageTaskInstallerUpdate {
   .PARAMETER Task
     PackageTask supplying LastState, CurrentState and existing InstallerFiles.
   .PARAMETER Options
-    Validator (Auto/ETag/LastModified/ContentLength/Header/Hash), required
-    ReadVersion(Path, Installer), HeaderName, SelectValue(values), Method,
+    Validator (Auto/ETag/LastModified/ContentLength/Header/Hash/Value), required
+    ReadVersion(Path, Installer), ValidatorValue (non-secret scalar string for
+    Value tracking), HeaderName, SelectValue(values), Method,
     SkipOlderLastModified preserves a LastModified task's no-publish guard on a regressed probe timestamp, unless forced.
     Headers, UserAgent, Proxy, Probe(Uri, Options), Download(Uri, DestinationPath,
     Options), RequestKey, VersionKey, AllowRollback and per-entry Installers overrides.
@@ -244,7 +277,7 @@ function Get-PackageTaskInstallerUpdate {
   [CmdletBinding()]
   param ([Parameter(Mandatory)]$Task, [Parameter(Mandatory)][Collections.IDictionary]$Options, [switch]$Force)
 
-  $Allowed = @('Validator', 'ReadVersion', 'HeaderName', 'SelectValue', 'Method', 'Headers', 'UserAgent', 'Proxy', 'Probe', 'Download', 'RequestKey', 'VersionKey', 'AllowRollback', 'SkipOlderLastModified', 'Installers', 'Key', 'LegacyState', 'InstallerIndex')
+  $Allowed = @('Validator', 'ValidatorValue', 'ReadVersion', 'HeaderName', 'SelectValue', 'Method', 'Headers', 'UserAgent', 'Proxy', 'Probe', 'Download', 'RequestKey', 'VersionKey', 'AllowRollback', 'SkipOlderLastModified', 'Installers', 'Key', 'LegacyState', 'InstallerIndex')
   foreach ($Name in $Options.Keys) { if ($Name -notin $Allowed -or $Name -eq 'InstallerIndex') { throw "Unknown installer tracking option '$Name'." } }
   $Defaults = @{ Validator = 'Auto'; Method = 'HEAD'; Headers = @{} }
   foreach ($Name in $Options.Keys) { $Defaults[$Name] = $Options[$Name] }
@@ -277,8 +310,30 @@ function Get-PackageTaskInstallerUpdate {
     for ($Index = 0; $Index -lt $Candidate.Installer.Count; $Index++) {
       $Installer = $Candidate.Installer[$Index]
       $Settings = Copy-Object $Defaults
-      if ($Overrides.Contains($Index)) { foreach ($Name in $Overrides[$Index].Keys) { $Settings[$Name] = $Overrides[$Index][$Name] } }
-      if ($Settings.Validator -notin 'Auto', 'ETag', 'LastModified', 'ContentLength', 'Header', 'Hash') { throw 'Unknown installer tracking validator.' }
+      if ($Overrides.Contains($Index)) {
+        $Override = $Overrides[$Index]
+        if ($Override.Contains('Validator')) {
+          if ($Override.Validator -ne 'Value' -and -not $Override.Contains('ValidatorValue')) {
+            $Settings.Remove('ValidatorValue')
+          } elseif ($Override.Validator -eq 'Value') {
+            foreach ($HttpKey in 'Probe', 'HeaderName', 'SelectValue') {
+              if (-not $Override.Contains($HttpKey)) { $Settings.Remove($HttpKey) }
+            }
+          }
+        }
+        foreach ($Name in $Override.Keys) { $Settings[$Name] = $Override[$Name] }
+      }
+      if ($Settings.Validator -notin 'Auto', 'ETag', 'LastModified', 'ContentLength', 'Header', 'Hash', 'Value') { throw 'Unknown installer tracking validator.' }
+      if ($Settings.Validator -eq 'Value') {
+        if (-not $Settings.Contains('ValidatorValue') -or $null -eq (ConvertTo-InstallerTrackingValidator 'Value' $Settings['ValidatorValue'])) {
+          throw 'Value tracking requires a non-empty scalar string ValidatorValue without control characters (max 4096 chars).'
+        }
+        if ($Settings['Probe'] -or -not [string]::IsNullOrWhiteSpace([string]$Settings['HeaderName']) -or $Settings['SelectValue']) {
+          throw 'Value tracking does not probe HTTP headers and cannot be combined with Probe, HeaderName, or SelectValue.'
+        }
+      } elseif ($Settings.Contains('ValidatorValue') -and $null -ne $Settings['ValidatorValue']) {
+        throw "ValidatorValue requires Validator = 'Value'."
+      }
       if ($Settings.SkipOlderLastModified -and $Settings.Validator -ne 'LastModified') { throw 'SkipOlderLastModified requires the LastModified validator.' }
       if ($Settings.Method -notin 'HEAD', 'GET') { throw 'Installer tracking Method must be HEAD or GET.' }
       if ($Settings.ReadVersion -isnot [scriptblock]) { throw 'Installer tracking requires a ReadVersion scriptblock.' }
@@ -327,7 +382,9 @@ function Get-PackageTaskInstallerUpdate {
       if (-not $Requests.ContainsKey($Record.RequestIdentity)) { $Requests[$Record.RequestIdentity] = @{ Probe = $null; Download = $null } }
       $Request = $Requests[$Record.RequestIdentity]
       $Validator = @{ Kind = 'Hash'; Name = 'SHA256'; Value = $null }
-      if ($Settings.Validator -ne 'Hash' -and -not $Force -and -not $NewTask) {
+      if ($Settings.Validator -eq 'Value') {
+        $Validator = Get-InstallerTrackingValidator $null $Settings
+      } elseif ($Settings.Validator -ne 'Hash' -and -not $Force -and -not $NewTask) {
         if (-not $Request.Probe) { $Request.Probe = Invoke-InstallerTrackingProbe $Record.Uri $Settings }
         $Validator = Get-InstallerTrackingValidator $Request.Probe $Settings
       }
@@ -347,7 +404,7 @@ function Get-PackageTaskInstallerUpdate {
         }
         if ($RegressedDate) { $Messages.Add("Artifact '$($Record.Key)' returned an older Last-Modified value; verifying its bytes.") }
       }
-      $FastMatch = -not $Force -and -not $NewTask -and -not $RegressedDate -and $SameReader -and $Previous.RequestIdentity -ceq $Record.RequestIdentity -and $Validator.Kind -cne 'Hash' -and $Previous.ValidatorKind -ceq $Validator.Kind -and $Previous.ValidatorName -ieq $Validator.Name -and $Validator.Value -cin @($Previous.AcceptedValues)
+      $FastMatch = -not $Force -and -not $NewTask -and -not $RegressedDate -and $SameReader -and $Previous.RequestIdentity -ceq $Record.RequestIdentity -and $Validator.Kind -cne 'Hash' -and $Previous.ValidatorKind -ceq $Validator.Kind -and $Previous.ValidatorName -ieq $Validator.Name -and (Test-InstallerTrackingAcceptedValue -AcceptedValues $Previous.AcceptedValues -Candidate $Validator.Value)
       $Record.HasPrevious = $HasPrevious
       $Record.SameReader = $SameReader
       $Record.ReaderIdentity = $ReaderIdentity
@@ -445,10 +502,35 @@ function Get-PackageTaskInstallerUpdate {
         }
         $Validator = Get-InstallerTrackingValidator $File.Response $Settings
         $Accepted = [Collections.Generic.List[string]]::new()
-        if ($SameBytes -and $Previous.RequestIdentity -ceq $Record.RequestIdentity -and $Previous.ValidatorKind -ceq $Validator.Kind -and $Previous.ValidatorName -ieq $Validator.Name) {
-          foreach ($Value in @($Previous.AcceptedValues)) { if ($Value -cne $Validator.Value -and -not [string]::IsNullOrWhiteSpace($Value)) { $Accepted.Add($Value) } }
+        if ($Validator.Kind -ceq 'Value') {
+          if (-not $HasPrevious -or -not $SameBytes) {
+            if ($null -ne $Validator.Value) { $Accepted.Add($Validator.Value) }
+          } elseif ($Previous.ValidatorKind -ceq 'Value' -and (Test-InstallerTrackingAcceptedValue -AcceptedValues $Previous.AcceptedValues -Candidate $Validator.Value)) {
+            foreach ($Value in @($Previous.AcceptedValues)) {
+              if ($Value -is [string] -and -not [string]::IsNullOrWhiteSpace($Value) -and -not (Test-InstallerTrackingAcceptedValue -AcceptedValues $Accepted -Candidate $Value)) {
+                $Accepted.Add($Value)
+              }
+            }
+          } else {
+            if ($Previous.ValidatorKind -ceq 'Value') {
+              foreach ($Value in @($Previous.AcceptedValues)) {
+                if ($Value -is [string] -and -not [string]::IsNullOrWhiteSpace($Value) -and -not (Test-InstallerTrackingAcceptedValue -AcceptedValues $Accepted -Candidate $Value)) {
+                  $Accepted.Add($Value)
+                }
+              }
+            }
+            $Messages.Add("Artifact '$($Record.Key)' ValidatorValue changed while downloaded bytes were unchanged; retaining prior accepted values until installer bytes update.")
+          }
+        } else {
+          if ($SameBytes -and $Previous.RequestIdentity -ceq $Record.RequestIdentity -and $Previous.ValidatorKind -ceq $Validator.Kind -and $Previous.ValidatorName -ieq $Validator.Name) {
+            foreach ($Value in @($Previous.AcceptedValues)) {
+              if ($Value -is [string] -and -not [string]::IsNullOrWhiteSpace($Value) -and -not [StringComparer]::Ordinal.Equals($Value, $Validator.Value) -and -not (Test-InstallerTrackingAcceptedValue -AcceptedValues $Accepted -Candidate $Value)) {
+                $Accepted.Add($Value)
+              }
+            }
+          }
+          if ($null -ne $Validator.Value) { $Accepted.Add($Validator.Value) }
         }
-        if ($null -ne $Validator.Value) { $Accepted.Add($Validator.Value) }
         while ($Accepted.Count -gt 16) { $Accepted.RemoveAt(0) }
         $State = [ordered]@{ RequestIdentity = $Record.RequestIdentity; SourceIdentity = $SourceIdentity; VersionReaderIdentity = $ReaderIdentity; ValidatorKind = $Validator.Kind; ValidatorName = $Validator.Name; AcceptedValues = $Accepted.ToArray(); Sha256 = $Sha256; Version = $Version; RealVersion = $RealVersion }
       }

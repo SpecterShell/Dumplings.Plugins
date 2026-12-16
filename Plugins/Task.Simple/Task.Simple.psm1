@@ -14,7 +14,10 @@ function New-DumplingsSimpleTaskContext {
   param([Parameter(Mandatory)][ValidateNotNull()][Collections.IDictionary]$Properties)
 
   $context = New-DumplingsTaskContextData -Properties $Properties
+  $logs = [Collections.Generic.List[string]]::new()
+  if ('Notes' -in $context.Config.psbase.Keys) { $logs.Add([string]$context.Config['Notes']) }
   $context['Type'] = 'SimpleTask'
+  $context['Logs'] = $logs
   [pscustomobject]$context
 }
 
