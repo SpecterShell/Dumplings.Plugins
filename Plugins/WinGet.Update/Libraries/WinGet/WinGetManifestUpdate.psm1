@@ -11,7 +11,7 @@ $ManifestHeader = $Script:DumplingsPluginConfiguration.ManifestHeader
 $Culture = $Script:DumplingsPluginConfiguration.Culture
 $WinGetUserAgent = $Script:DumplingsPluginConfiguration.WinGetUserAgent
 $WinGetBackupUserAgent = $Script:DumplingsPluginConfiguration.WinGetBackupUserAgent
-$Script:WinGetSharedInstallerFiles = [ordered]@{}
+$Script:WinGetSharedInstallerFiles = New-InstallerOrdinalDictionary
 $Script:WinGetParserTelemetry = $null
 # Expose the established cache variable as the same mutable dictionary while
 # retaining a private reference that parent-module re-export cannot detach.
@@ -51,17 +51,27 @@ function New-WinGetManifestUpdateContext {
     $Performance.RegisterStages([string[]]@('Download', 'Hash', 'Parsing', 'Manifest'))
   }
   return @{
-    Files             = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
-    Hashes            = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
-    FileEvidence      = @{}
-    AcquisitionPolicy = 'Legacy'
-    AnalysisMode        = 'Full'
-    PartialReader       = $null
-    PartialBinder       = $null
-    PartialObservations = $null
-    AnalysisEvidence    = [Collections.Generic.List[object]]::new()
-    DeferredHashes    = [Collections.Generic.Dictionary[string, Collections.Generic.List[string]]]::new([StringComparer]::Ordinal)
-    Downloader        = $null
+    Files                          = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+    Hashes                         = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+    VerifiedHashes                 = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    FileEvidence                   = @{}
+    AcquisitionPolicy              = 'Legacy'
+    AnalysisMode                   = 'Full'
+    PartialReader                  = $null
+    PartialBinder                  = $null
+    PartialObservations            = $null
+    AnalysisEvidence               = [Collections.Generic.List[object]]::new()
+    DeferredHashes                 = [Collections.Generic.Dictionary[string, Collections.Generic.List[string]]]::new([StringComparer]::Ordinal)
+    Verifications                  = New-InstallerOrdinalDictionary
+    VerificationConfig             = $null
+    ResolvedVerificationConfig     = $null
+    TaskRootPath                   = $null
+    SidecarFetcher                 = $null
+    VerificationCache              = New-InstallerVerificationCache
+    ConsumedEnforcedVerifications  = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    HasProtection                  = $false
+    NowUtc                         = [DateTimeOffset]::UtcNow
+    Downloader                     = $null
     HeaderReader      = $null
     Parser            = $null
     SignatureTask     = $null
@@ -1688,14 +1698,27 @@ function Update-WinGetInstallerManifestInstallerMetadata {
     # Keep the original URL for reference in downloading
     $OriginalInstallerUrl = $Installer.InstallerUrl
     $Installer.InstallerUrl = $Installer.InstallerUrl.Replace(' ', '%20')
+    $CanonicalInstallerUrl = try { Get-InstallerVerificationUrlKey -Uri $OriginalInstallerUrl } catch { $Installer.InstallerUrl }
+
+    $VerificationSpec = $null
+    if ($Operation.Verifications -and $Operation.Verifications.Contains($CanonicalInstallerUrl)) {
+      $VerificationSpec = $Operation.Verifications[$CanonicalInstallerUrl]
+    } elseif ($null -ne $Operation.ResolvedVerificationConfig -and $Operation.ResolvedVerificationConfig.Required) {
+      throw "Task requires InstallerVerification for '$CanonicalInstallerUrl', but no verification specification was registered for this installer."
+    }
 
     $DeclaredHash = if ($InstallerEntry.Contains('InstallerSha256') -and $Installer.Contains('InstallerSha256')) {
       $Installer.InstallerSha256
     }
     $CachedPaths = @(
+      if ($Operation.Files.ContainsKey($CanonicalInstallerUrl)) { $Operation.Files[$CanonicalInstallerUrl] }
       if ($Operation.Files.ContainsKey($OriginalInstallerUrl)) { $Operation.Files[$OriginalInstallerUrl] }
-      if ($InstallerFiles) { $InstallerFiles[$OriginalInstallerUrl] }
-      $Script:WinGetSharedInstallerFiles[$OriginalInstallerUrl]
+      if ($InstallerFiles) {
+        if ($InstallerFiles.Contains($CanonicalInstallerUrl)) { $InstallerFiles[$CanonicalInstallerUrl] }
+        if ($OriginalInstallerUrl -cne $CanonicalInstallerUrl -and $InstallerFiles.Contains($OriginalInstallerUrl)) { $InstallerFiles[$OriginalInstallerUrl] }
+      }
+      if ($Script:WinGetSharedInstallerFiles.Contains($CanonicalInstallerUrl)) { $Script:WinGetSharedInstallerFiles[$CanonicalInstallerUrl] }
+      if ($OriginalInstallerUrl -cne $CanonicalInstallerUrl -and $Script:WinGetSharedInstallerFiles.Contains($OriginalInstallerUrl)) { $Script:WinGetSharedInstallerFiles[$OriginalInstallerUrl] }
     )
     $Artifact = $null
     foreach ($CachedPath in $CachedPaths) {
@@ -1708,8 +1731,10 @@ function Update-WinGetInstallerManifestInstallerMetadata {
     }
 
     # Only the legacy compatibility policy infers a download decision from the hash.
+    # An active installer verification obligation always requires complete local bytes.
+    $MustAcquireForVerification = $null -ne $VerificationSpec
     $Acquire = $Operation.AcquisitionPolicy -eq 'Full' -or
-    ($Operation.AcquisitionPolicy -eq 'Legacy' -and !$DeclaredHash)
+    ($Operation.AcquisitionPolicy -eq 'Legacy' -and (!$DeclaredHash -or $MustAcquireForVerification))
     $DownloadResult = $null
     if (!$Artifact -and $Acquire) {
       $Logger.Invoke("Downloading $($Installer.InstallerUrl)", 'Verbose')
@@ -1731,17 +1756,21 @@ function Update-WinGetInstallerManifestInstallerMetadata {
       if ($Artifact -isnot [IO.FileInfo] -or !(Test-InstallerTrackingCompleteArtifact -File $Artifact -Observation $DownloadResult)) {
         throw "Installer acquisition for '$($Installer.InstallerUrl)' did not produce a complete file."
       }
+      $Operation.Files[$CanonicalInstallerUrl] = $Artifact.FullName
       $Operation.Files[$OriginalInstallerUrl] = $Artifact.FullName
     }
     if (!$Artifact) {
+      if ($MustAcquireForVerification) {
+        throw "Installer verification for '$CanonicalInstallerUrl' requires a complete cached installer file under AcquisitionPolicy '$($Operation.AcquisitionPolicy)'."
+      }
       if (!$DeclaredHash) {
         throw "Installer acquisition policy '$($Operation.AcquisitionPolicy)' requires a complete cached file or a declared InstallerSha256 for '$($Installer.InstallerUrl)'."
       }
       # A later variant of the same URL can still acquire bytes in this update.
-      if (!$Operation.DeferredHashes.ContainsKey($OriginalInstallerUrl)) {
-        $Operation.DeferredHashes[$OriginalInstallerUrl] = [Collections.Generic.List[string]]::new()
+      if (!$Operation.DeferredHashes.ContainsKey($CanonicalInstallerUrl)) {
+        $Operation.DeferredHashes[$CanonicalInstallerUrl] = [Collections.Generic.List[string]]::new()
       }
-      $Operation.DeferredHashes[$OriginalInstallerUrl].Add($DeclaredHash)
+      $Operation.DeferredHashes[$CanonicalInstallerUrl].Add($DeclaredHash)
     }
 
     $ObservedHash = $null
@@ -1753,28 +1782,68 @@ function Update-WinGetInstallerManifestInstallerMetadata {
       # Get installer SHA256
       $InstallerPath = $Artifact.FullName
       $ArtifactKey = "$($Artifact.FullName)|$($Artifact.Length)|$($Artifact.CreationTimeUtc.Ticks)|$($Artifact.LastWriteTimeUtc.Ticks)"
-      if (-not $Operation.Hashes.ContainsKey($ArtifactKey)) {
+      $NeedFreshHash = (-not $Operation.Hashes.ContainsKey($ArtifactKey)) -or ($MustAcquireForVerification -and -not $Operation.VerifiedHashes.Contains($ArtifactKey))
+      if ($NeedFreshHash) {
         $StartedAt = [Diagnostics.Stopwatch]::GetTimestamp()
         try {
           $Evidence = $Operation.FileEvidence[$InstallerPath]
           $EvidenceHash = Get-WinGetArtifactObservationValue $Evidence 'Sha256'
-          if ($EvidenceHash -match '^[a-fA-F0-9]{64}$' -and (Get-WinGetArtifactObservationValue $Evidence 'Identity') -ceq $ArtifactKey) {
+          # For protected artifacts, always hash the file bytes directly in this operation rather than trusting an external stamp.
+          $CanReuseExternalStamp = (-not $MustAcquireForVerification) -and ($EvidenceHash -match '^[a-fA-F0-9]{64}$') -and ((Get-WinGetArtifactObservationValue $Evidence 'Identity') -ceq $ArtifactKey)
+          if ($CanReuseExternalStamp) {
             $Operation.Hashes[$ArtifactKey] = $EvidenceHash.ToUpperInvariant()
-          } else { $Operation.Hashes[$ArtifactKey] = (Get-FileHash -LiteralPath $InstallerPath -Algorithm SHA256).Hash }
+          } else {
+            $Operation.Hashes[$ArtifactKey] = (Get-FileHash -LiteralPath $InstallerPath -Algorithm SHA256).Hash
+            $null = $Operation.VerifiedHashes.Add($ArtifactKey)
+          }
         } finally { if ($Operation.Performance) { $Operation.Performance.Record('Hash', $StartedAt) } }
       }
       $ObservedHash = $Operation.Hashes[$ArtifactKey]
       $ExpectedHashes = @(
         if ($DeclaredHash) { $DeclaredHash }
-        if ($Operation.DeferredHashes.ContainsKey($OriginalInstallerUrl)) { $Operation.DeferredHashes[$OriginalInstallerUrl] }
+        if ($Operation.DeferredHashes.ContainsKey($CanonicalInstallerUrl)) { $Operation.DeferredHashes[$CanonicalInstallerUrl] }
       )
       foreach ($ExpectedHash in $ExpectedHashes) {
         if ($ExpectedHash -ine $ObservedHash) {
           throw "InstallerSha256 mismatch for '$($Installer.InstallerUrl)': task declared '$ExpectedHash', but the installer file has '$ObservedHash'."
         }
       }
-      $null = $Operation.DeferredHashes.Remove($OriginalInstallerUrl)
+      $null = $Operation.DeferredHashes.Remove($CanonicalInstallerUrl)
       $Installer.InstallerSha256 = $ObservedHash
+
+      if ($null -ne $VerificationSpec) {
+        $ExistingReceipt = $null
+        if ($Operation.FileEvidence -is [Collections.IDictionary] -and $Operation.FileEvidence.Contains($InstallerPath) -and $Operation.FileEvidence[$InstallerPath] -is [Collections.IDictionary]) {
+          $RecMap = $Operation.FileEvidence[$InstallerPath]['Verifications']
+          if ($RecMap -is [Collections.IDictionary] -and $RecMap.Contains($VerificationSpec.PolicyDigest)) {
+            $CandidateRec = $RecMap[$VerificationSpec.PolicyDigest]
+            if (Test-InstallerVerificationReceiptValid -Receipt $CandidateRec -PolicyDigest $VerificationSpec.PolicyDigest -ContentSha256 $ObservedHash -NowUtc $Operation.NowUtc) {
+              $ExistingReceipt = $CandidateRec
+            }
+          }
+        }
+        if ($null -eq $ExistingReceipt) {
+          $Receipt = Invoke-InstallerArtifactVerification -Path $InstallerPath -Spec $VerificationSpec `
+            -Cache $Operation.VerificationCache -SidecarFetcher $Operation.SidecarFetcher `
+            -Logger $Logger -NowUtc $Operation.NowUtc
+          if (-not [StringComparer]::Ordinal.Equals([string]$Receipt.ContentSha256, $ObservedHash)) {
+            throw "Installer file '$InstallerPath' changed between SHA-256 calculation ('$ObservedHash') and verification ('$($Receipt.ContentSha256)')."
+          }
+          if ($Receipt.Verified -and $Receipt.Mode -ceq 'Enforce' -and $Operation.FileEvidence -is [Collections.IDictionary]) {
+            $RecDict = New-InstallerOrdinalDictionary
+            $RecDict[$VerificationSpec.PolicyDigest] = $Receipt
+            Merge-InstallerFileEvidence -Destination $Operation.FileEvidence -Path $InstallerPath -Entry ([ordered]@{
+                Identity      = $ArtifactKey
+                Sha256        = $ObservedHash
+                Verifications = $RecDict
+              })
+          }
+        }
+        if ($VerificationSpec.Mode -ceq 'Enforce') {
+          $null = $Operation.ConsumedEnforcedVerifications.Add($CanonicalInstallerUrl)
+        }
+      }
+
       Register-PackageTaskInstallerSignature -Task $Operation.SignatureTask -Installer $Installer -Path $InstallerPath -Logger $Logger
 
       # Extract only declared nested files using exact literal paths and one shared per-artifact budget.
@@ -2166,8 +2235,18 @@ function Update-WinGetInstallerManifestInstallers {
             }
             $Installer.$Key = $MatchingInstallerEntry.$Key
           } catch {
+            if ($Operation.HasProtection -and $Key -cin 'InstallerUrl', 'InstallerSha256') {
+              throw "Protected installer entry #${iteration} has an invalid ${Key} that cannot be discarded: $($_.Exception.Message)"
+            }
             $InstallerLogger.Invoke("The new value of the installer property `"${Key}`" is invalid and thus discarded: ${_}", 'Warning')
           }
+        }
+      }
+      if ($Operation.HasProtection -and $MatchingInstallerEntry.Contains('InstallerUrl')) {
+        $ExpectedRowUrl = Get-InstallerVerificationUrlKey -Uri ([string]$MatchingInstallerEntry['InstallerUrl'])
+        $EffectiveRowUrl = Get-InstallerVerificationUrlKey -Uri ([string]$Installer['InstallerUrl'])
+        if ($EffectiveRowUrl -cne $ExpectedRowUrl) {
+          throw "Protected installer entry #${iteration} effective InstallerUrl '$EffectiveRowUrl' does not match candidate '$ExpectedRowUrl'."
         }
       }
 
@@ -2279,8 +2358,18 @@ function Set-WinGetInstallerManifestInstallers {
             }
             $Installer.$Key = $InstallerEntry.$Key
           } catch {
+            if ($Operation.HasProtection -and $Key -cin 'InstallerUrl', 'InstallerSha256') {
+              throw "Protected installer entry #${iteration} has an invalid ${Key} that cannot be discarded: $($_.Exception.Message)"
+            }
             $InstallerLogger.Invoke("The new value of the installer property `"${Key}`" is invalid and thus discarded: ${_}", 'Warning')
           }
+        }
+      }
+      if ($Operation.HasProtection -and $InstallerEntry.Contains('InstallerUrl')) {
+        $ExpectedRowUrl = Get-InstallerVerificationUrlKey -Uri ([string]$InstallerEntry['InstallerUrl'])
+        $EffectiveRowUrl = Get-InstallerVerificationUrlKey -Uri ([string]$Installer['InstallerUrl'])
+        if ($EffectiveRowUrl -cne $ExpectedRowUrl) {
+          throw "Protected installer entry #${iteration} effective InstallerUrl '$EffectiveRowUrl' does not match candidate '$ExpectedRowUrl'."
         }
       }
 
@@ -2477,6 +2566,10 @@ function Update-WinGetManifest {
     [System.Collections.IDictionary[]]$LocaleEntries = @(),
     [System.Collections.IDictionary]$InstallerFiles = @{},
     [System.Collections.IDictionary]$InstallerFileEvidence = @{},
+    [AllowNull()][System.Collections.IDictionary]$InstallerVerifications,
+    [AllowNull()][System.Collections.IDictionary]$InstallerVerificationConfig,
+    [AllowNull()][string]$TaskRootPath,
+    [DateTimeOffset]$NowUtc = [DateTimeOffset]::UtcNow,
     $SignatureTask,
     [switch]$ReplaceInstallers,
     [switch]$SkipInstallerAnalysis,
@@ -2534,9 +2627,33 @@ function Update-WinGetManifest {
   $Operation = New-WinGetManifestUpdateContext -ManifestVersion $ManifestVersion
   if ($Download) { $Operation.Downloader = $Download['Invoke-WinGetInstallerDownload'] }
   if ($Headers) { $Operation.HeaderReader = $Headers['Get-WebResponseHeader'] }
+  if ($null -ne $Services -and $Services.get_Keys() -ccontains 'Network.InstallerTracking.SidecarFetcher') {
+    $FetcherSvc = $Services['Network.InstallerTracking.SidecarFetcher']
+    if ($FetcherSvc -is [Collections.IDictionary] -and $FetcherSvc.Contains('Fetch')) {
+      $Operation.SidecarFetcher = $FetcherSvc['Fetch']
+    } elseif ($FetcherSvc -is [scriptblock]) {
+      $Operation.SidecarFetcher = $FetcherSvc
+    }
+  }
   $Operation.Parser = $Parser
   $Operation.FileEvidence = $InstallerFileEvidence
-  $Operation.AcquisitionPolicy = switch ($InstallerAcquisitionPolicy) { 'Full' { 'Full' }; 'CachedOnly' { 'CachedOnly' }; default { 'Legacy' } }
+  $Operation.TaskRootPath = $TaskRootPath
+  $Operation.NowUtc = $NowUtc
+  $Operation.VerificationConfig = $InstallerVerificationConfig
+  $Operation.ResolvedVerificationConfig = Resolve-InstallerVerificationConfig -Config $InstallerVerificationConfig -TaskRootPath $TaskRootPath
+  if ($null -ne $InstallerVerifications) {
+    foreach ($Pair in $InstallerVerifications.GetEnumerator()) {
+      $VKey = Get-InstallerVerificationUrlKey -Uri ([string]$Pair.Key)
+      $RawSpec = if ($Pair.Value -is [Collections.IDictionary] -and $Pair.Value.Contains('RawSpec')) { $Pair.Value['RawSpec'] } else { $Pair.Value }
+      $ResolvedSpec = New-InstallerVerificationSpec -InstallerUrl $VKey -RawSpec $RawSpec -ResolvedConfig $Operation.ResolvedVerificationConfig
+      if ($Operation.Verifications.Contains($VKey) -and $Operation.Verifications[$VKey].PolicyDigest -cne $ResolvedSpec.PolicyDigest) {
+        throw "Conflicting installer verification registrations for '$VKey'."
+      }
+      $Operation.Verifications[$VKey] = $ResolvedSpec
+    }
+  }
+  $Operation.HasProtection = ($null -ne $Operation.ResolvedVerificationConfig -and $Operation.ResolvedVerificationConfig.Required) -or ($Operation.Verifications.Count -gt 0)
+  $Operation.AcquisitionPolicy = Resolve-InstallerAcquisitionPolicy -Policy $InstallerAcquisitionPolicy
   $Operation.AnalysisMode = $InstallerAnalysisMode
   if ($Partial) { $Operation.PartialReader = $Partial.InspectPartial }
   if ($PartialBinder) { $Operation.PartialBinder = $PartialBinder }
@@ -2551,6 +2668,11 @@ function Update-WinGetManifest {
       $UpdatedInstallers = @(Set-WinGetInstallerManifestInstallers -OldInstallers $OldInstallers -InstallerEntries $InstallerEntries -InstallerFiles $InstallerFiles -Operation $Operation -SkipInstallerAnalysis:$SkipInstallerAnalysis -Logger $Logger)
     } else {
       $UpdatedInstallers = @(Update-WinGetInstallerManifestInstallers -OldInstallers $OldInstallers -InstallerEntries $InstallerEntries -InstallerFiles $InstallerFiles -Operation $Operation -SkipInstallerAnalysis:$SkipInstallerAnalysis -Logger $Logger)
+    }
+    foreach ($Pair in $Operation.Verifications.GetEnumerator()) {
+      if ($Pair.Value.Mode -ceq 'Enforce' -and -not $Operation.ConsumedEnforcedVerifications.Contains([string]$Pair.Key)) {
+        throw "Enforced installer verification registration for '$($Pair.Key)' was never verified during manifest update."
+      }
     }
 
     # Locale update behavior is retained, but identity/document fields are added

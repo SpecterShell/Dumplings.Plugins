@@ -275,9 +275,14 @@ function Get-PackageTaskInstallerUpdate {
     a supplied hash is never a substitute for hashing the file.
   #>
   [CmdletBinding()]
-  param ([Parameter(Mandatory)]$Task, [Parameter(Mandatory)][Collections.IDictionary]$Options, [switch]$Force)
+  param (
+    [Parameter(Mandatory)]$Task,
+    [Parameter(Mandatory)][Collections.IDictionary]$Options,
+    [switch]$Force,
+    [DateTimeOffset]$NowUtc = [DateTimeOffset]::UtcNow
+  )
 
-  $Allowed = @('Validator', 'ValidatorValue', 'ReadVersion', 'HeaderName', 'SelectValue', 'Method', 'Headers', 'UserAgent', 'Proxy', 'Probe', 'Download', 'RequestKey', 'VersionKey', 'AllowRollback', 'SkipOlderLastModified', 'Installers', 'Key', 'LegacyState', 'InstallerIndex')
+  $Allowed = @('Validator', 'ValidatorValue', 'ReadVersion', 'HeaderName', 'SelectValue', 'Method', 'Headers', 'UserAgent', 'Proxy', 'Probe', 'Download', 'RequestKey', 'VersionKey', 'AllowRollback', 'SkipOlderLastModified', 'Installers', 'Key', 'LegacyState', 'InstallerIndex', 'Verification')
   foreach ($Name in $Options.Keys) { if ($Name -notin $Allowed -or $Name -eq 'InstallerIndex') { throw "Unknown installer tracking option '$Name'." } }
   $Defaults = @{ Validator = 'Auto'; Method = 'HEAD'; Headers = @{} }
   foreach ($Name in $Options.Keys) { $Defaults[$Name] = $Options[$Name] }
@@ -298,12 +303,45 @@ function Get-PackageTaskInstallerUpdate {
   $Records = [Collections.Generic.List[object]]::new()
   $Keys = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
   $OwnedFiles = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-  $Files = [ordered]@{}
-  $FileEvidence = [ordered]@{}
+  $Files = New-InstallerOrdinalDictionary
+  $FileEvidence = New-InstallerPathDictionary
   $Requests = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
-  $DownloadIdentities = @{}
+  $DownloadIdentities = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
   $KeepFiles = $false
   $Messages = [Collections.Generic.List[string]]::new()
+  $TaskConfig = Get-InstallerTrackingValue $Task Config
+  $TaskVerificationConfig = if ($TaskConfig -is [Collections.IDictionary] -and $TaskConfig.Contains('InstallerVerification')) { $TaskConfig['InstallerVerification'] } else { $null }
+  $TaskRootPath = [string](Get-InstallerTrackingValue $Task Path)
+  $ResolvedVerConfig = Resolve-InstallerVerificationConfig -Config $TaskVerificationConfig -TaskRootPath $TaskRootPath
+  $TaskVerifications = Get-InstallerTrackingValue $Task InstallerVerifications
+  $TaskExistingFiles = Get-InstallerTrackingValue $Task InstallerFiles
+  $TaskExistingEvidence = Get-InstallerTrackingValue $Task InstallerFileEvidence
+  $TaskServices = Get-InstallerTrackingValue $Task Services
+  $RawAcquisitionPolicy = if ($TaskConfig -is [Collections.IDictionary] -and $TaskConfig.Contains('WinGetInstallerAcquisitionPolicy')) {
+    [string]$TaskConfig['WinGetInstallerAcquisitionPolicy']
+  } else { '' }
+  $AcquisitionPolicy = Resolve-InstallerAcquisitionPolicy -Policy $RawAcquisitionPolicy
+  $SidecarFetcher = $null
+  if ($TaskServices -is [Collections.IDictionary] -and $TaskServices.Keys -ccontains 'Network.InstallerTracking.SidecarFetcher') {
+    $Svc = $TaskServices['Network.InstallerTracking.SidecarFetcher']
+    if ($Svc -is [Collections.IDictionary] -and $Svc.Contains('Fetch')) { $SidecarFetcher = $Svc['Fetch'] }
+    elseif ($Svc -is [scriptblock]) { $SidecarFetcher = $Svc }
+  }
+  $VerificationCache = New-InstallerVerificationCache
+  $NormalizedTaskVerifications = New-InstallerOrdinalDictionary
+  $EffectiveVerifications = New-InstallerOrdinalDictionary
+  if ($TaskVerifications -is [Collections.IDictionary]) {
+    foreach ($Pair in $TaskVerifications.GetEnumerator()) {
+      $VKey = Get-InstallerVerificationUrlKey -Uri ([string]$Pair.Key)
+      $RawV = if ($Pair.Value -is [Collections.IDictionary] -and $Pair.Value.Contains('RawSpec')) { $Pair.Value['RawSpec'] } else { $Pair.Value }
+      $VSpec = New-InstallerVerificationSpec -InstallerUrl $VKey -RawSpec $RawV -ResolvedConfig $ResolvedVerConfig
+      if ($NormalizedTaskVerifications.Contains($VKey) -and $NormalizedTaskVerifications[$VKey].PolicyDigest -cne $VSpec.PolicyDigest) {
+        throw "Conflicting installer verification registrations for '$VKey'."
+      }
+      $NormalizedTaskVerifications[$VKey] = $VSpec
+    }
+  }
+  $SeenCandidateUrlKeys = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
   try {
     # Validate all selectors/options before any network activity. Each entry keeps
     # its own version reader even when several entries share physical bytes.
@@ -357,13 +395,61 @@ function Get-PackageTaskInstallerUpdate {
       }
       $Key = Get-InstallerTrackingKey $Installer $Settings.Key
       if (-not $Keys.Add($Key)) { throw 'Ambiguous installer tracking selectors; assign distinct Key values in Installers overrides.' }
+      $CanonicalUrl = Get-InstallerVerificationUrlKey -Uri ([string]$Installer.InstallerUrl)
+      $null = $SeenCandidateUrlKeys.Add($CanonicalUrl)
+      $DeclaredSha256 = if ($Installer.Contains('InstallerSha256') -and -not [string]::IsNullOrWhiteSpace([string]$Installer['InstallerSha256'])) {
+        ([string]$Installer['InstallerSha256']).Trim().ToUpperInvariant()
+      } else { '' }
+      $VerificationSpec = $null
+      $OptionSpec = $null
+      if ($Settings.Contains('Verification') -and $null -ne $Settings['Verification']) {
+        if ($Settings['Verification'] -isnot [Collections.IDictionary]) { throw 'Installer tracking Verification option must be a dictionary.' }
+        $OptionSpec = New-InstallerVerificationSpec -InstallerUrl $CanonicalUrl -RawSpec $Settings['Verification'] -ResolvedConfig $ResolvedVerConfig
+      }
+      $RegisteredSpec = if ($NormalizedTaskVerifications.Contains($CanonicalUrl)) { $NormalizedTaskVerifications[$CanonicalUrl] } else { $null }
+      if ($null -ne $OptionSpec -and $null -ne $RegisteredSpec) {
+        if ($OptionSpec.PolicyDigest -cne $RegisteredSpec.PolicyDigest) {
+          throw "Conflicting installer verification specifications for '$CanonicalUrl' between tracking options and registered task verifications."
+        }
+        $VerificationSpec = $RegisteredSpec
+      } elseif ($null -ne $OptionSpec) {
+        $VerificationSpec = $OptionSpec
+      } elseif ($null -ne $RegisteredSpec) {
+        $VerificationSpec = $RegisteredSpec
+      }
+      if ($null -ne $VerificationSpec) {
+        if ($EffectiveVerifications.Contains($CanonicalUrl) -and $EffectiveVerifications[$CanonicalUrl].PolicyDigest -cne $VerificationSpec.PolicyDigest) {
+          throw "Conflicting per-row installer verification specifications for shared URL '$CanonicalUrl'."
+        }
+        $EffectiveVerifications[$CanonicalUrl] = $VerificationSpec
+      }
       $Identity = Get-InstallerTrackingRequestIdentity $Uri $Settings
-      if ($DownloadIdentities.Contains($Uri.AbsoluteUri) -and $DownloadIdentities[$Uri.AbsoluteUri] -cne $Identity) { throw 'Different download requests for the same InstallerUrl cannot share InstallerFiles; use distinct artifact URLs.' }
-      $DownloadIdentities[$Uri.AbsoluteUri] = $Identity
+      if ($DownloadIdentities.ContainsKey($CanonicalUrl) -and $DownloadIdentities[$CanonicalUrl] -cne $Identity) { throw 'Different download requests for the same InstallerUrl cannot share InstallerFiles; use distinct artifact URLs.' }
+      $DownloadIdentities[$CanonicalUrl] = $Identity
       $Previous = Get-InstallerTrackingLegacyRecord -Task $Task -Options $Settings
       if ($Tracking) { $Previous = $Tracking.Artifacts[$Key] }
       if ($null -ne $Previous -and $Previous -isnot [Collections.IDictionary]) { throw 'Malformed installer tracking artifact record.' }
-      $Records.Add([pscustomobject]@{ Key = $Key; InstallerIndex = $Index; Uri = $Uri; Options = $Settings; Previous = $Previous; RequestIdentity = $Identity; HasPrevious = $false; SameReader = $false; ReaderIdentity = ''; SourceIdentity = ''; FastMatch = $false })
+      $Records.Add([pscustomobject]@{
+          Key = $Key; InstallerIndex = $Index; Uri = $Uri; CanonicalUrl = $CanonicalUrl; DeclaredSha256 = $DeclaredSha256
+          VerificationSpec = $VerificationSpec; Options = $Settings; Previous = $Previous; RequestIdentity = $Identity
+          HasPrevious = $false; SameReader = $false; ReaderIdentity = ''; SourceIdentity = ''; FastMatch = $false
+          EffectiveFastMatch = $false; VerifiedReceipt = $null
+        })
+    }
+    foreach ($Pair in $NormalizedTaskVerifications.GetEnumerator()) {
+      if ($Pair.Value.Mode -ceq 'Enforce' -and -not $SeenCandidateUrlKeys.Contains([string]$Pair.Key)) {
+        throw "Enforced installer verification registration for '$($Pair.Key)' did not match any installer in the candidate release."
+      }
+    }
+    # Propagate effective shared-URL verification specs to every row sharing that URL,
+    # then enforce static Required: true after propagation so shared-URL options work in any row order.
+    foreach ($Record in $Records) {
+      if ($null -eq $Record.VerificationSpec -and $EffectiveVerifications.Contains($Record.CanonicalUrl)) {
+        $Record.VerificationSpec = $EffectiveVerifications[$Record.CanonicalUrl]
+      }
+      if ($null -eq $Record.VerificationSpec -and $null -ne $ResolvedVerConfig -and $ResolvedVerConfig.Required) {
+        throw "Task requires InstallerVerification for '$($Record.CanonicalUrl)', but no verification specification was registered for this installer."
+      }
     }
 
     $Artifacts = [Collections.Generic.List[object]]::new()
@@ -404,7 +490,19 @@ function Get-PackageTaskInstallerUpdate {
         }
         if ($RegressedDate) { $Messages.Add("Artifact '$($Record.Key)' returned an older Last-Modified value; verifying its bytes.") }
       }
-      $FastMatch = -not $Force -and -not $NewTask -and -not $RegressedDate -and $SameReader -and $Previous.RequestIdentity -ceq $Record.RequestIdentity -and $Validator.Kind -cne 'Hash' -and $Previous.ValidatorKind -ceq $Validator.Kind -and $Previous.ValidatorName -ieq $Validator.Name -and (Test-InstallerTrackingAcceptedValue -AcceptedValues $Previous.AcceptedValues -Candidate $Validator.Value)
+      $VerificationFastMatchOk = $true
+      if ($null -ne $Record.VerificationSpec) {
+        $PrevDigest = if ($Previous -is [Collections.IDictionary] -and $Previous.Contains('VerificationPolicyDigest')) { [string]$Previous['VerificationPolicyDigest'] } else { '' }
+        if ($PrevDigest -cne $Record.VerificationSpec.PolicyDigest) {
+          $VerificationFastMatchOk = $false
+        } elseif ($Previous -is [Collections.IDictionary] -and $Previous.Contains('VerificationExpiresAtUtc') -and -not [string]::IsNullOrWhiteSpace([string]$Previous['VerificationExpiresAtUtc'])) {
+          $ParsedExp = [DateTimeOffset]::MinValue
+          if (-not [DateTimeOffset]::TryParse([string]$Previous['VerificationExpiresAtUtc'], [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$ParsedExp) -or $ParsedExp -le $NowUtc) {
+            $VerificationFastMatchOk = $false
+          }
+        }
+      }
+      $FastMatch = -not $Force -and -not $NewTask -and -not $RegressedDate -and $SameReader -and $VerificationFastMatchOk -and $Previous.RequestIdentity -ceq $Record.RequestIdentity -and $Validator.Kind -cne 'Hash' -and $Previous.ValidatorKind -ceq $Validator.Kind -and $Previous.ValidatorName -ieq $Validator.Name -and (Test-InstallerTrackingAcceptedValue -AcceptedValues $Previous.AcceptedValues -Candidate $Validator.Value)
       $Record.HasPrevious = $HasPrevious
       $Record.SameReader = $SameReader
       $Record.ReaderIdentity = $ReaderIdentity
@@ -413,28 +511,35 @@ function Get-PackageTaskInstallerUpdate {
       if (-not $FastMatch) { $null = $VerifyRequests.Add($Record.RequestIdentity) }
     }
 
-    # One verified response replaces probe assumptions for every entry sharing
-    # those bytes, including entries that could otherwise take the fast path.
+    # Pass 1: Acquire/resolve files, check declared hashes, and verify ALL protected rows
+    # BEFORE invoking any ReadVersion callback or signature observer on any row.
     foreach ($Record in $Records) {
       $Settings = $Record.Options
       $Previous = $Record.Previous
-      $HasPrevious = $Record.HasPrevious
-      $SameReader = $Record.SameReader
-      $ReaderIdentity = $Record.ReaderIdentity
-      $SourceIdentity = $Record.SourceIdentity
       $Request = $Requests[$Record.RequestIdentity]
       $FastMatch = $Record.FastMatch -and -not $VerifyRequests.Contains($Record.RequestIdentity)
-      $Path = $null
+      $Record.EffectiveFastMatch = $FastMatch
       if ($FastMatch) {
-        $Sha256 = [string]$Previous.Sha256
-        $Version = [string]$Previous.Version
-        $RealVersion = [string]$Previous.RealVersion
-        # Persist only the tracking contract, even when an old record contains
-        # unrelated properties. Runtime response objects must never leak to YAML.
-        $State = [ordered]@{}
-        foreach ($Name in 'RequestIdentity', 'SourceIdentity', 'VersionReaderIdentity', 'ValidatorKind', 'ValidatorName', 'AcceptedValues', 'Sha256', 'Version', 'RealVersion') { $State[$Name] = Copy-Object $Previous[$Name] }
-      } else {
-        if (-not $Request.Download) {
+        $Sha256 = ([string]$Previous.Sha256).ToUpperInvariant()
+        if ($null -ne $Record.VerificationSpec -and -not [string]::IsNullOrWhiteSpace($Record.DeclaredSha256) -and $Record.DeclaredSha256 -cne $Sha256) {
+          throw "InstallerSha256 mismatch for '$($Record.CanonicalUrl)': candidate declared '$($Record.DeclaredSha256)', but previously accepted bytes have '$Sha256'."
+        }
+        continue
+      }
+
+      if (-not $Request.Download) {
+        $CachedFile = Find-CompleteCachedInstallerFile -CanonicalUrl $Record.CanonicalUrl -RawUrl ([string]$Candidate.Installer[$Record.InstallerIndex].InstallerUrl) `
+          -FileMaps @($TaskExistingFiles) -FileEvidence $TaskExistingEvidence
+        if ($AcquisitionPolicy -ceq 'CachedOnly') {
+          if ($null -eq $CachedFile) {
+            throw "Installer acquisition policy 'CachedOnly' requires a complete cached file for '$($Record.CanonicalUrl)'."
+          }
+          $Path = $CachedFile.FullName
+          $IdentityBefore = Get-InstallerTrackingFileIdentity $Path
+          $Sha256 = (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash
+          if ($IdentityBefore -cne (Get-InstallerTrackingFileIdentity $Path)) { throw 'Installer changed while its hash was being calculated.' }
+          $Request.Download = @{ Path = $Path; Sha256 = $Sha256.ToUpperInvariant(); Response = $null; Identity = $IdentityBefore; CallbackStatus = $null }
+        } else {
           $Destination = New-TempFile
           $null = $OwnedFiles.Add($Destination)
           $CallbackStatus = $null
@@ -464,12 +569,13 @@ function Get-PackageTaskInstallerUpdate {
             $Path = (Get-Item -LiteralPath $Downloaded.DestinationPath -ErrorAction Stop).FullName
             $null = $OwnedFiles.Add($Path)
             $IdentityBefore = Get-InstallerTrackingFileIdentity $Path
-            $Sha256 = $Downloaded.Sha256
+            $Sha256 = if ($null -ne $Record.VerificationSpec) {
+              (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash
+            } else {
+              $Downloaded.Sha256
+            }
             if ([string]$Sha256 -notmatch '^[a-fA-F0-9]{64}$') { $Sha256 = (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash }
             $Response = ConvertFrom-HttpInstallerDownloadResponseHeader -Result $Downloaded -Uri $Record.Uri
-            # The native downloader has already validated complete-file success.
-            # DO may omit HTTP evidence, or expose a successful range response.
-            # Neither absence nor a partial Content-Length proves a validator.
             if ($null -eq $Response.StatusCode) { $Response = $null }
             elseif ($Response.StatusCode -eq 206) { $Response.Headers.Remove('Content-Length') }
           }
@@ -477,12 +583,92 @@ function Get-PackageTaskInstallerUpdate {
           if ($IdentityBefore -cne (Get-InstallerTrackingFileIdentity $Path)) { throw 'Installer changed while its hash was being calculated.' }
           $Request.Download = @{ Path = $Path; Sha256 = $Sha256.ToUpperInvariant(); Response = $Response; Identity = $IdentityBefore; CallbackStatus = $CallbackStatus }
         }
+      }
+      $File = $Request.Download
+      $Path = $File.Path
+      $Sha256 = $File.Sha256
+      if ($null -ne $Record.VerificationSpec -and -not [string]::IsNullOrWhiteSpace($Record.DeclaredSha256) -and $Record.DeclaredSha256 -cne $Sha256) {
+        throw "InstallerSha256 mismatch for '$($Record.CanonicalUrl)': candidate declared '$($Record.DeclaredSha256)', but the installer file has '$Sha256'."
+      }
+      if ($null -ne $Record.VerificationSpec) {
+        $ExistingRec = $null
+        foreach ($EvSource in @($FileEvidence, $TaskExistingEvidence)) {
+          if ($EvSource -is [Collections.IDictionary] -and $EvSource.Contains($Path) -and $EvSource[$Path] -is [Collections.IDictionary]) {
+            $RMap = $EvSource[$Path]['Verifications']
+            if ($RMap -is [Collections.IDictionary] -and $RMap.Contains($Record.VerificationSpec.PolicyDigest)) {
+              $CandRec = $RMap[$Record.VerificationSpec.PolicyDigest]
+              if (Test-InstallerVerificationReceiptValid -Receipt $CandRec -PolicyDigest $Record.VerificationSpec.PolicyDigest -ContentSha256 $Sha256 -NowUtc $NowUtc) {
+                $ExistingRec = $CandRec
+                break
+              }
+            }
+          }
+        }
+        $VerReceipt = if ($null -ne $ExistingRec) {
+          $ExistingRec
+        } else {
+          $FreshRec = Invoke-InstallerArtifactVerification -Path $Path -Spec $Record.VerificationSpec `
+            -Cache $VerificationCache -SidecarFetcher $SidecarFetcher -NowUtc $NowUtc
+          if (-not [StringComparer]::Ordinal.Equals([string]$FreshRec.ContentSha256, $Sha256)) {
+            throw "Installer file '$Path' changed between SHA-256 calculation ('$Sha256') and verification ('$($FreshRec.ContentSha256)')."
+          }
+          $FreshRec
+        }
+        if ($VerReceipt.Verified -eq $false -and $VerReceipt.Mode -ceq 'Warn' -and $VerReceipt['Error']) {
+          $Messages.Add("Installer verification warning for '$($Record.CanonicalUrl)': $($VerReceipt.Error)")
+        }
+        $Record.VerifiedReceipt = $VerReceipt
+        if ($VerReceipt.Verified -and $VerReceipt.Mode -ceq 'Enforce') {
+          $RecMap = New-InstallerOrdinalDictionary
+          $RecMap[$Record.VerificationSpec.PolicyDigest] = $VerReceipt
+          Merge-InstallerFileEvidence -Destination $FileEvidence -Path $Path -Entry ([ordered]@{
+              Identity      = $File.Identity
+              Sha256        = $Sha256
+              Verifications = $RecMap
+            })
+        }
+      }
+    }
+
+    # Re-validate all Pass-1 staged file identities BEFORE invoking any ReadVersion or signature callback.
+    foreach ($Record in $Records) {
+      if ($Record.EffectiveFastMatch) { continue }
+      $File = $Requests[$Record.RequestIdentity].Download
+      if ($File.Identity -cne (Get-InstallerTrackingFileIdentity $File.Path)) {
+        throw "Installer file '$($File.Path)' changed after verification before ReadVersion."
+      }
+    }
+
+    # Pass 2: All rows passed verification; now invoke ReadVersion and build candidate state.
+    foreach ($Record in $Records) {
+      $Settings = $Record.Options
+      $Previous = $Record.Previous
+      $HasPrevious = $Record.HasPrevious
+      $SameReader = $Record.SameReader
+      $ReaderIdentity = $Record.ReaderIdentity
+      $SourceIdentity = $Record.SourceIdentity
+      $Request = $Requests[$Record.RequestIdentity]
+      $FastMatch = $Record.EffectiveFastMatch
+      $Path = $null
+      if ($FastMatch) {
+        $Sha256 = ([string]$Previous.Sha256).ToUpperInvariant()
+        $Version = [string]$Previous.Version
+        $RealVersion = [string]$Previous.RealVersion
+        $State = [ordered]@{}
+        foreach ($Name in 'RequestIdentity', 'SourceIdentity', 'VersionReaderIdentity', 'ValidatorKind', 'ValidatorName', 'AcceptedValues', 'Sha256', 'Version', 'RealVersion', 'VerificationPolicyDigest', 'VerificationExpiresAtUtc') {
+          if ($Previous.Contains($Name)) { $State[$Name] = Copy-Object $Previous[$Name] }
+        }
+      } else {
         $File = $Request.Download
         $Path = $File.Path
+        $Sha256 = $File.Sha256
+        $VerReceipt = $Record.VerifiedReceipt
+        if ($File.Identity -cne (Get-InstallerTrackingFileIdentity $Path)) {
+          throw "Installer file '$Path' changed before ReadVersion."
+        }
         if ($Task.PSObject.Properties['InstallerSignatureRecords']) {
           Register-PackageTaskInstallerSignature -Task $Task -Installer $Candidate.Installer[$Record.InstallerIndex] -Path $Path
         }
-        $Sha256 = $File.Sha256
         $SameBytes = $HasPrevious -and $Sha256 -ieq $Previous.Sha256
         if (-not $SameBytes) { $BytesChanged = $true }
         if ($SameBytes -and $SameReader -and -not $Force) { $Version = [string]$Previous.Version; $RealVersion = [string]$Previous.RealVersion }
@@ -494,12 +680,13 @@ function Get-PackageTaskInstallerUpdate {
           if ([string]::IsNullOrWhiteSpace($Version)) { throw 'ReadVersion returned an empty version.' }
         }
         if ($File.Identity -cne (Get-InstallerTrackingFileIdentity $Path)) { throw 'ReadVersion modified its installer input.' }
-        $Files[[string]$Candidate.Installer[$Record.InstallerIndex].InstallerUrl] = $Path
-        $FileEvidence[$Path] = [ordered]@{ Identity = $File.Identity; Sha256 = $Sha256 }
+        $Files[$Record.CanonicalUrl] = $Path
+        $EvToMerge = [ordered]@{ Identity = $File.Identity; Sha256 = $Sha256 }
         if ($null -ne $File.CallbackStatus) {
-          $FileEvidence[$Path]['HttpStatusCode'] = [int]$File.CallbackStatus
-          $FileEvidence[$Path]['IsComplete'] = $true
+          $EvToMerge['HttpStatusCode'] = [int]$File.CallbackStatus
+          $EvToMerge['IsComplete'] = $true
         }
+        Merge-InstallerFileEvidence -Destination $FileEvidence -Path $Path -Entry $EvToMerge
         $Validator = Get-InstallerTrackingValidator $File.Response $Settings
         $Accepted = [Collections.Generic.List[string]]::new()
         if ($Validator.Kind -ceq 'Value') {
@@ -533,6 +720,12 @@ function Get-PackageTaskInstallerUpdate {
         }
         while ($Accepted.Count -gt 16) { $Accepted.RemoveAt(0) }
         $State = [ordered]@{ RequestIdentity = $Record.RequestIdentity; SourceIdentity = $SourceIdentity; VersionReaderIdentity = $ReaderIdentity; ValidatorKind = $Validator.Kind; ValidatorName = $Validator.Name; AcceptedValues = $Accepted.ToArray(); Sha256 = $Sha256; Version = $Version; RealVersion = $RealVersion }
+        if ($null -ne $VerReceipt -and $VerReceipt.Verified -and $VerReceipt.Mode -ceq 'Enforce') {
+          $State['VerificationPolicyDigest'] = $VerReceipt.PolicyDigest
+          if ($null -ne $VerReceipt.ExpiresAtUtc) {
+            $State['VerificationExpiresAtUtc'] = ([DateTimeOffset]$VerReceipt.ExpiresAtUtc).ToUniversalTime().ToString('o')
+          }
+        }
       }
       $Candidate.Installer[$Record.InstallerIndex]['InstallerSha256'] = $Sha256
       $NewTracking.Artifacts[$Record.Key] = $State
@@ -568,6 +761,7 @@ function Get-PackageTaskInstallerUpdate {
       ShouldWrite = $Accepted -and $Outcome -ne 'Unchanged'; ShouldMessage = $Publish -or $Outcome -eq 'Changed'; ShouldSubmit = $Publish
       Accepted = $Accepted; CandidateState = $Candidate; Artifacts = $Artifacts.ToArray(); Warnings = $Messages.ToArray()
       Files = $Files; FileEvidence = $FileEvidence; OwnedFiles = [string[]]@($OwnedFiles); Completed = $false
+      ResolvedVerifications = $EffectiveVerifications
     }
   } finally {
     foreach ($Path in $OwnedFiles) {

@@ -165,10 +165,36 @@ namespace Dumplings.Tasks
         private sealed class InstallerCache : IDictionary
         {
             private readonly TaskArtifactOwner owner;
-            private readonly OrderedDictionary entries = new OrderedDictionary(StringComparer.OrdinalIgnoreCase);
+            private readonly OrderedDictionary entries = new OrderedDictionary(StringComparer.Ordinal);
             internal InstallerCache(TaskArtifactOwner owner) { this.owner = owner; }
-            internal void SetTracked(object key, string path) => entries[key] = path;
-            public object this[object key] { get => entries[key]; set => entries[key] = owner.RegisterManualPath(value); }
+
+            private static object NormalizeKey(object key)
+            {
+                if (key is string text && !string.IsNullOrWhiteSpace(text))
+                {
+                    string encoded = text.Trim().Replace(" ", "%20");
+                    if (Uri.TryCreate(encoded, UriKind.Absolute, out Uri parsed) &&
+                        (string.Equals(parsed.Scheme, "https", StringComparison.OrdinalIgnoreCase) ||
+                         string.Equals(parsed.Scheme, "http", StringComparison.OrdinalIgnoreCase)) &&
+                        !string.IsNullOrEmpty(parsed.Host) &&
+                        string.IsNullOrEmpty(parsed.UserInfo))
+                    {
+                        string scheme = parsed.Scheme.ToLowerInvariant();
+                        string host = parsed.IdnHost.ToLowerInvariant();
+                        if (host.Contains(':') && !host.StartsWith('['))
+                            host = "[" + host + "]";
+                        string port = parsed.IsDefaultPort ? string.Empty : ":" + parsed.Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                        string pathAndQuery = parsed.GetComponents(UriComponents.PathAndQuery, UriFormat.UriEscaped);
+                        if (string.IsNullOrEmpty(pathAndQuery))
+                            pathAndQuery = "/";
+                        return scheme + "://" + host + port + pathAndQuery;
+                    }
+                }
+                return key;
+            }
+
+            internal void SetTracked(object key, string path) => entries[NormalizeKey(key)] = path;
+            public object this[object key] { get => entries[NormalizeKey(key)]; set => entries[NormalizeKey(key)] = owner.RegisterManualPath(value); }
             public ICollection Keys => entries.Keys;
             public ICollection Values => entries.Values;
             public int Count => entries.Count;
@@ -178,13 +204,14 @@ namespace Dumplings.Tasks
             public object SyncRoot => this;
             public void Add(object key, object value)
             {
-                if (entries.Contains(key))
+                object norm = NormalizeKey(key);
+                if (entries.Contains(norm))
                     throw new ArgumentException("An installer URL is already registered.", nameof(key));
-                entries.Add(key, owner.RegisterManualPath(value));
+                entries.Add(norm, owner.RegisterManualPath(value));
             }
             public void Clear() => entries.Clear();
-            public bool Contains(object key) => entries.Contains(key);
-            public void Remove(object key) => entries.Remove(key);
+            public bool Contains(object key) => entries.Contains(NormalizeKey(key));
+            public void Remove(object key) => entries.Remove(NormalizeKey(key));
             public void CopyTo(Array array, int index) => entries.CopyTo(array, index);
             public IDictionaryEnumerator GetEnumerator() => entries.GetEnumerator();
             IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();

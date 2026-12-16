@@ -7,8 +7,12 @@
   PowerShellVersion = '7.6'
   Dependencies      = @(
     'Data.Conversion', 'Data.Versioning', 'Installer.Toolkit'
-    'Network.Web'
+    'Network.Http', 'Network.Web'
   )
-  Modules           = @('Libraries/Networking/InstallerTracking.psm1', 'Libraries/Infrastructure/InstallerSignature.psm1')
+  Modules           = @(
+    'Libraries/Networking/InstallerTracking.psm1'
+    'Libraries/Infrastructure/InstallerSignature.psm1'
+    'Libraries/Infrastructure/InstallerVerification.psm1'
+  )
   Initialize        = 'Initialize.ps1'
 }

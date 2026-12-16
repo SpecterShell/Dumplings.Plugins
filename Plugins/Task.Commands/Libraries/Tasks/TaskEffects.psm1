@@ -202,11 +202,95 @@ function Get-TaskEffectConfigView {
   return $Merged
 }
 
+function Register-DumplingsInstallerVerification {
+  <#
+  .SYNOPSIS
+    Register lazy checksum and/or detached cryptographic signature verification for one installer URL.
+  .DESCRIPTION
+    Validates all options and static Config.InstallerVerification policy floors eagerly without
+    performing network requests. Cryptographic trust roots must be pinned statically in
+    Config.InstallerVerification.TrustRoots and referenced by name.
+  #>
+  [CmdletBinding()]
+  param (
+    [Parameter(Mandatory)]$Context,
+    [Parameter(Mandatory)][string]$InstallerUrl,
+    [string]$ExpectedHash,
+    [ValidateSet('', 'SHA256', 'SHA384', 'SHA512')][string]$ChecksumAlgorithm = '',
+    [ValidateSet('Auto', 'Base64', 'Bare')][string]$ChecksumFormat = 'Auto',
+    [string]$ChecksumUrl,
+    [string]$ChecksumText,
+    [string]$ChecksumFileName,
+    [switch]$RequireFilenameMatch,
+    [string]$ChecksumSignatureUrl,
+    [string]$ChecksumSignatureText,
+    [switch]$ChecksumClearsigned,
+    [string]$ChecksumTrustRoot,
+    [string]$SignatureUrl,
+    [string]$SignatureText,
+    [string]$SignaturePath,
+    [string]$SignatureTrustRoot,
+    [string]$ExpectedVersion,
+    [Collections.IDictionary]$Headers,
+    [ValidateSet('', 'Enforce', 'Warn')][string]$Mode = '',
+    [switch]$AllowHttpSignedSidecar
+  )
+
+  $TaskConfig = Get-TaskEffectField $Context Config
+  $VerConfig = if ($TaskConfig -is [Collections.IDictionary] -and $TaskConfig.Contains('InstallerVerification')) {
+    $TaskConfig['InstallerVerification']
+  } else { $null }
+  $TaskPath = [string](Get-TaskEffectField $Context Path)
+  $ResolvedConfig = Resolve-InstallerVerificationConfig -Config $VerConfig -TaskRootPath $TaskPath
+
+  $RawSpec = [ordered]@{}
+  if ($PSBoundParameters.ContainsKey('ExpectedHash')) { $RawSpec['ExpectedHash'] = $ExpectedHash }
+  if ($PSBoundParameters.ContainsKey('ChecksumAlgorithm') -and $ChecksumAlgorithm) { $RawSpec['ChecksumAlgorithm'] = $ChecksumAlgorithm }
+  if ($PSBoundParameters.ContainsKey('ChecksumFormat')) { $RawSpec['ChecksumFormat'] = $ChecksumFormat }
+  if ($PSBoundParameters.ContainsKey('ChecksumUrl')) { $RawSpec['ChecksumUrl'] = $ChecksumUrl }
+  if ($PSBoundParameters.ContainsKey('ChecksumText')) { $RawSpec['ChecksumText'] = $ChecksumText }
+  if ($PSBoundParameters.ContainsKey('ChecksumFileName')) { $RawSpec['ChecksumFileName'] = $ChecksumFileName }
+  if ($RequireFilenameMatch) { $RawSpec['RequireFilenameMatch'] = $true }
+  if ($PSBoundParameters.ContainsKey('ChecksumSignatureUrl')) { $RawSpec['ChecksumSignatureUrl'] = $ChecksumSignatureUrl }
+  if ($PSBoundParameters.ContainsKey('ChecksumSignatureText')) { $RawSpec['ChecksumSignatureText'] = $ChecksumSignatureText }
+  if ($ChecksumClearsigned) { $RawSpec['ChecksumClearsigned'] = $true }
+  if ($PSBoundParameters.ContainsKey('ChecksumTrustRoot')) { $RawSpec['ChecksumTrustRoot'] = $ChecksumTrustRoot }
+  if ($PSBoundParameters.ContainsKey('SignatureUrl')) { $RawSpec['SignatureUrl'] = $SignatureUrl }
+  if ($PSBoundParameters.ContainsKey('SignatureText')) { $RawSpec['SignatureText'] = $SignatureText }
+  if ($PSBoundParameters.ContainsKey('SignaturePath')) { $RawSpec['SignaturePath'] = $SignaturePath }
+  if ($PSBoundParameters.ContainsKey('SignatureTrustRoot')) { $RawSpec['SignatureTrustRoot'] = $SignatureTrustRoot }
+  if ($PSBoundParameters.ContainsKey('ExpectedVersion')) { $RawSpec['ExpectedVersion'] = $ExpectedVersion }
+  if ($PSBoundParameters.ContainsKey('Headers') -and $null -ne $Headers) { $RawSpec['Headers'] = $Headers }
+  if ($PSBoundParameters.ContainsKey('Mode') -and $Mode) { $RawSpec['Mode'] = $Mode }
+  if ($AllowHttpSignedSidecar) { $RawSpec['AllowHttpSignedSidecar'] = $true }
+
+  $Spec = New-InstallerVerificationSpec -InstallerUrl $InstallerUrl -RawSpec $RawSpec -ResolvedConfig $ResolvedConfig
+  $Registry = Get-TaskEffectField $Context InstallerVerifications
+  if ($Registry -isnot [Collections.IDictionary]) {
+    $Registry = New-InstallerOrdinalDictionary
+    if ($Context -is [Collections.IDictionary]) {
+      $Context['InstallerVerifications'] = $Registry
+    } elseif ($Context.PSObject.Properties['InstallerVerifications']) {
+      $Context.InstallerVerifications = $Registry
+    } else {
+      Add-Member -InputObject $Context -MemberType NoteProperty -Name InstallerVerifications -Value $Registry -Force
+    }
+  }
+  if ($Registry.Contains($Spec.InstallerUrl)) {
+    $Existing = $Registry[$Spec.InstallerUrl]
+    if ($Existing.PolicyDigest -cne $Spec.PolicyDigest) {
+      throw "Conflicting installer verification registration for '$($Spec.InstallerUrl)'."
+    }
+    return
+  }
+  $Registry[$Spec.InstallerUrl] = $Spec
+}
+
 function Get-TaskEffectView {
   param ($Context, [Collections.IDictionary]$Arguments)
 
   $HasSubmissionOverrides = $Arguments.ContainsKey('SubmissionOptions') -and $null -ne $Arguments['SubmissionOptions'] -and $Arguments['SubmissionOptions'].Count -gt 0
-  if (-not ($Arguments.ContainsKey('CurrentState') -or $Arguments.ContainsKey('LastState') -or $Arguments.ContainsKey('InstallerFiles') -or $HasSubmissionOverrides)) {
+  if (-not ($Arguments.ContainsKey('CurrentState') -or $Arguments.ContainsKey('LastState') -or $Arguments.ContainsKey('InstallerFiles') -or $Arguments.ContainsKey('InstallerVerifications') -or $HasSubmissionOverrides)) {
     # The adopted release owns late signer observations, its saved log, and verified file evidence.
     return $Context
   }
@@ -215,18 +299,41 @@ function Get-TaskEffectView {
   # Neither may modify the caller's snapshot or patch an unrelated, previously written log.
   $Prior = if ($Arguments.ContainsKey('LastState')) { $Arguments.LastState } else { $Context.LastState }
   $EffectiveConfig = if ($HasSubmissionOverrides) { Get-TaskEffectConfigView -Context $Context -SubmissionOptions $Arguments['SubmissionOptions'] } else { $Context.Config }
+  $ViewCurrentState = Copy-Object ($Arguments.CurrentState ?? $Context.CurrentState)
+  $ViewFiles = Copy-InstallerOrdinalDictionary ($Arguments.InstallerFiles ?? $Context.InstallerFiles)
+  $CtxVerifications = Get-TaskEffectField $Context InstallerVerifications
+  $ViewVerifications = if ($Arguments.ContainsKey('InstallerVerifications') -and $null -ne $Arguments['InstallerVerifications']) {
+    Copy-InstallerOrdinalDictionary $Arguments['InstallerVerifications']
+  } elseif ($Arguments.ContainsKey('CurrentState') -and $null -ne $CtxVerifications) {
+    # Only carry registrations matching canonical URLs in the overridden CurrentState.
+    $AllowedUrls = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($Row in @($ViewCurrentState['Installer'])) {
+      if ($Row -is [Collections.IDictionary] -and -not [string]::IsNullOrWhiteSpace([string]$Row['InstallerUrl'])) {
+        try { $null = $AllowedUrls.Add((Get-InstallerVerificationUrlKey -Uri ([string]$Row['InstallerUrl']))) } catch { $null = $_ }
+      }
+    }
+    $Filtered = New-InstallerOrdinalDictionary
+    foreach ($Pair in $CtxVerifications.GetEnumerator()) {
+      $K = Get-InstallerVerificationUrlKey -Uri ([string]$Pair.Key)
+      if ($AllowedUrls.Contains($K)) { $Filtered[$K] = Copy-Object -Value $Pair.Value }
+    }
+    $Filtered
+  } else {
+    Copy-InstallerOrdinalDictionary $CtxVerifications
+  }
   $View = [pscustomobject]@{
     Name = $Context.Name; Config = $EffectiveConfig; Path = $Context.Path
-    Services              = Get-TaskEffectField $Context Services
-    PublicationResults    = [Collections.Generic.List[object]]::new()
-    CurrentState          = Copy-Object ($Arguments.CurrentState ?? $Context.CurrentState)
-    LastState             = Copy-Object ($Prior ?? @{})
-    InstallerFiles        = Copy-Object ($Arguments.InstallerFiles ?? $Context.InstallerFiles)
-    InstallerFileEvidence = $Context.InstallerFileEvidence
+    Services               = Get-TaskEffectField $Context Services
+    PublicationResults     = [Collections.Generic.List[object]]::new()
+    CurrentState           = $ViewCurrentState
+    LastState              = Copy-Object ($Prior ?? @{})
+    InstallerFiles         = $ViewFiles
+    InstallerFileEvidence  = $Context.InstallerFileEvidence
+    InstallerVerifications = $ViewVerifications
     InstallerSignatureRecords = [ordered]@{}; InstallerSignatureFiles = @{}; InstallerSignatureSources = @{}
-    WrittenStatePath      = $null
-    Logs                  = Get-TaskEffectField $Context Logs
-    MessageEnabled        = $false
+    WrittenStatePath       = $null
+    Logs                   = Get-TaskEffectField $Context Logs
+    MessageEnabled         = $false
   }
   return $View
 }
@@ -398,6 +505,36 @@ function Write-DumplingsTaskState {
   $UseSnapshots = $Context.Config.StateFormat -eq 2
   if ($UseSnapshots -and (-not $Global:DumplingsPreference.EnableWrite -or $Global:DumplingsPreference['Dry'])) { return }
   $Task = Get-TaskEffectView $Context $PSBoundParameters
+  $TaskVerConfig = if ($Task.Config -is [Collections.IDictionary] -and $Task.Config.Contains('InstallerVerification')) { $Task.Config['InstallerVerification'] } else { $null }
+  $TaskVerifications = Get-TaskEffectField $Task InstallerVerifications
+  if ($null -ne $TaskVerConfig -or ($null -ne $TaskVerifications -and $TaskVerifications.Count -gt 0)) {
+    $RawAcq = if ($Task.Config -is [Collections.IDictionary] -and $Task.Config.Contains('WinGetInstallerAcquisitionPolicy')) {
+      [string]$Task.Config['WinGetInstallerAcquisitionPolicy']
+    } else { '' }
+    $AcquisitionPolicy = Resolve-InstallerAcquisitionPolicy -Policy $RawAcq
+    $StagingLogger = {
+      param($Message, $Level)
+      Write-DumplingsTaskLog -Context $Task -Message $Message -Level $Level -NoNotify
+    }.GetNewClosure()
+    $Verified = Invoke-PackageTaskInstallerVerification -CandidateState $Task.CurrentState `
+      -VerificationConfig $TaskVerConfig -Verifications $TaskVerifications `
+      -TaskRootPath ([string]$Task.Path) -AcquisitionPolicy $AcquisitionPolicy `
+      -ExistingFileMaps @($Task.InstallerFiles) -ExistingFileEvidence ($Task.InstallerFileEvidence ?? (New-InstallerPathDictionary)) `
+      -Services (Get-TaskEffectField $Task Services) -Logger $StagingLogger
+    if ($Verified.Protected) {
+      $Task.CurrentState = $Verified.CandidateState
+      foreach ($Pair in $Verified.StagedFiles.GetEnumerator()) {
+        $Context.InstallerFiles[$Pair.Key] = $Pair.Value
+        if (-not [object]::ReferenceEquals($Task, $Context)) { $Task.InstallerFiles[$Pair.Key] = $Pair.Value }
+      }
+      foreach ($EvPath in $Verified.FileEvidence.Keys) {
+        Merge-InstallerFileEvidence -Destination $Context.InstallerFileEvidence -Path $EvPath -Entry $Verified.FileEvidence[$EvPath]
+        if (-not [object]::ReferenceEquals($Task, $Context) -and -not [object]::ReferenceEquals($Task.InstallerFileEvidence, $Context.InstallerFileEvidence)) {
+          Merge-InstallerFileEvidence -Destination $Task.InstallerFileEvidence -Path $EvPath -Entry $Verified.FileEvidence[$EvPath]
+        }
+      }
+    }
+  }
   Register-PackageTaskCachedInstallerSignature -Task $Task -Logger (New-DumplingsTaskLogger -Context $Task)
   if (-not $Global:DumplingsPreference.EnableWrite) { return }
   if ([string]::IsNullOrWhiteSpace([string]$Context.Path)) {
@@ -571,6 +708,31 @@ function Send-DumplingsTaskMessage {
     [Parameter(ParameterSetName = 'State')][string[]]$Logs = (Get-TaskEffectField $Context Logs),
     [Parameter(Mandatory, ParameterSetName = 'Custom')][AllowEmptyString()][string]$Message
   )
+  $Custom = $PSCmdlet.ParameterSetName -eq 'Custom'
+  if (-not $Custom) {
+    $TaskConfig = Get-TaskEffectField $Context Config
+    $TaskVerConfig = if ($TaskConfig -is [Collections.IDictionary] -and $TaskConfig.Contains('InstallerVerification')) { $TaskConfig['InstallerVerification'] } else { $null }
+    $TaskVerifications = Get-TaskEffectField $Context InstallerVerifications
+    if ($null -ne $TaskVerConfig -or ($null -ne $TaskVerifications -and $TaskVerifications.Count -gt 0)) {
+      $EffectiveVerifications = if ($PSBoundParameters.ContainsKey('CurrentState') -and $null -ne $TaskVerifications) {
+        $AllowedUrls = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        foreach ($Row in @($CurrentState['Installer'])) {
+          if ($Row -is [Collections.IDictionary] -and -not [string]::IsNullOrWhiteSpace([string]$Row['InstallerUrl'])) {
+            try { $null = $AllowedUrls.Add((Get-InstallerVerificationUrlKey -Uri ([string]$Row['InstallerUrl']))) } catch { $null = $_ }
+          }
+        }
+        $Filtered = New-InstallerOrdinalDictionary
+        foreach ($Pair in $TaskVerifications.GetEnumerator()) {
+          $K = Get-InstallerVerificationUrlKey -Uri ([string]$Pair.Key)
+          if ($AllowedUrls.Contains($K)) { $Filtered[$K] = $Pair.Value }
+        }
+        $Filtered
+      } else { $TaskVerifications }
+      Assert-PackageTaskReleaseVerified -CandidateState $CurrentState -VerificationConfig $TaskVerConfig `
+        -Verifications $EffectiveVerifications -TaskRootPath ([string](Get-TaskEffectField $Context Path)) `
+        -FileEvidence (Get-TaskEffectField $Context InstallerFileEvidence)
+    }
+  }
   if ($FollowLog) {
     foreach ($Name in 'CurrentState', 'LastState', 'Status', 'Logs') {
       if ($PSBoundParameters.ContainsKey($Name)) { throw '-FollowLog requires the adopted task state. Omit snapshot overrides.' }
@@ -578,7 +740,6 @@ function Send-DumplingsTaskMessage {
     $Context.MessageEnabled = $true
   }
   if (-not $Global:DumplingsPreference.EnableMessage) { return }
-  $Custom = $PSCmdlet.ParameterSetName -eq 'Custom'
   $Transports = @(Get-DumplingsTaskMessageTransports)
   $PrimaryTransport = if ($Transports -ccontains 'Telegram') { 'Telegram' } else { $Transports[0] }
 
@@ -901,4 +1062,4 @@ if (Get-Command -Name Register-InstallerSignatureHostAdapter -ErrorAction Ignore
     -SaveTaskData { param($Task) Save-DumplingsTaskData -Context $Task }
 }
 
-Export-ModuleMember -Function Register-DumplingsTaskDeliveryProvider, Get-DumplingsTaskDeliveryProvider, Write-DumplingsTaskLog, Write-DumplingsTaskWarning, New-DumplingsTaskLogger, Show-DumplingsTaskState, Write-DumplingsTaskState, Send-DumplingsTaskMessage, Reset-DumplingsTaskMessage, Submit-DumplingsTaskManifest, Resume-DumplingsTaskSubmission, Invoke-DumplingsTaskUncaughtErrorNotification
+Export-ModuleMember -Function Register-DumplingsTaskDeliveryProvider, Get-DumplingsTaskDeliveryProvider, Register-DumplingsInstallerVerification, Write-DumplingsTaskLog, Write-DumplingsTaskWarning, New-DumplingsTaskLogger, Show-DumplingsTaskState, Write-DumplingsTaskState, Send-DumplingsTaskMessage, Reset-DumplingsTaskMessage, Submit-DumplingsTaskManifest, Resume-DumplingsTaskSubmission, Invoke-DumplingsTaskUncaughtErrorNotification

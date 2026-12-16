@@ -77,5 +77,17 @@
       OwnerPlugin          = 'Installer.Wise'
       License              = 'MIT'
     }
+    'BouncyCastle.Cryptography.dll' = @{
+      PackageId            = 'BouncyCastle.Cryptography'
+      Version              = '2.7.0'
+      TargetFramework      = 'net6.0'
+      RelativeAssemblyPath = 'lib/net6.0/BouncyCastle.Cryptography.dll'
+      FileName             = 'BouncyCastle.Cryptography.dll'
+      PackageUri           = 'https://api.nuget.org/v3-flatcontainer/bouncycastle.cryptography/2.7.0/bouncycastle.cryptography.2.7.0.nupkg'
+      PackageSha256        = 'F091FFCCAB4D03993E660BACE277659A79DEE0972F54D7F1F4BD46D680966241'
+      AssemblySha256       = 'EF92FC661E8D7BA8EC4D39A7CDFCDBA41F14CB327F0D24FE79D0B5BB428899B5'
+      OwnerPlugin          = 'Network.InstallerTracking'
+      License              = 'MIT'
+    }
   }
 }

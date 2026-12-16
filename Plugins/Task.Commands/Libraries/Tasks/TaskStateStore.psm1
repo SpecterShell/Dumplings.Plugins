@@ -384,9 +384,43 @@ function Write-DumplingsTaskSnapshot {
   param ([Parameter(Mandatory)]$Context, [Parameter(Mandatory)][Collections.IDictionary]$CurrentState)
 
   if (-not $Global:DumplingsPreference.EnableWrite -or $Global:DumplingsPreference['Dry']) { return }
+  $EffectiveState = $CurrentState
+  $TaskVerifications = if ($Context -is [Collections.IDictionary] -and $Context.Contains('InstallerVerifications')) {
+    $Context['InstallerVerifications']
+  } elseif ($Context.PSObject.Properties['InstallerVerifications']) {
+    $Context.InstallerVerifications
+  } else { $null }
+  $TaskConfig = if ($Context -is [Collections.IDictionary]) { $Context['Config'] } else { $Context.Config }
+  $TaskVerificationConfig = if ($TaskConfig -is [Collections.IDictionary] -and $TaskConfig.Contains('InstallerVerification')) { $TaskConfig['InstallerVerification'] } else { $null }
+  $HasProtection = ($null -ne $TaskVerificationConfig) -or ($null -ne $TaskVerifications -and $TaskVerifications.Count -gt 0)
+  if ($HasProtection) {
+    $RawAcquisitionPolicy = if ($TaskConfig -is [Collections.IDictionary] -and $TaskConfig.Contains('WinGetInstallerAcquisitionPolicy')) {
+      [string]$TaskConfig['WinGetInstallerAcquisitionPolicy']
+    } else { '' }
+    $AcquisitionPolicy = Resolve-InstallerAcquisitionPolicy -Policy $RawAcquisitionPolicy
+    $ExistingFiles = if ($Context.PSObject.Properties['InstallerFiles'] -and $null -ne $Context.InstallerFiles) { @($Context.InstallerFiles) } else { @() }
+    $ExistingEvidence = if ($Context.PSObject.Properties['InstallerFileEvidence'] -and $null -ne $Context.InstallerFileEvidence) { $Context.InstallerFileEvidence } else { @{} }
+    $TaskServices = if ($Context.PSObject.Properties['Services']) { $Context.Services } else { $null }
+    $TaskPath = if ($Context.PSObject.Properties['Path']) { [string]$Context.Path } else { $null }
+    $Verified = Invoke-PackageTaskInstallerVerification -CandidateState $CurrentState `
+      -VerificationConfig $TaskVerificationConfig -Verifications $TaskVerifications -TaskRootPath $TaskPath `
+      -AcquisitionPolicy $AcquisitionPolicy -ExistingFileMaps $ExistingFiles -ExistingFileEvidence $ExistingEvidence `
+      -Services $TaskServices
+    if ($Verified.Protected) {
+      $EffectiveState = $Verified.CandidateState
+      if ($Verified.StagedFiles.Count -gt 0 -and $Context.PSObject.Properties['InstallerFiles'] -and $Context.InstallerFiles -is [Collections.IDictionary]) {
+        foreach ($Pair in $Verified.StagedFiles.GetEnumerator()) { $Context.InstallerFiles[$Pair.Key] = $Pair.Value }
+      }
+      if ($Context.PSObject.Properties['InstallerFileEvidence'] -and $Context.InstallerFileEvidence -is [Collections.IDictionary]) {
+        foreach ($EvPath in $Verified.FileEvidence.Keys) {
+          Merge-InstallerFileEvidence -Destination $Context.InstallerFileEvidence -Path $EvPath -Entry $Verified.FileEvidence[$EvPath]
+        }
+      }
+    }
+  }
   $Data = Get-DumplingsTaskData -Context $Context
   $Head = Get-TaskStateHead $Context
-  $State = Copy-Object $CurrentState
+  $State = Copy-Object $EffectiveState
   $State.Remove('InstallerSignatures')
   $Snapshot = [ordered]@{ StateFormat = 2; State = $State }
   if ($null -ne $Context.SourceInputCursor) { $Snapshot.SourceInputCursor = [string]$Context.SourceInputCursor }

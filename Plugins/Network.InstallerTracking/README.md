@@ -14,4 +14,13 @@ The tracker cleans up its own failed or unused downloads. A custom callback's se
 
 Task integration observes complete local files without downloading solely for signatures. The updater can record a downloaded container and its selected nested installer separately. Signer changes only warn, and inconclusive observations preserve the last comparable baseline. History belongs to task data for v2 tasks or the release state log for v1 tasks; it never goes into the manifest. [Task.Package](../Task.Package/README.md) owns the task cache lifecycle.
 
+## Detached checksum and cryptographic signature verification
+
+InstallerVerification.psm1 validates acquired installer files against upstream checksum artifacts (.sha256, .sha384, .sha512, SHA256SUMS, sha256: API digests, SRI sha256-/sha512-, and explicit Base64 digests such as Electron-Builder latest.yml) and detached cryptographic signatures:
+
+- **OpenPGP v4** (.asc/.sig/.gpg and clearsigned SHA256SUMS.asc) via isolated gpg against committed keyrings and pinned PrimaryFingerprints/SigningKeyFingerprints, checking signature/subkey/primary key expirations and known revocations.
+- **Minisign / Tauri** (.minisig and Tauri base64-wrapped public-key + signature documents) via pinned MIT BouncyCastle.Cryptography 2.7.0 (ED prehashed BLAKE2b-512 default; legacy Ed opt-in via AllowLegacyEd).
+- **Keyed PEM PublicKey** (Cosign --key ECDSA P-256/P-384/P-521 with named-curve OID validation, RSA-PSS, and RSA-PKCS1) via explicit named profiles in native .NET BCL.
+
+Pin trust roots statically in task Config.yaml under InstallerVerification.TrustRoots (or task-local key files validated with full component-walking containment) and register per-installer obligations lazily via Register-DumplingsInstallerVerification. Static Enforce policy and required stages cannot be downgraded at runtime; verification runs before adopting candidate state, persisting State.yaml/Log_*.yaml, sending release notifications, running ReadVersion, or submitting manifests.
 Licensed under [Apache-2.0](LICENSE). See [NOTICE](NOTICE).

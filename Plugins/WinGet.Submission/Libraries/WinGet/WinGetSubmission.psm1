@@ -795,6 +795,9 @@ function New-WinGetPublicationManifest {
   }
   $Options = @{}
   if ($Task.PSObject.Properties['InstallerFileEvidence']) { $Options.InstallerFileEvidence = $Task.InstallerFileEvidence }
+  if ($Task.PSObject.Properties['InstallerVerifications'] -and $null -ne $Task.InstallerVerifications) { $Options.InstallerVerifications = $Task.InstallerVerifications }
+  if ($Task.Config.Contains('InstallerVerification') -and $null -ne $Task.Config['InstallerVerification']) { $Options.InstallerVerificationConfig = $Task.Config['InstallerVerification'] }
+  if ($Task.PSObject.Properties['Path'] -and -not [string]::IsNullOrWhiteSpace([string]$Task.Path)) { $Options.TaskRootPath = [string]$Task.Path }
   if ($Task.PSObject.Properties['InstallerSignatureRecords']) { $Options.SignatureTask = $Task }
   if ($Task.Config.Contains('WinGetInstallerAcquisitionPolicy')) { $Options.InstallerAcquisitionPolicy = $Task.Config['WinGetInstallerAcquisitionPolicy'] }
   if ($PSBoundParameters.ContainsKey('ManifestVersion')) {
@@ -802,7 +805,17 @@ function New-WinGetPublicationManifest {
   } elseif ($Task.Config.Contains('WinGetManifestVersion')) {
     $Options.ManifestVersion = Get-WinGetAuthoringManifestVersion -ManifestVersion $Task.Config['WinGetManifestVersion']
   }
-  if ($Services) { $Options.Services = $Services }
+  $EffectiveServices = @{}
+  $TaskServices = if ($Task.PSObject.Properties['Services']) { $Task.Services } else { $null }
+  if ($TaskServices -is [Collections.IDictionary]) {
+    foreach ($SvcKey in 'WinGet.Download', 'Network.Web', 'WinGet.Update.Parser', 'WinGet.Update.Partial', 'Network.InstallerTracking.SidecarFetcher') {
+      if ($TaskServices.Keys -ccontains $SvcKey) { $EffectiveServices[$SvcKey] = $TaskServices[$SvcKey] }
+    }
+  }
+  if ($Services) {
+    foreach ($SvcKey in $Services.Keys) { $EffectiveServices[$SvcKey] = $Services[$SvcKey] }
+  }
+  if ($EffectiveServices.Count -gt 0) { $Options.Services = $EffectiveServices }
   if ($SkipInstallerAnalysis) { $null = & $Logger 'Skipping installer analysis while generating WinGet manifests as configured' 'Info' }
   Update-WinGetManifest -Manifest $Manifest -NewPackageIdentifier $Identifier -PackageVersion $Version -InstallerEntries $Installers -LocaleEntries $Task.CurrentState.Locale -InstallerFiles $Task.InstallerFiles @Options -ReplaceInstallers:$Task.Config['WinGetReplaceMode'] -SkipInstallerAnalysis:$SkipInstallerAnalysis -PreserveReleaseNotes:$PreserveReleaseNotes -Logger $Logger
 }

@@ -55,7 +55,8 @@ function New-DumplingsPackageTaskContext {
       Logs                       = $logs
       ArtifactOwner              = $owner
       InstallerFiles             = $owner.InstallerFiles
-      InstallerFileEvidence      = [ordered]@{}
+      InstallerFileEvidence      = New-InstallerPathDictionary
+      InstallerVerifications     = New-InstallerOrdinalDictionary
       InstallerSignatureRecords  = [ordered]@{}
       InstallerSignatureFiles    = [ordered]@{}
       InstallerSignatureSources  = [ordered]@{}

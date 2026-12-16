@@ -56,7 +56,7 @@ function Compare-PackageTaskState {
     @{ Message = "Updated: $($LastState.Version) `u{2192} $($CurrentState.Version)"; Level = 'Info'; Flags = [string[]]@('Updated') }
   }
   if (-not $CheckVersionOnly) {
-    if ($Comparison -ge 0 -and (Compare-Object $LastState $CurrentState -Property { $_.Installer.InstallerUrl })) {
+    if ($Comparison -ge 0 -and (Compare-Object $LastState $CurrentState -Property { $_.Installer.InstallerUrl } -CaseSensitive)) {
       @{ Message = $Comparison -eq 0 ? 'Installer URLs changed' : $null; Level = 'Info'; Flags = [string[]]@('Changed') }
     }
     $Identities = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -168,7 +168,8 @@ function Get-DumplingsTaskUpdate {
     [Parameter(Mandatory, ParameterSetName = 'Tracked')][Collections.IDictionary]$InstallerTracking,
     [Parameter(ParameterSetName = 'Ordinary')][switch]$RecordCheck,
     [switch]$Force = [bool]$Global:DumplingsPreference.Force,
-    [switch]$CheckVersionOnly = [bool]$Context.Config.CheckVersionOnly
+    [switch]$CheckVersionOnly = [bool]$Context.Config.CheckVersionOnly,
+    [DateTimeOffset]$NowUtc = [DateTimeOffset]::UtcNow
   )
 
   # PackageTask initializes a placeholder LastState when State.yaml is absent.
@@ -222,8 +223,18 @@ function Get-DumplingsTaskUpdate {
   $IceMutated = $false
   if ($Tracked) {
     # The tracker copies discovery data and needs no live task, signature cache or logger.
-    $View = @{ CurrentState = $CurrentState; LastState = $LastState ?? @{}; Status = @() }
-    $Result = Get-PackageTaskInstallerUpdate -Task $View -Options $InstallerTracking -Force:$Force
+    $View = @{
+      CurrentState           = $CurrentState
+      LastState              = $LastState ?? @{}
+      Status                 = @()
+      Config                 = Get-TaskUpdateField $Context Config
+      Path                   = Get-TaskUpdateField $Context Path
+      Services               = Get-TaskUpdateField $Context Services
+      InstallerVerifications = Get-TaskUpdateField $Context InstallerVerifications
+      InstallerFiles         = Get-TaskUpdateField $Context InstallerFiles
+      InstallerFileEvidence  = Get-TaskUpdateField $Context InstallerFileEvidence
+    }
+    $Result = Get-PackageTaskInstallerUpdate -Task $View -Options $InstallerTracking -Force:$Force -NowUtc $NowUtc
   }
 
   try {
@@ -333,90 +344,195 @@ function Complete-DumplingsTaskUpdate {
     [Parameter(Mandatory)]$Update,
     [ValidateNotNull()][Collections.IDictionary]$CurrentState = $Update.CandidateState,
     [switch]$RecoverableSubmission,
-    [AllowNull()][Collections.IDictionary]$SubmissionOptions
+    [AllowNull()][Collections.IDictionary]$SubmissionOptions,
+    [DateTimeOffset]$NowUtc = [DateTimeOffset]::UtcNow
   )
   if (-not [object]::ReferenceEquals($Context.PendingTaskUpdate, $Update)) { throw 'Task update belongs to another task or has been superseded by a newer check.' }
   if ($Update.Completed) { return }
   if ($Update.TrackingOwner -and (-not [object]::ReferenceEquals($Context.ArtifactOwner, $Update.TrackingOwner) -or $Update.TrackingOwner.IsDisposed)) {
     throw 'The artifact owner for this task update has changed or has been disposed.'
   }
-  if ($Update.Accepted) {
-    $Urls = [string[]]@(foreach ($Entry in $CurrentState.Installer) { [string]$Entry.InstallerUrl })
-    if ([string]$CurrentState.Version -cne $Update.CheckedVersion -or -not (Test-ObjectValueEqual $Urls $Update.CheckedUrls)) {
-      throw 'The version or installer URLs changed after the check. Get a new task update before completing it.'
-    }
-    if ($Update.CheckedTracking) {
-      if (-not (Test-ObjectValueEqual $CurrentState.InstallerTracking $Update.CheckedTracking.Record)) {
-        throw 'The state must retain the checked installer tracking record.'
+  $VerifiedBatch = $null
+  $AdoptedVerifiedFiles = $false
+  try {
+    if ($Update.Accepted) {
+      $Urls = [string[]]@(foreach ($Entry in $CurrentState.Installer) { [string]$Entry.InstallerUrl })
+      if ([string]$CurrentState.Version -cne $Update.CheckedVersion -or -not (Test-ObjectValueEqual $Urls $Update.CheckedUrls)) {
+        throw 'The version or installer URLs changed after the check. Get a new task update before completing it.'
       }
-      for ($Index = 0; $Index -lt $Update.CheckedTracking.Hashes.Count; $Index++) {
-        if ($Update.CheckedTracking.Hashes[$Index] -ine $CurrentState.Installer[$Index].InstallerSha256) {
-          throw 'The state must retain the checked installer hashes.'
+      if ($Update.CheckedTracking) {
+        if (-not (Test-ObjectValueEqual $CurrentState.InstallerTracking $Update.CheckedTracking.Record)) {
+          throw 'The state must retain the checked installer tracking record.'
+        }
+        for ($Index = 0; $Index -lt $Update.CheckedTracking.Hashes.Count; $Index++) {
+          if ($Update.CheckedTracking.Hashes[$Index] -ine $CurrentState.Installer[$Index].InstallerSha256) {
+            throw 'The state must retain the checked installer hashes.'
+          }
+        }
+      }
+      $Snapshot = Copy-Object $CurrentState
+
+      # Enforce installer verification and hash-binding BEFORE adopting candidate state,
+      # writing state files, queueing release notifications, or submitting manifests.
+      $TaskConfig = Get-TaskUpdateField $Context Config
+      $TaskVerConfig = if ($TaskConfig -is [Collections.IDictionary] -and $TaskConfig.Contains('InstallerVerification')) { $TaskConfig['InstallerVerification'] } else { $null }
+      $TaskPath = [string](Get-TaskUpdateField $Context Path)
+      $ResolvedVerConfig = Resolve-InstallerVerificationConfig -Config $TaskVerConfig -TaskRootPath $TaskPath
+      $MergedVerifications = New-InstallerOrdinalDictionary
+      $TaskVerifications = Get-TaskUpdateField $Context InstallerVerifications
+      if ($TaskVerifications -is [Collections.IDictionary]) {
+        foreach ($Pair in $TaskVerifications.GetEnumerator()) {
+          $K = Get-InstallerVerificationUrlKey -Uri ([string]$Pair.Key)
+          $RawSpec = if ($Pair.Value -is [Collections.IDictionary] -and $Pair.Value.Contains('RawSpec')) { $Pair.Value['RawSpec'] } else { $Pair.Value }
+          $MergedVerifications[$K] = New-InstallerVerificationSpec -InstallerUrl $K -RawSpec $RawSpec -ResolvedConfig $ResolvedVerConfig
+        }
+      }
+      $UpdateVerifications = Get-TaskUpdateField $Update ResolvedVerifications
+      if ($UpdateVerifications -is [Collections.IDictionary]) {
+        foreach ($Pair in $UpdateVerifications.GetEnumerator()) {
+          $K = Get-InstallerVerificationUrlKey -Uri ([string]$Pair.Key)
+          $RawSpec = if ($Pair.Value -is [Collections.IDictionary] -and $Pair.Value.Contains('RawSpec')) { $Pair.Value['RawSpec'] } else { $Pair.Value }
+          $FreshUpdateSpec = New-InstallerVerificationSpec -InstallerUrl $K -RawSpec $RawSpec -ResolvedConfig $ResolvedVerConfig
+          if ($MergedVerifications.Contains($K) -and $MergedVerifications[$K].PolicyDigest -cne $FreshUpdateSpec.PolicyDigest) {
+            throw "Conflicting installer verification specifications for '$K' between tracked decision and task registrations."
+          }
+          $MergedVerifications[$K] = $FreshUpdateSpec
+        }
+      }
+
+      if ($Update.ShouldWrite -or $Update.ShouldMessage -or $Update.ShouldSubmit) {
+        if ($null -ne $TaskVerConfig -or $MergedVerifications.Count -gt 0) {
+          $RawAcq = if ($TaskConfig -is [Collections.IDictionary] -and $TaskConfig.Contains('WinGetInstallerAcquisitionPolicy')) {
+            [string]$TaskConfig['WinGetInstallerAcquisitionPolicy']
+          } else { '' }
+          $AcquisitionPolicy = Resolve-InstallerAcquisitionPolicy -Policy $RawAcq
+          $CombinedFileMaps = [Collections.Generic.List[Collections.IDictionary]]::new()
+          $UpdateFiles = Get-TaskUpdateField $Update Files
+          if ($UpdateFiles -is [Collections.IDictionary]) { $CombinedFileMaps.Add($UpdateFiles) }
+          $CtxFiles = Get-TaskUpdateField $Context InstallerFiles
+          if ($CtxFiles -is [Collections.IDictionary]) { $CombinedFileMaps.Add($CtxFiles) }
+
+          $CombinedEvidence = New-InstallerPathDictionary
+          $CtxEvidence = Get-TaskUpdateField $Context InstallerFileEvidence
+          if ($CtxEvidence -is [Collections.IDictionary]) {
+            foreach ($P in $CtxEvidence.Keys) { Merge-InstallerFileEvidence -Destination $CombinedEvidence -Path $P -Entry $CtxEvidence[$P] }
+          }
+          $UpdateEvidence = Get-TaskUpdateField $Update FileEvidence
+          if ($UpdateEvidence -is [Collections.IDictionary]) {
+            foreach ($P in $UpdateEvidence.Keys) { Merge-InstallerFileEvidence -Destination $CombinedEvidence -Path $P -Entry $UpdateEvidence[$P] }
+          }
+
+          $StagingLogger = {
+            param($Message, $Level)
+            Write-DumplingsTaskLog -Context $Context -Message $Message -Level $Level -NoNotify
+          }.GetNewClosure()
+
+          $VerifiedBatch = Invoke-PackageTaskInstallerVerification -CandidateState $Snapshot `
+            -VerificationConfig $TaskVerConfig -Verifications $MergedVerifications `
+            -TaskRootPath ([string](Get-TaskUpdateField $Context Path)) `
+            -AcquisitionPolicy $AcquisitionPolicy `
+            -ExistingFileMaps $CombinedFileMaps.ToArray() `
+            -ExistingFileEvidence $CombinedEvidence `
+            -Services (Get-TaskUpdateField $Context Services) `
+            -Logger $StagingLogger `
+            -NowUtc $NowUtc
+          if ($VerifiedBatch.Protected) {
+            $Snapshot = $VerifiedBatch.CandidateState
+          }
+        }
+      }
+
+      if ($RecoverableSubmission -and $Context.Config.StateFormat -eq 2 -and $Update.ShouldWrite -and $Update.ShouldSubmit -and
+        $Global:DumplingsPreference['EnableWrite'] -and $Global:DumplingsPreference['EnableSubmit'] -and !$Global:DumplingsPreference['Dry'] -and
+        $Update.LastState.Version -and [ChunkVersion]$Snapshot.Version -gt [ChunkVersion]$Update.LastState.Version) {
+        $LegacyProvider = Get-DumplingsTaskDeliveryProvider -Kind 'Legacy'
+        if (-not $LegacyProvider -or -not $LegacyProvider.Contains('GetRepository')) {
+          throw 'No legacy manifest submission provider is registered.'
+        }
+        $Snapshot.FullSubmissionIntent = [ordered]@{
+          Repository          = & $LegacyProvider['GetRepository'] $Context.Config $true
+          ReferenceIdentifier = $Context.Config['WinGetPackageIdentifier'] ?? $Context.Config['WinGetIdentifier']
+          PackageIdentifier   = Get-PackageTaskIdentifier -Config $Context.Config
+          PackageVersion      = [string]($Snapshot.RealVersion ?? $Snapshot.Version)
         }
       }
     }
-    $Snapshot = Copy-Object $CurrentState
-    if ($RecoverableSubmission -and $Context.Config.StateFormat -eq 2 -and $Update.ShouldWrite -and $Update.ShouldSubmit -and
-      $Global:DumplingsPreference['EnableWrite'] -and $Global:DumplingsPreference['EnableSubmit'] -and !$Global:DumplingsPreference['Dry'] -and
-      $Update.LastState.Version -and [ChunkVersion]$Snapshot.Version -gt [ChunkVersion]$Update.LastState.Version) {
-      $LegacyProvider = Get-DumplingsTaskDeliveryProvider -Kind 'Legacy'
-      if (-not $LegacyProvider -or -not $LegacyProvider.Contains('GetRepository')) {
-        throw 'No legacy manifest submission provider is registered.'
-      }
-      $Snapshot.FullSubmissionIntent = [ordered]@{
-        Repository          = & $LegacyProvider['GetRepository'] $Context.Config $true
-        ReferenceIdentifier = $Context.Config['WinGetPackageIdentifier'] ?? $Context.Config['WinGetIdentifier']
-        PackageIdentifier   = Get-PackageTaskIdentifier -Config $Context.Config
-        PackageVersion      = [string]($Snapshot.RealVersion ?? $Snapshot.Version)
-      }
-    }
-  }
 
-  # Consume the ticket before logging, disk writes or transport calls. A failure must not replay earlier effects.
-  $Update.Completed = $true
-  $Context.Status.Clear()
-  $Context.Status.AddRange([string[]]$Update.StatusFlags)
-  $Messaging = $Context.MessageEnabled
-  $Context.MessageEnabled = $false
-  try {
-    $Start = $Context.Logs.Count
-    if ($Update.Accepted) {
-      $Context.CurrentState = $Snapshot
-      $Context.LastState = (Copy-Object $Update.LastState) ?? [ordered]@{ Version = $null; Installer = @(); Locale = @() }
-      # An observation about this release may update its own log after Write, never a previously written log.
-      if ($Context.InstallerSignatureRecords -is [Collections.IDictionary]) {
-        $Context.WrittenStatePath = $null
-        $Context.InstallerSignatureRecords.Clear()
-        $Context.InstallerSignatureFiles.Clear()
-        $Context.InstallerSignatureSources.Clear()
+    # Consume the ticket before logging, disk writes or transport calls. A failure must not replay earlier effects.
+    $Update.Completed = $true
+    $Context.Status.Clear()
+    $Context.Status.AddRange([string[]]$Update.StatusFlags)
+    $Messaging = $Context.MessageEnabled
+    $Context.MessageEnabled = $false
+    try {
+      $Start = $Context.Logs.Count
+      if ($Update.Accepted) {
+        $Context.CurrentState = $Snapshot
+        $Context.LastState = (Copy-Object $Update.LastState) ?? [ordered]@{ Version = $null; Installer = @(); Locale = @() }
+        # An observation about this release may update its own log after Write, never a previously written log.
+        if ($Context.InstallerSignatureRecords -is [Collections.IDictionary]) {
+          $Context.WrittenStatePath = $null
+          $Context.InstallerSignatureRecords.Clear()
+          $Context.InstallerSignatureFiles.Clear()
+          $Context.InstallerSignatureSources.Clear()
+        }
+        if ($Update.TrackingOwner) {
+          $Update.TrackingOwner.Adopt($Update.Files)
+          foreach ($Path in $Update.FileEvidence.Keys) {
+            Merge-InstallerFileEvidence -Destination $Context.InstallerFileEvidence -Path $Path -Entry $Update.FileEvidence[$Path]
+          }
+        }
+        if ($null -ne $MergedVerifications -and $MergedVerifications.Count -gt 0) {
+          $CtxVerReg = Get-TaskUpdateField $Context InstallerVerifications
+          if ($CtxVerReg -isnot [Collections.IDictionary]) {
+            $CtxVerReg = New-InstallerOrdinalDictionary
+            Set-TaskUpdateField -Target $Context -Name InstallerVerifications -Value $CtxVerReg
+          }
+          foreach ($Pair in $MergedVerifications.GetEnumerator()) {
+            $CtxVerReg[[string]$Pair.Key] = $Pair.Value
+          }
+        }
+        if ($null -ne $VerifiedBatch -and $VerifiedBatch.Protected) {
+          foreach ($Pair in $VerifiedBatch.StagedFiles.GetEnumerator()) {
+            $Context.InstallerFiles[$Pair.Key] = $Pair.Value
+          }
+          $AdoptedVerifiedFiles = $true
+          foreach ($EvPath in $VerifiedBatch.FileEvidence.Keys) {
+            Merge-InstallerFileEvidence -Destination $Context.InstallerFileEvidence -Path $EvPath -Entry $VerifiedBatch.FileEvidence[$EvPath]
+          }
+        }
+        if ($Update.TrackingOwner) {
+          # Signer observations belong to the accepted state. Never redownload a file just to inspect its signature.
+          if ($Update.Files.Count -and $Context.InstallerSignatureRecords -is [Collections.IDictionary]) { Register-PackageTaskCachedInstallerSignature -Task $Context }
+        }
       }
-      if ($Update.TrackingOwner) {
-        $Update.TrackingOwner.Adopt($Update.Files)
-        foreach ($Path in $Update.FileEvidence.Keys) { $Context.InstallerFileEvidence[$Path] = $Update.FileEvidence[$Path] }
-        # Signer observations belong to the accepted state. Never redownload a file just to inspect its signature.
-        if ($Update.Files.Count -and $Context.InstallerSignatureRecords -is [Collections.IDictionary]) { Register-PackageTaskCachedInstallerSignature -Task $Context }
+      foreach ($Entry in $Update.LogEntries) { Write-DumplingsTaskLog -Context $Context -Message $Entry.Message -Level $Entry.Level }
+      # Keep check diagnostics ahead of warnings logged by the task during candidate enrichment.
+      if ($Start -gt $Update.LogOffset -and $Context.Logs.Count -gt $Start) {
+        $CheckLogs = $Context.Logs.GetRange($Start, $Context.Logs.Count - $Start)
+        $Context.Logs.RemoveRange($Start, $CheckLogs.Count)
+        $Context.Logs.InsertRange($Update.LogOffset, $CheckLogs)
+      }
+    } finally { $Context.MessageEnabled = $Messaging }
+    if (-not $Update.Accepted) { return }
+    if ($Update.NeedsMetadata) { Show-DumplingsTaskState -Context $Context }
+    if ($Update.ShouldWrite) { Write-DumplingsTaskState -Context $Context }
+    if ($Update.ShouldMessage) {
+      # Submission logs update the state notification in the same queue session.
+      Send-DumplingsTaskMessage -Context $Context -FollowLog
+    }
+    if ($Update.ShouldSubmit) {
+      if ($null -ne $SubmissionOptions -and $SubmissionOptions.Count -gt 0) {
+        Submit-DumplingsTaskManifest -Context $Context -SubmissionOptions $SubmissionOptions
+      } else {
+        Submit-DumplingsTaskManifest -Context $Context
       }
     }
-    foreach ($Entry in $Update.LogEntries) { Write-DumplingsTaskLog -Context $Context -Message $Entry.Message -Level $Entry.Level }
-    # Keep check diagnostics ahead of warnings logged by the task during candidate enrichment.
-    if ($Start -gt $Update.LogOffset -and $Context.Logs.Count -gt $Start) {
-      $CheckLogs = $Context.Logs.GetRange($Start, $Context.Logs.Count - $Start)
-      $Context.Logs.RemoveRange($Start, $CheckLogs.Count)
-      $Context.Logs.InsertRange($Update.LogOffset, $CheckLogs)
-    }
-  } finally { $Context.MessageEnabled = $Messaging }
-  if (-not $Update.Accepted) { return }
-  if ($Update.NeedsMetadata) { Show-DumplingsTaskState -Context $Context }
-  if ($Update.ShouldWrite) { Write-DumplingsTaskState -Context $Context }
-  if ($Update.ShouldMessage) {
-    # Submission logs update the state notification in the same queue session.
-    Send-DumplingsTaskMessage -Context $Context -FollowLog
-  }
-  if ($Update.ShouldSubmit) {
-    if ($null -ne $SubmissionOptions -and $SubmissionOptions.Count -gt 0) {
-      Submit-DumplingsTaskManifest -Context $Context -SubmissionOptions $SubmissionOptions
-    } else {
-      Submit-DumplingsTaskManifest -Context $Context
+  } finally {
+    if (-not $AdoptedVerifiedFiles -and $null -ne $VerifiedBatch -and $VerifiedBatch.OwnedFiles.Count -gt 0) {
+      foreach ($Owned in $VerifiedBatch.OwnedFiles) {
+        if (Test-Path -LiteralPath $Owned) { Remove-Item -LiteralPath $Owned -Force -ErrorAction SilentlyContinue }
+      }
     }
   }
 }
