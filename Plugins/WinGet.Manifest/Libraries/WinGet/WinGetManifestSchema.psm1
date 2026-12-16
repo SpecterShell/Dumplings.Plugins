@@ -203,7 +203,7 @@ function Resolve-WinGetManifestSchemaVersion {
   )
 
   if ($ManifestVersion -notmatch '^(?<Major>\d+)\.(?<Minor>\d+)(?:\.(?<Patch>\d+))?') {
-    throw "The manifest version '${ManifestVersion}' is invalid"
+    throw [System.IO.InvalidDataException]::new("The manifest version '${ManifestVersion}' is invalid")
   }
 
   $Version = [version]::new(
@@ -212,7 +212,7 @@ function Resolve-WinGetManifestSchemaVersion {
     ($Matches.Patch ? [int]$Matches.Patch : 0)
   )
   if ($Version.Major -gt 1) {
-    throw "Unsupported manifest version: ${ManifestVersion}"
+    throw [System.IO.InvalidDataException]::new("Unsupported manifest version: ${ManifestVersion}")
   }
   if ($Version -lt [version]'1.0.0') { return '0.1.0' }
 
@@ -220,7 +220,7 @@ function Resolve-WinGetManifestSchemaVersion {
     if ($Version -ge $Script:WinGetManifestSchemaVersionObjects[$Index]) { return $Script:WinGetManifestSchemaVersions[$Index] }
   }
 
-  throw "Unsupported manifest version: ${ManifestVersion}"
+  throw [System.IO.InvalidDataException]::new("Unsupported manifest version: ${ManifestVersion}")
 }
 
 function Get-WinGetManifestSchemaPath {

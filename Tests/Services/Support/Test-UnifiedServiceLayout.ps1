@@ -43,10 +43,11 @@ try {
   foreach ($Item in $Plan.Entries) {
     if (!$Item.Metadata) { throw "Unexpected legacy declaration for $($Item.Id)." }
   }
+  $Loaded = $null
   if ($Staged) {
     $null = & (Join-Path $Store 'Import-Plugins.ps1') -Plugin $Selected
   } else {
-    $null = . Import-DumplingsPluginLoadPlan -Plan $Plan
+    $Loaded = . Import-DumplingsPluginLoadPlan -Plan $Plan -PassThru
   }
 
   Assert-Owner Use-PlaywrightPage 'Browser.Playwright/Libraries/Browser/Playwright.psm1'
@@ -57,7 +58,7 @@ try {
   Assert-Owner Test-TauriExecutable 'Provider.Tauri/Libraries/Installers/Tauri.psm1'
   Assert-Owner Get-WinGetRepositoryChange 'Validation.Repository/Libraries/RepositoryChange.psm1'
   Assert-Owner Get-WinGetAuthoringManifestVersion 'WinGet.Manifest/Libraries/WinGet/WinGetManifestSchema.psm1'
-  Assert-Owner New-WinGetLocalManifestRepositoryDefinition 'WinGet.Repository.Local/Libraries/WinGet/WinGetLocalManifestRepository.psm1'
+  Assert-Owner New-WinGetLocalRepositoryDefinition 'WinGet.Repository.Local/Libraries/WinGet/WinGetLocalManifestRepository.psm1'
   Assert-Owner Get-WinGetLocalPackagePath 'WinGet.Repository/Libraries/WinGet/WinGetLocalRepo.psm1'
   Assert-Owner ConvertTo-WinGetNormalizedNameAndPublisher 'WinGet.Manifest/Libraries/WinGet/WinGetManifestNormalization.psm1'
 
@@ -77,12 +78,26 @@ try {
     Storage      = [hashtable]::Synchronized(@{})
   }
   $Browser = $Plan.Entries | Where-Object Id -EQ 'Browser.Playwright'
-  if ($Browser.Hooks -cnotcontains 'BeforeForcedWorkerStop') { throw 'Missing Playwright cleanup hook.' }
-  & (Join-Path $Browser.Directory 'Hooks/BeforeTask.ps1') -Context $Context
-  if ((Get-Variable -Name DumplingsPlaywrightLeaseOwnerId -Scope Global -ValueOnly) -ne 'offline/probe/1') { throw 'Playwright did not set its task owner.' }
-  & (Join-Path $Browser.Directory 'Hooks/AfterTask.ps1') -Context $Context
-  if ($Context.Items.Count -or (Get-Variable DumplingsPlaywrightLeaseOwnerId -Scope Global -ErrorAction Ignore)) {
-    throw 'Playwright left task lease state after cleanup.'
+  if (-not $Browser.Runtime) { throw 'Missing Playwright Cordis runtime.' }
+  $BrowserRuntime = $null
+  $OwnedBrowserRuntime = $false
+  if ($Loaded -and $Loaded.Runtime) {
+    $BrowserRuntime = $Loaded.Runtime
+  } else {
+    $BrowserDef = & $Browser.Runtime
+    $BrowserDef.Id = 'Browser.Playwright'
+    $BrowserRuntime = Start-DumplingsPluginRuntime -Plugin $BrowserDef -Confirm:$false
+    $OwnedBrowserRuntime = $true
+  }
+  try {
+    Invoke-DumplingsPluginHook -Runtime $BrowserRuntime -Name 'task:before' -Context $Context
+    if ((Get-Variable -Name DumplingsPlaywrightLeaseOwnerId -Scope Global -ValueOnly) -ne 'offline/probe/1') { throw 'Playwright did not set its task owner.' }
+    Invoke-DumplingsPluginHook -Runtime $BrowserRuntime -Name 'task:after' -Context $Context -Reverse
+    if ($Context.Items.Count -or (Get-Variable DumplingsPlaywrightLeaseOwnerId -Scope Global -ErrorAction Ignore)) {
+      throw 'Playwright left task lease state after cleanup.'
+    }
+  } finally {
+    if ($OwnedBrowserRuntime -and $BrowserRuntime) { $BrowserRuntime.Dispose() }
   }
 
   $Configuration = Import-PowerShellDataFile (Join-Path $Store 'Plugins/WinGet.Manifest/Assets/Data/Configuration.psd1')
@@ -97,10 +112,11 @@ try {
 
   $Package = New-Item -Path (Join-Path $Repository.FullName 'e/Example/Offline/1.0.0') -ItemType Directory -Force
   $null = New-Item -Path (Join-Path $Package.FullName 'Example.Offline.yaml') -ItemType File
-  $Runtime = Start-DumplingsPluginRuntime -Plugin (New-WinGetLocalManifestRepositoryDefinition -RootPath $Repository.FullName)
+  $Runtime = Start-DumplingsPluginRuntime -Plugin (New-WinGetLocalRepositoryDefinition -Path $Repository.FullName -ManifestPath '')
   try {
-    $Reader = $Runtime.Registry.Resolve('winget.manifest-repository', 'WinGet.Repository.Local')
-    if ($Reader.GetVersions('Example.Offline')[0] -ne $Package.Name) { throw 'Local repository could not resolve its version directory.' }
+    $Reader = $Runtime.Registry.Resolve('winget.repository.read', 'WinGet.Repository.Local')
+    $Listing = $Reader.GetVersions('Example.Offline')
+    if ($Listing.Status -cne 'Found' -or $Listing.Versions[0] -ne $Package.Name) { throw 'Local repository could not resolve its version directory.' }
   } finally {
     $Runtime.Dispose()
   }
@@ -109,6 +125,7 @@ try {
   $Ticket = Send-QueuedTelegramMessage -Message '' -SessionKey 'offline' -ChatID 'fake-chat' -Token 'fake-token'
   $null = $Ticket | Wait-MessageQueueRequest -TimeoutSeconds 10
 } finally {
+  if ($Loaded -and $Loaded.Runtime) { $Loaded.Runtime.Dispose() }
   if (Get-Command Stop-MessageQueue -ErrorAction Ignore) { Stop-MessageQueue -DrainTimeoutSeconds 10 }
   Clear-DumplingsTaskProviders
 }

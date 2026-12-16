@@ -687,7 +687,7 @@ Describe 'Zero Install bootstrapper parser' {
     $Info.Diagnostics.Id | Should -Contain 'ZeroInstall.Configuration.LegacyGenericBootstrapper'
 
     $Analysis = Get-WinGetInstallerAnalysis -Path $Installer
-    ($Analysis.FamilyCandidates | Where-Object Family -EQ 'Zero Install').MatchedMarkers | Should -Contain 'CLR type ZeroInstall.Bootstrap.BootstrapProcess'
+    ($Analysis.DetectedFamilies | Where-Object Family -EQ 'Zero Install').MatchedMarkers | Should -Contain 'CLR type ZeroInstall.Bootstrap.BootstrapProcess'
     ($Analysis.ParserResults | Where-Object Name -EQ 'Zero Install').Success | Should -BeTrue
   }
 
@@ -1017,7 +1017,7 @@ integrate_args = --add-all
 
   It 'routes DeepL through the structured analyzer before generic EXE fallbacks' {
     $Analysis = Get-WinGetInstallerAnalysis -Path $Script:DeepLInstaller
-    $Candidate = $Analysis.FamilyCandidates | Where-Object Family -EQ 'Zero Install' | Select-Object -First 1
+    $Candidate = $Analysis.DetectedFamilies | Where-Object Family -EQ 'Zero Install' | Select-Object -First 1
     $Result = $Analysis.ParserResults | Where-Object Name -EQ 'Zero Install' | Select-Object -First 1
 
     $Candidate.Confidence | Should -Be 'high'

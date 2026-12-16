@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 BeforeAll {
   . (Join-Path $PSScriptRoot '../Support/Import-TestPluginSelection.ps1') -Plugin Task.Package
+  Import-Module (Join-Path $PSScriptRoot '../../../../Core/Libraries/PluginRuntime.psm1') -ErrorAction Stop
   function global:Write-Log { param($Object, $Level) }
 
   function New-SignatureTask {
@@ -271,16 +272,20 @@ Describe 'PackageTask signer history and warnings' {
   }
   It 'captures registered downloads after a failed task and is idempotent' {
     $Task.InstallerFiles[$Task.CurrentState.Installer[0].InstallerUrl] = $Path
-    $Hook = Join-Path $PSScriptRoot '../../Plugins/Task.Package/Hooks/AfterTask.ps1'
-    $Context = @{ Task = $Task; TaskName = $Task.Name; Items = @{}; Storage = @{}; InvocationError = $null }
-    & $Hook -Context $Context
-    & $Hook -Context $Context
+    $RuntimeDef = & (Join-Path $PSScriptRoot '../../Plugins/Task.Package/Runtime.ps1')
+    $RuntimeDef.Id = 'Task.Package'
+    $Runtime = Start-DumplingsPluginRuntime -Plugin $RuntimeDef -Confirm:$false
+    try {
+      $Context = @{ Task = $Task; TaskName = $Task.Name; Items = @{}; Storage = @{}; InvocationError = $null }
+      Invoke-DumplingsPluginHook -Runtime $Runtime -Name 'task:after' -Context $Context -Reverse
+      Invoke-DumplingsPluginHook -Runtime $Runtime -Name 'task:after' -Context $Context -Reverse
+    } finally { $Runtime.Dispose() }
     $Task.InstallerSignatureRecords.Count | Should -Be 1
     Should -Invoke Get-InstallerSignatureObservation -ModuleName InstallerSignature -Times 1 -Exactly
     Test-Path -LiteralPath $Path | Should -BeTrue
   }
 
-  It 'preserves signer history and skips <Kind> cached files during Write and AfterTask' -ForEach @(
+  It 'preserves signer history and skips <Kind> cached files during Write and task:after' -ForEach @(
     @{ Kind = 'partial'; Evidence = @{ IsPartial = $true } }
     @{ Kind = 'HTTP range'; Evidence = @{ HttpStatusCode = 206 } }
     @{ Kind = 'HTTP error'; Evidence = @{ HttpStatusCode = 404 } }
@@ -294,8 +299,12 @@ Describe 'PackageTask signer history and warnings' {
     $Task.InstallerFileEvidence[$Path] = $Evidence
 
     Write-DumplingsTaskState -Context $Task
-    $Hook = Join-Path $PSScriptRoot '../../Plugins/Task.Package/Hooks/AfterTask.ps1'
-    & $Hook -Context @{ Task = $Task }
+    $RuntimeDef = & (Join-Path $PSScriptRoot '../../Plugins/Task.Package/Runtime.ps1')
+    $RuntimeDef.Id = 'Task.Package'
+    $Runtime = Start-DumplingsPluginRuntime -Plugin $RuntimeDef -Confirm:$false
+    try {
+      Invoke-DumplingsPluginHook -Runtime $Runtime -Name 'task:after' -Context @{ Task = $Task } -Reverse
+    } finally { $Runtime.Dispose() }
 
     Should -Invoke Get-InstallerSignatureObservation -ModuleName InstallerSignature -Times 0 -Exactly
     $Task.InstallerSignatureFiles.Count | Should -Be 0

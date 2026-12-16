@@ -1,116 +1,6 @@
 #Requires -Version 7.6
 # SPDX-License-Identifier: Apache-2.0
 
-class WinGetLocalManifestRepository : IDisposable {
-  hidden [string]$RootPath
-  hidden [object]$FindPackage
-  hidden [object]$ListVersions
-  hidden [object]$ReadDocuments
-
-  WinGetLocalManifestRepository([string]$RootPath, [Collections.IDictionary]$RepositoryIo = $null) {
-    $this.RootPath = $RootPath
-    $this.FindPackage = if ($RepositoryIo -and $RepositoryIo['GetPackagePath']) { $RepositoryIo['GetPackagePath'] } else { Get-Command -Name Get-WinGetLocalPackagePath -ErrorAction Stop }
-    $this.ListVersions = if ($RepositoryIo -and $RepositoryIo['GetPackageVersion']) { $RepositoryIo['GetPackageVersion'] } else { Get-Command -Name Get-WinGetLocalPackageVersion -ErrorAction Stop }
-    $this.ReadDocuments = if ($RepositoryIo -and $RepositoryIo['ReadManifests']) { $RepositoryIo['ReadManifests'] } else { Get-Command -Name Read-WinGetLocalManifests -ErrorAction Stop }
-  }
-
-  hidden [string] GetRootPath() {
-    if (!$this.RootPath) { throw [ObjectDisposedException]::new('WinGet manifest repository') }
-    return $this.RootPath
-  }
-
-  [string[]] GetVersions([string]$PackageIdentifier) {
-    $Root = $this.GetRootPath()
-    $Path = & $this.FindPackage -RootPath $Root -PackageIdentifier $PackageIdentifier
-    if (!(Test-Path -LiteralPath $Path -PathType Container)) { return @() }
-    $Versions = & $this.ListVersions -RootPath $Root -PackageIdentifier $PackageIdentifier
-    return ($Versions ?? @())
-  }
-
-  [Collections.IDictionary] ReadManifests([string]$PackageIdentifier, [string]$PackageVersion) {
-    $Root = $this.GetRootPath()
-    if ([string]::IsNullOrWhiteSpace($PackageVersion) -or $PackageVersion -cne $PackageVersion.Trim() -or $PackageVersion.EndsWith('.')) {
-      throw 'The package version must be a nonempty version directory name without surrounding whitespace or a trailing dot.'
-    }
-    return (& $this.ReadDocuments -RootPath $Root -PackageIdentifier $PackageIdentifier -PackageVersion $PackageVersion)
-  }
-
-  [void] Dispose() {
-    $this.RootPath = $null
-    $this.FindPackage = $this.ListVersions = $this.ReadDocuments = $null
-  }
-}
-
-function New-WinGetLocalManifestRepositoryDefinition {
-  <#
-  .SYNOPSIS
-    Define a runspace-owned, read-only local provider of winget.manifest-repository.
-  .PARAMETER RootPath
-    Absolute path to the trusted manifests directory. If omitted here, supply RootPath in the instance configuration.
-  .PARAMETER Id
-    Instance ID for explicit Core service binding. Defaults to WinGet.Repository.Local.
-  .OUTPUTS
-    A definition for Start-DumplingsPluginRuntime. Its repository is created during activation and disposed during teardown.
-  #>
-  [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Constructs a definition without activating it.')]
-  [CmdletBinding()]
-  [OutputType([hashtable])]
-  param (
-    [ValidateNotNullOrEmpty()][string]$RootPath,
-    [ValidatePattern('\A[A-Za-z][A-Za-z0-9.-]*\z')]
-    [ArgumentCompleter({
-      param($commandName, $parameterName, $wordToComplete, $commandAst, $fakeBoundParameters)
-      $Prefix = if ($null -eq $wordToComplete) { '' } else { $wordToComplete.Trim("'", '"') }
-      $Ids = [ordered]@{
-        'WinGet.Repository.Local' = 'Default local WinGet manifest repository instance ID'
-      }
-      $BaseDir = try { (Get-Location -PSProvider FileSystem -ErrorAction Stop).ProviderPath } catch { $null }
-      if ($BaseDir) {
-        foreach ($FileName in @('Preset.yaml', 'Preset.Local.yaml', 'Presets/core.yaml', 'Presets/parsers.yaml')) {
-          $PresetFile = [IO.Path]::Combine($BaseDir, $FileName)
-          if (-not [IO.File]::Exists($PresetFile)) { continue }
-          try {
-            $Text = [IO.File]::ReadAllText($PresetFile)
-            foreach ($Match in [regex]::Matches($Text, '(?m)^\s*-\s*id:\s*([A-Za-z][A-Za-z0-9._-]*)\s*\r?\n\s*name:\s*([^\r\n]+)')) {
-              $IdVal = $Match.Groups[1].Value.Trim()
-              $NameVal = $Match.Groups[2].Value.Trim()
-              if ($NameVal -ilike '*WinGet.Repository*' -and -not $Ids.Contains($IdVal)) {
-                $Ids[$IdVal] = "$NameVal instance from $FileName"
-              }
-            }
-          } catch { $null = $_ }
-        }
-      }
-      foreach ($Key in $Ids.Keys) {
-        if ([string]::IsNullOrEmpty($Prefix) -or $Key -like "$Prefix*") {
-          [System.Management.Automation.CompletionResult]::new($Key, $Key, [System.Management.Automation.CompletionResultType]::ParameterValue, $Ids[$Key])
-        }
-      }
-    })]
-    [string]$Id = 'WinGet.Repository.Local'
-  )
-
-  $Config = @{}
-  if ($PSBoundParameters.ContainsKey('RootPath')) { $Config.RootPath = $RootPath }
-  @{
-    Id = $Id; Provides = @('winget.manifest-repository'); Config = $Config
-    Apply = {
-      param($Context, $Config)
-      $Path = $Config['RootPath']
-      if ($Config.get_Count() -ne 1 -or $Path -isnot [string] -or ![IO.Path]::IsPathFullyQualified($Path)) {
-        throw 'WinGet.Repository.Local requires only RootPath, an absolute manifests directory.'
-      }
-      $Directory = Get-Item -LiteralPath $Path -ErrorAction Stop
-      if ($Directory -isnot [IO.DirectoryInfo]) { throw "Manifest repository root is not a filesystem directory: $Path" }
-      $RepositoryIo = if ($Context.Services.ContainsKey('winget.local-repo-io')) { $Context.Services['winget.local-repo-io'] } else { $null }
-      $Repository = [WinGetLocalManifestRepository]::new($Directory.FullName, $RepositoryIo)
-      $Context.Items['Repository'] = $Repository
-      $Context.Effect({ param($Instance) { param($Instance) $Instance.Items['Repository'].Dispose() } })
-      $Context.Provide('winget.manifest-repository', $Repository)
-    }
-  }
-}
-
 [NoRunspaceAffinity()]
 class WinGetLocalRepositoryReader : IDisposable {
   hidden [string]$Root
@@ -329,17 +219,58 @@ function New-WinGetLocalRepositoryDefinition {
     Define a local winget.repository.read service without accessing its directory.
   .PARAMETER BasePath
     Absolute directory used to resolve relative repository paths. Preset loaders pass the preset directory.
+  .PARAMETER Id
+    Instance ID for explicit Core service binding. Defaults to WinGet.Repository.Local.
+  .PARAMETER Path
+    Optional repository root directory to embed in the definition's initial Config.
+  .PARAMETER ManifestPath
+    Optional manifest subdirectory relative to Path (may be empty for repository root).
   .OUTPUTS
     A Core runtime definition. Set Path and ManifestPath in the instance configuration.
   #>
   [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Defines callbacks without activating them.')]
   [CmdletBinding()]
   [OutputType([hashtable])]
-  param ([string]$BasePath = $PWD.ProviderPath)
+  param (
+    [Parameter(Position = 0)][string]$BasePath = $PWD.ProviderPath,
+    [ValidatePattern('\A[A-Za-z][A-Za-z0-9.-]*\z')]
+    [ArgumentCompleter({
+      param($commandName, $parameterName, $wordToComplete, $commandAst, $fakeBoundParameters)
+      $Prefix = if ($null -eq $wordToComplete) { '' } else { $wordToComplete.Trim("'", '"') }
+      $Ids = [ordered]@{
+        'WinGet.Repository.Local' = 'Default local WinGet manifest repository instance ID'
+      }
+      $BaseDir = try { (Get-Location -PSProvider FileSystem -ErrorAction Stop).ProviderPath } catch { $null }
+      if ($BaseDir) {
+        foreach ($FileName in @('Preset.yaml', 'Preset.Local.yaml', 'Presets/core.yaml', 'Presets/parsers.yaml')) {
+          $PresetFile = [IO.Path]::Combine($BaseDir, $FileName)
+          if (-not [IO.File]::Exists($PresetFile)) { continue }
+          try {
+            $Text = [IO.File]::ReadAllText($PresetFile)
+            foreach ($Match in [regex]::Matches($Text, '(?m)^\s*-\s*id:\s*([A-Za-z][A-Za-z0-9._-]*)\s*\r?\n\s*name:\s*([^\r\n]+)')) {
+              $IdVal = $Match.Groups[1].Value.Trim()
+              $NameVal = $Match.Groups[2].Value.Trim()
+              if ($NameVal -ilike '*WinGet.Repository*' -and -not $Ids.Contains($IdVal)) {
+                $Ids[$IdVal] = "$NameVal instance from $FileName"
+              }
+            }
+          } catch { $null = $_ }
+        }
+      }
+      foreach ($Key in $Ids.Keys) {
+        if ([string]::IsNullOrEmpty($Prefix) -or $Key -like "$Prefix*") {
+          [System.Management.Automation.CompletionResult]::new($Key, $Key, [System.Management.Automation.CompletionResultType]::ParameterValue, $Ids[$Key])
+        }
+      }
+    })]
+    [string]$Id = 'WinGet.Repository.Local',
+    [ValidateNotNullOrEmpty()][string]$Path,
+    [AllowEmptyString()][string]$ManifestPath
+  )
 
   $BasePath = [IO.Path]::GetFullPath($BasePath)
-  @{
-    Id = 'WinGet.Repository.Local'; Provides = @('winget.repository.read')
+  $Definition = @{
+    Id = $Id; Provides = @('winget.repository.read')
     Apply = {
       param ($Context, $Config)
       $Directory = $Context.GetConfigDirectory('/Path')
@@ -348,6 +279,14 @@ function New-WinGetLocalRepositoryDefinition {
       $Context.Provide('winget.repository.read', $Reader)
     }.GetNewClosure()
   }
+  if ($PSBoundParameters.ContainsKey('Path') -or $PSBoundParameters.ContainsKey('ManifestPath')) {
+    $Config = @{}
+    if ($PSBoundParameters.ContainsKey('Path')) { $Config.Path = $Path }
+    if ($PSBoundParameters.ContainsKey('ManifestPath')) { $Config.ManifestPath = $ManifestPath }
+    elseif ($PSBoundParameters.ContainsKey('Path')) { $Config.ManifestPath = '' }
+    $Definition.Config = $Config
+  }
+  return $Definition
 }
 
-Export-ModuleMember -Function New-WinGetLocalManifestRepositoryDefinition, New-WinGetLocalRepositoryDefinition
+Export-ModuleMember -Function New-WinGetLocalRepositoryDefinition

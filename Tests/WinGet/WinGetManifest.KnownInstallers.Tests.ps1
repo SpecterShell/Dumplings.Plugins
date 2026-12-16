@@ -1013,7 +1013,7 @@ Describe 'WinGet known installer manifest updates' -Tag Unit {
 
     It 'Throws on a cross-major-type mismatch between script installer families' {
       Mock Get-WinGetInstallerAnalysis {
-        [pscustomobject]@{ FamilyCandidates = @([pscustomobject]@{ Family = 'NSIS/Nullsoft'; Confidence = 'high'; SuggestedManifestFields = [pscustomobject]@{ InstallerType = 'nullsoft' } }) }
+        [pscustomobject]@{ DetectedFamilies = @([pscustomobject]@{ Family = 'NSIS/Nullsoft'; Confidence = 'high'; SuggestedManifestFields = [pscustomobject]@{ InstallerType = 'nullsoft' } }) }
       }
       $Installer = [ordered]@{
         Architecture  = 'x64'
@@ -1030,7 +1030,7 @@ Describe 'WinGet known installer manifest updates' -Tag Unit {
       Mock Get-WinGetInstallerAnalysis {
         [pscustomobject]@{
           DetectedFileType = [pscustomobject]@{ Type = 'PE' }
-          FamilyCandidates = @([pscustomobject]@{ Family = '7z SFX'; Confidence = 'medium'; SuggestedManifestFields = [pscustomobject]@{ InstallerType = 'exe' } })
+          DetectedFamilies = @([pscustomobject]@{ Family = '7z SFX'; Confidence = 'medium'; SuggestedManifestFields = [pscustomobject]@{ InstallerType = 'exe' } })
         }
       }
       $Installer = [ordered]@{
@@ -1082,7 +1082,7 @@ Describe 'WinGet known installer manifest updates' -Tag Unit {
 
     It 'Throws on a cross-major-type mismatch between Burn and WiX' {
       Mock Get-WinGetInstallerAnalysis {
-        [pscustomobject]@{ FamilyCandidates = @([pscustomobject]@{ Family = 'MSI'; Confidence = 'high'; SuggestedManifestFields = [pscustomobject]@{ InstallerType = 'wix' } }) }
+        [pscustomobject]@{ DetectedFamilies = @([pscustomobject]@{ Family = 'MSI'; Confidence = 'high'; SuggestedManifestFields = [pscustomobject]@{ InstallerType = 'wix' } }) }
       }
       $Installer = [ordered]@{
         Architecture  = 'x64'
@@ -1123,7 +1123,7 @@ Describe 'WinGet known installer manifest updates' -Tag Unit {
 
     It 'Throws when a manifest-declared MSIX installer is detected as another type' {
       Mock Get-WinGetInstallerAnalysis {
-        [pscustomobject]@{ FamilyCandidates = @([pscustomobject]@{ Family = 'MSI'; Confidence = 'high'; SuggestedManifestFields = [pscustomobject]@{ InstallerType = 'msi' } }) }
+        [pscustomobject]@{ DetectedFamilies = @([pscustomobject]@{ Family = 'MSI'; Confidence = 'high'; SuggestedManifestFields = [pscustomobject]@{ InstallerType = 'msi' } }) }
       }
       $Installer = [ordered]@{
         Architecture  = 'x64'

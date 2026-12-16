@@ -101,8 +101,9 @@ function Get-PublicationIcePatch {
   $Additions = [ordered]@{}
   foreach ($Check in $Checks) {
     if ($Check.Content -isnot [string] -or !$Check.Content) { return @{ Status = 'Conflict' } }
+    $Body = if ($Check.Content.Length -gt 0 -and $Check.Content[0] -eq [char]0xFEFF) { $Check.Content.Substring(1) } else { $Check.Content }
     $Stream = [YamlDotNet.RepresentationModel.YamlStream]::new()
-    $Reader = [IO.StringReader]::new($Check.Content)
+    $Reader = [IO.StringReader]::new($Body)
     try { $Stream.Load($Reader) }
     catch [YamlDotNet.Core.YamlException] { return @{ Status = 'Conflict' } }
     finally { $Reader.Dispose() }
@@ -110,11 +111,25 @@ function Get-PublicationIcePatch {
       return @{ Status = 'Conflict' }
     }
     $Root = $Stream.Documents[0].RootNode
+    if (-not (Test-WinGetManifestYamlMapping -Mapping $Root)) { return @{ Status = 'Conflict' } }
     $Type = Get-PublicationIceScalar $Root ManifestType
     if ($Type -cnotin $Check.Types -or (Get-PublicationIceScalar $Root PackageIdentifier) -cne $Id -or
       (Get-PublicationIceScalar $Root PackageVersion) -cne $Target.PackageVersion -or
-      ($Check.Locale -and (Get-PublicationIceScalar $Root PackageLocale) -cne $Locale) -or
-      (Get-PublicationIceField $Root '<<')) { return @{ Status = 'Conflict' } }
+      ($Check.Locale -and (Get-PublicationIceScalar $Root PackageLocale) -cne $Locale)) { return @{ Status = 'Conflict' } }
+
+    $Version = Get-PublicationIceScalar $Root ManifestVersion
+    if ($Version -notmatch '\A\d+\.\d+\.\d+\z') { return @{ Status = 'Conflict' } }
+    $Schema = try { Get-WinGetManifestSchema -ManifestType $Type -ManifestVersion $Version -ErrorAction Stop } catch { $null }
+    if ($null -eq $Schema) { return @{ Status = 'Conflict' } }
+
+    $InstallersNode = $null
+    if ($Type -ceq 'installer') {
+      $InstallersNode = Get-PublicationIceField $Root Installers
+      if ($InstallersNode -isnot [YamlDotNet.RepresentationModel.YamlSequenceNode] -or !$InstallersNode.Children.Count) { return @{ Status = 'Conflict' } }
+      foreach ($Installer in $InstallersNode.Children) {
+        if ($Installer -isnot [YamlDotNet.RepresentationModel.YamlMappingNode] -or -not (Test-WinGetManifestYamlMapping -Mapping $Installer)) { return @{ Status = 'Conflict' } }
+      }
+    }
 
     $Missing = [ordered]@{}
     foreach ($Field in $Check.Values.psbase.Keys) {
@@ -127,11 +142,8 @@ function Get-PublicationIcePatch {
         continue
       }
       if ($Field -ceq 'ReleaseDate') {
-        $Installers = Get-PublicationIceField $Root Installers
-        if ($Installers -isnot [YamlDotNet.RepresentationModel.YamlSequenceNode] -or !$Installers.Children.Count) { return @{ Status = 'Conflict' } }
         $Undated = $Different = $false
-        foreach ($Installer in $Installers.Children) {
-          if ($Installer -isnot [YamlDotNet.RepresentationModel.YamlMappingNode] -or (Get-PublicationIceField $Installer '<<')) { return @{ Status = 'Conflict' } }
+        foreach ($Installer in $InstallersNode.Children) {
           $Date = Get-PublicationIceField $Installer ReleaseDate
           if ($null -eq $Date) { $Undated = $true }
           elseif ($Date -isnot [YamlDotNet.RepresentationModel.YamlScalarNode] -or $Date.Value -cne $Desired) { $Different = $true }
@@ -146,21 +158,16 @@ function Get-PublicationIcePatch {
     }
     if (!$Missing.Count) { continue }
 
-    $Version = Get-PublicationIceScalar $Root ManifestVersion
-    if ($Version -notmatch '\A\d+\.\d+\.\d+\z') { return @{ Status = 'Conflict' } }
-    $Schema = Get-WinGetManifestSchema -ManifestType $Type -ManifestVersion $Version -ErrorAction Stop
     foreach ($Field in $Missing.psbase.Keys) {
       if (!$Schema.properties.Contains($Field) -or !(Test-YamlObject -InputObject $Missing[$Field] -Schema $Schema.properties[$Field])) {
         return @{ Status = 'Conflict' }
       }
     }
 
-    # Splice validated keys into the original YAML so comments, quoting and unrelated bytes survive.
-    $FirstKey = $Root.Children.Keys | Select-Object -First 1
-    if ($Root.Style -ne 'Block' -or $FirstKey.Start.Column -ne 1) { return @{ Status = 'Conflict' } }
-    $NewLine = $Check.Content.Contains("`r`n") ? "`r`n" : "`n"
-    $NewFields = (ConvertTo-Yaml -Data $Missing -Options DisableAliases).ReplaceLineEndings($NewLine)
-    $Additions["$Prefix/$($Check.File)"] = $Check.Content.Insert($FirstKey.Start.Index, $NewFields)
+    # Splice validated keys in schema order so comments, quoting, BOM, and unrelated bytes survive.
+    $NewContent = Add-WinGetManifestTopLevelField -Content $Check.Content -Schema $Schema -Fields $Missing
+    if ($null -eq $NewContent) { return @{ Status = 'Conflict' } }
+    $Additions["$Prefix/$($Check.File)"] = $NewContent
   }
   return @{ Status = ($Additions.Count ? 'Changed' : 'Delivered'); Additions = $Additions }
 }
@@ -367,8 +374,22 @@ function Submit-DumplingsPublicationIceMetadata {
     $State.ReceiptSnapshotId = $SnapshotId
     try { $State.Status = Invoke-PublicationIceTarget -Context $Context -Publication $Publication -Receipt $Receipt -Target $Target -State $State -Values $Outstanding }
     catch {
-      $State.Status = 'Pending'
-      Write-DumplingsTaskWarning -Context $Context -Message "Deferred metadata for $($Target.PackageVersion) will be retried at its saved publication target" -ErrorRecord $_
+      $Ex = $_.Exception
+      $IsPermanentManifestError = $false
+      while ($null -ne $Ex) {
+        if ($Ex -is [System.IO.InvalidDataException] -or $Ex -is [YamlDotNet.Core.YamlException]) {
+          $IsPermanentManifestError = $true
+          break
+        }
+        $Ex = $Ex.InnerException
+      }
+      if ($IsPermanentManifestError) {
+        $State.Status = 'Conflict'
+        Write-DumplingsTaskWarning -Context $Context -Message "Deferred metadata for $($Target.PackageVersion) encountered invalid manifest data at its saved publication target" -ErrorRecord $_
+      } else {
+        $State.Status = 'Pending'
+        Write-DumplingsTaskWarning -Context $Context -Message "Deferred metadata for $($Target.PackageVersion) will be retried at its saved publication target" -ErrorRecord $_
+      }
     }
     switch -CaseSensitive ($State.Status) {
       Delivered {
@@ -387,8 +408,8 @@ function Submit-DumplingsPublicationIceMetadata {
 
 if (Get-Command -Name Register-DumplingsTaskDeliveryProvider -ErrorAction Ignore) {
   Register-DumplingsTaskDeliveryProvider -Kind 'Publication' -Handlers @{
-    GetIceBinding     = { param($Publication) Get-WinGetPublicationIceBinding -Publication $Publication -ErrorAction Stop }
-    SubmitIceMetadata = { param($Context, $Item, $Values) Submit-DumplingsPublicationIceMetadata -Context $Context -Item $Item -Values $Values -ErrorAction Stop }
+    GetIceBinding     = { param($Publication) WinGetPublicationIce\Get-WinGetPublicationIceBinding -Publication $Publication -ErrorAction Stop }
+    SubmitIceMetadata = { param($Context, $Item, $Values) WinGetPublicationIce\Submit-DumplingsPublicationIceMetadata -Context $Context -Item $Item -Values $Values -ErrorAction Stop }
   }
 }
 

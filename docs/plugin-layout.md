@@ -22,8 +22,6 @@ Plugins/<PluginId>/
 +-- Config.schema.json          optional configuration schema
 +-- Libraries/                  additional cohesive PowerShell modules
 |   `-- <PluginId>.<Area>.psm1
-+-- Hooks/                      declared runner lifecycle scripts
-|   `-- <Phase>.ps1
 +-- Assets/                     runtime data and pinned binaries
 |   +-- Assemblies/
 |   +-- Data/
@@ -44,7 +42,7 @@ Only `Plugin.psd1`, `README.md` and the applicable license text are required fil
 
 Use `<PluginId>.psm1` for a single command implementation. Keep substantial, cohesive modules under `Libraries` when a plugin needs several. Their basenames must be unique within a loaded composition, for example `WinGet.Manifest.Serialization.psm1`. Do not introduce an umbrella module that imports and re-exports every command. Do not split code into one small file per function.
 
-Use `Internal`-suffixed modules for private module APIs when needed. Supporting executable `.ps1` files belong under `Libraries` with descriptive names. `Hooks` contains lifecycle phases only. Ordinary data catalogs belong under `Assets/Data` beside no entry points.
+Use `Internal`-suffixed modules for private module APIs when needed. Supporting executable `.ps1` files belong under `Libraries` with descriptive names. Ordinary data catalogs belong under `Assets/Data` beside no entry points.
 
 ## Descriptor
 
@@ -77,7 +75,6 @@ Use this property order for every descriptor. Optional fields follow `Modules` i
 | `Runtime` | Optional literal path, always `Runtime.ps1`, returning one runtime definition for configured instances. |
 | `Defaults` | Optional literal path, always `Defaults.psd1`, containing non-secret configuration defaults. |
 | `ConfigSchema` | Optional literal path, always `Config.schema.json`, validating the resolved configuration. |
-| `Hooks` | Optional array of lifecycle phase names. Each names exactly `Hooks/<Phase>.ps1`. |
 
 Unknown properties and incorrect property casing are errors. Entry-point paths are literal, relative to the owner, and must resolve inside it. No globs, ancestor searches or caller-working-directory fallbacks are permitted. A descriptor must not contain credentials or executable expressions.
 
@@ -107,7 +104,7 @@ The runtime factory does not emit a second `Id` or configuration defaults. Core 
 
 Resolve configuration from the owner's defaults and the preset instance configuration before applying the runtime. The defaults file is the sole source of default values. Schemas validate values and do not supply another set of defaults. Require a runtime entry when configuration or service bindings are supplied. Credentials come through the credential service binding; never copy secret files into a plugin.
 
-Declare hooks using Core's existing phases: `RunnerStarting`, `WorkerStarting`, `BeforeTask`, `AfterTask`, `TaskCompleted`, `WorkerStopping`, `BeforeForcedWorkerStop` and `RunnerStopping`. Reject a declared phase with a missing script. Do not run undeclared scripts merely because they are present in `Hooks`.
+Register lifecycle handlers in `Runtime.ps1` via `$Context.On('<event>', { param($EventContext) ... })` using Core's Cordis lifecycle events (`providers:register`, `runner:starting`, `worker:starting`, `task:before`, `task:after`, `task:completed`, `worker:stopping`, `worker:before-forced-stop`, `runner:stopping`).
 
 Hooks and runtime callbacks retain their current runspace ownership. Store paths and detached data when crossing runspaces. A module object or PowerShell script block is not automatically safe to invoke from another thread. Startup follows dependency order. Cleanup runs in reverse, attempts every owner, and remains idempotent after failure or forced worker termination.
 

@@ -772,8 +772,7 @@ Describe 'WinGet installer analyzer content detection' {
     $Analysis = Get-WinGetInstallerAnalysis -Path $Installer
 
     $Analysis.DetectedFamilies.Family | Should -Contain 'NSIS/Nullsoft'
-    $Analysis.FamilyCandidates.Family | Should -Contain 'NSIS/Nullsoft'
-    $Analysis.FamilyCandidates.Family | Should -Not -Contain 'CreateInstall'
+    $Analysis.DetectedFamilies.Family | Should -Not -Contain 'CreateInstall'
     $Analysis.RoutingHints.Family | Should -Contain 'CreateInstall'
     ($Analysis.RejectedCandidates | Where-Object Family -EQ 'CreateInstall').ParserName | Should -Be 'CreateInstall'
   }
@@ -785,8 +784,7 @@ Describe 'WinGet installer analyzer content detection' {
     $Analysis = Get-WinGetInstallerAnalysis -Path $Installer
 
     $Analysis.DetectedFamilies.Family | Should -Contain 'Inno Setup'
-    $Analysis.FamilyCandidates.Family | Should -Contain 'Inno Setup'
-    $Analysis.FamilyCandidates.Family | Should -Not -Contain 'CreateInstall'
+    $Analysis.DetectedFamilies.Family | Should -Not -Contain 'CreateInstall'
     $Analysis.RoutingHints.Family | Should -Contain 'CreateInstall'
     ($Analysis.RejectedCandidates | Where-Object Family -EQ 'CreateInstall').ValidationStatus | Should -Be 'RejectedByParser'
   }
@@ -858,7 +856,6 @@ Describe 'WinGet installer analyzer content detection' {
     $Analysis = Get-WinGetInstallerAnalysis -Path $FixturePath
 
     $Analysis.DetectedFamilies.Family | Should -Not -Contain $Family
-    $Analysis.FamilyCandidates.Family | Should -Not -Contain $Family
     $Analysis.RoutingHints.Family | Should -Contain $Family
     $Analysis.RejectedCandidates.Family | Should -Contain $Family
     $ExpectedSource = $Family -eq 'Squirrel' ? 'Squirrel/Velopack' : $Family

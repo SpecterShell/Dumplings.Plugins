@@ -1,4 +1,4 @@
-. (Join-Path $PSScriptRoot '..\Support\TestBootstrap.ps1')
+﻿. (Join-Path $PSScriptRoot '..\Support\TestBootstrap.ps1')
 
 BeforeAll {
   $Script:DumplingsTestRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
@@ -51,7 +51,6 @@ BeforeAll {
       DetectedFileType   = [pscustomobject]@{ Type = $FileType }
       ParserResults      = @([pscustomobject]@{ Name = 'Test parser'; Success = $true; Result = [pscustomobject]$ParserResult })
       DetectedFamilies   = @([pscustomobject]@{ Family = 'Test family' })
-      FamilyCandidates   = @([pscustomobject]@{ Family = 'Test family' })
       RoutingHints       = @()
       RejectedCandidates = @()
       PortableEvidence   = $null
@@ -398,7 +397,7 @@ Describe 'Get-WinGetInstallerManifestSuggestion' -Tag Unit {
               Diagnostics          = @()
             }
           })
-        DetectedFamilies = @(); FamilyCandidates = @(); RoutingHints = @(); RejectedCandidates = @()
+        DetectedFamilies = @(); RoutingHints = @(); RejectedCandidates = @()
         PortableEvidence = $null; Diagnostics = @(); SuggestedNextSteps = @()
       }
     }
@@ -428,7 +427,7 @@ Describe 'Get-WinGetInstallerManifestSuggestion' -Tag Unit {
       [pscustomobject]@{
         DetectedFileType = [pscustomobject]@{ Type = 'ZipArchive' }
         ParserResults    = @([pscustomobject]@{ Family = 'ZIP/archive'; NestedInstallerFiles = @(); PortableCandidates = @() })
-        DetectedFamilies = @(); FamilyCandidates = @(); RoutingHints = @(); RejectedCandidates = @()
+        DetectedFamilies = @(); RoutingHints = @(); RejectedCandidates = @()
         PortableEvidence = $null; Diagnostics = @(); SuggestedNextSteps = @()
       }
     }
@@ -478,7 +477,7 @@ Describe 'Get-WinGetInstallerManifestSuggestion' -Tag Unit {
                 Diagnostics          = @()
               }
             })
-          DetectedFamilies = @(); FamilyCandidates = @(); RoutingHints = @(); RejectedCandidates = @()
+          DetectedFamilies = @(); RoutingHints = @(); RejectedCandidates = @()
           PortableEvidence = $null; Diagnostics = @(); SuggestedNextSteps = @()
         }
       } else {

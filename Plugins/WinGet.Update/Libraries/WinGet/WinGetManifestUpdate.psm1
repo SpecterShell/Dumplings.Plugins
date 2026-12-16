@@ -649,17 +649,12 @@ function Get-WinGetDeclaredInstallerFormatEvidence {
     }
   }
 
-  # New analyzer results separate confirmed families from weak routing hints.
-  # Fall back to the compatibility projection for older callers and test doubles.
+  # Analyzer results separate confirmed families from weak routing hints.
   $CandidatesProperty = $Analysis.PSObject.Properties['DetectedFamilies']
-  $UsesLegacyCandidates = $null -eq $CandidatesProperty
-  if ($UsesLegacyCandidates) { $CandidatesProperty = $Analysis.PSObject.Properties['FamilyCandidates'] }
   $Candidates = $null -eq $CandidatesProperty ? @() : @($CandidatesProperty.Value)
   $HighConfidenceTypes = [System.Collections.Generic.List[string]]::new()
   $MatchingEvidence = [System.Collections.Generic.List[string]]::new()
   foreach ($Candidate in $Candidates) {
-    $ConfidenceProperty = $Candidate.PSObject.Properties['Confidence']
-    if ($UsesLegacyCandidates -and ($null -eq $ConfidenceProperty -or [string]$ConfidenceProperty.Value -cne 'high')) { continue }
     $CandidateType = Get-WinGetInstallerCandidateType -Candidate $Candidate
     if ([string]::IsNullOrWhiteSpace($CandidateType)) { continue }
     if (Test-WinGetInstallerTypeCompatibility -DeclaredInstallerType $InstallerType -DetectedInstallerType $CandidateType) {
@@ -839,11 +834,9 @@ function Get-WinGetGenericInstallerManifestInfo {
   # the focused InstallScript ARP/silent result according to the extracted variant.
   $DetectedProperty = $Analysis.PSObject.Properties['DetectedFamilies']
   $RoutingProperty = $Analysis.PSObject.Properties['RoutingHints']
-  $LegacyProperty = $Analysis.PSObject.Properties['FamilyCandidates']
   $InstallShieldEvidence = @(
     if ($null -ne $DetectedProperty) { @($DetectedProperty.Value) }
     if ($null -ne $RoutingProperty) { @($RoutingProperty.Value) }
-    if ($null -eq $DetectedProperty -and $null -eq $RoutingProperty -and $null -ne $LegacyProperty) { @($LegacyProperty.Value) }
   )
   $InstallShieldCandidate = $InstallShieldEvidence | Where-Object { $_.Family -ceq 'InstallShield' } | Select-Object -First 1
   if ($InstallShieldCandidate) {

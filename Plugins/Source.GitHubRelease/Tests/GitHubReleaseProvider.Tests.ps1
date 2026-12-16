@@ -155,45 +155,46 @@ Describe 'github-release reader' -Tag Unit {
 
 Describe 'github-release startup registration' -Tag Unit {
   BeforeAll {
-    $HookPath = Join-Path $ProviderPath 'Hooks/RunnerStarting.ps1'
-
-    function Register-DumplingsSourceProvider {
-      [CmdletBinding()]
-      param ($Registry, $Id, $ScriptPath, $ValidateOptionsPath, $Requires)
-
-      throw 'Expected the startup registration mock to intercept this call.'
-    }
+    $RuntimePath = Join-Path $ProviderPath 'Runtime.ps1'
+    $CoreLibraries = (Resolve-Path (Join-Path $ProviderPath '../../../../Core/Libraries')).Path
+    $SourceProviderPath = Join-Path (Split-Path -Parent $ProviderPath) 'Source.Core/Libraries/Source/SourceProvider.psm1'
+    Import-Module $SourceProviderPath -Global -ErrorAction Stop
+    Import-Module (Join-Path $CoreLibraries 'PluginRuntime.psm1') -ErrorAction Stop
+    Import-Module (Join-Path $ProviderPath 'Source.GitHubRelease.psm1') -ErrorAction Stop
+    Import-Module $ClientPath -ErrorAction Stop
   }
 
   BeforeEach {
-    Mock Register-DumplingsSourceProvider {}
+    # Real ProviderRegistry tests do not need command mocks.
   }
 
-  It 'registers the bound reader, validator, and sibling client module' {
-    $ExpectedRegistry = [pscustomobject]@{ Services = [Collections.Generic.List[object]]::new() }
-    $ExpectedRegistry | Add-Member ScriptMethod Register {
-      param ($Capability, $Id, $Value)
-      $this.Services.Add(@{ Capability = $Capability; Id = $Id; Value = $Value })
-    }
+  It 'registers the bound reader, validator, and sibling client module via providers:register' {
+    $ExpectedRegistry = [Dumplings.Core.ProviderRegistry]::new()
+    try {
+      $Definition = & $RuntimePath
+      $Definition.Id = 'Source.GitHubRelease'
+      $Runtime = Start-DumplingsPluginRuntime -Plugin $Definition -Confirm:$false
+      try {
+        Invoke-DumplingsPluginHook -Runtime $Runtime -Name 'providers:register' -Context @{ Registry = $ExpectedRegistry }
+      } finally { $Runtime.Dispose() }
 
-    & $HookPath -Context @{ Registry = $ExpectedRegistry }
-
-    $ExpectedRegistry.Services.Count | Should -Be 1
-    $ExpectedRegistry.Services[0].Capability | Should -BeExactly 'github-api'
-    $ExpectedRegistry.Services[0].Id | Should -BeExactly 'Network.GitHub'
-    $ExpectedRegistry.Services[0].Value | Should -BeExactly $ClientPath
-    Should -Invoke Register-DumplingsSourceProvider -Exactly -Times 1
-    Should -Invoke Register-DumplingsSourceProvider -Exactly -Times 1 -ParameterFilter {
-      [object]::ReferenceEquals($Registry, $ExpectedRegistry) -and $Id -ceq 'github-release' -and
-      [IO.Path]::GetFullPath($ScriptPath) -eq (Join-Path $ProviderPath 'Libraries/Read-GitHubRelease.ps1') -and
-      [IO.Path]::GetFullPath($ValidateOptionsPath) -eq $ValidatePath -and
-      $Requires['github-api'] -ceq 'Network.GitHub'
+      $ExpectedRegistry.Seal()
+      $ExpectedRegistry.Resolve('github-api', 'Network.GitHub') | Should -BeExactly $ClientPath
+      $Provider = $ExpectedRegistry.Resolve('source', 'github-release')
+      [IO.Path]::GetFullPath($Provider.ScriptPath) | Should -BeExactly (Join-Path $ProviderPath 'Libraries/Read-GitHubRelease.ps1')
+      [IO.Path]::GetFullPath($Provider.ValidateOptionsPath) | Should -BeExactly $ValidatePath
+      $Provider.Requires['github-api'] | Should -BeExactly 'Network.GitHub'
+    } finally {
+      $ExpectedRegistry.Dispose()
     }
   }
 
   It 'fails before registering if the context has no registry' {
-    { & $HookPath -Context @{ Other = $true } } | Should -Throw '*requires a provider registry*'
-
-    Should -Invoke Register-DumplingsSourceProvider -Exactly -Times 0
+    $Definition = & $RuntimePath
+    $Definition.Id = 'Source.GitHubRelease'
+    $Runtime = Start-DumplingsPluginRuntime -Plugin $Definition -Confirm:$false
+    try {
+      { Invoke-DumplingsPluginHook -Runtime $Runtime -Name 'providers:register' -Context @{ Other = $true } } | Should -Throw '*requires a provider registry*'
+    } finally { $Runtime.Dispose() }
   }
 }

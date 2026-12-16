@@ -369,4 +369,106 @@ Describe 'Ice auto-targeting, decision ownership, and dictionary contexts' -Tag 
       Set-StrictMode -Off
     }
   }
+
+  It 'does not allow an ambient Submit-DumplingsIceMetadata alias to bypass the stock or custom Legacy delivery provider' {
+    $dir = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+    $null = New-Item -Path $dir -ItemType Directory -Force
+    Set-Content -LiteralPath (Join-Path $dir 'Script.ps1') -Value ''
+    $savedPref = $Global:DumplingsPreference
+    $savedLegacy = Get-DumplingsTaskDeliveryProvider -Kind 'Legacy'
+    $providerCalls = [Collections.Generic.List[string]]::new()
+    function script:Fake-AmbientIceOverride { 'Delivered' }
+    Set-Alias -Name 'Submit-DumplingsIceMetadata' -Value 'Fake-AmbientIceOverride' -Scope Global
+    try {
+      # 1. Exercise the stock WinGetSubmission Legacy provider directly under an ambient global alias
+      $Global:DumplingsPreference = @{ Dry = $false; EnableWrite = $true; EnableSubmit = $true }
+      $config = [ordered]@{
+        StateFormat      = 2
+        WinGetIdentifier = 'Example.AliasGuard'
+        Ice              = [ordered]@{ Fields = @('ReleaseNotes'); RetryRuns = 2 }
+      }
+      $stockCtx = New-DumplingsPackageTaskContext -Properties @{ Name = 'Example.AliasGuard'; Path = $dir; Config = $config }
+      try {
+        $stockCtx.TaskData.PendingMetadata = @([ordered]@{
+            SnapshotId     = 1
+            Target         = [ordered]@{ PackageIdentifier = 'Example.AliasGuard'; PackageVersion = '1.0.0'; SourceVersion = '1.0.0'; PackageLocale = 'en-US'; Repository = @{ OriginOwner = 'mismatched' } }
+            Lookup         = @{}
+            PendingFields  = @()
+            RemainingRuns  = 1
+            Values         = [ordered]@{ ReleaseNotes = 'Pending notes' }
+            DeliveryStatus = 'Pending'
+            LastRunId      = 'prev'
+          })
+        Save-DumplingsTaskData -Context $stockCtx
+        # Stock DryRun must NOT become 'Delivered' via ambient alias
+        $Global:DumplingsPreference = @{ Dry = $true; EnableWrite = $false; EnableSubmit = $true }
+        Invoke-DumplingsTaskIce -Context $stockCtx -RunId 'alias-stock-dry'
+        (Get-Content -LiteralPath (Join-Path $dir 'Data.yaml') -Raw | ConvertFrom-Yaml).PendingMetadata[0].DeliveryStatus | Should -BeExactly 'Pending'
+        # Stock invalid-repository Conflict must NOT become 'Delivered' via ambient alias
+        $Global:DumplingsPreference = @{ Dry = $false; EnableWrite = $true; EnableSubmit = $true; WinGetOriginRepoOwner = 'octo' }
+        Mock Get-WinGetGitHubApiTokenUser -ModuleName WinGetSubmission { @{ login = 'octo' } }
+        Invoke-DumplingsTaskIce -Context $stockCtx -RunId 'alias-stock-conflict'
+        $stockCtx.TaskData.PendingMetadata[0].DeliveryStatus | Should -BeExactly 'Conflict'
+        $stockCtx.TaskData.PendingMetadata[0].Values['ReleaseNotes'] | Should -BeExactly 'Pending notes'
+      } finally { $stockCtx.ArtifactOwner.Dispose() }
+
+      # 2. Exercise a custom registered Legacy delivery provider under the same ambient global alias
+      $Global:DumplingsPreference = @{ Dry = $false; EnableWrite = $true; EnableSubmit = $true }
+      $wrapped = @{}
+      if ($savedLegacy) { foreach ($k in $savedLegacy.Keys) { $wrapped[$k] = $savedLegacy[$k] } }
+      $wrapped['SubmitIceMetadata'] = {
+        param($Ctx, $Itm, $Vals)
+        $providerCalls.Add($Itm.Target.PackageVersion)
+        'Pending'
+      }.GetNewClosure()
+      Register-DumplingsTaskDeliveryProvider -Kind 'Legacy' -Handlers $wrapped
+      $ctx = New-DumplingsPackageTaskContext -Properties @{ Name = 'Example.AliasGuard'; Path = $dir; Config = $config }
+      try {
+        $ctx.TaskData.PendingMetadata = @([ordered]@{
+            SnapshotId     = 1
+            Target         = [ordered]@{ PackageIdentifier = 'Example.AliasGuard'; PackageVersion = '1.0.0'; SourceVersion = '1.0.0'; PackageLocale = 'en-US'; Repository = @{ OriginOwner = 'o' } }
+            Lookup         = @{}
+            PendingFields  = @()
+            RemainingRuns  = 1
+            Values         = [ordered]@{ ReleaseNotes = 'Pending notes' }
+            DeliveryStatus = 'Pending'
+            LastRunId      = 'prev'
+          })
+        Save-DumplingsTaskData -Context $ctx
+        Invoke-DumplingsTaskIce -Context $ctx -RunId 'alias-guard-run'
+        $providerCalls.Count | Should -Be 1
+        $ctx.TaskData.PendingMetadata[0].DeliveryStatus | Should -BeExactly 'Pending'
+        $ctx.TaskData.PendingMetadata[0].Values['ReleaseNotes'] | Should -BeExactly 'Pending notes'
+      } finally { $ctx.ArtifactOwner.Dispose() }
+    } finally {
+      Remove-Item -LiteralPath 'Alias:Submit-DumplingsIceMetadata' -ErrorAction Ignore
+      if ($savedLegacy) { Register-DumplingsTaskDeliveryProvider -Kind 'Legacy' -Handlers $savedLegacy }
+      $Global:DumplingsPreference = $savedPref
+    }
+  }
+
+  It 'does not contaminate a mismatched Context.CurrentState during RecordCheck Ice registration' {
+    $config = [ordered]@{
+      StateFormat      = 2
+      WinGetIdentifier = 'Example.MismatchIce'
+      Ice              = [ordered]@{ Fields = @('ReleaseNotes'); RetryRuns = 2 }
+    }
+    $ctx = New-DumplingsPackageTaskContext -Properties @{ Name = 'Example.MismatchIce'; Path = $Script:IceDir; Config = $config }
+    try {
+      $ctx.CurrentState.Version = '1.0.0'
+      $ctx.CurrentState.Locale = @([ordered]@{ Locale = 'en-US'; Key = 'ReleaseNotes'; Value = 'Original v1 notes' })
+      $candidate = [ordered]@{
+        Version   = '2.0.0'
+        Installer = @([ordered]@{ InstallerUrl = 'https://example.test/app-2.0.0.exe' })
+        Locale    = @()
+      }
+      $update = Get-DumplingsTaskUpdate -Context $ctx -CurrentState $candidate -RecordCheck
+      $target = [ordered]@{ PackageIdentifier = 'Example.MismatchIce'; PackageVersion = '2.0.0'; SourceVersion = '2.0.0'; PackageLocale = 'en-US' }
+      Register-DumplingsTaskIce -Context $ctx -Target $target -Lookup @{}
+      @($update.CandidateState.Locale | Where-Object { $_.Key -eq 'ReleaseNotes' })[0].Value | Should -BeExactly 'Notes for 2.0.0'
+      @($ctx.CurrentState.Locale | Where-Object { $_.Key -eq 'ReleaseNotes' })[0].Value | Should -BeExactly 'Original v1 notes'
+    } finally {
+      $ctx.ArtifactOwner.Dispose()
+    }
+  }
 }

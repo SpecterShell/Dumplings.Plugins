@@ -156,7 +156,7 @@ Describe 'WinGet generic installer manifest updates' -Tag Unit {
                 }
               }
             })
-          FamilyCandidates = @()
+          DetectedFamilies = @()
         }
       }
       Mock Get-AdvancedInstallerMsiInfo {
@@ -237,7 +237,7 @@ Describe 'WinGet generic installer manifest updates' -Tag Unit {
                 }
               }
             })
-          FamilyCandidates = @()
+          DetectedFamilies = @()
         }
       }
       Mock Get-AdvancedInstallerMsiInfo {
@@ -298,7 +298,7 @@ Describe 'WinGet generic installer manifest updates' -Tag Unit {
                 }
               }
             })
-          FamilyCandidates = @()
+          DetectedFamilies = @()
         }
       }
       Mock Get-AdvancedInstallerMsiInfo { throw 'The embedded MSI parser should not be called' }
@@ -334,7 +334,7 @@ Describe 'WinGet generic installer manifest updates' -Tag Unit {
                 }
               }
             })
-          FamilyCandidates = @()
+          DetectedFamilies = @()
         }
       }
       Mock Get-AdvancedInstallerMsiInfo { throw 'The legacy MSI parser should not update mixed platform metadata automatically' }
@@ -370,7 +370,7 @@ Describe 'WinGet generic installer manifest updates' -Tag Unit {
                 }
               }
             })
-          FamilyCandidates = @()
+          DetectedFamilies = @()
         }
       }
       $Installer = [ordered]@{
@@ -417,7 +417,7 @@ Describe 'WinGet generic installer manifest updates' -Tag Unit {
                 }
               }
             })
-          FamilyCandidates = @()
+          DetectedFamilies = @()
         }
       }
       $Installer = [ordered]@{
@@ -461,7 +461,7 @@ Describe 'WinGet generic installer manifest updates' -Tag Unit {
                 }
               }
             })
-          FamilyCandidates = @()
+          DetectedFamilies = @()
         }
       }
       $Installer = [ordered]@{
@@ -498,7 +498,7 @@ Describe 'WinGet generic installer manifest updates' -Tag Unit {
                 Diagnostics      = @()
               }
             })
-          FamilyCandidates = @()
+          DetectedFamilies = @()
           Diagnostics      = @()
         }
       }

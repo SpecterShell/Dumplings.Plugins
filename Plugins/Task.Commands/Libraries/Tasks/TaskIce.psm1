@@ -272,14 +272,29 @@ function Register-DumplingsTaskIce {
       elseif (!@($candidateLocale | Where-Object { (Get-TaskIceField $_ Locale) -eq $registeredTarget.PackageLocale -and (Get-TaskIceField $_ Key) -ceq $field -and (Get-TaskIceField $_ Value) }).Count) { $field }
     })
   $found = Invoke-TaskIceLookup -Context $Context -Target $registeredTarget -Lookup $Lookup -Fields $missing -Response $Response
-  foreach ($field in $found.psbase.Keys) {
-    if ($field -eq 'ReleaseTime') { $candidate['ReleaseTime'] = $found[$field] }
-    else {
-      $rawCurrentLocales = Get-TaskIceField $candidate Locale
-      $currentLocales = if ($null -ne $rawCurrentLocales) { @($rawCurrentLocales) } else { @() }
-      $entry = @($currentLocales | Where-Object { (Get-TaskIceField $_ Locale) -eq $registeredTarget.PackageLocale -and (Get-TaskIceField $_ Key) -ceq $field })
-      if ($entry.Count) { $entry[0]['Value'] = $found[$field] }
-      else { $candidate['Locale'] = @($currentLocales) + @([ordered]@{ Locale = $registeredTarget.PackageLocale; Key = $field; Value = $found[$field] }) }
+  $targetsToUpdate = [Collections.Generic.List[object]]::new()
+  $targetsToUpdate.Add($candidate)
+  if (-not $PSBoundParameters.ContainsKey('CurrentState') -and -not $PSBoundParameters.ContainsKey('Update') -and
+    $null -ne $pending -and [bool](Get-TaskIceField $pending RecordCheckFromContext)) {
+    $rawContextCurrentState = Get-TaskIceField $Context CurrentState
+    if ($rawContextCurrentState -is [Collections.IDictionary] -and -not [object]::ReferenceEquals($candidate, $rawContextCurrentState)) {
+      $ctxVersion = Get-TaskIceField $rawContextCurrentState Version
+      $ctxRealVersion = Get-TaskIceField $rawContextCurrentState RealVersion
+      if ($ctxVersion -ceq $candidateVersion -and $ctxRealVersion -ceq $candidateRealVersion) {
+        $targetsToUpdate.Add($rawContextCurrentState)
+      }
+    }
+  }
+  foreach ($targetState in $targetsToUpdate) {
+    foreach ($field in $found.psbase.Keys) {
+      if ($field -eq 'ReleaseTime') { $targetState['ReleaseTime'] = $found[$field] }
+      else {
+        $rawCurrentLocales = Get-TaskIceField $targetState Locale
+        $currentLocales = if ($null -ne $rawCurrentLocales) { @($rawCurrentLocales) } else { @() }
+        $entry = @($currentLocales | Where-Object { (Get-TaskIceField $_ Locale) -eq $registeredTarget.PackageLocale -and (Get-TaskIceField $_ Key) -ceq $field })
+        if ($entry.Count) { $entry[0]['Value'] = $found[$field] }
+        else { $targetState['Locale'] = @($currentLocales) + @([ordered]@{ Locale = $registeredTarget.PackageLocale; Key = $field; Value = $found[$field] }) }
+      }
     }
   }
   $registration = [ordered]@{

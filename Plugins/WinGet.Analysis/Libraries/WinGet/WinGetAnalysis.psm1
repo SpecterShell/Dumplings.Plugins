@@ -1227,7 +1227,6 @@ function Add-WinGetInstallerProjection {
   $InputObject | Add-Member -NotePropertyName SuggestedManifestVariants -NotePropertyValue @($PrimarySuggestion.ManifestVariants) -Force
   $InputObject.SuggestedNextSteps = @($InputObject.SuggestedNextSteps + $PrimarySuggestion.SuggestedNextSteps | Select-Object -Unique)
 
-  $InputObject.FamilyCandidates = @($InputObject.DetectedFamilies)
   return $InputObject
 }
 

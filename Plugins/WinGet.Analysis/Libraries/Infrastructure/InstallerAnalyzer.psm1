@@ -2384,9 +2384,6 @@ function Invoke-InstallerAnalysisCore {
       DetectedFamilies       = @()
       RoutingHints           = @()
       RejectedCandidates     = @()
-      # Compatibility projection retained for callers written before evidence
-      # separation. It contains confirmed families only.
-      FamilyCandidates       = @()
       PortableEvidence       = $null
       Diagnostics            = @()
       HasWarningDiagnostics  = $false
@@ -2474,7 +2471,6 @@ function Invoke-InstallerAnalysisCore {
           $Analysis.DetectedFamilies += @($ResolvedFamilies.DetectedFamilies)
           $Analysis.RoutingHints += @($ResolvedFamilies.RoutingHints)
           $Analysis.RejectedCandidates += @($ResolvedFamilies.RejectedCandidates)
-          $Analysis.FamilyCandidates += @($ResolvedFamilies.DetectedFamilies)
           $Analysis.Diagnostics += @(Get-InstallerWrapperDiagnostic -File $Installer -Budget $ScanBytes -ParserRuns $ParserRuns -Text $ScanText)
           if (-not ($ParserRuns.Success -contains $true)) {
             $Analysis.PortableEvidence = try { Get-InstallerPortableEvidence -Path $Installer.FullName } catch { $null }
@@ -2520,7 +2516,6 @@ function Invoke-InstallerAnalysisCore {
         }
       }
       $Analysis.DetectedFamilies = @($Analysis.DetectedFamilies | Group-Object Family | ForEach-Object { $_.Group | Select-Object -First 1 })
-      $Analysis.FamilyCandidates = @($Analysis.DetectedFamilies)
     }
 
     # Parser results remain context-neutral. The analyzer is the first concrete

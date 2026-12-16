@@ -9,6 +9,7 @@ BeforeAll {
   if (!(Get-Command Submit-DumplingsPublicationIceMetadata -ErrorAction Ignore)) {
     Import-Module (Join-Path $PSScriptRoot '../../Plugins/WinGet.Publication/Libraries/WinGetPublicationIce.psm1') -Global
   }
+  Import-Module (Join-Path $PSScriptRoot '../../Plugins/WinGet.Repository.GitHub/WinGet.Repository.GitHub.psm1') -Global -ErrorAction Stop
   $SavedPreference = $Global:DumplingsPreference
 
   function New-IceRoutingRepository {
@@ -19,7 +20,7 @@ BeforeAll {
       Calls = [Collections.Generic.List[object]]::new(); Sha = 'a' * 40; TopicHead = $null; CommitSha = 'b' * 40
       Failure = $null; LostPrResponse = $false; AdvancePrHead = $false; LastPlan = $null; Pr = $null
       Documents = @{
-        Version   = "PackageIdentifier: Example.Task`nPackageVersion: 2.7`nManifestType: version`n"
+        Version   = "PackageIdentifier: Example.Task`nPackageVersion: 2.7`nManifestType: version`nManifestVersion: 1.12.0`n"
         Installer = "PackageIdentifier: Example.Task`nPackageVersion: 2.7`nManifestType: installer`nManifestVersion: 1.12.0`nInstallers:`n- Architecture: x64`n"
         Locale    = @{ 'en-US' = "# preserved`r`nPackageIdentifier: Example.Task`r`nPackageVersion: 2.7`r`nPackageLocale: en-US`r`nManifestType: defaultLocale`r`nManifestVersion: 1.12.0`r`n" }
       }
@@ -138,8 +139,14 @@ Describe 'Historical Ice publication routing' -Tag Unit, Offline {
     $Commit.Sha | Should -Be ('a' * 40)
     $Commit.Changes.Deletions.Count | Should -Be 0
     $Commit.Changes.Additions.Count | Should -Be 2
-    $Commit.Changes.Additions['fonts/e/Example/Task/2.7/Example.Task.locale.en-US.yaml'] | Should -BeExactly ($Writer.Documents.Locale['en-US'].Insert(13, "ReleaseNotes: Late notes`r`n"))
-    $Commit.Changes.Additions['fonts/e/Example/Task/2.7/Example.Task.installer.yaml'] | Should -Match 'ReleaseDate: .*2024-12-31'
+    $LocaleOut = $Commit.Changes.Additions['fonts/e/Example/Task/2.7/Example.Task.locale.en-US.yaml']
+    $LocaleOut | Should -BeExactly ($Writer.Documents.Locale['en-US'].Insert($Writer.Documents.Locale['en-US'].IndexOf('ManifestType:'), "ReleaseNotes: Late notes`r`n"))
+    $LocaleOut.IndexOf('PackageIdentifier:') | Should -BeLessThan $LocaleOut.IndexOf('ReleaseNotes:')
+    $LocaleOut.IndexOf('ReleaseNotes:') | Should -BeLessThan $LocaleOut.IndexOf('ManifestType:')
+    $InstallerOut = $Commit.Changes.Additions['fonts/e/Example/Task/2.7/Example.Task.installer.yaml']
+    $InstallerOut | Should -Match 'ReleaseDate: .*2024-12-31'
+    $InstallerOut.IndexOf('PackageVersion:') | Should -BeLessThan $InstallerOut.IndexOf('ReleaseDate:')
+    $InstallerOut.IndexOf('ReleaseDate:') | Should -BeLessThan $InstallerOut.IndexOf('Installers:')
   }
 
   It 'does not fall back to a receipt for a different <Field>' -ForEach @(
@@ -400,7 +407,7 @@ Describe 'Historical Ice task state' -Tag Unit, Offline {
       $Reloaded | Add-Member NoteProperty Services @{ publish = @($Delivery) } -Force
       $Reloaded.TaskData.PendingMetadata[0].Target.PublicationBindings[0].Writer.ManifestPath | Should -Be 'fonts'
       Set-Content "$TestDrive/Ice.ps1" 'param($Target, $Lookup, $Fields, $Response) @{ ReleaseNotes = "Late notes for $($Target.SourceVersion)" }'
-      Mock Submit-DumplingsIceMetadata -ModuleName TaskIce { throw 'Legacy fallback must not run.' }
+      Mock Submit-DumplingsIceMetadata -ModuleName WinGetSubmission { throw 'Legacy fallback must not run.' }
       $Global:DumplingsPreference.Dry = $true
       Invoke-DumplingsTaskIce $Reloaded 'dry'
       $Reloaded.TaskData.PendingMetadata[0].RemainingRuns | Should -Be 3
@@ -412,7 +419,7 @@ Describe 'Historical Ice task state' -Tag Unit, Offline {
       $Saved.DeliveryStatus | Should -Be 'Delivered'
       $Saved.RemainingRuns | Should -Be 2
       (Get-FileHash "$TestDrive/Log_1.yaml").Hash | Should -Be $LogHash
-      Should -Invoke Submit-DumplingsIceMetadata -ModuleName TaskIce -Times 0 -Exactly
+      Should -Invoke Submit-DumplingsIceMetadata -ModuleName WinGetSubmission -Times 0 -Exactly
     } finally {
       if ($Initial) { $Initial.ArtifactOwner.Dispose() }
       if ($Reloaded) { $Reloaded.ArtifactOwner.Dispose() }
@@ -434,5 +441,202 @@ Describe 'Historical Ice task state' -Tag Unit, Offline {
     $Context.IceSnapshot.RetryRuns | Should -Be 0
     $Context.CurrentState.Locale[0].Value | Should -Be 'Discovered notes'
     Should -Invoke Get-WinGetSubmissionRepository -ModuleName TaskIce -Times 0 -Exactly
+  }
+
+  It 'preserves UTF-8 BOM end-to-end through WinGetGitHubRepositoryClient ReadAt and Ice patch delivery' {
+    $RepoMod = Get-Module -Name 'WinGet.Repository.GitHub' -ErrorAction Stop
+    $Bom = [char]0xFEFF
+    $VersionDoc = $Bom + "# leading comment after BOM`r`nPackageIdentifier: Example.Bom`r`nPackageVersion: 1.0.0`r`nDefaultLocale: en-US`r`nManifestType: version`r`nManifestVersion: 1.10.0`r`n"
+    $InstallerDoc = $Bom + "PackageIdentifier: Example.Bom`r`nPackageVersion: 1.0.0`r`nInstallers:`r`n- Architecture: x64`r`n  InstallerType: inno`r`n  InstallerUrl: https://example.test/bom.exe`r`n  InstallerSha256: " + ('A' * 64) + "`r`nManifestType: installer`r`nManifestVersion: 1.10.0`r`n"
+    $LocaleDoc = $Bom + "PackageIdentifier: Example.Bom`r`nPackageVersion: 1.0.0`r`nPackageLocale: en-US`r`nPublisher: Example`r`nPackageName: Bom`r`nLicense: MIT`r`nShortDescription: Desc`r`nReleaseNotesUrl: https://example.test/notes`r`nManifestType: defaultLocale`r`nManifestVersion: 1.10.0`r`n"
+    $ShaRoot = '1' * 40; $ShaM = '2' * 40; $ShaE = '3' * 40; $ShaEx = '4' * 40; $ShaPkg = '5' * 40; $ShaVer = '6' * 40
+    $ShaBlobV = 'a' * 40; $ShaBlobI = 'b' * 40; $ShaBlobL = 'c' * 40
+    $Blobs = @{
+      $ShaBlobV = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($VersionDoc))
+      $ShaBlobI = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($InstallerDoc))
+      $ShaBlobL = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($LocaleDoc))
+    }
+    $HeadSha = '9' * 40
+    Mock -ModuleName Network.GitHub Initialize-GitHubApiRequest { throw 'Real GitHub transport is disabled.' }
+    $BomReply = {
+      param($Uri, $Method)
+      if ($Uri -like '*/repos/octo/winget-pkgs') { return @{ id = 42; full_name = 'octo/winget-pkgs'; default_branch = 'master' } }
+      if ($Uri -like '*/git/commits/*') { return @{ sha = $HeadSha; tree = @{ sha = $ShaRoot } } }
+      if ($Uri -like "*/git/trees/$ShaRoot*") { return @{ truncated = $false; tree = @(@{ path = 'manifests'; type = 'tree'; sha = $ShaM }) } }
+      if ($Uri -like "*/git/trees/$ShaM*") { return @{ truncated = $false; tree = @(@{ path = 'e'; type = 'tree'; sha = $ShaE }) } }
+      if ($Uri -like "*/git/trees/$ShaE*") { return @{ truncated = $false; tree = @(@{ path = 'Example'; type = 'tree'; sha = $ShaEx }) } }
+      if ($Uri -like "*/git/trees/$ShaEx*") { return @{ truncated = $false; tree = @(@{ path = 'Bom'; type = 'tree'; sha = $ShaPkg }) } }
+      if ($Uri -like "*/git/trees/$ShaPkg*") { return @{ truncated = $false; tree = @(@{ path = '1.0.0'; type = 'tree'; sha = $ShaVer }) } }
+      if ($Uri -like "*/git/trees/$ShaVer*") {
+        return @{
+          truncated = $false
+          tree = @(
+            @{ path = 'Example.Bom.yaml'; type = 'blob'; mode = '100644'; sha = $ShaBlobV }
+            @{ path = 'Example.Bom.installer.yaml'; type = 'blob'; mode = '100644'; sha = $ShaBlobI }
+            @{ path = 'Example.Bom.locale.en-US.yaml'; type = 'blob'; mode = '100644'; sha = $ShaBlobL }
+          )
+        }
+      }
+      if ($Uri -like '*/git/blobs/*') {
+        $blobSha = ($Uri -split '/git/blobs/')[1]
+        return @{ encoding = 'base64'; content = $Blobs[$blobSha] }
+      }
+      throw "Unexpected repo API call: $Uri"
+    }
+    Mock Invoke-GitHubApi $BomReply
+    Mock -ModuleName WinGet.Repository.GitHub Invoke-GitHubApi $BomReply
+    $Cred = [pscustomobject]@{}
+    $Cred | Add-Member -MemberType ScriptMethod -Name GetToken -Value { ConvertTo-SecureString 'fake-token' -AsPlainText -Force }
+    $Client = & $RepoMod {
+      param($Cfg, $TokenProvider)
+      [WinGetGitHubRepositoryClient]::new($Cfg, $TokenProvider, [Collections.Concurrent.ConcurrentDictionary[string, object]]::new([StringComparer]::Ordinal))
+    } @{ Owner = 'octo'; Repository = 'winget-pkgs'; Ref = 'master'; ManifestPath = 'manifests' } $Cred
+    $Read = $Client.ReadAt('Example.Bom', '1.0.0', @{ Sha = $HeadSha; TreeSha = $ShaRoot })
+    $Read.Status | Should -BeExactly 'Found'
+    $Read.Documents.Locale['en-US'][0] | Should -Be ([char]0xFEFF)
+    # Ordinary publication reparses the raw BOM-bearing documents returned by the GitHub reader.
+    $ParsedModel = ConvertFrom-WinGetManifestYaml -Content $Read.Documents
+    $ParsedModel.PackageIdentifier | Should -BeExactly 'Example.Bom'
+    $ParsedModel.PackageVersion | Should -BeExactly '1.0.0'
+    $Patch = & (Get-Module WinGetPublicationIce) {
+      param($Target, $Documents)
+      Get-PublicationIcePatch -Target $Target -Documents $Documents -Values @{ ReleaseNotes = 'BOM notes' } -Prefix 'manifests/e/Example/Bom/1.0.0'
+    } @{ PackageIdentifier = 'Example.Bom'; PackageVersion = '1.0.0'; PackageLocale = 'en-US' } $Read.Documents
+    $Patch.Status | Should -BeExactly 'Changed'
+    $PatchedLocale = $Patch.Additions['manifests/e/Example/Bom/1.0.0/Example.Bom.locale.en-US.yaml']
+    $PatchedLocale[0] | Should -Be ([char]0xFEFF)
+    $PatchedLocale.IndexOf('ReleaseNotes:', [StringComparison]::Ordinal) | Should -BeLessThan $PatchedLocale.IndexOf('ReleaseNotesUrl:', [StringComparison]::Ordinal)
+    $FileChanges = $Client.GetFileChanges($ShaRoot, @{ Additions = $Patch.Additions; Deletions = @() })
+    $EncodedBytes = [Convert]::FromBase64String($FileChanges.additions[0].contents)
+    $EncodedBytes[0] | Should -Be 0xEF
+    $EncodedBytes[1] | Should -Be 0xBB
+    $EncodedBytes[2] | Should -Be 0xBF
+  }
+
+  It 'treats permanent manifest/schema and document-set errors during ReadManifestsAt as Conflict instead of retrying as Pending' {
+    $Identity = [ordered]@{ Kind = 'GitHub'; Owner = 'octo'; Repository = 'pkgs'; RepositoryId = 1; ManifestPath = 'manifests' }
+    $ReadCalls = [Collections.Generic.List[string]]::new()
+    $CommitCalls = [Collections.Generic.List[string]]::new()
+    $ErrorMode = [ordered]@{ Kind = 'Schema' }
+    $Writer = [pscustomobject]@{}
+    $Writer | Add-Member -MemberType ScriptMethod -Name GetIdentity -Value { $Identity }.GetNewClosure() -Force
+    $Writer | Add-Member -MemberType ScriptMethod -Name GetHead -Value { param($Ref) @{ Sha = '2' * 40 } } -Force
+    $Writer | Add-Member -MemberType ScriptMethod -Name Commit -Value {
+      param($Ref, $Sha, $Changes)
+      $CommitCalls.Add("$Ref@$Sha")
+      return ('3' * 40)
+    }.GetNewClosure() -Force
+    $Writer | Add-Member -MemberType ScriptMethod -Name ReadManifestsAt -Value {
+      param($Id, $Ver, $Sha)
+      $ReadCalls.Add("$Id/$Ver@$Sha")
+      switch ($ErrorMode.Kind) {
+        'Schema' {
+          $null = Resolve-WinGetManifestSchemaVersion -ManifestVersion '2.0.0'
+        }
+        'DocSet' {
+          $null = ConvertFrom-WinGetManifestYaml -Content @{
+            Version   = "PackageIdentifier: $Id`nPackageVersion: $Ver`nDefaultLocale: en-US`nManifestType: version`nManifestVersion: 1.10.0`n"
+            Installer = "PackageIdentifier: $Id`nPackageVersion: $Ver`nManifestType: installer`nManifestVersion: 1.12.0`nInstallers:`n- Architecture: x64`n  InstallerType: inno`n  InstallerUrl: https://example.test/a.exe`n  InstallerSha256: $('A' * 64)`n"
+            Locale    = @{ 'en-US' = "PackageIdentifier: $Id`nPackageVersion: $Ver`nPackageLocale: en-US`nPublisher: Example`nPackageName: Bad`nLicense: MIT`nShortDescription: Desc`nManifestType: defaultLocale`nManifestVersion: 1.10.0`n" }
+          }
+        }
+        'MissingManifestVersion' {
+          $null = ConvertFrom-WinGetManifestYaml -Content @{
+            Version   = "PackageIdentifier: $Id`nPackageVersion: $Ver`nDefaultLocale: en-US`nManifestType: version`n"
+            Installer = "PackageIdentifier: $Id`nPackageVersion: $Ver`nManifestType: installer`nInstallers:`n- Architecture: x64`n  InstallerType: inno`n  InstallerUrl: https://example.test/a.exe`n  InstallerSha256: $('A' * 64)`n"
+            Locale    = @{ 'en-US' = "PackageIdentifier: $Id`nPackageVersion: $Ver`nPackageLocale: en-US`nPublisher: Example`nPackageName: Bad`nLicense: MIT`nShortDescription: Desc`nManifestType: defaultLocale`n" }
+          }
+        }
+        'MissingInstallers' {
+          $null = ConvertFrom-WinGetManifestYaml -Content @{
+            Version   = "PackageIdentifier: $Id`nPackageVersion: $Ver`nDefaultLocale: en-US`nManifestType: version`nManifestVersion: 1.10.0`n"
+            Installer = "PackageIdentifier: $Id`nPackageVersion: $Ver`nManifestType: installer`nManifestVersion: 1.10.0`n"
+            Locale    = @{ 'en-US' = "PackageIdentifier: $Id`nPackageVersion: $Ver`nPackageLocale: en-US`nPublisher: Example`nPackageName: Bad`nLicense: MIT`nShortDescription: Desc`nManifestType: defaultLocale`nManifestVersion: 1.10.0`n" }
+          }
+        }
+        'BadInstallerEntry' {
+          $null = ConvertFrom-WinGetManifestYaml -Content @{
+            Version   = "PackageIdentifier: $Id`nPackageVersion: $Ver`nDefaultLocale: en-US`nManifestType: version`nManifestVersion: 1.10.0`n"
+            Installer = "PackageIdentifier: $Id`nPackageVersion: $Ver`nManifestType: installer`nManifestVersion: 1.10.0`nInstallers:`n- bad`n"
+            Locale    = @{ 'en-US' = "PackageIdentifier: $Id`nPackageVersion: $Ver`nPackageLocale: en-US`nPublisher: Example`nPackageName: Bad`nLicense: MIT`nShortDescription: Desc`nManifestType: defaultLocale`nManifestVersion: 1.10.0`n" }
+          }
+        }
+        'ArrayIdentityPackageId' {
+          $null = ConvertFrom-WinGetManifestYaml -Content @{
+            Version   = "PackageIdentifier: $Id`nPackageVersion: $Ver`nDefaultLocale: en-US`nManifestType: version`nManifestVersion: 1.10.0`n"
+            Installer = "PackageIdentifier: [$Id]`nPackageVersion: $Ver`nManifestType: installer`nManifestVersion: 1.10.0`nInstallers:`n- Architecture: x64`n  InstallerType: inno`n  InstallerUrl: https://example.test/a.exe`n  InstallerSha256: $('A' * 64)`n"
+            Locale    = @{ 'en-US' = "PackageIdentifier: $Id`nPackageVersion: $Ver`nPackageLocale: en-US`nPublisher: Example`nPackageName: Bad`nLicense: MIT`nShortDescription: Desc`nManifestType: defaultLocale`nManifestVersion: 1.10.0`n" }
+          }
+        }
+        'ArrayIdentityPackageVersion' {
+          $null = ConvertFrom-WinGetManifestYaml -Content @{
+            Version   = "PackageIdentifier: $Id`nPackageVersion: $Ver`nDefaultLocale: en-US`nManifestType: version`nManifestVersion: 1.10.0`n"
+            Installer = "PackageIdentifier: $Id`nPackageVersion: [$Ver]`nManifestType: installer`nManifestVersion: 1.10.0`nInstallers:`n- Architecture: x64`n  InstallerType: inno`n  InstallerUrl: https://example.test/a.exe`n  InstallerSha256: $('A' * 64)`n"
+            Locale    = @{ 'en-US' = "PackageIdentifier: $Id`nPackageVersion: $Ver`nPackageLocale: en-US`nPublisher: Example`nPackageName: Bad`nLicense: MIT`nShortDescription: Desc`nManifestType: defaultLocale`nManifestVersion: 1.10.0`n" }
+          }
+        }
+        'ArrayIdentityManifestVersion' {
+          $null = ConvertFrom-WinGetManifestYaml -Content @{
+            Version   = "PackageIdentifier: $Id`nPackageVersion: $Ver`nDefaultLocale: en-US`nManifestType: version`nManifestVersion: 1.10.0`n"
+            Installer = "PackageIdentifier: $Id`nPackageVersion: $Ver`nManifestType: installer`nManifestVersion: [1.10.0]`nInstallers:`n- Architecture: x64`n  InstallerType: inno`n  InstallerUrl: https://example.test/a.exe`n  InstallerSha256: $('A' * 64)`n"
+            Locale    = @{ 'en-US' = "PackageIdentifier: $Id`nPackageVersion: $Ver`nPackageLocale: en-US`nPublisher: Example`nPackageName: Bad`nLicense: MIT`nShortDescription: Desc`nManifestType: defaultLocale`nManifestVersion: 1.10.0`n" }
+          }
+        }
+        'TransientTransport' {
+          throw [System.Net.Http.HttpRequestException]::new('Simulated 502 Bad Gateway')
+        }
+      }
+      throw 'Expected manifest failure'
+    }.GetNewClosure() -Force
+    $Publication = [pscustomobject]@{
+      Writer = $Writer; PullRequest = $Writer
+      Config = [ordered]@{ Mode = 'Commit'; Branch = 'main' }
+    }
+    $Binding = Get-WinGetPublicationIceBinding -Publication $Publication
+    $SavedPref = $Global:DumplingsPreference
+    try {
+      $Global:DumplingsPreference = @{ Dry = $false; EnableWrite = $true }
+      Mock Write-DumplingsTaskWarning -ModuleName WinGetPublicationIce {}
+      $Cases = @(
+        @{ Kind = 'Schema'; Expected = 'Conflict' }
+        @{ Kind = 'DocSet'; Expected = 'Conflict' }
+        @{ Kind = 'MissingManifestVersion'; Expected = 'Conflict' }
+        @{ Kind = 'MissingInstallers'; Expected = 'Conflict' }
+        @{ Kind = 'BadInstallerEntry'; Expected = 'Conflict' }
+        @{ Kind = 'ArrayIdentityPackageId'; Expected = 'Conflict' }
+        @{ Kind = 'ArrayIdentityPackageVersion'; Expected = 'Conflict' }
+        @{ Kind = 'ArrayIdentityManifestVersion'; Expected = 'Conflict' }
+        @{ Kind = 'TransientTransport'; Expected = 'Pending' }
+      )
+      foreach ($Case in $Cases) {
+        $ErrorMode.Kind = $Case.Kind
+        $BeforeReads = $ReadCalls.Count
+        $BeforeCommits = $CommitCalls.Count
+        $Target = [ordered]@{
+          PackageIdentifier = 'Example.BadSchema'; PackageVersion = '1.0.0'; SourceVersion = '1.0.0'; PackageLocale = 'en-US'
+          PublicationBindings = @($Binding)
+        }
+        $Item = [ordered]@{ SnapshotId = 1; Target = $Target }
+        $Context = [pscustomobject]@{
+          Path = $TestDrive; Services = @{ publish = @($Publication) }
+          TaskData = [ordered]@{
+            Publications = [ordered]@{
+              'r1' = [ordered]@{
+                SnapshotId = 1; Mode = 'Commit'; BaseRef = 'main'; Status = 'Committed'
+                PackageIdentifier = 'Example.BadSchema'; PackageVersion = '1.0.0'; SourceVersion = '1.0.0'
+                Writer = $Binding.Writer
+                Destination = $Binding.Destination
+              }
+            }
+          }
+        }
+        Mock Get-DumplingsTaskData -ModuleName WinGetPublicationIce { $Context.TaskData }
+        Submit-DumplingsPublicationIceMetadata -Context $Context -Item $Item -Values @{ ReleaseNotes = 'Late notes' } | Should -BeExactly $Case.Expected -Because "$($Case.Kind) must classify as $($Case.Expected)"
+        $ReadCalls.Count | Should -Be ($BeforeReads + 1) -Because "$($Case.Kind) must actually invoke ReadManifestsAt"
+        $CommitCalls.Count | Should -Be $BeforeCommits -Because "$($Case.Kind) must perform zero writes"
+      }
+    } finally {
+      $Global:DumplingsPreference = $SavedPref
+    }
   }
 }

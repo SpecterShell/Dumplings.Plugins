@@ -311,26 +311,35 @@ class WinGetGitHubRepositoryClient : IDisposable {
       return @{ Status = $Status; Documents = $null; Provenance = $null }
     }
     $Documents = [ordered]@{ Version = $null; Installer = $null; Locale = [ordered]@{} }
+    $ParseDocuments = [ordered]@{ Version = $null; Installer = $null; Locale = [ordered]@{} }
     $Pattern = [regex]::new("\A$([regex]::Escape($PackageIdentifier))(?:\.installer|\.locale\.([^/]+))?\.yaml\z")
     $Count = 0
     foreach ($Entry in ($this.Tree($VersionSha, $false, $Cache) | Sort-Object path)) {
       $Match = $Pattern.Match($Entry.path)
       if (!$Match.Success) { continue }
       $Locale = $Match.Groups[1].Value
-      $Content = $this.ReadBlob($Entry).TrimStart([char]0xfeff)
-      if ([string]::IsNullOrWhiteSpace($Content)) { throw "GitHub manifest '$($Entry.path)' is empty." }
-      if ($Locale) { $Documents.Locale.Add($Locale, $Content) }
-      elseif ($Entry.path -ceq "$PackageIdentifier.installer.yaml") { $Documents.Installer = $Content }
-      else { $Documents.Version = $Content }
+      $RawContent = $this.ReadBlob($Entry)
+      $ParseContent = $RawContent.TrimStart([char]0xfeff)
+      if ([string]::IsNullOrWhiteSpace($ParseContent)) { throw [IO.InvalidDataException]::new("GitHub manifest '$($Entry.path)' is empty.") }
+      if ($Locale) {
+        $Documents.Locale.Add($Locale, $RawContent)
+        $ParseDocuments.Locale.Add($Locale, $ParseContent)
+      } elseif ($Entry.path -ceq "$PackageIdentifier.installer.yaml") {
+        $Documents.Installer = $RawContent
+        $ParseDocuments.Installer = $ParseContent
+      } else {
+        $Documents.Version = $RawContent
+        $ParseDocuments.Version = $ParseContent
+      }
       $Count++
     }
     if (!$Count -and !$this.ListPackage($PackageSha, $PackageIdentifier, $Cache).Count) {
       return @{ Status = 'PackageNotFound'; Documents = $null; Provenance = $null }
     }
-    if ([string]::IsNullOrWhiteSpace($Documents.Version)) { throw "Incomplete GitHub manifest set for '$PackageIdentifier' in '$PackageVersion'." }
-    $Model = ConvertFrom-WinGetManifestYaml -Content $Documents
+    if ([string]::IsNullOrWhiteSpace($ParseDocuments.Version)) { throw [IO.InvalidDataException]::new("Incomplete GitHub manifest set for '$PackageIdentifier' in '$PackageVersion'.") }
+    $Model = ConvertFrom-WinGetManifestYaml -Content $ParseDocuments
     if ($Model.PackageIdentifier -cne $PackageIdentifier -or $Model.PackageVersion -cne $PackageVersion) {
-      throw "The GitHub manifest identity does not match '$PackageIdentifier' version '$PackageVersion'."
+      throw [IO.InvalidDataException]::new("The GitHub manifest identity does not match '$PackageIdentifier' version '$PackageVersion'.")
     }
     return @{
       Status = 'Found'; Documents = $Documents

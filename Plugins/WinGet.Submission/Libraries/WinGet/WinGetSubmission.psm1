@@ -192,7 +192,7 @@ function Get-WinGetLocalPackageVersionsStrict {
   <#
   .SYNOPSIS
     Discover local package versions with typed absence and integrity validation.
-    Matches WinGetLocalManifestRepository semantics so malformed directories,
+    Matches WinGetLocalRepositoryReader semantics so malformed directories,
     regular files, symlinks/junctions, or incomplete local manifest sets throw
     instead of silently falling back to remote GitHub.
   #>
@@ -1486,13 +1486,18 @@ function Read-IceManifestDocument {
   if (-not ('YamlDotNet.RepresentationModel.YamlStream' -as [type])) {
     Import-Module powershell-yaml -ErrorAction Stop
   }
+  $Body = if ($Content.Length -gt 0 -and $Content[0] -eq [char]0xFEFF) { $Content.Substring(1) } else { $Content }
   $Stream = [YamlDotNet.RepresentationModel.YamlStream]::new()
-  $Reader = [IO.StringReader]::new($Content)
+  $Reader = [IO.StringReader]::new($Body)
   try { $Stream.Load($Reader) } finally { $Reader.Dispose() }
   if ($Stream.Documents.Count -ne 1 -or $Stream.Documents[0].RootNode -isnot [YamlDotNet.RepresentationModel.YamlMappingNode]) {
     return $null
   }
-  return , $Stream.Documents[0].RootNode
+  $Root = $Stream.Documents[0].RootNode
+  if (-not (Test-WinGetManifestYamlMapping -Mapping $Root)) {
+    return $null
+  }
+  return , $Root
 }
 
 function Get-IceYamlScalar {
@@ -1534,6 +1539,24 @@ function Get-IceManifestPatch {
       return @{ Status = 'Conflict' }
     }
 
+    $ManifestVersion = Get-IceYamlScalar $Root 'ManifestVersion'
+    if ($ManifestVersion -notmatch '^\d+\.\d+\.\d+$') { return @{ Status = 'Conflict' } }
+    $Schema = try { Get-WinGetManifestSchema -ManifestType $ManifestType -ManifestVersion $ManifestVersion -ErrorAction Stop } catch { $null }
+    if ($null -eq $Schema) { return @{ Status = 'Conflict' } }
+
+    $InstallersNode = $null
+    if ($ManifestType -ceq 'installer') {
+      $InstallersNode = Get-IceYamlField $Root 'Installers'
+      if ($InstallersNode -isnot [YamlDotNet.RepresentationModel.YamlSequenceNode] -or -not $InstallersNode.Children.Count) {
+        return @{ Status = 'Conflict' }
+      }
+      foreach ($Installer in $InstallersNode.Children) {
+        if ($Installer -isnot [YamlDotNet.RepresentationModel.YamlMappingNode] -or -not (Test-WinGetManifestYamlMapping -Mapping $Installer)) {
+          return @{ Status = 'Conflict' }
+        }
+      }
+    }
+
     $Missing = [ordered]@{}
     foreach ($Field in $Document.Values.Keys) {
       $Desired = $Document.Values[$Field]
@@ -1548,16 +1571,9 @@ function Get-IceManifestPatch {
       }
 
       if ($Field -ceq 'ReleaseDate') {
-        $Installers = Get-IceYamlField $Root 'Installers'
-        if ($Installers -isnot [YamlDotNet.RepresentationModel.YamlSequenceNode] -or -not $Installers.Children.Count) {
-          return @{ Status = 'Conflict' }
-        }
         $Undated = $false
         $Different = $false
-        foreach ($Installer in $Installers.Children) {
-          if ($Installer -isnot [YamlDotNet.RepresentationModel.YamlMappingNode] -or (Get-IceYamlField $Installer '<<')) {
-            return @{ Status = 'Conflict' }
-          }
+        foreach ($Installer in $InstallersNode.Children) {
           $Date = Get-IceYamlField $Installer 'ReleaseDate'
           if ($null -eq $Date) { $Undated = $true }
           elseif ($Date -isnot [YamlDotNet.RepresentationModel.YamlScalarNode] -or $Date.Value -cne $Desired) { $Different = $true }
@@ -1572,24 +1588,18 @@ function Get-IceManifestPatch {
     }
     if (-not $Missing.Count) { continue }
 
-    $ManifestVersion = Get-IceYamlScalar $Root 'ManifestVersion'
-    if ($ManifestVersion -notmatch '^\d+\.\d+\.\d+$') { return @{ Status = 'Conflict' } }
-    $Schema = Get-WinGetManifestSchema -ManifestType $ManifestType -ManifestVersion $ManifestVersion
     foreach ($Field in $Missing.Keys) {
       if (-not $Schema.properties.Contains($Field) -or -not (Test-YamlObject -InputObject $Missing[$Field] -Schema $Schema.properties[$Field])) {
         return @{ Status = 'Conflict' }
       }
     }
 
-    # Splice only new top-level keys. Re-serializing the document could change
-    # comments, quoting, scalar types, and installer data authored in the PR.
-    $FirstKey = $Root.Children.Keys | Select-Object -First 1
-    if ($Root.Style -ne 'Block' -or $FirstKey.Start.Column -ne 1 -or (Get-IceYamlField $Root '<<')) {
+    # Splice only new top-level keys in schema order. Re-serializing the document could
+    # change comments, quoting, scalar types, and installer data authored in the PR.
+    $NewContent = Add-WinGetManifestTopLevelField -Content $Content -Schema $Schema -Fields $Missing
+    if ($null -eq $NewContent) {
       return @{ Status = 'Conflict' }
     }
-    $NewLine = $Content.Contains("`r`n") ? "`r`n" : "`n"
-    $NewFields = (ConvertTo-Yaml -Data $Missing -Options DisableAliases).ReplaceLineEndings($NewLine)
-    $NewContent = $Content.Insert($FirstKey.Start.Index, $NewFields)
     $Additions.Add([ordered]@{ path = $Path; contents = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($NewContent)) })
   }
   return @{ Status = ($Additions.Count ? 'Changed' : 'Delivered'); Additions = $Additions.ToArray() }
@@ -1875,11 +1885,11 @@ function Request-WinGetSubmissionClaim {
 
 if (Get-Command -Name Register-DumplingsTaskDeliveryProvider -ErrorAction Ignore) {
   Register-DumplingsTaskDeliveryProvider -Kind 'Legacy' -Handlers @{
-    GetClaimRegistry  = { param($Storage) Get-WinGetSubmissionClaimRegistry -Storage $Storage -Create }
-    RequestClaim      = { param([string]$Key, [string]$Owner, [string[]]$AllowOwner, $Storage) Request-WinGetSubmissionClaim -Key $Key -Owner $Owner -AllowOwner $AllowOwner -Storage $Storage }
-    SendManifest      = { param($Task, [bool]$SkipInstallerAnalysis, $Logger) Send-WinGetManifest -Task $Task -SkipInstallerAnalysis:$SkipInstallerAnalysis -Logger $Logger }
-    GetRepository     = { param($Config, [bool]$IceBinding) Get-WinGetSubmissionRepository -Config $Config -IceBinding:$IceBinding }
-    SubmitIceMetadata = { param($Context, $Item, $Values) Submit-DumplingsIceMetadata -Context $Context -Item $Item -Values $Values -ErrorAction Stop }
+    GetClaimRegistry  = { param($Storage) WinGetSubmission\Get-WinGetSubmissionClaimRegistry -Storage $Storage -Create }
+    RequestClaim      = { param([string]$Key, [string]$Owner, [string[]]$AllowOwner, $Storage) WinGetSubmission\Request-WinGetSubmissionClaim -Key $Key -Owner $Owner -AllowOwner $AllowOwner -Storage $Storage }
+    SendManifest      = { param($Task, [bool]$SkipInstallerAnalysis, $Logger) WinGetSubmission\Send-WinGetManifest -Task $Task -SkipInstallerAnalysis:$SkipInstallerAnalysis -Logger $Logger }
+    GetRepository     = { param($Config, [bool]$IceBinding) WinGetSubmission\Get-WinGetSubmissionRepository -Config $Config -IceBinding:$IceBinding }
+    SubmitIceMetadata = { param($Context, $Item, $Values) WinGetSubmission\Submit-DumplingsIceMetadata -Context $Context -Item $Item -Values $Values -ErrorAction Stop }
   }
 }
 

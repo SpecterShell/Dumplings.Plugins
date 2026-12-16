@@ -10,5 +10,4 @@
   Modules           = @('Task.Package.psm1')
   Initialize        = 'Initialize.ps1'
   Runtime           = 'Runtime.ps1'
-  Hooks             = @('BeforeTask', 'AfterTask')
 }

@@ -154,7 +154,7 @@ Describe 'Plugin store PowerShell tab completion' {
     It 'completes local Preset.yaml repository/publication instance IDs and Task.Commands log levels' {
       Push-Location $Script:RepoRoot
       try {
-        $RepoIds = Get-Completions 'New-WinGetLocalManifestRepositoryDefinition -Id WinGet'
+        $RepoIds = Get-Completions 'New-WinGetLocalRepositoryDefinition -Id WinGet'
         $RepoIds.CompletionText | Should -Contain 'WinGet.Repository.Local'
         $RepoIds.CompletionText | Should -Contain 'WinGet.Repository'
 

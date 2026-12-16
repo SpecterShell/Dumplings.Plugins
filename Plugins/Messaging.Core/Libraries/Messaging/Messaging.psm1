@@ -581,9 +581,15 @@ function ConvertTo-PackageTaskMessage {
   param ([Parameter(Mandatory)]$Task, [ValidateSet('Markdown', 'Telegram')][string]$Format = 'Markdown')
   $Telegram = $Format -eq 'Telegram'
   $Bold = if ($Telegram) { '*' } else { '**' }
-  $EscapeCommand = if ($Telegram) { 'ConvertTo-TelegramEscapedText' } else { 'ConvertTo-MarkdownEscapedText' }
-  # Both public escapers are pipeline filters, not positional-argument functions.
-  $Escape = { param($Value) $Value | & $EscapeCommand }
+  $Escape = if ($Telegram) {
+    if (Get-Command -Name 'ConvertTo-TelegramEscapedText' -CommandType Function, Filter -ErrorAction Ignore) {
+      { param($Value) $Value | ConvertTo-TelegramEscapedText }
+    } else {
+      { param($Value) ([string]$Value) -replace '([_*\[\]()~`>#+\-=|{}.!\\])', '\$1' }
+    }
+  } else {
+    { param($Value) $Value | ConvertTo-MarkdownEscapedText }
+  }
   $Message = [Text.StringBuilder]::new(2048)
   if ($Task.Config.Contains('WinGetIdentifier')) {
     $Identifier = if ($Telegram) { & $Escape $Task.Config.WinGetIdentifier } else { $Task.Config.WinGetIdentifier }

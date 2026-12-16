@@ -1,4 +1,4 @@
-. (Join-Path $PSScriptRoot '..\Support\TestBootstrap.ps1')
+﻿. (Join-Path $PSScriptRoot '..\Support\TestBootstrap.ps1')
 
 BeforeAll {
   $Script:DumplingsTestRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
@@ -778,7 +778,7 @@ Describe 'Tauri analyzer integration' {
 
     $Analysis.PortableEvidence.TauriExecutableInfo.Framework | Should -Be 'Tauri'
     $Analysis.PortableEvidence.TauriExecutableInfo.AssetCount | Should -Be 2
-    $Analysis.FamilyCandidates.Family | Should -Not -Contain 'Tauri'
+    $Analysis.DetectedFamilies.Family | Should -Not -Contain 'Tauri'
   }
 
   It 'gates Tauri 1.x custom-provider executables on the legacy pattern marker' {
@@ -789,7 +789,7 @@ Describe 'Tauri analyzer integration' {
     $Analysis.PortableEvidence.TauriExecutableInfo.Framework | Should -Be 'Tauri'
     $Analysis.PortableEvidence.TauriExecutableInfo.AssetCount | Should -Be 0
     $Analysis.PortableEvidence.TauriExecutableInfo.TauriMarkerEvidence.Name | Should -Contain 'LegacyPattern'
-    $Analysis.FamilyCandidates.Family | Should -Not -Contain 'Tauri'
+    $Analysis.DetectedFamilies.Family | Should -Not -Contain 'Tauri'
   }
 
   It 'preserves a marker-positive Tauri parser failure as a diagnostic' {
@@ -810,7 +810,7 @@ Describe 'Tauri analyzer integration' {
 
     $Analysis.PortableEvidence.TauriExecutableInfo.Framework | Should -Be 'Tauri'
     $Analysis.PortableEvidence.TauriExecutableInfo.BundleType | Should -Be 'MSI'
-    $Analysis.FamilyCandidates.Family | Should -Not -Contain 'Tauri'
+    $Analysis.DetectedFamilies.Family | Should -Not -Contain 'Tauri'
   }
 
   It 'adds Tauri evidence to an extracted ZIP portable candidate' {

@@ -113,6 +113,9 @@ namespace Dumplings.WinGet
             return Expression.Lambda<Func<object, TResult>>(body, p).Compile();
         }
 
+        private const int MaxNestingDepth = 64;
+        private const int MaxExpandedNodes = 100000;
+
         public static object ParseOrdered(string yaml)
         {
             if (string.IsNullOrEmpty(yaml)) return null;
@@ -123,40 +126,61 @@ namespace Dumplings.WinGet
             }
             IList docs = getDocuments(stream);
             if (docs.Count == 0) return null;
-            return ConvertNode(getRootNode(docs[0]));
+            var active = new HashSet<object>(ReferenceEqualityComparer.Instance);
+            int visited = 0;
+            return ConvertNode(getRootNode(docs[0]), active, 0, ref visited);
         }
 
-        private static object ConvertNode(object node)
+        private static object ConvertNode(object node, HashSet<object> active, int depth, ref int visited)
         {
             if (node == null) return null;
+            if (depth > MaxNestingDepth)
+            {
+                throw new InvalidDataException($"YAML nesting depth exceeded maximum allowed depth ({MaxNestingDepth}).");
+            }
+            if (++visited > MaxExpandedNodes)
+            {
+                throw new InvalidDataException($"YAML document exceeded maximum expanded node budget ({MaxExpandedNodes}).");
+            }
             Type t = node.GetType();
-            if (t == mappingType)
-            {
-                IEnumerable children = getMappingChildren(node);
-                int cap = children is ICollection col ? col.Count : 8;
-                var dict = new OrderedDictionary(cap, StringComparer.OrdinalIgnoreCase);
-                foreach (object pair in children)
-                {
-                    object keyNode = getPairKey(pair);
-                    string key = keyNode.GetType() == scalarType ? (getScalarValue(keyNode) ?? string.Empty) : keyNode.ToString();
-                    dict[key] = ConvertNode(getPairValue(pair));
-                }
-                return dict;
-            }
-            if (t == sequenceType)
-            {
-                IList children = getSequenceChildren(node);
-                int count = children.Count;
-                if (count == 0) return Array.Empty<object>();
-                object[] items = new object[count];
-                for (int i = 0; i < count; i++) items[i] = ConvertNode(children[i]);
-                return items;
-            }
             if (t == scalarType)
             {
                 return ConvertScalar(node);
             }
-            return null;
+            if (!active.Add(node))
+            {
+                throw new InvalidDataException("Cyclic YAML alias detected.");
+            }
+            try
+            {
+                if (t == mappingType)
+                {
+                    IEnumerable children = getMappingChildren(node);
+                    int cap = children is ICollection col ? col.Count : 8;
+                    var dict = new OrderedDictionary(cap, StringComparer.OrdinalIgnoreCase);
+                    foreach (object pair in children)
+                    {
+                        object keyNode = getPairKey(pair);
+                        string key = keyNode.GetType() == scalarType ? (getScalarValue(keyNode) ?? string.Empty) : keyNode.ToString();
+                        dict[key] = ConvertNode(getPairValue(pair), active, depth + 1, ref visited);
+                    }
+                    return dict;
+                }
+                if (t == sequenceType)
+                {
+                    IList children = getSequenceChildren(node);
+                    int count = children.Count;
+                    if (count == 0) return Array.Empty<object>();
+                    object[] items = new object[count];
+                    for (int i = 0; i < count; i++) items[i] = ConvertNode(children[i], active, depth + 1, ref visited);
+                    return items;
+                }
+                return null;
+            }
+            finally
+            {
+                active.Remove(node);
+            }
         }
 
         private static object ConvertScalar(object node)

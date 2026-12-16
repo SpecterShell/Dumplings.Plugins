@@ -279,7 +279,9 @@ function Get-DumplingsTaskUpdate {
       CheckedVersion  = [string]$Candidate.Version
       CheckedUrls     = [string[]]@(foreach ($Entry in $Candidate.Installer) { [string]$Entry.InstallerUrl })
       CheckedTracking = $CheckedTracking
-      TrackingOwner   = $Tracked ? $Owner : $null
+      TrackingOwner          = $Tracked ? $Owner : $null
+      RecordCheck            = $RecordCheck.IsPresent
+      RecordCheckFromContext = $RecordCheck.IsPresent -and (-not $PSBoundParameters.ContainsKey('CurrentState') -or [object]::ReferenceEquals($CurrentState, $Context.CurrentState))
     } -Force -ErrorAction Stop
     if ($Context -is [Collections.IDictionary]) {
       $Context['PendingTaskUpdate'] = $Result

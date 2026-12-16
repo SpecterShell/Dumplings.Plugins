@@ -95,7 +95,7 @@ Describe 'Installer family sibling layout' {
       $Descriptor.ContainsKey($Key) | Should -BeTrue -Because "$Owner requires $Key"
     }
     foreach ($Key in $Descriptor.Keys) {
-      $Key | Should -BeIn @('Id', 'Version', 'Description', 'License', 'PowerShellVersion', 'Dependencies', 'Modules', 'Initialize', 'Runtime', 'Defaults', 'ConfigSchema', 'Hooks')
+      $Key | Should -BeIn @('Id', 'Version', 'Description', 'License', 'PowerShellVersion', 'Dependencies', 'Modules', 'Initialize', 'Runtime', 'Defaults', 'ConfigSchema', 'Activation')
     }
     foreach ($Module in $Descriptor.Modules) {
       (Join-Path $Directory $Module) | Should -Exist

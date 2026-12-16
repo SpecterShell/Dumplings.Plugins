@@ -413,3 +413,272 @@ Describe 'Package-wide supersession of Ice metadata PRs' -Tag Unit {
     (Select-WinGetPullRequestForClosure -PullRequest $Requests -ExcludedNumber 4).number | Should -Be @(1, 2, 3)
   }
 }
+
+Describe 'Add-WinGetManifestTopLevelField schema-ordered splice' -Tag Unit, Offline {
+  It 'inserts locale fields in schema order after preceding keys and preserves comments, quoting, CRLF, and emoji' {
+    $Schema = Get-WinGetManifestSchema -ManifestType defaultLocale -ManifestVersion '1.12.0'
+    $Raw = @(
+      '# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.12.0.schema.json'
+      'PackageIdentifier: Contoso.App'
+      'PackageVersion: 1.0.0'
+      'PackageLocale: en-US'
+      'Publisher: Contoso'
+      "PackageName: 'App'"
+      'License: MIT'
+      "ShortDescription: Hello `u{4e16}`u{754c} `u{1F680}"
+      '# footer comment'
+      'ManifestType: defaultLocale'
+      'ManifestVersion: 1.12.0'
+      ''
+    ) -join "`r`n"
+
+    # Deliberately pass ReleaseNotesUrl before ReleaseNotes to confirm schema order sorting.
+    $Patched = Add-WinGetManifestTopLevelField -Content $Raw -Schema $Schema -Fields ([ordered]@{
+        ReleaseNotesUrl = 'https://contoso.example/releases/1.0.0'
+        ReleaseNotes    = "Line 1`nLine 2"
+      })
+    $Patched | Should -Not -BeNullOrEmpty
+    $Patched.IndexOf('PackageIdentifier:') | Should -BeLessThan $Patched.IndexOf('ShortDescription:')
+    $Patched.IndexOf('ShortDescription:') | Should -BeLessThan $Patched.IndexOf('ReleaseNotes:')
+    $Patched.IndexOf('ReleaseNotes:') | Should -BeLessThan $Patched.IndexOf('ReleaseNotesUrl:')
+    $Patched.IndexOf('ReleaseNotesUrl:') | Should -BeLessThan $Patched.IndexOf('ManifestType:')
+    $Patched | Should -Match '# yaml-language-server:'
+    $Patched | Should -Match "PackageName: 'App'"
+    $Patched | Should -Match "Hello `u{4e16}`u{754c} `u{1F680}"
+    $Patched | Should -Match "`r`n"
+    $Patched.Replace("`r`n", '') | Should -Not -Match "`n"
+  }
+
+  It 'places ReleaseNotes before existing ReleaseNotesUrl and ReleaseNotesUrl after existing ReleaseNotes' {
+    $Schema = Get-WinGetManifestSchema -ManifestType locale -ManifestVersion '1.12.0'
+    $WithUrl = @(
+      'PackageIdentifier: Contoso.App'
+      'PackageVersion: 1.0.0'
+      'PackageLocale: en-US'
+      'ReleaseNotesUrl: https://contoso.example/notes'
+      'ManifestType: locale'
+      'ManifestVersion: 1.12.0'
+      ''
+    ) -join "`n"
+    $AddedNotes = Add-WinGetManifestTopLevelField -Content $WithUrl -Schema $Schema -Fields ([ordered]@{ ReleaseNotes = 'Fixed crash' })
+    $AddedNotes.IndexOf('PackageLocale:') | Should -BeLessThan $AddedNotes.IndexOf('ReleaseNotes:')
+    $AddedNotes.IndexOf('ReleaseNotes:') | Should -BeLessThan $AddedNotes.IndexOf('ReleaseNotesUrl:')
+
+    $WithNotes = @(
+      'PackageIdentifier: Contoso.App'
+      'PackageVersion: 1.0.0'
+      'PackageLocale: en-US'
+      'ReleaseNotes: Fixed crash'
+      'ManifestType: locale'
+      'ManifestVersion: 1.12.0'
+      ''
+    ) -join "`n"
+    $AddedUrl = Add-WinGetManifestTopLevelField -Content $WithNotes -Schema $Schema -Fields ([ordered]@{ ReleaseNotesUrl = 'https://contoso.example/notes' })
+    $AddedUrl.IndexOf('ReleaseNotes:') | Should -BeLessThan $AddedUrl.IndexOf('ReleaseNotesUrl:')
+    $AddedUrl.IndexOf('ReleaseNotesUrl:') | Should -BeLessThan $AddedUrl.IndexOf('ManifestType:')
+  }
+
+  It 'inserts installer ReleaseDate after UpgradeBehavior and before Installers' {
+    $Schema = Get-WinGetManifestSchema -ManifestType installer -ManifestVersion '1.12.0'
+    $Raw = @(
+      'PackageIdentifier: Contoso.App'
+      'PackageVersion: 1.0.0'
+      'UpgradeBehavior: install'
+      'Installers:'
+      '- Architecture: x64'
+      '  InstallerUrl: https://contoso.example/app.exe'
+      "  InstallerSha256: $('A' * 64)"
+      'ManifestType: installer'
+      'ManifestVersion: 1.12.0'
+      ''
+    ) -join "`n"
+    $Patched = Add-WinGetManifestTopLevelField -Content $Raw -Schema $Schema -Fields ([ordered]@{ ReleaseDate = '2026-12-16' })
+    $Patched | Should -Not -BeNullOrEmpty
+    $Patched.IndexOf('UpgradeBehavior:') | Should -BeLessThan $Patched.IndexOf('ReleaseDate:')
+    $Patched.IndexOf('ReleaseDate:') | Should -BeLessThan $Patched.IndexOf('Installers:')
+  }
+
+  It 'preserves a leading UTF-8 BOM without shifting offsets' {
+    $Schema = Get-WinGetManifestSchema -ManifestType defaultLocale -ManifestVersion '1.12.0'
+    $Raw = ([char]0xFEFF) + (@(
+        '# header comment'
+        'PackageIdentifier: Contoso.App'
+        'PackageVersion: 1.0.0'
+        'PackageLocale: en-US'
+        'ManifestType: defaultLocale'
+        'ManifestVersion: 1.12.0'
+        ''
+      ) -join "`r`n")
+    $Patched = Add-WinGetManifestTopLevelField -Content $Raw -Schema $Schema -Fields ([ordered]@{ ReleaseNotes = 'BOM safe' })
+    $Patched | Should -Not -BeNullOrEmpty
+    $Patched[0] | Should -Be ([char]0xFEFF)
+    $Patched.IndexOf('PackageLocale:') | Should -BeLessThan $Patched.IndexOf('ReleaseNotes:')
+    $Patched.IndexOf('ReleaseNotes:') | Should -BeLessThan $Patched.IndexOf('ManifestType:')
+  }
+
+  It 'rejects tagged duplicate keys, cyclic aliases, trailing CRLF document-end markers, and unterminated block scalar appends' {
+    $Schema = Get-WinGetManifestSchema -ManifestType defaultLocale -ManifestVersion '1.12.0'
+
+    # Tagged key that YamlDotNet would accept alongside an untagged duplicate
+    $Tagged = "PackageIdentifier: Contoso.App`nPackageVersion: 1.0.0`n!!str ReleaseNotes: old`nManifestType: defaultLocale`nManifestVersion: 1.12.0`n"
+    Add-WinGetManifestTopLevelField -Content $Tagged -Schema $Schema -Fields ([ordered]@{ ReleaseNotes = 'new' }) | Should -BeNullOrEmpty
+
+    # Cyclic YAML alias must fail closed without stack overflow
+    $Cyclic = "PackageIdentifier: Contoso.App`nPackageVersion: 1.0.0`nTags: &a [*a]`nManifestType: defaultLocale`nManifestVersion: 1.12.0`n"
+    Add-WinGetManifestTopLevelField -Content $Cyclic -Schema $Schema -Fields ([ordered]@{ ReleaseNotes = 'new' }) | Should -BeNullOrEmpty
+
+    # Trailing CRLF document-end marker when appending after last lower-ranked key
+    $DocEnd = "ManifestType: defaultLocale`r`nManifestVersion: 1.12.0`r`nPackageIdentifier: Contoso.App`r`nPackageVersion: 1.0.0`r`n... # end`r`n"
+    Add-WinGetManifestTopLevelField -Content $DocEnd -Schema $Schema -Fields ([ordered]@{ ReleaseNotes = 'new' }) | Should -BeNullOrEmpty
+
+    # Unterminated block scalar at EOF whose value would gain a trailing newline if appended
+    $Unterminated = "ManifestType: defaultLocale`nManifestVersion: 1.12.0`nPackageIdentifier: Contoso.App`nDescription: |+`n  hello"
+    Add-WinGetManifestTopLevelField -Content $Unterminated -Schema $Schema -Fields ([ordered]@{ ReleaseNotes = 'new' }) | Should -BeNullOrEmpty
+  }
+
+  It 'fails closed as Conflict on unsupported manifest schema versions and tagged installer keys in Ice submission' {
+    $IceDir = Join-Path $TestDrive 'conflict-ice'
+    $null = New-Item -ItemType Directory -Path $IceDir -Force
+    $Ctx = @{ Dry = $false; Config = @{}; Path = $IceDir }
+    $BaseRepo = [ordered]@{
+      UpstreamOwner = 'upstream'; UpstreamName = 'winget-pkgs'; UpstreamBranch = 'main'
+      OriginOwner = 'icebot'; OriginName = 'winget-pkgs'; OriginBranch = 'main'; RootPath = 'manifests'
+    }
+    $Target = [ordered]@{
+      PackageIdentifier = 'Vendor.Product'; PackageVersion = '1.0'; PackageLocale = 'en-US'; SourceVersion = '1.0'; Repository = $BaseRepo
+    }
+    $Item = [ordered]@{ SnapshotId = 1; Target = $Target; PullRequestNumber = 7 }
+
+    $VersionDoc = "PackageIdentifier: Vendor.Product`nPackageVersion: 1.0`nDefaultLocale: en-US`nManifestType: version`nManifestVersion: 1.12.0`n"
+    $BadMajorLocale = "PackageIdentifier: Vendor.Product`nPackageVersion: 1.0`nPackageLocale: en-US`nManifestType: defaultLocale`nManifestVersion: 2.0.0`n"
+    $TaggedInstaller = "PackageIdentifier: Vendor.Product`nPackageVersion: 1.0`nInstallers:`n- Architecture: x64`n  !!str ReleaseDate: 2025-01-01`nManifestType: installer`nManifestVersion: 1.12.0`n"
+
+    Mock Invoke-GitHubApi -ModuleName WinGetGitHubRepo {
+      $Path = ([uri]$Uri).AbsolutePath
+      if ($Path -like '*/pulls/7') {
+        return [pscustomobject]@{
+          number = 7; state = 'open'; merged = $false
+          user = [pscustomobject]@{ login = 'icebot' }
+          base = [pscustomobject]@{ ref = 'main'; repo = [pscustomobject]@{ full_name = 'upstream/winget-pkgs' } }
+          head = [pscustomobject]@{ ref = 'release-1'; sha = ('a' * 40); repo = [pscustomobject]@{ full_name = 'icebot/winget-pkgs'; default_branch = 'main'; permissions = [pscustomobject]@{ push = $true } } }
+        }
+      }
+      if ($Path -like '*/pulls/7/files') {
+        return , @([pscustomobject]@{ filename = 'manifests/v/Vendor/Product/1.0/Vendor.Product.locale.en-US.yaml'; status = 'modified' })
+      }
+      if ($Path -like '*/Vendor.Product.yaml') { return [pscustomobject]@{ content = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($VersionDoc)) } }
+      if ($Path -like '*/Vendor.Product.locale.en-US.yaml') { return [pscustomobject]@{ content = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($BadMajorLocale)) } }
+      if ($Path -like '*/Vendor.Product.installer.yaml') { return [pscustomobject]@{ content = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($TaggedInstaller)) } }
+      throw "Unexpected URI: $Uri"
+    }
+    Mock Invoke-GitHubApi -ModuleName WinGetSubmission { throw 'Should not write on conflict.' }
+    Mock Invoke-RestMethod -ModuleName Network.GitHub { throw 'Unmocked HTTP is forbidden.' }
+
+    Submit-DumplingsIceMetadata -Context $Ctx -Item $Item -Values @{ ReleaseNotes = 'Notes' } | Should -BeExactly 'Conflict'
+    Submit-DumplingsIceMetadata -Context $Ctx -Item $Item -Values @{ ReleaseTime = '2025-01-02' } | Should -BeExactly 'Conflict'
+  }
+
+  It 'ignores unknown trailing YAML keys when computing canonical schema insertion offset' {
+    $Schema = Get-WinGetManifestSchema -ManifestType defaultLocale -ManifestVersion '1.10.0'
+    $Raw = @(
+      'PackageIdentifier: Example.App'
+      'PackageVersion: 1.0.0'
+      'PackageLocale: en-US'
+      'Publisher: Example'
+      'PackageName: Example'
+      'License: MIT'
+      'ShortDescription: Desc'
+      'ReleaseNotesUrl: https://example.test/notes'
+      'ManifestType: defaultLocale'
+      'ManifestVersion: 1.10.0'
+      'XCustomTrailing: keep-me'
+      ''
+    ) -join "`n"
+    $Patched = Add-WinGetManifestTopLevelField -Content $Raw -Schema $Schema -Fields ([ordered]@{ ReleaseNotes = 'Inserted notes' })
+    $Patched | Should -Not -BeNullOrEmpty
+    $NotesPos = $Patched.IndexOf('ReleaseNotes:', [StringComparison]::Ordinal)
+    $UrlPos = $Patched.IndexOf('ReleaseNotesUrl:', [StringComparison]::Ordinal)
+    $VersionPos = $Patched.IndexOf('ManifestVersion:', [StringComparison]::Ordinal)
+    $CustomPos = $Patched.IndexOf('XCustomTrailing:', [StringComparison]::Ordinal)
+    $NotesPos | Should -BeGreaterThan 0
+    $NotesPos | Should -BeLessThan $UrlPos
+    $UrlPos | Should -BeLessThan $VersionPos
+    $VersionPos | Should -BeLessThan $CustomPos
+  }
+
+  It 'rejects unsupported version/locale schema versions and tagged nested installer keys even when no fields are missing' {
+    $SavedPref = $Global:DumplingsPreference
+    try {
+      $Global:DumplingsPreference = @{ Dry = $false; WinGetOriginRepoOwner = 'octo' }
+      Mock Get-WinGetGitHubApiTokenUser -ModuleName WinGetSubmission { @{ login = 'octo' } }
+      Mock Find-WinGetGitHubPullRequest -ModuleName WinGetSubmission { @{ incomplete_results = $false; total_count = 0; items = @() } }
+      Mock Get-WinGetGitHubBranch -ModuleName WinGetSubmission { @{ object = @{ sha = 'a' * 40 } } }
+      Mock Invoke-GitHubApi -ModuleName WinGetSubmission {
+        if ($Uri -like '*/pulls?state=all*') { return @() }
+        throw "Unexpected GitHub call: $Method $Uri"
+      }
+      $Ctx = [pscustomobject]@{ Config = @{ WinGetIdentifier = 'Example.App' } }
+      $BoundRepo = Get-WinGetSubmissionRepository -Config $Ctx.Config -IceBinding
+      $Target = [ordered]@{ PackageIdentifier = 'Example.App'; PackageVersion = '1.0.0'; PackageLocale = 'en-US'; SourceVersion = '1.0.0'; Repository = $BoundRepo }
+      $Item = [ordered]@{ Target = $Target }
+
+      # Case 1: Unsupported version document with supported locale needing insertion
+      $Case1 = @{
+        'manifests/e/Example/App/1.0.0/Example.App.yaml'              = "PackageIdentifier: Example.App`nPackageVersion: 1.0.0`nDefaultLocale: en-US`nManifestType: version`nManifestVersion: 2.0.0`n"
+        'manifests/e/Example/App/1.0.0/Example.App.locale.en-US.yaml' = "PackageIdentifier: Example.App`nPackageVersion: 1.0.0`nPackageLocale: en-US`nPublisher: Example`nPackageName: Example`nLicense: MIT`nShortDescription: Desc`nManifestType: defaultLocale`nManifestVersion: 1.10.0`n"
+      }
+      $Case1Reads = [Collections.Generic.List[string]]::new()
+      Mock Read-WinGetGitHubManifestContent -ModuleName WinGetSubmission {
+        $p = [Uri]::UnescapeDataString(($Uri -split '/contents/')[1].Split('?')[0])
+        $Case1Reads.Add($p)
+        return $Case1[$p]
+      }
+      Submit-DumplingsIceMetadata -Context $Ctx -Item $Item -Values @{ ReleaseNotes = 'New notes' } | Should -BeExactly 'Conflict'
+      $Case1Reads | Should -Contain 'manifests/e/Example/App/1.0.0/Example.App.yaml'
+
+      # Case 2: Unsupported locale already containing matching notes
+      $Case2 = @{
+        'manifests/e/Example/App/1.0.0/Example.App.yaml'              = "PackageIdentifier: Example.App`nPackageVersion: 1.0.0`nDefaultLocale: en-US`nManifestType: version`nManifestVersion: 1.10.0`n"
+        'manifests/e/Example/App/1.0.0/Example.App.locale.en-US.yaml' = "PackageIdentifier: Example.App`nPackageVersion: 1.0.0`nPackageLocale: en-US`nPublisher: Example`nPackageName: Example`nLicense: MIT`nShortDescription: Desc`nReleaseNotes: Same notes`nManifestType: defaultLocale`nManifestVersion: 2.0.0`n"
+      }
+      $Case2Reads = [Collections.Generic.List[string]]::new()
+      Mock Read-WinGetGitHubManifestContent -ModuleName WinGetSubmission {
+        $p = [Uri]::UnescapeDataString(($Uri -split '/contents/')[1].Split('?')[0])
+        $Case2Reads.Add($p)
+        return $Case2[$p]
+      }
+      Submit-DumplingsIceMetadata -Context $Ctx -Item $Item -Values @{ ReleaseNotes = 'Same notes' } | Should -BeExactly 'Conflict'
+      $Case2Reads | Should -Contain 'manifests/e/Example/App/1.0.0/Example.App.locale.en-US.yaml'
+
+      # Case 3: Matching root ReleaseDate with tagged nested installer key
+      $Case3 = @{
+        'manifests/e/Example/App/1.0.0/Example.App.yaml'           = "PackageIdentifier: Example.App`nPackageVersion: 1.0.0`nDefaultLocale: en-US`nManifestType: version`nManifestVersion: 1.10.0`n"
+        'manifests/e/Example/App/1.0.0/Example.App.installer.yaml' = "PackageIdentifier: Example.App`nPackageVersion: 1.0.0`nReleaseDate: 2025-01-02`nInstallers:`n- Architecture: x64`n  InstallerUrl: https://example.test/a.exe`n  !!str ReleaseDate: 2025-01-02`nManifestType: installer`nManifestVersion: 1.10.0`n"
+      }
+      $Case3Reads = [Collections.Generic.List[string]]::new()
+      Mock Read-WinGetGitHubManifestContent -ModuleName WinGetSubmission {
+        $p = [Uri]::UnescapeDataString(($Uri -split '/contents/')[1].Split('?')[0])
+        $Case3Reads.Add($p)
+        return $Case3[$p]
+      }
+      Submit-DumplingsIceMetadata -Context $Ctx -Item $Item -Values @{ ReleaseTime = '2025-01-02' } | Should -BeExactly 'Conflict'
+      $Case3Reads | Should -Contain 'manifests/e/Example/App/1.0.0/Example.App.installer.yaml'
+    } finally {
+      $Global:DumplingsPreference = $SavedPref
+    }
+  }
+
+  It 'rejects cyclic YAML aliases and alias-bomb expansion inside WinGetYamlFast without stack overflow' {
+    $Cyclic = "&a`nPackageIdentifier: Example.App`nSelf: *a`n"
+    { ConvertFrom-WinGetManifestDocumentContent -Content $Cyclic -FileName 'cyclic.yaml' } | Should -Throw '*Cyclic YAML alias*'
+
+    $BombLines = [Collections.Generic.List[string]]::new()
+    $BombLines.Add('a: &a [x, x, x, x, x, x, x, x, x, x]')
+    $BombLines.Add('b: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a, *a]')
+    $BombLines.Add('c: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b, *b]')
+    $BombLines.Add('d: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c, *c]')
+    $BombLines.Add('e: &e [*d, *d, *d, *d, *d, *d, *d, *d, *d, *d]')
+    $BombLines.Add('f: [*e, *e]')
+    { ConvertFrom-WinGetManifestDocumentContent -Content ($BombLines -join "`n") -FileName 'bomb.yaml' } | Should -Throw '*expanded node budget*'
+  }
+}

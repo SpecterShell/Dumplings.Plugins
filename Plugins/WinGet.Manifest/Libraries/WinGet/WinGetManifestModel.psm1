@@ -561,18 +561,37 @@ function ConvertFrom-WinGetMergedManifest {
   )
 
   process {
+    foreach ($IdentityKey in 'PackageIdentifier', 'PackageVersion', 'ManifestVersion') {
+      if ($Manifest[$IdentityKey] -isnot [string] -or [string]::IsNullOrWhiteSpace($Manifest[$IdentityKey])) {
+        throw [System.IO.InvalidDataException]::new("The manifest is missing a valid ${IdentityKey}.")
+      }
+    }
     $ManifestVersion = [string]$Manifest['ManifestVersion']
     $InstallerSchemaVersion = if ((Resolve-WinGetManifestSchemaVersion $ManifestVersion) -ceq '0.1.0') { '1.0.0' } else { $ManifestVersion }
     $InstallerSchema = Get-WinGetManifestSchema -ManifestType installer -ManifestVersion $InstallerSchemaVersion
     $DefaultLocaleSchema = Get-WinGetManifestSchema -ManifestType defaultLocale -ManifestVersion $InstallerSchemaVersion
     $InstallerKeys = @($InstallerSchema['definitions']['Installer']['properties'].Keys)
 
+    if (-not $Manifest.Contains('Installers') -or $null -eq $Manifest['Installers'] -or $Manifest['Installers'] -is [string] -or $Manifest['Installers'] -is [System.Collections.IDictionary]) {
+      throw [System.IO.InvalidDataException]::new('The manifest must contain a non-empty Installers sequence.')
+    }
+    $RawInstallers = @($Manifest['Installers'])
+    if ($RawInstallers.Count -eq 0) {
+      throw [System.IO.InvalidDataException]::new('The manifest must contain a non-empty Installers sequence.')
+    }
+    $InstallerEntries = [System.Collections.Generic.List[System.Collections.IDictionary]]::new($RawInstallers.Count)
+    foreach ($Entry in $RawInstallers) {
+      if ($Entry -isnot [System.Collections.IDictionary]) {
+        throw [System.IO.InvalidDataException]::new('Each Installers entry in the manifest must be a mapping.')
+      }
+      $InstallerEntries.Add($Entry)
+    }
+
     $Defaults = [ordered]@{}
     foreach ($Key in $InstallerKeys) {
       if ($Manifest.Contains($Key)) { $Defaults[$Key] = Copy-Object -Value $Manifest[$Key] }
     }
-    $PhysicalInstallers = @($Manifest['Installers'])
-    $EffectiveInstallers = @(Get-WinGetAuthoredEffectiveInstallers -InstallerDefaults $Defaults -Installers ([System.Collections.IDictionary[]]$PhysicalInstallers) -ManifestVersion $InstallerSchemaVersion)
+    $EffectiveInstallers = @(Get-WinGetAuthoredEffectiveInstallers -InstallerDefaults $Defaults -Installers $InstallerEntries.ToArray() -ManifestVersion $InstallerSchemaVersion)
 
     $DefaultLocalization = [ordered]@{}
     foreach ($Key in $DefaultLocaleSchema['properties'].Keys) {

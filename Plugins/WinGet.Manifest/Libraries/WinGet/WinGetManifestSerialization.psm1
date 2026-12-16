@@ -164,16 +164,17 @@ function ConvertFrom-WinGetManifestDocumentContent {
   )
 
   Import-WinGetYamlFast
+  $ParseContent = if ($Content.Length -gt 0 -and $Content[0] -eq [char]0xFEFF) { $Content.Substring(1) } else { $Content }
   $Data = $null
   $Diagnostics = [System.Collections.Generic.List[object]]::new()
   try {
     $Data = if (([System.Management.Automation.PSTypeName]'Dumplings.WinGet.WinGetYamlFast').Type) {
-      [Dumplings.WinGet.WinGetYamlFast]::ParseOrdered($Content)
+      [Dumplings.WinGet.WinGetYamlFast]::ParseOrdered($ParseContent)
     } else {
-      ConvertFrom-Yaml -Yaml $Content -Ordered
+      ConvertFrom-Yaml -Yaml $ParseContent -Ordered
     }
     if ($Data -isnot [System.Collections.IDictionary]) {
-      throw 'The YAML document root must be a mapping'
+      throw [System.IO.InvalidDataException]::new('The YAML document root must be a mapping')
     }
   } catch {
     $YamlException = $_.Exception
@@ -186,12 +187,12 @@ function ConvertFrom-WinGetManifestDocumentContent {
         Field = ($Id -ceq 'FieldDuplicate' ? $Matches.Key : $null)
         File = $FileName; Line = $Line; Column = $Column
       })
-    if (-not $AllowInvalid) { throw "Failed to parse WinGet manifest '${FileName}': $($YamlException.Message)" }
+    if (-not $AllowInvalid) { throw [System.IO.InvalidDataException]::new("Failed to parse WinGet manifest '${FileName}': $($YamlException.Message)", $YamlException) }
   }
 
   Import-WinGetSerializationFast
   [Nullable[int]]$HeaderLine = $null
-  $HeaderValue = [Dumplings.WinGet.WinGetManifestFast]::ExtractSchemaHeader($Content, [ref]$HeaderLine)
+  $HeaderValue = [Dumplings.WinGet.WinGetManifestFast]::ExtractSchemaHeader($ParseContent, [ref]$HeaderLine)
 
   $TypedData = if ($null -ne $Data) { [Dumplings.WinGet.WinGetManifestFast]::ConvertScalarType($Data, $null) } else { $null }
   return [pscustomobject]@{
@@ -255,39 +256,56 @@ function Assert-WinGetManifestDocumentSet {
   param ([Parameter(Mandatory)]$DocumentSet)
 
   $Documents = @($DocumentSet.Documents)
-  if ($Documents.Count -eq 0) { throw 'The manifest document set is empty' }
+  if ($Documents.Count -eq 0) { throw [System.IO.InvalidDataException]::new('The manifest document set is empty') }
   $ParseFailure = $Documents | Where-Object { @($_.Diagnostics).Count -gt 0 -or $null -eq $_.TypedData } | Select-Object -First 1
-  if ($ParseFailure) { throw "The manifest document '$($ParseFailure.FileName)' could not be parsed" }
+  if ($ParseFailure) { throw [System.IO.InvalidDataException]::new("The manifest document '$($ParseFailure.FileName)' could not be parsed") }
 
   $Types = @($Documents | ForEach-Object { $_.ManifestType })
   if ($Documents.Count -eq 1 -and $Types[0] -ceq 'singleton') { return }
   if ($Documents.Count -eq 1 -and $Types[0] -ceq 'preview') { return }
   if ($Types | Where-Object { $_ -notin @('version', 'installer', 'defaultlocale', 'locale') }) {
-    throw "Unsupported manifest type in document set: $((@($Types | Where-Object { $_ -notin @('version', 'installer', 'defaultlocale', 'locale') }) -join ', '))"
+    throw [System.IO.InvalidDataException]::new("Unsupported manifest type in document set: $((@($Types | Where-Object { $_ -notin @('version', 'installer', 'defaultlocale', 'locale') }) -join ', '))")
   }
   foreach ($RequiredType in @('version', 'installer', 'defaultlocale')) {
     $Count = @($Documents | Where-Object ManifestType -EQ $RequiredType).Count
-    if ($Count -ne 1) { throw "The manifest document set must contain exactly one '${RequiredType}' document; found ${Count}" }
+    if ($Count -ne 1) { throw [System.IO.InvalidDataException]::new("The manifest document set must contain exactly one '${RequiredType}' document; found ${Count}") }
+  }
+
+  foreach ($Document in $Documents) {
+    foreach ($Field in @('PackageIdentifier', 'PackageVersion', 'ManifestVersion')) {
+      $FieldValue = $Document.TypedData[$Field]
+      if ($FieldValue -isnot [string] -or [string]::IsNullOrWhiteSpace($FieldValue)) {
+        throw [System.IO.InvalidDataException]::new("The manifest document '$($Document.FileName)' is missing a valid ${Field}.")
+      }
+    }
   }
 
   $Identity = $Documents[0].TypedData
   foreach ($Document in $Documents | Select-Object -Skip 1) {
     foreach ($Field in @('PackageIdentifier', 'PackageVersion', 'ManifestVersion')) {
-      if ([string]$Document.TypedData[$Field] -cne [string]$Identity[$Field]) {
-        throw "The manifest document '$($Document.FileName)' has an inconsistent ${Field}"
+      if ($Document.TypedData[$Field] -cne $Identity[$Field]) {
+        throw [System.IO.InvalidDataException]::new("The manifest document '$($Document.FileName)' has an inconsistent ${Field}")
       }
     }
   }
 
   $VersionDocument = $Documents | Where-Object ManifestType -EQ version | Select-Object -First 1
   $DefaultLocaleDocument = $Documents | Where-Object ManifestType -EQ defaultlocale | Select-Object -First 1
-  if ([string]$VersionDocument.TypedData['DefaultLocale'] -cne [string]$DefaultLocaleDocument.TypedData['PackageLocale']) {
-    throw 'The version manifest DefaultLocale does not match the default locale manifest PackageLocale'
+  $DefaultLocaleValue = $VersionDocument.TypedData['DefaultLocale']
+  $PackageLocaleValue = $DefaultLocaleDocument.TypedData['PackageLocale']
+  if ($DefaultLocaleValue -isnot [string] -or [string]::IsNullOrWhiteSpace($DefaultLocaleValue) -or
+    $PackageLocaleValue -isnot [string] -or [string]::IsNullOrWhiteSpace($PackageLocaleValue) -or
+    $DefaultLocaleValue -cne $PackageLocaleValue) {
+    throw [System.IO.InvalidDataException]::new('The version manifest DefaultLocale does not match the default locale manifest PackageLocale')
   }
   $LocaleNames = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
   foreach ($Document in $Documents | Where-Object { $_.ManifestType -in @('defaultlocale', 'locale') }) {
-    if (-not $LocaleNames.Add([string]$Document.TypedData['PackageLocale'])) {
-      throw "Duplicate locale manifest: $($Document.TypedData['PackageLocale'])"
+    $LocaleValue = $Document.TypedData['PackageLocale']
+    if ($LocaleValue -isnot [string] -or [string]::IsNullOrWhiteSpace($LocaleValue)) {
+      throw [System.IO.InvalidDataException]::new("The locale manifest '$($Document.FileName)' is missing a valid PackageLocale.")
+    }
+    if (-not $LocaleNames.Add($LocaleValue)) {
+      throw [System.IO.InvalidDataException]::new("Duplicate locale manifest: ${LocaleValue}")
     }
   }
 }
@@ -308,20 +326,40 @@ function ConvertTo-WinGetManifestModelFromDocumentSet {
     return ConvertFrom-WinGetMergedManifest -Manifest $Documents[0].TypedData -SourceFormat Singleton
   }
   if ($Documents.Count -eq 1 -and $Documents[0].ManifestType -ceq 'preview') {
-    throw 'Preview manifests cannot be represented by the authored v1 logical model'
+    throw [System.IO.InvalidDataException]::new('Preview manifests cannot be represented by the authored v1 logical model')
   }
 
   $Version = ($Documents | Where-Object ManifestType -EQ version | Select-Object -First 1).TypedData
   $Installer = ($Documents | Where-Object ManifestType -EQ installer | Select-Object -First 1).TypedData
   $DefaultLocale = ($Documents | Where-Object ManifestType -EQ defaultlocale | Select-Object -First 1).TypedData
+  foreach ($IdentityKey in 'PackageIdentifier', 'PackageVersion', 'ManifestVersion') {
+    if ($Version[$IdentityKey] -isnot [string] -or [string]::IsNullOrWhiteSpace($Version[$IdentityKey])) {
+      throw [System.IO.InvalidDataException]::new("The manifest document set is missing a valid ${IdentityKey}.")
+    }
+  }
   $ManifestVersion = [string]$Version['ManifestVersion']
   $InstallerKeys = Get-WinGetInstallerPropertyCatalog -ManifestVersion $ManifestVersion
+
+  if (-not $Installer.Contains('Installers') -or $null -eq $Installer['Installers'] -or $Installer['Installers'] -is [string] -or $Installer['Installers'] -is [System.Collections.IDictionary]) {
+    throw [System.IO.InvalidDataException]::new('The installer manifest must contain a non-empty Installers sequence.')
+  }
+  $RawInstallers = @($Installer['Installers'])
+  if ($RawInstallers.Count -eq 0) {
+    throw [System.IO.InvalidDataException]::new('The installer manifest must contain a non-empty Installers sequence.')
+  }
+  $InstallerEntries = [System.Collections.Generic.List[System.Collections.IDictionary]]::new($RawInstallers.Count)
+  foreach ($Entry in $RawInstallers) {
+    if ($Entry -isnot [System.Collections.IDictionary]) {
+      throw [System.IO.InvalidDataException]::new('Each Installers entry in the installer manifest must be a mapping.')
+    }
+    $InstallerEntries.Add($Entry)
+  }
 
   $Defaults = [ordered]@{}
   foreach ($Key in $InstallerKeys) {
     if ($Installer.Contains($Key)) { $Defaults[$Key] = Copy-Object -Value $Installer[$Key] }
   }
-  $EffectiveInstallers = @(Get-WinGetAuthoredEffectiveInstallers -InstallerDefaults $Defaults -Installers ([System.Collections.IDictionary[]]@($Installer['Installers'])) -ManifestVersion $ManifestVersion)
+  $EffectiveInstallers = @(Get-WinGetAuthoredEffectiveInstallers -InstallerDefaults $Defaults -Installers $InstallerEntries.ToArray() -ManifestVersion $ManifestVersion)
 
   $DefaultLocalization = [ordered]@{}
   foreach ($Key in $DefaultLocale.Keys) {
@@ -583,4 +621,294 @@ function ConvertTo-WinGetManifestYaml {
   }
 }
 
-Export-ModuleMember -Function ConvertTo-WinGetManifestScalarType, ConvertFrom-WinGetManifestDocumentContent, Get-WinGetManifestDocumentSet, Assert-WinGetManifestDocumentSet, ConvertTo-WinGetManifestModelFromDocumentSet, Read-WinGetManifest, ConvertFrom-WinGetManifestYaml, Format-WinGetManifest, ConvertTo-WinGetManifestDocumentSet, ConvertTo-WinGetManifestYaml
+function Test-WinGetManifestYamlMapping {
+  <#
+  .SYNOPSIS
+    Verify a YamlDotNet mapping node has only untagged, ordinal-unique scalar keys and no merge key.
+  #>
+  [CmdletBinding()]
+  [OutputType([bool])]
+  param (
+    [Parameter(Mandatory)]$Mapping,
+    [switch]$RequireColumnOne,
+    [int]$MaxLength = -1
+  )
+
+  if ($Mapping -isnot [YamlDotNet.RepresentationModel.YamlMappingNode]) { return $false }
+  $Seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+  foreach ($Entry in $Mapping.Children.GetEnumerator()) {
+    $Key = $Entry.Key
+    if ($Key -isnot [YamlDotNet.RepresentationModel.YamlScalarNode]) { return $false }
+    if ($null -eq $Key.Value) { return $false }
+    if (-not $Key.Tag.IsEmpty) { return $false }
+    $Name = [string]$Key.Value
+    if ($Name -ceq '<<') { return $false }
+    if (-not $Seen.Add($Name)) { return $false }
+    if ($RequireColumnOne) {
+      $StartIndex = [long]$Key.Start.Index
+      if ($Key.Start.Column -ne 1 -or $StartIndex -lt 0 -or ($MaxLength -ge 0 -and $StartIndex -gt $MaxLength)) {
+        return $false
+      }
+    }
+  }
+  return $true
+}
+
+function Test-WinGetYamlNodeEqual {
+  param (
+    $Left,
+    $Right,
+    [System.Collections.Generic.HashSet[object]]$ActiveLeft,
+    [System.Collections.Generic.HashSet[object]]$ActiveRight,
+    [System.Collections.Generic.Dictionary[object, System.Collections.Generic.HashSet[object]]]$EqualCache,
+    [int[]]$Budget,
+    [int]$Depth = 0
+  )
+
+  if ($Depth -gt 64) { return $false }
+  if ($Budget[0] -le 0) { return $false }
+  $Budget[0]--
+  if ($null -eq $Left -or $null -eq $Right) { return ($null -eq $Left -and $null -eq $Right) }
+  if ($ActiveLeft.Contains($Left) -or $ActiveRight.Contains($Right)) { return $false }
+  $CachedRights = $null
+  if ($EqualCache.TryGetValue($Left, [ref]$CachedRights) -and $CachedRights.Contains($Right)) { return $true }
+  $null = $ActiveLeft.Add($Left)
+  $null = $ActiveRight.Add($Right)
+  try {
+    $IsEqual = $false
+    if ($Left -is [YamlDotNet.RepresentationModel.YamlScalarNode]) {
+      if ($Right -is [YamlDotNet.RepresentationModel.YamlScalarNode]) {
+        $IsEqual = [string]::Equals($Left.Value, $Right.Value, [System.StringComparison]::Ordinal) -and
+          [string]::Equals($Left.Tag.Value, $Right.Tag.Value, [System.StringComparison]::Ordinal)
+      }
+    } elseif ($Left -is [YamlDotNet.RepresentationModel.YamlSequenceNode]) {
+      if ($Right -is [YamlDotNet.RepresentationModel.YamlSequenceNode] -and $Left.Children.Count -eq $Right.Children.Count) {
+        $IsEqual = $true
+        for ($i = 0; $i -lt $Left.Children.Count; $i++) {
+          if (-not (Test-WinGetYamlNodeEqual -Left $Left.Children[$i] -Right $Right.Children[$i] -ActiveLeft $ActiveLeft -ActiveRight $ActiveRight -EqualCache $EqualCache -Budget $Budget -Depth ($Depth + 1))) {
+            $IsEqual = $false
+            break
+          }
+        }
+      }
+    } elseif ($Left -is [YamlDotNet.RepresentationModel.YamlMappingNode]) {
+      if ($Right -is [YamlDotNet.RepresentationModel.YamlMappingNode] -and $Left.Children.Count -eq $Right.Children.Count) {
+        $RightEntries = @($Right.Children.GetEnumerator())
+        $Matched = [bool[]]::new($RightEntries.Count)
+        $IsEqual = $true
+        foreach ($LeftEntry in $Left.Children.GetEnumerator()) {
+          $Found = $false
+          for ($j = 0; $j -lt $RightEntries.Count; $j++) {
+            if ($Matched[$j]) { continue }
+            if ((Test-WinGetYamlNodeEqual -Left $LeftEntry.Key -Right $RightEntries[$j].Key -ActiveLeft $ActiveLeft -ActiveRight $ActiveRight -EqualCache $EqualCache -Budget $Budget -Depth ($Depth + 1)) -and
+              (Test-WinGetYamlNodeEqual -Left $LeftEntry.Value -Right $RightEntries[$j].Value -ActiveLeft $ActiveLeft -ActiveRight $ActiveRight -EqualCache $EqualCache -Budget $Budget -Depth ($Depth + 1))) {
+              $Matched[$j] = $true
+              $Found = $true
+              break
+            }
+          }
+          if (-not $Found) {
+            $IsEqual = $false
+            break
+          }
+        }
+      }
+    }
+    if ($IsEqual -and ($Left -isnot [YamlDotNet.RepresentationModel.YamlScalarNode])) {
+      if (-not $EqualCache.TryGetValue($Left, [ref]$CachedRights)) {
+        $CachedRights = [System.Collections.Generic.HashSet[object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+        $EqualCache.Add($Left, $CachedRights)
+      }
+      $null = $CachedRights.Add($Right)
+    }
+    return $IsEqual
+  } finally {
+    $null = $ActiveLeft.Remove($Left)
+    $null = $ActiveRight.Remove($Right)
+  }
+}
+
+function Add-WinGetManifestTopLevelField {
+  <#
+  .SYNOPSIS
+    Splice validated top-level fields into a raw WinGet YAML manifest in schema order while preserving comments, quoting, BOM, and unrelated bytes.
+  .PARAMETER Content
+    Raw manifest YAML content.
+  .PARAMETER Schema
+    Expanded WinGet manifest schema whose properties dictionary defines canonical top-level key order.
+  .PARAMETER Fields
+    Dictionary of missing top-level scalar fields to insert.
+  .OUTPUTS
+    Updated YAML content string, or $null if safe fail-closed splicing cannot be guaranteed.
+  #>
+  [CmdletBinding()]
+  [OutputType([string])]
+  param (
+    [Parameter(Mandatory)][string]$Content,
+    [Parameter(Mandatory)][System.Collections.IDictionary]$Schema,
+    [Parameter(Mandatory)][System.Collections.IDictionary]$Fields
+  )
+
+  if (-not $Fields.Count) { return $Content }
+  if (-not ('YamlDotNet.RepresentationModel.YamlStream' -as [type])) {
+    Import-Module powershell-yaml -ErrorAction Stop
+  }
+
+  $HasBom = $Content.Length -gt 0 -and $Content[0] -eq [char]0xFEFF
+  $Body = if ($HasBom) { $Content.Substring(1) } else { $Content }
+
+  $Stream = [YamlDotNet.RepresentationModel.YamlStream]::new()
+  $Reader = [IO.StringReader]::new($Body)
+  try { $Stream.Load($Reader) }
+  catch [YamlDotNet.Core.YamlException] { return $null }
+  finally { $Reader.Dispose() }
+  if ($Stream.Documents.Count -ne 1 -or $Stream.Documents[0].RootNode -isnot [YamlDotNet.RepresentationModel.YamlMappingNode]) {
+    return $null
+  }
+  $Root = $Stream.Documents[0].RootNode
+  if ($Root.Style -ne 'Block' -or -not (Test-WinGetManifestYamlMapping -Mapping $Root -RequireColumnOne -MaxLength $Body.Length)) {
+    return $null
+  }
+
+  $Properties = $Schema['properties']
+  if ($Properties -isnot [System.Collections.IDictionary]) { return $null }
+  $SchemaOrder = [System.Collections.Generic.Dictionary[string, int]]::new([System.StringComparer]::Ordinal)
+  $OrderIndex = 0
+  foreach ($PropKey in $Properties.psbase.Keys) {
+    $KeyText = [string]$PropKey
+    if (-not $SchemaOrder.ContainsKey($KeyText)) {
+      $SchemaOrder.Add($KeyText, $OrderIndex)
+      $OrderIndex++
+    }
+  }
+
+  $ExistingByName = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::Ordinal)
+  $ExistingKeys = [System.Collections.Generic.List[object]]::new()
+  foreach ($Entry in $Root.Children.GetEnumerator()) {
+    $Name = [string]$Entry.Key.Value
+    $ExistingByName.Add($Name, $Entry.Value)
+    $Rank = -1
+    if (-not $SchemaOrder.TryGetValue($Name, [ref]$Rank)) { $Rank = -1 }
+    $ExistingKeys.Add([pscustomobject]@{
+        Name        = $Name
+        StartIndex  = [int]$Entry.Key.Start.Index
+        SchemaIndex = $Rank
+      })
+  }
+  if (-not $ExistingKeys.Count) { return $null }
+  $SortedExisting = @($ExistingKeys | Sort-Object -Property StartIndex)
+
+  $PendingFields = [System.Collections.Generic.List[object]]::new()
+  foreach ($FieldKey in $Fields.psbase.Keys) {
+    $FieldName = [string]$FieldKey
+    $FieldRank = -1
+    if (-not $SchemaOrder.TryGetValue($FieldName, [ref]$FieldRank) -or $ExistingByName.ContainsKey($FieldName)) {
+      return $null
+    }
+    $PendingFields.Add([pscustomobject]@{
+        Name        = $FieldName
+        Value       = $Fields[$FieldKey]
+        SchemaIndex = $FieldRank
+      })
+  }
+  $OrderedPending = @($PendingFields | Sort-Object -Property SchemaIndex)
+
+  # Group missing fields by insertion offset. Preserve authored key order and place
+  # each new field immediately after the last existing key with a lower schema rank
+  # (before the next top-level key in document order, or appended at EOF).
+  $GroupsByOffset = [System.Collections.Generic.Dictionary[int, System.Collections.Specialized.OrderedDictionary]]::new()
+  foreach ($Item in $OrderedPending) {
+    $LastBefore = -1
+    for ($i = 0; $i -lt $SortedExisting.Count; $i++) {
+      if ($SortedExisting[$i].SchemaIndex -ge 0 -and $SortedExisting[$i].SchemaIndex -lt $Item.SchemaIndex) {
+        $LastBefore = $i
+      }
+    }
+    $Offset = if ($LastBefore -ge 0) {
+      if ($LastBefore + 1 -lt $SortedExisting.Count) { $SortedExisting[$LastBefore + 1].StartIndex }
+      else { $Body.Length }
+    } else {
+      $SortedExisting[0].StartIndex
+    }
+    $Group = $null
+    if (-not $GroupsByOffset.TryGetValue($Offset, [ref]$Group)) {
+      $Group = [ordered]@{}
+      $GroupsByOffset.Add($Offset, $Group)
+    }
+    $Group[$Item.Name] = $Item.Value
+  }
+
+  if ($GroupsByOffset.ContainsKey($Body.Length)) {
+    $Tail = $Body.Substring($SortedExisting[-1].StartIndex)
+    if ($Tail -cmatch '(?m)^\.\.\.[ \t]*(?:#.*)?\r?$') {
+      return $null
+    }
+  }
+
+  $NewLine = $Body.Contains("`r`n") ? "`r`n" : "`n"
+  $NewBody = $Body
+  foreach ($Offset in @($GroupsByOffset.Keys | Sort-Object -Descending)) {
+    $Group = $GroupsByOffset[$Offset]
+    $Block = (ConvertTo-Yaml -Data $Group -Options DisableAliases).ReplaceLineEndings($NewLine)
+    if (-not $Block.EndsWith($NewLine, [System.StringComparison]::Ordinal)) {
+      $Block += $NewLine
+    }
+    if ($Offset -eq $NewBody.Length) {
+      $Separator = if ($NewBody.Length -gt 0 -and -not $NewBody.EndsWith("`n", [System.StringComparison]::Ordinal)) { $NewLine } else { '' }
+      $NewBody = $NewBody + $Separator + $Block
+    } else {
+      $NewBody = $NewBody.Insert($Offset, $Block)
+    }
+  }
+
+  # Fail closed: re-parse the spliced YAML and verify every existing value survived
+  # intact (catching unterminated block-scalar append shifts and cyclic aliases) and
+  # every inserted scalar parsed to the exact requested value.
+  $PostStream = [YamlDotNet.RepresentationModel.YamlStream]::new()
+  $PostReader = [IO.StringReader]::new($NewBody)
+  try { $PostStream.Load($PostReader) }
+  catch [YamlDotNet.Core.YamlException] { return $null }
+  finally { $PostReader.Dispose() }
+  if ($PostStream.Documents.Count -ne 1 -or $PostStream.Documents[0].RootNode -isnot [YamlDotNet.RepresentationModel.YamlMappingNode]) {
+    return $null
+  }
+  $PostRoot = $PostStream.Documents[0].RootNode
+  if (-not (Test-WinGetManifestYamlMapping -Mapping $PostRoot -RequireColumnOne -MaxLength $NewBody.Length)) {
+    return $null
+  }
+  if ($PostRoot.Children.Count -ne ($ExistingByName.Count + $Fields.Count)) {
+    return $null
+  }
+
+  $PostByName = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::Ordinal)
+  foreach ($Entry in $PostRoot.Children.GetEnumerator()) {
+    $PostByName.Add([string]$Entry.Key.Value, $Entry.Value)
+  }
+
+  $RefComparer = [System.Collections.Generic.ReferenceEqualityComparer]::Instance
+  $EqualCache = [System.Collections.Generic.Dictionary[object, System.Collections.Generic.HashSet[object]]]::new($RefComparer)
+  $Budget = [int[]]@(100000)
+  foreach ($OrigEntry in $ExistingByName.GetEnumerator()) {
+    $PostValue = $null
+    if (-not $PostByName.TryGetValue($OrigEntry.Key, [ref]$PostValue)) { return $null }
+    $ActiveLeft = [System.Collections.Generic.HashSet[object]]::new($RefComparer)
+    $ActiveRight = [System.Collections.Generic.HashSet[object]]::new($RefComparer)
+    if (-not (Test-WinGetYamlNodeEqual -Left $OrigEntry.Value -Right $PostValue -ActiveLeft $ActiveLeft -ActiveRight $ActiveRight -EqualCache $EqualCache -Budget $Budget)) {
+      return $null
+    }
+  }
+  foreach ($FieldKey in $Fields.psbase.Keys) {
+    $FieldName = [string]$FieldKey
+    $PostValue = $null
+    if (-not $PostByName.TryGetValue($FieldName, [ref]$PostValue)) { return $null }
+    if ($PostValue -isnot [YamlDotNet.RepresentationModel.YamlScalarNode]) { return $null }
+    if (([string]$PostValue.Value).ReplaceLineEndings("`n") -cne ([string]$Fields[$FieldKey]).ReplaceLineEndings("`n")) {
+      return $null
+    }
+  }
+
+  if ($HasBom) { return ([char]0xFEFF + $NewBody) }
+  return $NewBody
+}
+
+Export-ModuleMember -Function ConvertTo-WinGetManifestScalarType, ConvertFrom-WinGetManifestDocumentContent, Get-WinGetManifestDocumentSet, Assert-WinGetManifestDocumentSet, ConvertTo-WinGetManifestModelFromDocumentSet, Read-WinGetManifest, ConvertFrom-WinGetManifestYaml, Format-WinGetManifest, ConvertTo-WinGetManifestDocumentSet, ConvertTo-WinGetManifestYaml, Test-WinGetManifestYamlMapping, Add-WinGetManifestTopLevelField

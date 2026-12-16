@@ -8,7 +8,7 @@ The [layout guide](../docs/plugin-layout.md) defines the fields and directory co
 
 Register the store in `Preset.yaml`, then select plugins by name. Core resolves their `Dependencies` before importing their declared command modules. Copying a store into `Modules` does not activate it.
 
-`Modules` lists implementation modules in import order. `Initialize.ps1` provides explicit runspace setup where needed. `Runtime.ps1` supplies service behavior, with defaults and schema validation in separate files. Lifecycle phases must be listed in `Hooks`. Keep public commands in one implementation module so help and completion remain intact. Heavy optional plugins (41 `Installer.*` and `Source.*` owners) set `Activation = 'Lazy'` so workers defer loading their `Modules` until first use.
+`Modules` lists implementation modules in import order. `Initialize.ps1` provides explicit runspace setup where needed. `Runtime.ps1` supplies service behavior and Cordis lifecycle hooks (`$Context.On(...)`), with defaults and schema validation in separate files. Keep public commands in one implementation module so help and completion remain intact. Heavy optional plugins (41 `Installer.*` and `Source.*` owners) set `Activation = 'Lazy'` so workers defer loading their `Modules` until first use.
 
 From a Dumplings host, export selected owners and their dependencies to a new directory:
 
