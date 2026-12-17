@@ -47,6 +47,25 @@ Without `BlockingAuthors`, other authors block submission. An empty array permit
 
 Before opening a new PR, publication checks the latest destination for the complete plan. If every addition already matches and every deletion is absent, it returns `Unchanged`. A failed comparison warns and continues. PR creation retains its configured implicit retries and reconciles an already-created PR as the result.
 
+## PR body customization and hooks
+
+Configure attribution templates and character limits per publication instance under `PullRequestBody`:
+
+```yaml
+PullRequestBody:
+  Template: null
+  ActionsTemplate: "Automated by [🥟 {{RepositoryOwner}}/Dumplings](https://github.com/{{RepositoryOwner}}/Dumplings) in workflow run [#{{RunNumber}}](https://github.com/{{RepositoryOwner}}/Dumplings/actions/runs/{{RunId}})."
+  LocalTemplate: "Created by [🥟 Dumplings](https://github.com/{{OriginOwner}}/Dumplings)."
+  MaxLength: 65536
+  OverflowBehavior: Truncate
+  SectionSeparator: "\n\n"
+```
+
+- `Template` overrides both Actions and Local defaults when non-null (`Template: ""` suppresses default attribution). `ActionsTemplate` and `LocalTemplate` override only their respective environments.
+- Supported placeholders (single-pass substitution, validated at activation across all configured templates): `{{RepositoryOwner}}`, `{{RunNumber}}`, `{{RunId}}`, `{{OriginOwner}}`, `{{PublicationId}}`, `{{PackageIdentifier}}`, `{{PackageVersion}}`, `{{SourceVersion}}`, `{{Title}}`, `{{Kind}}`, `{{ActionShape}}`. Escape literal double braces as `\{{` / `\}}`; stray or unknown `{{...}}` sequences fail activation.
+- `MaxLength` accepts integers `128..65536` (default `65536`) measured in Unicode scalar values (runes), matching GitHub's PR body limit. Under `OverflowBehavior: Truncate` (default), required sections (`<!-- dumplings:ice-metadata -->`, attribution, `Reference manifests:`, and `Required = $true` plugin sections) are preserved intact and optional plugin sections are truncated on rune boundaries (never splitting surrogate pairs) or omitted with a warning; required sections exceeding `MaxLength` always fail. `OverflowBehavior: Throw` rejects any overflow.
+- Cordis plugins registered in the **same worker realm** as the selected `WinGet.Publication` instance can contribute via `$Context.On('winget:pull-request-body', { param($Payload) $Payload.Sections.Add(...) })` using a string or dictionary `{ Id; Content; Priority; Position; Required }` (`Position`: `Before` or `After`, default `After`; sorted by `Priority`, then registration order). Composition runs once per newly prepared PR action (Primary, Removal, or Ice follow-up PR; never for Commit mode, already-matched primaries, in-place title updates, or journal replays), persists the exact body as `BodyBase64` in `PendingPublicationPlans` / Ice `Attempt.BodyBase64`, and replays it verbatim on retry. A disposed publication runtime fails visibly rather than silently dropping contributors. If a contributor throws before `Prepared` is persisted, operators can retry with `-Force` (which also bypasses ordinary blocking-PR checks) or recover an advance-recorded `-RecoverableSubmission` intent on eligible version bumps.
+
 ## Version removal
 
 `RemoveLastVersion: true` requires removal of the complete published baseline version. `false` disables automatic removal. When omitted, a reused installer URL across different versions infers removal from pinned destination manifests, never from an uncommitted local draft. Explicit-removal failures stop before branch creation. Inferred-removal failures warn and publish without deletion. Verified deletions and candidate manifests share one commit. Removal already present in a trusted reference is preserved and rechecked against the destination. Conflicting removals are rejected without combining them. Recovery identifies the full plan, including deletions.

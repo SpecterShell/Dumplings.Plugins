@@ -1040,6 +1040,7 @@ function New-WinGetGitHubPullRequest {
     [Parameter(Mandatory, HelpMessage = 'The title of the pull request')]
     [string]$Title,
     [Parameter(Mandatory, HelpMessage = 'The body content of the pull request')]
+    [AllowEmptyString()]
     [string]$Body,
     [Parameter(Mandatory, HelpMessage = 'The head branch of the pull request (format: "branch" or "owner:branch")')]
     [string]$Head,

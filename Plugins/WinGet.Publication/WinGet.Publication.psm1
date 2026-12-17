@@ -1,6 +1,7 @@
 ﻿# SPDX-License-Identifier: Apache-2.0
 #Requires -Version 7.6
 
+Import-Module (Join-Path $PSScriptRoot 'Libraries/WinGetPublicationBody.psm1') -Scope Local
 Import-Module (Join-Path $PSScriptRoot 'Libraries/WinGetPublicationManifest.psm1') -Scope Local
 Import-Module (Join-Path $PSScriptRoot 'Libraries/WinGetPublicationPolicy.psm1') -Scope Local
 Import-Module (Join-Path $PSScriptRoot 'Libraries/WinGetPublicationReference.psm1') -Scope Local
@@ -60,8 +61,8 @@ function New-WinGetManifestPublicationDefinition {
     }
     Apply    = {
       param($Context, $Config)
-      foreach ($Key in $Config.Keys) {
-        if ($Key -cnotin 'Mode', 'Branch', 'BaseRef', 'ForkBaseRef', 'ManifestVersion', 'PendingPackage', 'ExistingPackage', 'BlockingAuthors', 'RemoveLastVersion', 'CloseOldPullRequests', 'MaxRollbackRemovalPullRequests') { throw "Unknown publication setting '$Key'." }
+      foreach ($Key in $Config.psbase.Keys) {
+        if ($Key -cnotin 'Mode', 'Branch', 'BaseRef', 'ForkBaseRef', 'ManifestVersion', 'PendingPackage', 'ExistingPackage', 'BlockingAuthors', 'RemoveLastVersion', 'CloseOldPullRequests', 'MaxRollbackRemovalPullRequests', 'PullRequestBody') { throw "Unknown publication setting '$Key'." }
       }
       if ($Config['Mode'] -cnotin 'Commit', 'PullRequest') { throw 'Publication Mode must be Commit or PullRequest.' }
       if ($Config['Mode'] -ceq 'Commit' -and [string]::IsNullOrWhiteSpace($Config['Branch'])) { throw 'Commit publication requires Branch.' }
@@ -80,7 +81,7 @@ function New-WinGetManifestPublicationDefinition {
       }
       $Context.Provide('winget.manifest.publication', [pscustomobject]@{
           Id = $Context.Id; Config = $Config; ManifestPath = $ManifestPath; Descriptor = $WriterDesc
-          Reader = $Context.Services['read']; Writer = $WriterSvc; PullRequest = $PrSvc
+          Reader = $Context.Services['read']; Writer = $WriterSvc; PullRequest = $PrSvc; Runtime = $Context
         })
     }
   }
@@ -394,28 +395,6 @@ function Get-WinGetPublicationTitle {
   return "${CommitType}: ${Identifier} version ${Version}${Suffix}"
 }
 
-function Get-WinGetPublicationPullRequestBody {
-  param (
-    [AllowNull()][Collections.IDictionary]$Writer,
-    [AllowNull()]$Reference
-  )
-
-  $OriginOwner = if ($Writer -is [Collections.IDictionary] -and (Test-WinGetPubKey $Writer 'Owner') -and -not [string]::IsNullOrWhiteSpace([string]$Writer['Owner'])) {
-    [string]$Writer['Owner']
-  } else {
-    'SpecterShell'
-  }
-  $Body = if (Test-Path -Path 'Env:\GITHUB_ACTIONS') {
-    "Automated by [🥟 ${Env:GITHUB_REPOSITORY_OWNER}/Dumplings](https://github.com/${Env:GITHUB_REPOSITORY_OWNER}/Dumplings) in workflow run [#${Env:GITHUB_RUN_NUMBER}](https://github.com/${Env:GITHUB_REPOSITORY_OWNER}/Dumplings/actions/runs/${Env:GITHUB_RUN_ID})."
-  } else {
-    "Created by [🥟 Dumplings](https://github.com/${OriginOwner}/Dumplings)."
-  }
-  if ($null -ne $Reference -and $Reference.PullRequest) {
-    $Body += "`n`nReference manifests: $($Reference.PullRequest.html_url), version $($Reference.PackageVersion), commit $($Reference.HeadSha). The referenced PR remains open."
-  }
-  return $Body
-}
-
 function Invoke-WinGetBranchPlanAction {
   param (
     [Parameter(Mandatory)]$Publication,
@@ -428,7 +407,7 @@ function Invoke-WinGetBranchPlanAction {
     [AllowNull()][string]$PlanKey,
     [AllowNull()][Collections.IDictionary]$PendingPlan,
     [AllowEmptyCollection()][object[]]$CloseCandidates = @(),
-    [scriptblock]$Logger = { param($Message, $Level) Write-Verbose "[$Level] $Message" },
+    [scriptblock]$Logger = { param($Message, $Level) if ($Level -ceq 'Warning') { Write-Warning $Message } else { Write-Verbose "[$Level] $Message" } },
     [switch]$PersistReceipt
   )
 
@@ -546,12 +525,25 @@ function Invoke-WinGetBranchPlanAction {
   Save-WinGetPublicationStateAtomically -Task $Task -Receipt $(if ($PersistReceipt) { $Receipt }) -PlanKey $PlanKey -PendingPlan $PendingPlan
 
   $Title = if (-not [string]::IsNullOrWhiteSpace($Message)) { $Message } else { "$($Receipt.PackageIdentifier) version $($Receipt.PackageVersion)" }
-  $Body = if ((Test-WinGetPubKey $ActionRecord 'Body') -and -not [string]::IsNullOrWhiteSpace([string]$ActionRecord['Body'])) {
+  $HasSavedBodyBase64 = (Test-WinGetPubKey $ActionRecord 'BodyBase64') -and $null -ne $ActionRecord['BodyBase64']
+  $HasSavedBody = $HasSavedBodyBase64 -or ((Test-WinGetPubKey $ActionRecord 'Body') -and $null -ne $ActionRecord['Body'])
+  $Body = if ($HasSavedBodyBase64) {
+    ConvertFrom-WinGetPublicationBodyBase64 -BodyBase64 ([string]$ActionRecord['BodyBase64'])
+  } elseif ($HasSavedBody) {
     [string]$ActionRecord['Body']
   } else {
-    Get-WinGetPublicationPullRequestBody -Writer $Writer
+    # Hook-free deterministic fallback only for legacy saved plans missing Body/BodyBase64.
+    # Persist BodyBase64 BEFORE OpenPullRequest so subsequent retries replay the exact fallback verbatim.
+    $FallbackKind = if ([string]$ActionRecord['Shape'] -ceq 'Remove') { 'Removal' } else { 'Primary' }
+    $ComputedFallback = Get-WinGetPublicationPullRequestBody -Publication $Publication -Writer $Writer -Task $Task -Receipt $Receipt -Kind $FallbackKind -ActionShape ([string]$ActionRecord['Shape']) -Identifier ([string]$Receipt.PackageIdentifier) -Version ([string]$Receipt.PackageVersion) -SourceVersion ([string]$Receipt.SourceVersion) -Title $Title -SkipHooks -Logger $Logger
+    $ActionRecord['BodyBase64'] = ConvertTo-WinGetPublicationBodyBase64 -Body $ComputedFallback
+    if (-not [string]::IsNullOrWhiteSpace($PlanKey) -and $null -ne $PendingPlan) {
+      Save-WinGetPublicationStateAtomically -Task $Task -PlanKey $PlanKey -PendingPlan $PendingPlan
+    }
+    $HasSavedBody = $true
+    $ComputedFallback
   }
-  $Result = Complete-WinGetPublicationPullRequest -Publication $Publication -Receipt $Receipt -Title $Title -Body $Body
+  $Result = Complete-WinGetPublicationPullRequest -Publication $Publication -Receipt $Receipt -Title $Title -Body $Body -VerbatimSaved:$HasSavedBody
   $ActionRecord['Status'] = $Result.Status
   $ActionRecord['PullRequestNumber'] = $Result.PullRequestNumber
   $ActionRecord['PullRequestUrl'] = $Result.PullRequestUrl
@@ -609,7 +601,7 @@ function Invoke-WinGetManifestPublication {
     [string]$OutputPath,
     [switch]$SkipInstallerAnalysis,
     [switch]$IsRecovery,
-    [scriptblock]$Logger = { param($Message, $Level) Write-Verbose "[$Level] $Message" }
+    [scriptblock]$Logger = { param($Message, $Level) if ($Level -ceq 'Warning') { Write-Warning $Message } else { Write-Verbose "[$Level] $Message" } }
   )
 
   $TaskCfg = Get-WinGetPubField $Task 'Config'
@@ -1202,7 +1194,10 @@ function Invoke-WinGetManifestPublication {
   else { "dumplings/$Identifier-$Version-" + $Receipt.PlanHash.Substring(0, 16) }
 
   $PlanActions = [Collections.Generic.List[object]]::new()
-  $PrimaryBody = Get-WinGetPublicationPullRequestBody -Writer $Writer -Reference $Reference
+  # Compose PR body only for newly prepared PR actions (never for Commit mode or an already-matched self PR).
+  $PrimaryBody = if ($Publication.Config.Mode -ceq 'PullRequest' -and -not $MatchedSelfPr) {
+    Get-WinGetPublicationPullRequestBody -Publication $Publication -Writer $Writer -Reference $Reference -Task $Task -Receipt $Receipt -Manifest $Updated -Kind 'Primary' -ActionShape ([string]$PrimaryAction.Shape) -Identifier $Identifier -Version $Version -SourceVersion ([string](Get-WinGetPubField $TaskState 'Version')) -Title $PrimaryTitle -Logger $Logger
+  } else { $null }
   $PrimaryActionRec = [ordered]@{
     ActionIndex   = 0
     Kind          = 'BranchAction'
@@ -1212,7 +1207,6 @@ function Invoke-WinGetManifestPublication {
     Branch        = $PrimaryBranch
     BaseSha       = $SourceBase
     Message       = $PrimaryTitle
-    Body          = $PrimaryBody
     AdditionsBase64 = if ($MatchedSelfPr) { $null } else { ConvertTo-PublicationAdditionsBase64 -Additions $Additions }
     Deletions     = $Receipt.Deletions
     ContentHash   = $ContentHash
@@ -1222,6 +1216,7 @@ function Invoke-WinGetManifestPublication {
     PullRequestNumber = if ($MatchedSelfPr) { [int]$MatchedSelfPr.number } else { $null }
     PullRequestUrl    = if ($MatchedSelfPr) { [string]$MatchedSelfPr.html_url } else { $null }
   }
+  if ($null -ne $PrimaryBody) { $PrimaryActionRec['BodyBase64'] = ConvertTo-WinGetPublicationBodyBase64 -Body $PrimaryBody }
   if ($MatchedSelfPr) { $null = $PrimaryActionRec.Remove('AdditionsBase64') }
   $PlanActions.Add($PrimaryActionRec)
 
@@ -1232,7 +1227,8 @@ function Invoke-WinGetManifestPublication {
     if ($RemFiles.Count -lt 3) { throw "A complete manifest set for rollback removal '$Identifier/$RemVer' was not returned." }
     $RemPlanHash = Get-WinGetPublicationPlanHash -ContentHash '' -Deletions $RemFiles
     $RemBranch = if ($Publication.Config.Mode -ceq 'Commit') { $BaseRef } else { "dumplings/remove-$Identifier-$RemVer-" + $RemPlanHash.Substring(0, 16) }
-    $PlanActions.Add([ordered]@{
+    $RemTitle = "Remove version: $Identifier version $RemVer"
+    $RemActionRec = [ordered]@{
         ActionIndex   = $ActionIdx
         Kind          = 'BranchAction'
         Shape         = 'Remove'
@@ -1240,15 +1236,19 @@ function Invoke-WinGetManifestPublication {
         RemoveVersion = $RemVer
         Branch        = $RemBranch
         BaseSha       = $Base.Sha
-        Message       = "Remove version: $Identifier version $RemVer"
-        Body          = (Get-WinGetPublicationPullRequestBody -Writer $Writer)
+        Message       = $RemTitle
         Additions     = [ordered]@{}
         Deletions     = $RemFiles
         ContentHash   = ''
         PlanHash      = $RemPlanHash
         Status        = 'Prepared'
         Commit        = $null
-      })
+      }
+    if ($Publication.Config.Mode -ceq 'PullRequest') {
+      $RemBody = Get-WinGetPublicationPullRequestBody -Publication $Publication -Writer $Writer -Task $Task -Kind 'Removal' -ActionShape 'Remove' -Identifier $Identifier -Version $RemVer -SourceVersion ([string](Get-WinGetPubField $TaskState 'Version')) -Title $RemTitle -Logger $Logger
+      $RemActionRec['BodyBase64'] = ConvertTo-WinGetPublicationBodyBase64 -Body $RemBody
+    }
+    $PlanActions.Add($RemActionRec)
     $ActionIdx++
   }
 
@@ -1832,9 +1832,11 @@ function Complete-WinGetPublicationPullRequest {
     $Publication,
     [Collections.IDictionary]$Receipt,
     [string]$Title = "$($Receipt.PackageIdentifier) version $($Receipt.PackageVersion)",
-    [string]$Body = "Update $($Receipt.PackageIdentifier) to $($Receipt.PackageVersion)."
+    [AllowEmptyString()][string]$Body = "Update $($Receipt.PackageIdentifier) to $($Receipt.PackageVersion).",
+    [switch]$VerbatimSaved
   )
 
+  Assert-WinGetPublicationPullRequestBodyLength -Body $Body -Publication $Publication -VerbatimSaved:$VerbatimSaved
   $Writer = $Receipt.Writer
   # Keep the branch on ambiguous PR failures so the next attempt can reconcile it.
   $PullRequest = $Publication.PullRequest.OpenPullRequest(@{

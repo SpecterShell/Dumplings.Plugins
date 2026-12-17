@@ -1,0 +1,148 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "Mode"
+  ],
+  "properties": {
+    "Mode": {
+      "type": "string",
+      "enum": [
+        "Commit",
+        "PullRequest"
+      ]
+    },
+    "Branch": {
+      "type": "string",
+      "minLength": 1
+    },
+    "BaseRef": {
+      "type": "string",
+      "minLength": 1
+    },
+    "ForkBaseRef": {
+      "type": "string",
+      "minLength": 1
+    },
+    "ManifestVersion": {
+      "type": "string",
+      "minLength": 1
+    },
+    "PendingPackage": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "Enabled": {
+          "type": "boolean"
+        },
+        "Action": {
+          "type": "string",
+          "enum": [
+            "NewPullRequest",
+            "UpdatePullRequest"
+          ]
+        },
+        "TrustedAuthors": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "SearchLimit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        }
+      }
+    },
+    "ExistingPackage": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "Enabled": {
+          "type": "boolean"
+        },
+        "Action": {
+          "type": "string",
+          "enum": [
+            "NewPullRequest",
+            "UpdatePullRequest"
+          ]
+        },
+        "TrustedAuthors": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "SearchLimit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        }
+      }
+    },
+    "BlockingAuthors": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "RemoveLastVersion": {
+      "type": "boolean"
+    },
+    "CloseOldPullRequests": {
+      "type": "boolean"
+    },
+    "MaxRollbackRemovalPullRequests": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "PullRequestBody": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "Template": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ActionsTemplate": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "LocalTemplate": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "MaxLength": {
+          "type": "integer",
+          "minimum": 128,
+          "maximum": 65536
+        },
+        "OverflowBehavior": {
+          "type": "string",
+          "enum": [
+            "Truncate",
+            "Throw"
+          ]
+        },
+        "SectionSeparator": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    }
+  }
+}

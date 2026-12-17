@@ -7,6 +7,7 @@
   PowerShellVersion = '7.6'
   Dependencies      = @('Network.Http', 'Task.Commands', 'WinGet.Manifest', 'WinGet.Repository', 'WinGet.Update')
   Modules           = @(
+    'Libraries/WinGetPublicationBody.psm1'
     'Libraries/WinGetPublicationManifest.psm1'
     'Libraries/WinGetPublicationPolicy.psm1'
     'Libraries/WinGetPublicationReference.psm1'
@@ -14,4 +15,5 @@
     'Libraries/WinGetPublicationIce.psm1'
   )
   Runtime           = 'Runtime.ps1'
+  ConfigSchema      = 'Config.schema.json'
 }

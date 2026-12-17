@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 #Requires -Version 7.6
 
+Import-Module (Join-Path $PSScriptRoot 'WinGetPublicationBody.psm1') -Scope Local
+
 $Script:IcePullRequestReceiptStatuses = @('Submitted', 'AlreadyPublished', 'UpdatedPullRequest', 'ExistingPullRequest')
 
 function Select-PublicationIceIdentity {
@@ -235,6 +237,14 @@ function Submit-PublicationIceFollowup {
 
   $Writer = $Publication.Writer
   $Pulls = $Publication.PullRequest
+  $Identity = $Writer.GetIdentity()
+  $IceLogger = if (Get-Command -Name 'New-DumplingsTaskLogger' -ErrorAction Ignore) {
+    New-DumplingsTaskLogger -Context $Context
+  } else {
+    { param($Msg, $Lvl) if ($Lvl -ceq 'Warning') { Write-Warning $Msg } else { Write-Verbose "[$Lvl] $Msg" } }
+  }
+  $AttemptBody = $null
+  $VerbatimSavedBody = $false
   if ($State.Attempt) {
     # Resume a lost branch/commit/PR response from the original base, not a new topic branch.
     $Read = $Pulls.ReadManifestsAt($Target.PackageIdentifier, $Target.PackageVersion, $State.Attempt.BaseSha)
@@ -242,9 +252,27 @@ function Submit-PublicationIceFollowup {
     $Original = Get-PublicationIcePatch -Target $Target -Documents $Read.Documents -Values $Values -Prefix $Prefix
     if ($Original.Status -cne 'Changed' -or !(Test-ObjectValueEqual $Original.Additions $Changes.Additions)) { return 'Conflict' }
     $Changes.BaseSha = $State.Attempt.BaseSha
+    if ($State.Attempt -is [Collections.IDictionary] -and ([Collections.IDictionary]$State.Attempt).Contains('BodyBase64') -and $null -ne $State.Attempt['BodyBase64']) {
+      $AttemptBody = ConvertFrom-WinGetPublicationBodyBase64 -BodyBase64 ([string]$State.Attempt['BodyBase64'])
+      $VerbatimSavedBody = $true
+    } elseif ($State.Attempt -is [Collections.IDictionary] -and ([Collections.IDictionary]$State.Attempt).Contains('Body') -and $null -ne $State.Attempt['Body']) {
+      $AttemptBody = [string]$State.Attempt['Body']
+      $VerbatimSavedBody = $true
+    } else {
+      # Hook-free deterministic fallback for legacy attempts persisted before Attempt.BodyBase64 existed.
+      # Persist BodyBase64 BEFORE OpenPullRequest so subsequent retries replay the exact fallback verbatim.
+      $AttemptBody = Get-WinGetPublicationPullRequestBody -Publication $Publication -Writer $Identity -Task $Context -Receipt $Receipt -Kind 'IceMetadata' -ActionShape 'IceMetadata' -Identifier $Target.PackageIdentifier -Version $Target.PackageVersion -SourceVersion ([string]$Receipt.SourceVersion) -Title $Changes.Message -SkipHooks -Logger $IceLogger
+      if ($State.Attempt -is [Collections.IDictionary]) {
+        $State.Attempt['BodyBase64'] = ConvertTo-WinGetPublicationBodyBase64 -Body $AttemptBody
+        Save-DumplingsTaskData -Context $Context -ErrorAction Stop
+      }
+      $VerbatimSavedBody = $true
+    }
   } else {
-    $State.Attempt = [ordered]@{ BaseSha = $Changes.BaseSha; Fields = @($Values.psbase.Keys) }
+    $AttemptBody = Get-WinGetPublicationPullRequestBody -Publication $Publication -Writer $Identity -Task $Context -Receipt $Receipt -Kind 'IceMetadata' -ActionShape 'IceMetadata' -Identifier $Target.PackageIdentifier -Version $Target.PackageVersion -SourceVersion ([string]$Receipt.SourceVersion) -Title $Changes.Message -Logger $IceLogger
+    $State.Attempt = [ordered]@{ BaseSha = $Changes.BaseSha; Fields = @($Values.psbase.Keys); BodyBase64 = (ConvertTo-WinGetPublicationBodyBase64 -Body $AttemptBody) }
     Save-DumplingsTaskData -Context $Context -ErrorAction Stop
+    $VerbatimSavedBody = $true
   }
 
   $Bytes = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject @($Receipt.BaseRef, $Changes.BaseSha, $Changes.Additions) -Depth 5 -Compress))
@@ -277,9 +305,9 @@ function Submit-PublicationIceFollowup {
     if ($Current.Status -ceq 'Delivered') { return 'Delivered' }
     if ($Current.Status -cne 'Changed' -or !(Test-ObjectValueEqual $Current.Additions $Changes.Additions)) { return 'Conflict' }
   }
-  $Identity = $Writer.GetIdentity()
+  Assert-WinGetPublicationPullRequestBodyLength -Body $AttemptBody -Publication $Publication -VerbatimSaved:$VerbatimSavedBody
   $Pull = $Pulls.OpenPullRequest(@{
-      Title = $Changes.Message; Body = "<!-- dumplings:ice-metadata -->`n`nFill missing release metadata for this exact version."
+      Title = $Changes.Message; Body = $AttemptBody
       HeadOwner = $Identity.Owner; HeadRepository = $Identity.Repository; HeadBranch = $Branch; HeadSha = $Head; BaseRef = $Receipt.BaseRef
     })
   if ([int]$Pull.number -le 0) { throw 'The metadata PR was not confirmed.' }

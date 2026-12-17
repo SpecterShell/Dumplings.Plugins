@@ -226,15 +226,20 @@ function Get-PackageTaskInstallerUpdate {
     [DateTimeOffset]$NowUtc = [DateTimeOffset]::UtcNow
   )
 
-  $Allowed = @('Validator', 'ValidatorValue', 'ReadVersion', 'HeaderName', 'SelectValue', 'Method', 'Headers', 'UserAgent', 'Proxy', 'Probe', 'Download', 'RequestKey', 'VersionKey', 'AllowRollback', 'SkipOlderLastModified', 'Installers', 'Key', 'InstallerIndex', 'Verification')
-  foreach ($Name in $Options.Keys) { if ($Name -notin $Allowed -or $Name -eq 'InstallerIndex') { throw "Unknown installer tracking option '$Name'." } }
+  $Allowed = @('Validator', 'ValidatorValue', 'ReadVersion', 'HeaderName', 'SelectValue', 'Method', 'Headers', 'UserAgent', 'Proxy', 'Probe', 'Download', 'RequestKey', 'VersionKey', 'AllowRollback', 'SubmitOnChanged', 'SkipOlderLastModified', 'Installers', 'Key', 'InstallerIndex', 'Verification')
+  foreach ($Name in $Options.psbase.Keys) { if ($Name -notin $Allowed -or $Name -eq 'InstallerIndex') { throw "Unknown installer tracking option '$Name'." } }
+  foreach ($BoolOpt in 'AllowRollback', 'SubmitOnChanged') {
+    if ($Options.Contains($BoolOpt) -and $Options[$BoolOpt] -isnot [bool]) {
+      throw "Installer tracking option '$BoolOpt' must be a boolean."
+    }
+  }
   $Defaults = @{ Validator = 'Auto'; Method = 'HEAD'; Headers = @{} }
-  foreach ($Name in $Options.Keys) { $Defaults[$Name] = $Options[$Name] }
+  foreach ($Name in $Options.psbase.Keys) { $Defaults[$Name] = $Options[$Name] }
   $Overrides = @{}
   foreach ($Override in @($Options.Installers)) {
     if ($null -eq $Override) { continue }
     if ($Override -isnot [Collections.IDictionary] -or -not $Override.Contains('InstallerIndex')) { throw 'An installer tracking override requires InstallerIndex.' }
-    foreach ($Name in $Override.Keys) { if ($Name -notin $Allowed -or $Name -in 'Installers', 'AllowRollback') { throw "Unknown per-installer tracking option '$Name'." } }
+    foreach ($Name in $Override.psbase.Keys) { if ($Name -notin $Allowed -or $Name -in 'Installers', 'AllowRollback', 'SubmitOnChanged') { throw "Unknown per-installer tracking option '$Name'." } }
     $Index = [int]$Override.InstallerIndex
     if ($Index -lt 0 -or $Index -ge $Task.CurrentState.Installer.Count -or $Overrides.Contains($Index)) { throw 'Invalid or duplicate installer tracking override index.' }
     $Overrides[$Index] = $Override
@@ -302,7 +307,7 @@ function Get-PackageTaskInstallerUpdate {
             }
           }
         }
-        foreach ($Name in $Override.Keys) { $Settings[$Name] = $Override[$Name] }
+        foreach ($Name in $Override.psbase.Keys) { $Settings[$Name] = $Override[$Name] }
       }
       if ($Settings.Validator -notin 'Auto', 'ETag', 'LastModified', 'ContentLength', 'Header', 'Hash', 'Value') { throw 'Unknown installer tracking validator.' }
       if ($Settings.Validator -eq 'Value') {
@@ -686,7 +691,8 @@ function Get-PackageTaskInstallerUpdate {
     $Comparison = if ($NewTask) { 0 } else { ([ChunkVersion]$Version).CompareTo([ChunkVersion]$Task.LastState.Version) }
     if ($Tracking -and $Tracking.Artifacts.Count -ne $NewTracking.Artifacts.Count) { $UrlsChanged = $true }
     $Outcome = if ($Force) { 'Forced' } elseif ($NewTask) { 'New' } elseif ($Comparison -lt 0) { 'Rollbacked' } elseif ($Comparison -gt 0 -or $RealVersion -cne [string]$Task.LastState['RealVersion']) { 'Updated' } elseif ($BytesChanged) { 'Rebuilt' } elseif ($UrlsChanged) { 'Changed' } elseif (-not (Test-ObjectValueEqual $Tracking $NewTracking)) { 'EvidenceChanged' } else { 'Unchanged' }
-    $AllowedRollback = [bool]$Options.AllowRollback
+    $AllowedRollback = [bool]($Options['AllowRollback'] ?? $false)
+    $SubmitChanged = [bool]($Options['SubmitOnChanged'] ?? $false)
     $Accepted = $Outcome -ne 'Rollbacked' -or $AllowedRollback
     if (-not $Accepted) { $Messages.Add("Installer version regressed from '$($Task.LastState.Version)' to '$Version'; accepted state is retained.") }
     if ($Outcome -in 'Unchanged', 'EvidenceChanged') {
@@ -694,7 +700,7 @@ function Get-PackageTaskInstallerUpdate {
       $Candidate = Copy-Object $Task.LastState
       $Candidate['InstallerTracking'] = $NewTracking
     }
-    $Publish = $Outcome -in 'Forced', 'Updated', 'Rebuilt' -or ($Outcome -eq 'Rollbacked' -and $AllowedRollback)
+    $Publish = $Outcome -in 'Forced', 'Updated', 'Rebuilt' -or ($Outcome -eq 'Rollbacked' -and $AllowedRollback) -or ($Outcome -eq 'Changed' -and $SubmitChanged)
     $KeepFiles = $Accepted
     return [pscustomobject]@{
       Outcome = $Outcome; NeedsMetadata = $Accepted -and $Outcome -in 'Forced', 'New', 'Updated', 'Rebuilt', 'Changed', 'Rollbacked'

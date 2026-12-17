@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 #Requires -Version 7.6
 
+Import-Module (Join-Path $PSScriptRoot 'WinGetPublicationBody.psm1') -Scope Local
+
 function ConvertTo-WinGetPendingPackageFileChange {
   <#
   .SYNOPSIS
@@ -448,6 +450,35 @@ function Assert-WinGetPublicationPolicy {
     if ($null -eq $Config.BlockingAuthors -or $Config.BlockingAuthors -is [string]) { throw 'BlockingAuthors must be an array of GitHub logins, including an empty array.' }
     foreach ($Author in $Config.BlockingAuthors) {
       if ($Author -isnot [string] -or $Author -cnotmatch '\A[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*\z') { throw 'BlockingAuthors contains an invalid GitHub login.' }
+    }
+  }
+  if ($Config.Contains('PullRequestBody')) {
+    $BodyCfg = $Config['PullRequestBody']
+    if ($BodyCfg -isnot [Collections.IDictionary]) { throw 'PullRequestBody must be a dictionary.' }
+    $AllowedBodyKeys = @('Template', 'ActionsTemplate', 'LocalTemplate', 'MaxLength', 'OverflowBehavior', 'SectionSeparator')
+    foreach ($Key in $BodyCfg.psbase.Keys) {
+      if ($Key -cnotin $AllowedBodyKeys) { throw "Unknown PullRequestBody setting '$Key'." }
+    }
+    foreach ($TplKey in 'Template', 'ActionsTemplate', 'LocalTemplate') {
+      if ($BodyCfg.Contains($TplKey) -and $null -ne $BodyCfg[$TplKey]) {
+        if ($BodyCfg[$TplKey] -isnot [string]) { throw "PullRequestBody.$TplKey must be a string." }
+        Test-WinGetPublicationBodyTemplate -Template $BodyCfg[$TplKey] -SettingName $TplKey
+      }
+    }
+    if ($BodyCfg.Contains('SectionSeparator') -and $null -ne $BodyCfg['SectionSeparator'] -and $BodyCfg['SectionSeparator'] -isnot [string]) {
+      throw 'PullRequestBody.SectionSeparator must be a string.'
+    }
+    if ($BodyCfg.Contains('MaxLength')) {
+      $MaxLen = $BodyCfg['MaxLength']
+      if ($MaxLen -isnot [int] -or $MaxLen -lt 128 -or $MaxLen -gt 65536) {
+        throw 'PullRequestBody.MaxLength must be an integer between 128 and 65536.'
+      }
+    }
+    if ($BodyCfg.Contains('OverflowBehavior')) {
+      $Overflow = $BodyCfg['OverflowBehavior']
+      if ($Overflow -isnot [string] -or $Overflow -cnotin 'Truncate', 'Throw') {
+        throw 'PullRequestBody.OverflowBehavior must be Truncate or Throw.'
+      }
     }
   }
 }

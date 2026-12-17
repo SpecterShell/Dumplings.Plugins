@@ -144,6 +144,8 @@ function Get-DumplingsTaskUpdate {
     [AllowNull()][Collections.IDictionary]$LastState = $Context.LastState,
     [Parameter(Mandatory, ParameterSetName = 'Tracked')][Collections.IDictionary]$InstallerTracking,
     [Parameter(ParameterSetName = 'Ordinary')][switch]$RecordCheck,
+    [switch]$AllowRollback,
+    [switch]$SubmitOnChanged,
     [switch]$Force = [bool]$Global:DumplingsPreference.Force,
     [switch]$CheckVersionOnly = [bool]$Context.Config.CheckVersionOnly,
     [DateTimeOffset]$NowUtc = [DateTimeOffset]::UtcNow
@@ -163,6 +165,20 @@ function Get-DumplingsTaskUpdate {
   $PendingMutated = $false
   $IceMutated = $false
   if ($Tracked) {
+    $TrackedOptions = [ordered]@{}
+    foreach ($Pair in $InstallerTracking.GetEnumerator()) { $TrackedOptions[$Pair.Key] = $Pair.Value }
+    foreach ($SwitchName in 'AllowRollback', 'SubmitOnChanged') {
+      if ($TrackedOptions.Contains($SwitchName) -and $TrackedOptions[$SwitchName] -isnot [bool]) {
+        throw "Installer tracking option '$SwitchName' must be a boolean."
+      }
+      if ($PSBoundParameters.ContainsKey($SwitchName)) {
+        $SwitchVal = [bool]$PSBoundParameters[$SwitchName]
+        if ($TrackedOptions.Contains($SwitchName) -and [bool]$TrackedOptions[$SwitchName] -ne $SwitchVal) {
+          throw "Conflicting '$SwitchName' values specified via top-level parameter ($SwitchVal) and InstallerTracking dictionary ($($TrackedOptions[$SwitchName]))."
+        }
+        $TrackedOptions[$SwitchName] = $SwitchVal
+      }
+    }
     # The tracker copies discovery data and needs no live task, signature cache or logger.
     $View = @{
       CurrentState           = $CurrentState
@@ -175,7 +191,7 @@ function Get-DumplingsTaskUpdate {
       InstallerFiles         = Get-TaskUpdateField $Context InstallerFiles
       InstallerFileEvidence  = Get-TaskUpdateField $Context InstallerFileEvidence
     }
-    $Result = Get-PackageTaskInstallerUpdate -Task $View -Options $InstallerTracking -Force:$Force -NowUtc $NowUtc
+    $Result = Get-PackageTaskInstallerUpdate -Task $View -Options $TrackedOptions -Force:$Force -NowUtc $NowUtc
   }
 
   try {
@@ -201,11 +217,14 @@ function Get-DumplingsTaskUpdate {
       $LogEntries.Add(@{ Message = "Installer tracking: $($Result.Outcome)"; Level = 'Info' })
     } else {
       $Outcome = if ($Force) { 'Forced' } elseif ($Flags.Count) { $Flags[0] } else { 'Unchanged' }
-      $Enrich = $Outcome -in 'Forced', 'Updated', 'Changed', 'New'
+      $Accepted = $Outcome -ne 'Rollbacked' -or $AllowRollback.IsPresent
+      $Enrich = $Accepted -and $Outcome -in 'Forced', 'Updated', 'Changed', 'New', 'Rollbacked'
+      $ShouldMessage = ($Outcome -eq 'Rollbacked' -and $AllowRollback.IsPresent) -or ('Changed' -in $Flags -or 'Updated' -in $Flags)
+      $ShouldSubmit = ('Updated' -in $Flags) -or ($Outcome -eq 'Rollbacked' -and $AllowRollback.IsPresent) -or ($Outcome -eq 'Changed' -and $SubmitOnChanged.IsPresent)
       $Result = [pscustomobject]@{
-        Outcome = $Outcome; Accepted = $Outcome -ne 'Rollbacked'; CandidateState = $Candidate
-        NeedsMetadata = $Enrich; ShouldWrite = $Enrich; ShouldMessage = 'Changed' -in $Flags -or 'Updated' -in $Flags
-        ShouldSubmit = 'Updated' -in $Flags; Completed = $false
+        Outcome = $Outcome; Accepted = $Accepted; CandidateState = $Candidate
+        NeedsMetadata = $Enrich; ShouldWrite = $Enrich; ShouldMessage = $ShouldMessage
+        ShouldSubmit = $ShouldSubmit; Completed = $false
       }
     }
     if ($RecordCheck) {
