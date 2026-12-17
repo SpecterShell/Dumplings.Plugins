@@ -1,4 +1,4 @@
-﻿# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: Apache-2.0
 #Requires -Version 7.6
 
 BeforeAll {
@@ -1503,7 +1503,9 @@ Describe 'Stage 7.1 — Pre-write Prepared recovery, guarded task:before hook, a
     $DirA = Join-Path $TestDrive ("await-title-" + [guid]::NewGuid().ToString('N'))
     $null = New-Item -Path $DirA -ItemType Directory -Force
     Set-Content -LiteralPath (Join-Path $DirA 'Script.ps1') 'param($Context)'
-    $PubA = New-FakePubService
+    $PubA = New-FakePubService -ExtraConfig @{
+      ExistingPackage = @{ Action = 'UpdatePullRequest'; TrustedAuthors = @('SpecterShell'); SearchLimit = 30 }
+    }
     $HeadShaA = ('8' * 40)
     $PubA.State.PullRequests[70] = [pscustomobject]@{
       number = 70; html_url = 'https://github.com/microsoft/winget-pkgs/pull/70'; state = 'open'; merged = $false; draft = $false

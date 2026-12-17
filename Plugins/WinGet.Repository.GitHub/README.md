@@ -18,7 +18,7 @@ Writes require an explicit branch and expected head. `Commit` returns the expect
 
 `CreateBranchFromTarget(topic, sha, target, baseRef)` first uses the reference API. A specific missing-object response can select Git transport after the fork relationship is verified. It fetches the pinned upstream commit and creates only an absent topic branch. Existing refs and the fork's base branch are never overwritten. The temporary workspace is removed on success, failure or cancellation. Authentication is scoped to the Git child process.
 
-Policy consumers can read the bound account, inspect complete PR file lists, read manifests at a pinned PR head and obtain exact version-removal paths. Search results are hints and do not serve as package evidence. PR reads verify the configured base repository, and fork reads reuse the explicitly bound credential.
+Policy consumers can read the bound account (or verify an explicit caller-supplied `SecureString` token through `GetAuthenticatedUser(token)`), inspect complete PR file lists, read manifests at a pinned PR head, patch a PR title with the bound account or an explicit `SecureString` credential via `SetPullRequestTitle(number, title, token)`, and obtain exact version-removal paths. Search results are hints and do not serve as package evidence. PR reads verify the configured base repository, and fork reads reuse the explicitly bound credential.
 
 Use [WinGet.Publication](../WinGet.Publication/README.md) for coordinated manifest publication. The repository client alone does not apply task submission policy. Direct Core hosts use `New-WinGetGitHubRepositoryDefinition` to define the same services.
 

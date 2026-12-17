@@ -79,13 +79,26 @@ class WinGetGitHubRepositoryClient : IDisposable {
     return $Token
   }
 
-  hidden [object] Request([string]$Uri, [string]$Method, [object]$Body, [int]$Retries) {
-    $Token = $this.GetToken()
+  hidden [object] RequestWithToken([string]$Uri, [string]$Method, [object]$Body, [int]$Retries, [securestring]$Token) {
+    if (!$this.Credential) { throw [ObjectDisposedException]::new('GitHub WinGet repository') }
+    if ($Token -isnot [securestring] -or !$Token.Length) {
+      throw 'An explicit GitHub credential must supply a nonempty SecureString token.'
+    }
+    $TokenCopy = $Token.Copy()
     try {
-      $Arguments = @{ Uri = $Uri; Method = $Method; Token = $Token; ErrorAction = 'Stop' }
+      $Arguments = @{ Uri = $Uri; Method = $Method; Token = $TokenCopy; ErrorAction = 'Stop' }
       if ($null -ne $Body) { $Arguments.Body = $Body }
       if ($Retries -ge 0) { $Arguments.MaximumRetryCount = $Retries }
       return (Invoke-GitHubApi @Arguments)
+    } finally {
+      $TokenCopy.Dispose()
+    }
+  }
+
+  hidden [object] Request([string]$Uri, [string]$Method, [object]$Body, [int]$Retries) {
+    $Token = $this.GetToken()
+    try {
+      return $this.RequestWithToken($Uri, $Method, $Body, $Retries, $Token)
     } finally {
       $Token.Dispose()
     }
@@ -635,12 +648,45 @@ class WinGetGitHubRepositoryClient : IDisposable {
     return @($this.Request("$($this.Endpoint)/pulls?state=all&head=$Head&base=$Base&per_page=100", 'Get', $null, 0) | Where-Object { $null -ne $_ })
   }
 
-  [hashtable] GetAuthenticatedUser() {
-    $User = $this.Request('https://api.github.com/user', 'Get', $null, -1)
-    if ($User.login -isnot [string] -or [string]::IsNullOrWhiteSpace($User.login) -or [long]$User.id -le 0) {
+  hidden [hashtable] AssertAuthenticatedUser([object]$User) {
+    $Login = $null
+    $IdRaw = $null
+    if ($User -is [Collections.IDictionary]) {
+      foreach ($Entry in ([Collections.IDictionary]$User).GetEnumerator()) {
+        if ($Entry.Key -is [string] -and $Entry.Key -ceq 'login') { $Login = $Entry.Value }
+        elseif ($Entry.Key -is [string] -and $Entry.Key -ceq 'id') { $IdRaw = $Entry.Value }
+      }
+    } elseif ($null -ne $User) {
+      $LoginProp = $User.PSObject.Properties['login']
+      if ($null -ne $LoginProp) { $Login = $LoginProp.Value }
+      $IdProp = $User.PSObject.Properties['id']
+      if ($null -ne $IdProp) { $IdRaw = $IdProp.Value }
+    }
+    $Id = 0L
+    $HasValidId = if ($IdRaw -is [int] -or $IdRaw -is [long] -or $IdRaw -is [int16] -or $IdRaw -is [uint32]) {
+      $Id = [long]$IdRaw
+      $Id -gt 0
+    } elseif ($IdRaw -is [uint64]) {
+      $IdRaw -gt 0 -and $IdRaw -le [uint64][long]::MaxValue -and [long]::TryParse($IdRaw.ToString([Globalization.CultureInfo]::InvariantCulture), [ref]$Id) -and $Id -gt 0
+    } elseif ($IdRaw -is [string] -and $IdRaw -cmatch '\A[1-9][0-9]*\z') {
+      [long]::TryParse($IdRaw, [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$Id) -and $Id -gt 0
+    } else {
+      $false
+    }
+    if ($Login -isnot [string] -or $Login -cnotmatch '\A[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*(?:\[bot\])?\z' -or -not $HasValidId) {
       throw 'GitHub did not return the identity of the authenticated account.'
     }
-    return @{ login = $User.login; id = [long]$User.id }
+    return @{ login = $Login; id = $Id }
+  }
+
+  [hashtable] GetAuthenticatedUser() {
+    $User = $this.Request('https://api.github.com/user', 'Get', $null, -1)
+    return $this.AssertAuthenticatedUser($User)
+  }
+
+  [hashtable] GetAuthenticatedUser([securestring]$Token) {
+    $User = $this.RequestWithToken('https://api.github.com/user', 'Get', $null, -1, $Token)
+    return $this.AssertAuthenticatedUser($User)
   }
 
   [object[]] FindPackagePullRequests([string]$PackageIdentifier, [string]$PackageVersion, [int]$Limit) {
@@ -777,11 +823,119 @@ class WinGetGitHubRepositoryClient : IDisposable {
     return $Updated
   }
 
+  hidden [void] AssertPullRequestTitleMutable([object]$Pull, [int]$Number, [string]$ExpectedAuthor, [bool]$RequireEligibilityFlags) {
+    $State = $null
+    if ($Pull -is [Collections.IDictionary]) {
+      foreach ($Entry in ([Collections.IDictionary]$Pull).GetEnumerator()) {
+        if ($Entry.Key -is [string] -and [string]::Equals($Entry.Key, 'state', [StringComparison]::Ordinal)) { $State = $Entry.Value; break }
+      }
+    } elseif ($null -ne $Pull) {
+      $StateProp = $Pull.PSObject.Properties['state']
+      if ($null -ne $StateProp) { $State = $StateProp.Value }
+    }
+    if ($State -isnot [string] -or -not [string]::Equals($State, 'open', [StringComparison]::Ordinal)) {
+      throw "Pull request #$Number is not open and its title cannot be updated."
+    }
+    $HasDraft = $false; $Draft = $null
+    $HasMerged = $false; $Merged = $null
+    if ($Pull -is [Collections.IDictionary]) {
+      foreach ($Entry in ([Collections.IDictionary]$Pull).GetEnumerator()) {
+        if ($Entry.Key -is [string] -and $Entry.Key -ceq 'draft') { $HasDraft = $true; $Draft = $Entry.Value }
+        elseif ($Entry.Key -is [string] -and $Entry.Key -ceq 'merged') { $HasMerged = $true; $Merged = $Entry.Value }
+      }
+    } else {
+      $DraftProp = $Pull.PSObject.Properties['draft']
+      if ($null -ne $DraftProp) { $HasDraft = $true; $Draft = $DraftProp.Value }
+      $MergedProp = $Pull.PSObject.Properties['merged']
+      if ($null -ne $MergedProp) { $HasMerged = $true; $Merged = $MergedProp.Value }
+    }
+    if ($RequireEligibilityFlags) {
+      if (-not $HasDraft -or $Draft -isnot [bool] -or $Draft -or -not $HasMerged -or $Merged -isnot [bool] -or $Merged) {
+        throw "Pull request #$Number must be affirmatively non-draft and unmerged before updating its title."
+      }
+    } else {
+      if (($HasDraft -and ($Draft -isnot [bool] -or $Draft)) -or ($HasMerged -and ($Merged -isnot [bool] -or $Merged))) {
+        throw "Pull request #$Number is draft or merged and its title cannot be updated."
+      }
+    }
+    $HasUser = $false
+    $UserObj = $null
+    if ($Pull -is [Collections.IDictionary]) {
+      foreach ($Entry in ([Collections.IDictionary]$Pull).GetEnumerator()) {
+        if ($Entry.Key -is [string] -and [string]::Equals($Entry.Key, 'user', [StringComparison]::Ordinal)) { $HasUser = $true; $UserObj = $Entry.Value; break }
+      }
+    } elseif ($null -ne $Pull) {
+      $UserProp = $Pull.PSObject.Properties['user']
+      if ($null -ne $UserProp) { $HasUser = $true; $UserObj = $UserProp.Value }
+    }
+    $Login = $null
+    if ($HasUser) {
+      if ($UserObj -is [Collections.IDictionary]) {
+        foreach ($Entry in ([Collections.IDictionary]$UserObj).GetEnumerator()) {
+          if ($Entry.Key -is [string] -and [string]::Equals($Entry.Key, 'login', [StringComparison]::Ordinal)) { $Login = $Entry.Value; break }
+        }
+      } elseif ($null -ne $UserObj -and $UserObj -isnot [Array] -and $UserObj -isnot [string] -and $UserObj -isnot [ValueType]) {
+        $LoginProp = $UserObj.PSObject.Properties['login']
+        if ($null -ne $LoginProp) { $Login = $LoginProp.Value }
+      }
+      if ($Login -isnot [string] -or $Login -cnotmatch '\A[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*(?:\[bot\])?\z') {
+        throw "Pull request #$Number returned a malformed author identity."
+      }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($ExpectedAuthor)) {
+      if (-not $HasUser -or -not [string]::Equals($Login, $ExpectedAuthor, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Pull request #$Number author no longer matches expected author '$ExpectedAuthor'."
+      }
+    }
+  }
+
   [object] SetPullRequestTitle([int]$Number, [string]$Title) {
     if ([string]::IsNullOrWhiteSpace($Title)) { throw 'A pull request title cannot be blank.' }
     $Pull = $this.GetPullRequest($Number)
+    $this.AssertPullRequestTitleMutable($Pull, $Number, '', $false)
     if ($Pull.title -ceq $Title) { return $Pull }
     $Updated = $this.Request($this.PullRequestUri($Number), 'Patch', @{ title = $Title }, -1)
+    $this.AssertPullRequest($Updated, $Number)
+    if ($Updated.title -cne $Title) { throw "GitHub did not return the requested title for pull request #$Number." }
+    return $Updated
+  }
+
+  [object] SetPullRequestTitle([int]$Number, [string]$Title, [string]$ExpectedAuthor) {
+    if ([string]::IsNullOrWhiteSpace($Title)) { throw 'A pull request title cannot be blank.' }
+    if ([string]::IsNullOrWhiteSpace($ExpectedAuthor)) { throw 'Expected a pull request author login.' }
+    $Pull = $this.GetPullRequest($Number)
+    $this.AssertPullRequestTitleMutable($Pull, $Number, $ExpectedAuthor, $true)
+    if ($Pull.title -ceq $Title) { return $Pull }
+    $Updated = $this.Request($this.PullRequestUri($Number), 'Patch', @{ title = $Title }, -1)
+    $this.AssertPullRequest($Updated, $Number)
+    if ($Updated.title -cne $Title) { throw "GitHub did not return the requested title for pull request #$Number." }
+    return $Updated
+  }
+
+  [object] SetPullRequestTitle([int]$Number, [string]$Title, [securestring]$Token) {
+    if ([string]::IsNullOrWhiteSpace($Title)) { throw 'A pull request title cannot be blank.' }
+    if ($Token -isnot [securestring] -or !$Token.Length) {
+      throw 'An explicit GitHub credential must supply a nonempty SecureString token.'
+    }
+    $Pull = $this.GetPullRequest($Number)
+    $this.AssertPullRequestTitleMutable($Pull, $Number, '', $false)
+    if ($Pull.title -ceq $Title) { return $Pull }
+    $Updated = $this.RequestWithToken($this.PullRequestUri($Number), 'Patch', @{ title = $Title }, -1, $Token)
+    $this.AssertPullRequest($Updated, $Number)
+    if ($Updated.title -cne $Title) { throw "GitHub did not return the requested title for pull request #$Number." }
+    return $Updated
+  }
+
+  [object] SetPullRequestTitle([int]$Number, [string]$Title, [securestring]$Token, [string]$ExpectedAuthor) {
+    if ([string]::IsNullOrWhiteSpace($Title)) { throw 'A pull request title cannot be blank.' }
+    if ($Token -isnot [securestring] -or !$Token.Length) {
+      throw 'An explicit GitHub credential must supply a nonempty SecureString token.'
+    }
+    if ([string]::IsNullOrWhiteSpace($ExpectedAuthor)) { throw 'Expected a pull request author login.' }
+    $Pull = $this.GetPullRequest($Number)
+    $this.AssertPullRequestTitleMutable($Pull, $Number, $ExpectedAuthor, $true)
+    if ($Pull.title -ceq $Title) { return $Pull }
+    $Updated = $this.RequestWithToken($this.PullRequestUri($Number), 'Patch', @{ title = $Title }, -1, $Token)
     $this.AssertPullRequest($Updated, $Number)
     if ($Updated.title -cne $Title) { throw "GitHub did not return the requested title for pull request #$Number." }
     return $Updated
@@ -928,6 +1082,7 @@ class WinGetGitHubRepositoryPullRequests {
   [hashtable] GetHead([string]$Reference) { return $this.Client.GetHead($Reference) }
   [bool] IsPlanApplied([string]$Reference, [Collections.IDictionary]$Changes) { return $this.Client.IsPlanApplied($Reference, $Changes) }
   [hashtable] GetAuthenticatedUser() { return $this.Client.GetAuthenticatedUser() }
+  [hashtable] GetAuthenticatedUser([securestring]$Token) { return $this.Client.GetAuthenticatedUser($Token) }
   [object[]] FindPackagePullRequests([string]$PackageIdentifier, [string]$PackageVersion, [int]$Limit) {
     return $this.Client.FindPackagePullRequests($PackageIdentifier, $PackageVersion, $Limit)
   }
@@ -950,6 +1105,9 @@ class WinGetGitHubRepositoryPullRequests {
   }
   [object] ClosePullRequest([int]$Number) { return $this.Client.ClosePullRequest($Number) }
   [object] SetPullRequestTitle([int]$Number, [string]$Title) { return $this.Client.SetPullRequestTitle($Number, $Title) }
+  [object] SetPullRequestTitle([int]$Number, [string]$Title, [string]$ExpectedAuthor) { return $this.Client.SetPullRequestTitle($Number, $Title, $ExpectedAuthor) }
+  [object] SetPullRequestTitle([int]$Number, [string]$Title, [securestring]$Token) { return $this.Client.SetPullRequestTitle($Number, $Title, $Token) }
+  [object] SetPullRequestTitle([int]$Number, [string]$Title, [securestring]$Token, [string]$ExpectedAuthor) { return $this.Client.SetPullRequestTitle($Number, $Title, $Token, $ExpectedAuthor) }
   [object[]] FindPullRequests([string]$HeadOwner, [string]$HeadBranch, [string]$BaseRef) { return $this.Client.FindPullRequests($HeadOwner, $HeadBranch, $BaseRef) }
   [object] OpenPullRequest([Collections.IDictionary]$Plan) { return $this.Client.OpenPullRequest($Plan) }
 }

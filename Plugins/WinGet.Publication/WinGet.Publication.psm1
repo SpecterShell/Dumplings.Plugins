@@ -1,4 +1,4 @@
-﻿# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: Apache-2.0
 #Requires -Version 7.6
 
 Import-Module (Join-Path $PSScriptRoot 'Libraries/WinGetPublicationBody.psm1') -Scope Local
@@ -118,6 +118,448 @@ function Test-WinGetPubFieldPresent {
   if ($null -eq $Target) { return $false }
   if ($Target -is [Collections.IDictionary]) { return ([Collections.IDictionary]$Target).Contains($Name) }
   return $null -ne $Target.PSObject.Properties[$Name]
+}
+
+function Format-WinGetSanitizedCredentialError {
+  param (
+    $ErrorRecord,
+    [AllowNull()][securestring]$Token
+  )
+
+  $Message = if ($ErrorRecord -is [Management.Automation.ErrorRecord]) {
+    if ($null -ne $ErrorRecord.Exception -and -not [string]::IsNullOrWhiteSpace($ErrorRecord.Exception.Message)) {
+      [string]$ErrorRecord.Exception.Message
+    } else {
+      [string]$ErrorRecord
+    }
+  } elseif ($ErrorRecord -is [Exception]) {
+    [string]$ErrorRecord.Message
+  } else {
+    [string]$ErrorRecord
+  }
+  if ($null -eq $Message) { $Message = '' }
+
+  if ($null -ne $Token -and $Token.Length -gt 0) {
+    $Bstr = [IntPtr]::Zero
+    $Plain = $null
+    try {
+      $Bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($Token)
+      $Plain = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($Bstr)
+      if (-not [string]::IsNullOrEmpty($Plain)) {
+        $Message = $Message.Replace($Plain, '[REDACTED]', [StringComparison]::Ordinal)
+        $UriEscaped = [Uri]::EscapeDataString($Plain)
+        if ($UriEscaped -cne $Plain) {
+          $Message = $Message.Replace($UriEscaped, '[REDACTED]', [StringComparison]::OrdinalIgnoreCase)
+        }
+        $FormEncoded = [Net.WebUtility]::UrlEncode($Plain)
+        if ($FormEncoded -cne $Plain -and $FormEncoded -ine $UriEscaped) {
+          $Message = $Message.Replace($FormEncoded, '[REDACTED]', [StringComparison]::OrdinalIgnoreCase)
+        }
+        $Base64Plain = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Plain))
+        $Message = $Message.Replace($Base64Plain, '[REDACTED]', [StringComparison]::Ordinal)
+        $Base64Access = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("x-access-token:$Plain"))
+        $Message = $Message.Replace($Base64Access, '[REDACTED]', [StringComparison]::Ordinal)
+      }
+    } finally {
+      $Plain = $null
+      if ($Bstr -ne [IntPtr]::Zero) { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($Bstr) }
+    }
+  }
+
+  $Message = [regex]::Replace($Message, '(?i)\b(Bearer|Basic|token)\s+[^\s''",;)}\]]+', '$1 [REDACTED]')
+  $Message = [regex]::Replace($Message, '\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)\b', '[REDACTED]')
+  return $Message
+}
+
+function Remove-WinGetErrorHistorySince {
+  param (
+    $PriorTopError,
+    [int]$PriorErrorCount
+  )
+
+  if ($null -eq $global:Error) { return }
+  while ($global:Error.Count -gt 0) {
+    if ($null -ne $PriorTopError -and [object]::ReferenceEquals($global:Error[0], $PriorTopError)) { break }
+    if ($null -eq $PriorTopError -and $PriorErrorCount -gt 0 -and $global:Error.Count -le $PriorErrorCount) { break }
+    $global:Error.RemoveAt(0)
+  }
+}
+
+function Split-WinGetOverloadParameters {
+  param ([AllowEmptyString()][string]$ParameterList)
+
+  $Trimmed = $ParameterList.Trim()
+  if ([string]::IsNullOrEmpty($Trimmed)) { return @() }
+  $Parts = [Collections.Generic.List[string]]::new()
+  $Current = [Text.StringBuilder]::new()
+  $Depth = 0
+  foreach ($Ch in $Trimmed.ToCharArray()) {
+    if ($Ch -eq '[' -or $Ch -eq '<') { $Depth++ }
+    elseif (($Ch -eq ']' -or $Ch -eq '>') -and $Depth -gt 0) { $Depth-- }
+    if ($Ch -eq ',' -and $Depth -eq 0) {
+      $Parts.Add($Current.ToString().Trim())
+      $null = $Current.Clear()
+    } else {
+      $null = $Current.Append($Ch)
+    }
+  }
+  $Parts.Add($Current.ToString().Trim())
+  return $Parts.ToArray()
+}
+
+function Test-WinGetSecureStringParameterType {
+  param ([string]$ParameterDecl)
+
+  if ([string]::IsNullOrWhiteSpace($ParameterDecl)) { return $false }
+  $Normalized = $ParameterDecl.Trim()
+  return ($Normalized -imatch '\A(?:\[)?(?:System\.Security\.)?SecureString(?:\])?(?:\s+[^\s]+)?\z')
+}
+
+function Test-WinGetStringParameterType {
+  param ([string]$ParameterDecl)
+
+  if ([string]::IsNullOrWhiteSpace($ParameterDecl)) { return $false }
+  $Normalized = $ParameterDecl.Trim()
+  return ($Normalized -imatch '\A(?:\[)?(?:System\.)?String(?:\])?(?:\s+[^\s]+)?\z')
+}
+
+function Test-WinGetPullRequestGuardedTitleMethod {
+  param (
+    $Target,
+    [Parameter(Mandatory)][bool]$WithToken
+  )
+
+  if ($null -eq $Target) { return $false }
+  $Method = $Target.PSObject.Methods['SetPullRequestTitle']
+  if ($null -eq $Method -or $Method -is [Management.Automation.PSScriptMethod]) { return $false }
+  $ExpectedArgs = if ($WithToken) { 4 } else { 3 }
+  foreach ($Def in @($Method.OverloadDefinitions)) {
+    if ($Def -match '\(([^)]*)\)') {
+      $Params = @(Split-WinGetOverloadParameters -ParameterList $Matches[1])
+      if ($Params.Count -ne $ExpectedArgs) { continue }
+      if ($WithToken) {
+        if ((Test-WinGetSecureStringParameterType -ParameterDecl $Params[2]) -and (Test-WinGetStringParameterType -ParameterDecl $Params[3])) {
+          return $true
+        }
+      } else {
+        if (Test-WinGetStringParameterType -ParameterDecl $Params[2]) {
+          return $true
+        }
+      }
+    }
+  }
+  return $false
+}
+
+function Invoke-WinGetPullRequestTitleUpdate {
+  param (
+    [Parameter(Mandatory)]$Publication,
+    [Parameter(Mandatory)][int]$Number,
+    [Parameter(Mandatory)][string]$Title,
+    [Parameter(Mandatory)][string]$ExpectedAuthor,
+    [AllowNull()][securestring]$Token
+  )
+
+  if ($null -ne $Token) {
+    if (Test-WinGetPullRequestGuardedTitleMethod -Target $Publication.PullRequest -WithToken:$true) {
+      $null = $Publication.PullRequest.SetPullRequestTitle($Number, $Title, $Token, $ExpectedAuthor)
+    } else {
+      $null = $Publication.PullRequest.SetPullRequestTitle($Number, $Title, $Token)
+    }
+  } else {
+    if (Test-WinGetPullRequestGuardedTitleMethod -Target $Publication.PullRequest -WithToken:$false) {
+      $null = $Publication.PullRequest.SetPullRequestTitle($Number, $Title, $ExpectedAuthor)
+    } else {
+      $null = $Publication.PullRequest.SetPullRequestTitle($Number, $Title)
+    }
+  }
+}
+
+function Test-WinGetPullRequestExplicitTokenMethod {
+  param (
+    $Target,
+    [Parameter(Mandatory)][string]$Name,
+    [Parameter(Mandatory)][int]$ExpectedArgs
+  )
+
+  if ($null -eq $Target) { return $false }
+  $Method = $Target.PSObject.Methods[$Name]
+  if ($null -eq $Method) { return $false }
+  if ($Method -is [Management.Automation.PSScriptMethod]) {
+    $ParamBlock = if ($Method.Script -and $Method.Script.Ast) { $Method.Script.Ast.ParamBlock } else { $null }
+    if ($null -eq $ParamBlock -or $null -eq $ParamBlock.Parameters -or $ParamBlock.Parameters.Count -ne $ExpectedArgs) {
+      return $false
+    }
+    $TokenParam = $ParamBlock.Parameters[$ExpectedArgs - 1]
+    foreach ($Attr in $TokenParam.Attributes) {
+      if ($Attr -is [Management.Automation.Language.TypeConstraintAst]) {
+        $Reflected = $Attr.TypeName.GetReflectionType()
+        if ($Reflected -eq [securestring]) { return $true }
+        if ($Attr.TypeName.FullName -iin @('securestring', 'System.Security.SecureString')) { return $true }
+      }
+    }
+    return $false
+  }
+  foreach ($Def in @($Method.OverloadDefinitions)) {
+    if ($Def -match '\(([^)]*)\)') {
+      $Params = @(Split-WinGetOverloadParameters -ParameterList $Matches[1])
+      if ($Params.Count -eq $ExpectedArgs -and (Test-WinGetSecureStringParameterType -ParameterDecl $Params[$ExpectedArgs - 1])) {
+        return $true
+      }
+    }
+  }
+  return $false
+}
+
+function ConvertTo-WinGetValidatedAuthorSecureToken {
+  param (
+    $RawToken,
+    [Parameter(Mandatory)][string]$AuthorLogin
+  )
+
+  if ($RawToken -is [securestring]) {
+    if ($RawToken.Length -eq 0) {
+      throw "Configured pull request author credential for '$AuthorLogin' must be a nonempty token string without whitespace or control characters."
+    }
+    $Bstr = [IntPtr]::Zero
+    $Plain = $null
+    try {
+      $Bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($RawToken)
+      $Plain = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($Bstr)
+      if ([string]::IsNullOrEmpty($Plain) -or $Plain -match '[\s\p{Cc}]') {
+        throw "Configured pull request author credential for '$AuthorLogin' must be a nonempty token string without whitespace or control characters."
+      }
+    } finally {
+      $Plain = $null
+      if ($Bstr -ne [IntPtr]::Zero) { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($Bstr) }
+    }
+    $Copy = $null
+    try {
+      $Copy = $RawToken.Copy()
+      $Copy.MakeReadOnly()
+      $OwnedCopy = $Copy
+      $Copy = $null
+      return $OwnedCopy
+    } finally {
+      if ($null -ne $Copy) { $Copy.Dispose() }
+    }
+  }
+
+  if ($RawToken -isnot [string] -or [string]::IsNullOrEmpty($RawToken) -or $RawToken -match '[\s\p{Cc}]') {
+    throw "Configured pull request author credential for '$AuthorLogin' must be a nonempty token string without whitespace or control characters."
+  }
+  $Secure = [securestring]::new()
+  try {
+    foreach ($Char in $RawToken.GetEnumerator()) { $Secure.AppendChar($Char) }
+    $Secure.MakeReadOnly()
+    $OwnedSecure = $Secure
+    $Secure = $null
+    return $OwnedSecure
+  } finally {
+    if ($null -ne $Secure) { $Secure.Dispose() }
+  }
+}
+
+function Assert-WinGetInPlacePullRequestAuthorized {
+  param (
+    [Parameter(Mandatory)]$Publication,
+    [Parameter(Mandatory)]$Owner,
+    [Parameter(Mandatory)]$Pull,
+    [Parameter(Mandatory)][int]$PrNumber,
+    [bool]$HasReferencePolicy = $false,
+    $ReferencePolicyValue = $null
+  )
+
+  $PullState = Get-WinGetPubField $Pull 'state'
+  if ($PullState -isnot [string] -or -not [string]::Equals($PullState, 'open', [StringComparison]::Ordinal)) {
+    throw "In-place PR #$PrNumber must be open before updating."
+  }
+  $PullDraft = Get-WinGetPubField $Pull 'draft'
+  $PullMerged = Get-WinGetPubField $Pull 'merged'
+  if ($PullDraft -isnot [bool] -or $PullDraft -or $PullMerged -isnot [bool] -or $PullMerged) {
+    throw "In-place PR #$PrNumber must be affirmatively non-draft and unmerged."
+  }
+  $PullUser = Get-WinGetPubField $Pull 'user'
+  $AuthorLoginRaw = Get-WinGetPubField $PullUser 'login'
+  if ($AuthorLoginRaw -isnot [string] -or $AuthorLoginRaw -cnotmatch '\A[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*(?:\[bot\])?\z') {
+    throw "In-place PR #$PrNumber did not provide a valid author login for policy verification."
+  }
+  $AuthorLogin = $AuthorLoginRaw
+
+  $PubCfg = Get-WinGetPubField $Publication 'Config'
+  $TaskCfg = Get-WinGetPubField $Owner 'Config'
+  $PendingCfg = Get-WinGetPubField $PubCfg 'PendingPackage'
+  $ExistingCfg = Get-WinGetPubField $PubCfg 'ExistingPackage'
+
+  $PendingAllowed = $false
+  if ($PendingCfg -is [Collections.IDictionary] -and [bool](Get-WinGetPubField $PendingCfg 'Enabled')) {
+    $PendingAct = if ((Test-WinGetPubKey $PendingCfg 'Action') -and -not [string]::IsNullOrWhiteSpace([string]$PendingCfg['Action'])) { [string]$PendingCfg['Action'] } else { 'UpdatePullRequest' }
+    if ($PendingAct -ceq 'UpdatePullRequest') {
+      $TrustedPending = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+      $PendingAuthorsRaw = Get-WinGetPubField $PendingCfg 'TrustedAuthors'
+      if ($null -ne $PendingAuthorsRaw) {
+        foreach ($Author in @($PendingAuthorsRaw)) {
+          if ($Author -is [string] -and -not [string]::IsNullOrWhiteSpace($Author)) { $null = $TrustedPending.Add($Author) }
+        }
+      }
+      if ($TrustedPending.Contains($AuthorLogin)) { $PendingAllowed = $true }
+    }
+  }
+
+  $ExistingAllowed = $false
+  $ExistingExplicitEnabled = if ($ExistingCfg -is [Collections.IDictionary] -and (Test-WinGetPubKey $ExistingCfg 'Enabled')) { [bool]$ExistingCfg['Enabled'] } else { $true }
+  $EffectiveExistingAction = if ($TaskCfg -is [Collections.IDictionary] -and (Test-WinGetPubKey $TaskCfg 'WinGetExistingPackageAction') -and -not [string]::IsNullOrWhiteSpace([string]$TaskCfg['WinGetExistingPackageAction'])) {
+    [string]$TaskCfg['WinGetExistingPackageAction']
+  } elseif ($ExistingCfg -is [Collections.IDictionary] -and (Test-WinGetPubKey $ExistingCfg 'Action') -and -not [string]::IsNullOrWhiteSpace([string]$ExistingCfg['Action'])) {
+    [string]$ExistingCfg['Action']
+  } else {
+    'NewPullRequest'
+  }
+  if ($ExistingExplicitEnabled -and $EffectiveExistingAction -ceq 'UpdatePullRequest' -and $ExistingCfg -is [Collections.IDictionary]) {
+    $TrustedExisting = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $ExistingAuthorsRaw = Get-WinGetPubField $ExistingCfg 'TrustedAuthors'
+    if ($null -ne $ExistingAuthorsRaw) {
+      foreach ($Author in @($ExistingAuthorsRaw)) {
+        if ($Author -is [string] -and -not [string]::IsNullOrWhiteSpace($Author)) { $null = $TrustedExisting.Add($Author) }
+      }
+    }
+    if ($TrustedExisting.Contains($AuthorLogin)) { $ExistingAllowed = $true }
+  }
+
+  $Authorized = $false
+  if ($HasReferencePolicy) {
+    if ($ReferencePolicyValue -is [string] -and [string]::Equals($ReferencePolicyValue, 'PendingPackage', [StringComparison]::Ordinal)) {
+      $Authorized = $PendingAllowed
+    } elseif ($ReferencePolicyValue -is [string] -and [string]::Equals($ReferencePolicyValue, 'ExistingPackage', [StringComparison]::Ordinal)) {
+      $Authorized = $ExistingAllowed
+    } else {
+      $Authorized = $false
+    }
+  } else {
+    # Legacy saved plans without ReferencePolicy cannot distinguish PendingPackage vs ExistingPackage;
+    # authorize only when both policies unambiguously permit this author for in-place updates.
+    $Authorized = ($PendingAllowed -and $ExistingAllowed)
+  }
+  if (-not $Authorized) {
+    throw "Pending in-place PR #$PrNumber authored by '$AuthorLogin' is no longer authorized for in-place updates under current publication policy."
+  }
+  return $AuthorLogin
+}
+
+function Resolve-WinGetPullRequestTitleCredential {
+  param (
+    [Parameter(Mandatory)]$Publication,
+    [Parameter(Mandatory)]$Pull
+  )
+
+  $SecretVar = Get-Variable -Name DumplingsSecret -Scope Global -ErrorAction Ignore
+  if ($null -eq $SecretVar) { return $null }
+  $Secrets = $SecretVar.Value
+  if ($null -eq $Secrets -or $Secrets -isnot [Collections.IDictionary]) {
+    throw 'Global DumplingsSecret must be a dictionary when configured.'
+  }
+
+  foreach ($Entry in $Secrets.GetEnumerator()) {
+    if ($Entry.Key -is [string] -and [string]::Equals($Entry.Key, '__DumplingsSecretParseError', [StringComparison]::Ordinal) -and $null -ne $Entry.Value) {
+      $ParseSentinel = $Entry.Value.PSObject.Properties['__DumplingsAuthorTokenConfigError']
+      if ($null -ne $ParseSentinel -and -not [string]::IsNullOrWhiteSpace([string]$ParseSentinel.Value)) {
+        throw [string]$ParseSentinel.Value
+      }
+      throw 'A configured secret source could not be parsed cleanly.'
+    }
+  }
+
+  $MapMatches = [Collections.Generic.List[object]]::new()
+  foreach ($Entry in $Secrets.GetEnumerator()) {
+    if ($Entry.Key -is [string] -and [string]::Equals($Entry.Key, 'GitHubPullRequestAuthorTokens', [StringComparison]::OrdinalIgnoreCase)) {
+      $MapMatches.Add($Entry)
+    }
+  }
+  if ($MapMatches.Count -eq 0) { return $null }
+  if ($MapMatches.Count -gt 1) {
+    throw "Secret 'GitHubPullRequestAuthorTokens' is defined ambiguously."
+  }
+  $AuthorMap = $MapMatches[0].Value
+  if ($null -ne $AuthorMap -and $AuthorMap -isnot [Collections.IDictionary]) {
+    $SentinelProp = $AuthorMap.PSObject.Properties['__DumplingsAuthorTokenConfigError']
+    if ($null -ne $SentinelProp -and -not [string]::IsNullOrWhiteSpace([string]$SentinelProp.Value)) {
+      throw [string]$SentinelProp.Value
+    }
+  }
+  if ($AuthorMap -isnot [Collections.IDictionary]) {
+    throw "Secret 'GitHubPullRequestAuthorTokens' must be a mapping of GitHub logins to tokens."
+  }
+
+  $PullUser = Get-WinGetPubField $Pull 'user'
+  $AuthorLoginRaw = Get-WinGetPubField $PullUser 'login'
+  $AuthorLogin = if ($AuthorLoginRaw -is [string]) { $AuthorLoginRaw } else { '' }
+  $MatchedEntries = [Collections.Generic.List[object]]::new()
+  $EntryCount = 0
+  foreach ($Entry in $AuthorMap.GetEnumerator()) {
+    $EntryCount++
+    if ($Entry.Key -isnot [string] -or $Entry.Key -cnotmatch '\A[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*(?:\[bot\])?\z') {
+      throw "Secret 'GitHubPullRequestAuthorTokens' contains a malformed author key."
+    }
+    if (-not [string]::IsNullOrWhiteSpace($AuthorLogin) -and [string]::Equals($Entry.Key, $AuthorLogin, [StringComparison]::OrdinalIgnoreCase)) {
+      $MatchedEntries.Add($Entry)
+    }
+  }
+  if ($EntryCount -gt 0 -and [string]::IsNullOrWhiteSpace($AuthorLogin)) {
+    $PrNumber = Get-WinGetPubField $Pull 'number'
+    throw "Pull request #$PrNumber did not provide an author login to match against 'GitHubPullRequestAuthorTokens'."
+  }
+  if ($MatchedEntries.Count -eq 0) { return $null }
+  if ($MatchedEntries.Count -gt 1) {
+    throw "Secret 'GitHubPullRequestAuthorTokens' contains ambiguous entries for pull request author '$AuthorLogin'."
+  }
+
+  $SecureToken = ConvertTo-WinGetValidatedAuthorSecureToken -RawToken $MatchedEntries[0].Value -AuthorLogin $AuthorLogin
+  try {
+    if (-not (Test-WinGetPullRequestExplicitTokenMethod -Target $Publication.PullRequest -Name 'GetAuthenticatedUser' -ExpectedArgs 1) -or
+      -not (Test-WinGetPullRequestExplicitTokenMethod -Target $Publication.PullRequest -Name 'SetPullRequestTitle' -ExpectedArgs 3)) {
+      throw "Publication '$($Publication.Id)' pull request provider does not support explicit pull request author credentials for '$AuthorLogin'."
+    }
+    $Verified = $null
+    $PriorErrCount = if ($null -ne $global:Error) { $global:Error.Count } else { 0 }
+    $PriorErrTop = if ($PriorErrCount -gt 0) { $global:Error[0] } else { $null }
+    try {
+      $Verified = $Publication.PullRequest.GetAuthenticatedUser($SecureToken)
+    } catch {
+      $SafeErr = Format-WinGetSanitizedCredentialError -ErrorRecord $_ -Token $SecureToken
+      throw "Configured pull request author credential for '$AuthorLogin' could not be verified through GitHub's authenticated-user endpoint: $SafeErr"
+    } finally {
+      Remove-WinGetErrorHistorySince -PriorTopError $PriorErrTop -PriorErrorCount $PriorErrCount
+    }
+    $VerifiedLoginRaw = Get-WinGetPubField $Verified 'login'
+    $VerifiedIdRaw = Get-WinGetPubField $Verified 'id'
+    $VerifiedId = 0L
+    $HasValidId = if ($VerifiedIdRaw -is [int] -or $VerifiedIdRaw -is [long] -or $VerifiedIdRaw -is [int16] -or $VerifiedIdRaw -is [uint32]) {
+      $VerifiedId = [long]$VerifiedIdRaw
+      $VerifiedId -gt 0
+    } elseif ($VerifiedIdRaw -is [uint64]) {
+      $VerifiedIdRaw -gt 0 -and $VerifiedIdRaw -le [uint64][long]::MaxValue -and [long]::TryParse($VerifiedIdRaw.ToString([Globalization.CultureInfo]::InvariantCulture), [ref]$VerifiedId) -and $VerifiedId -gt 0
+    } elseif ($VerifiedIdRaw -is [string] -and $VerifiedIdRaw -cmatch '\A[1-9][0-9]*\z') {
+      [long]::TryParse($VerifiedIdRaw, [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$VerifiedId) -and $VerifiedId -gt 0
+    } else {
+      $false
+    }
+    if ($VerifiedLoginRaw -isnot [string] -or [string]::IsNullOrWhiteSpace($VerifiedLoginRaw) -or -not $HasValidId) {
+      throw "Configured pull request author credential for '$AuthorLogin' did not return a valid authenticated GitHub user."
+    }
+    if (-not [string]::Equals($VerifiedLoginRaw, $AuthorLogin, [StringComparison]::OrdinalIgnoreCase)) {
+      $SafeVerifiedLogin = if ($VerifiedLoginRaw -cmatch '\A[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*(?:\[bot\])?\z') {
+        Format-WinGetSanitizedCredentialError -ErrorRecord $VerifiedLoginRaw -Token $SecureToken
+      } else {
+        '[unrecognized account]'
+      }
+      throw "Configured pull request author credential for '$AuthorLogin' authenticated as '$SafeVerifiedLogin' instead of '$AuthorLogin'."
+    }
+    $ResultToken = $SecureToken
+    $SecureToken = $null
+    return $ResultToken
+  } finally {
+    if ($null -ne $SecureToken) { $SecureToken.Dispose() }
+  }
 }
 
 function Resolve-WinGetPublicationStateOwner {
@@ -1118,69 +1560,97 @@ function Invoke-WinGetManifestPublication {
       $Pull.base.repo.id -ne $Target.RepositoryId -or $Pull.base.sha -cne $Reference.PullRequest.base.sha -or $Pull.changed_files -ne $Reference.PullRequest.changed_files) { throw 'The pending PR no longer matches the captured head and configured writer.' }
     if ($Pull.head.ref -ceq $Pull.head.repo.default_branch -or $Pull.head.ref -ceq $BaseRef -or $Pull.head.ref -ceq $Publication.Config['ForkBaseRef'] -or $Pull.head.ref -ceq $Writer['Ref']) { throw 'An in-place pending update cannot write a default or configured base branch.' }
     if ($Identifier -cne $Reference.Manifest.PackageIdentifier) { throw 'In-place pending PR updates cannot change package identity.' }
+    $LiveRefPolicy = if ($PublishedManifest) { 'ExistingPackage' } else { 'PendingPackage' }
+    $AuthorizedAuthor = Assert-WinGetInPlacePullRequestAuthorized -Publication $Publication -Owner $Task -Pull $Pull -PrNumber ([int]$Pull.number) -HasReferencePolicy:$true -ReferencePolicyValue $LiveRefPolicy
     $InPlaceDeletions = @($Receipt.Deletions) + @($Reference.Paths | Where-Object { $_ -cnotin $Additions.Keys })
     $InPlaceDeletions = [string[]]@($InPlaceDeletions | Select-Object -Unique)
     $ExpectedTitle = $PrimaryTitle
+    $NeedsTitleUpdate = ([string](Get-WinGetPubField $Pull 'title')) -cne $ExpectedTitle
     $InPlaceChanges = @{ Message = $ExpectedTitle; Additions = $Additions; Deletions = $InPlaceDeletions; BaseSha = $Reference.HeadSha }
 
-    $PlanKey = Get-WinGetPublicationPendingPlanKey -TargetBinding $TargetBinding -PackageIdentifier $Identifier -PackageVersion $Version -SnapshotId $Receipt.SnapshotId -PlanHash $Receipt.PlanHash
-    $InPlaceActionRec = [ordered]@{
-      ActionIndex       = 0
-      Kind              = 'InPlaceUpdate'
-      Shape             = $PrimaryAction.Shape
-      TargetVersion     = $Version
-      PullRequestNumber = [int]$Pull.number
-      PullRequestUrl    = [string]$Pull.html_url
-      Branch            = [string]$Pull.head.ref
-      OriginalHeadSha   = [string]$Reference.HeadSha
-      BaseSha           = [string]$Reference.HeadSha
-      ExpectedTitle     = $ExpectedTitle
-      Message           = $ExpectedTitle
-      Deletions         = $InPlaceDeletions
-      PlanHash          = $Receipt.PlanHash
-      ContentHash       = $ContentHash
-      Status            = if ($NeedsInPlaceTitleReconcile) { 'AwaitingTitle' } else { 'Prepared' }
-      Commit            = if ($NeedsInPlaceTitleReconcile) { [string]$Reference.HeadSha } else { $null }
-    }
-    if (-not $NeedsInPlaceTitleReconcile) {
-      $InPlaceActionRec['AdditionsBase64'] = ConvertTo-PublicationAdditionsBase64 -Additions $Additions
-    }
-    $PendingPlan = [ordered]@{
-      PlanKey           = $PlanKey
-      SnapshotId        = $Receipt.SnapshotId
-      PackageIdentifier = $Identifier
-      PackageVersion    = $Version
-      SourceVersion     = $Task.CurrentState.Version
-      TargetBinding     = $TargetBinding
-      Actions           = @($InPlaceActionRec)
-    }
-    $Receipt.Branch = $Pull.head.ref
-    $Receipt.BaseCommit = $Reference.HeadSha
-    $Receipt.PullRequestNumber = $Pull.number
-    $Receipt.PullRequestUrl = $Pull.html_url
-    if ($NeedsInPlaceTitleReconcile) {
-      $Receipt.Commit = $Reference.HeadSha
-      $Receipt.Status = 'AwaitingTitle'
-      Save-WinGetPublicationStateAtomically -Task $Task -Receipt $Receipt -PlanKey $PlanKey -PendingPlan $PendingPlan
-    } else {
-      $Receipt.Status = 'Prepared'
-      # Persist Prepared BEFORE calling Writer.Commit so a lost commit response is fully recoverable on the next unchanged poll!
-      Save-WinGetPublicationStateAtomically -Task $Task -Receipt $Receipt -PlanKey $PlanKey -PendingPlan $PendingPlan
+    $TitleToken = $null
+    try {
+      # Verify any configured PR author title credential before persisting Prepared or pushing a commit.
+      if ($NeedsTitleUpdate) {
+        $TitleToken = Resolve-WinGetPullRequestTitleCredential -Publication $Publication -Pull $Pull
+      }
 
-      $Receipt.Commit = $Publication.Writer.Commit($Pull.head.ref, $Reference.HeadSha, $InPlaceChanges)
-      $Receipt.Status = 'AwaitingTitle'
-      $InPlaceActionRec['Commit'] = $Receipt.Commit
-      $InPlaceActionRec['Status'] = 'AwaitingTitle'
-      $null = $InPlaceActionRec.Remove('AdditionsBase64')
-      $null = $InPlaceActionRec.Remove('Additions')
-      Save-WinGetPublicationStateAtomically -Task $Task -Receipt $Receipt -PlanKey $PlanKey -PendingPlan $PendingPlan
-    }
+      $PlanKey = Get-WinGetPublicationPendingPlanKey -TargetBinding $TargetBinding -PackageIdentifier $Identifier -PackageVersion $Version -SnapshotId $Receipt.SnapshotId -PlanHash $Receipt.PlanHash
+      $InPlaceActionRec = [ordered]@{
+        ActionIndex       = 0
+        Kind              = 'InPlaceUpdate'
+        ReferencePolicy   = if ($PublishedManifest) { 'ExistingPackage' } else { 'PendingPackage' }
+        Shape             = $PrimaryAction.Shape
+        TargetVersion     = $Version
+        PullRequestNumber = [int]$Pull.number
+        PullRequestUrl    = [string]$Pull.html_url
+        Branch            = [string]$Pull.head.ref
+        OriginalHeadSha   = [string]$Reference.HeadSha
+        BaseSha           = [string]$Reference.HeadSha
+        ExpectedTitle     = $ExpectedTitle
+        Message           = $ExpectedTitle
+        Deletions         = $InPlaceDeletions
+        PlanHash          = $Receipt.PlanHash
+        ContentHash       = $ContentHash
+        Status            = if ($NeedsInPlaceTitleReconcile) { 'AwaitingTitle' } else { 'Prepared' }
+        Commit            = if ($NeedsInPlaceTitleReconcile) { [string]$Reference.HeadSha } else { $null }
+      }
+      if (-not $NeedsInPlaceTitleReconcile) {
+        $InPlaceActionRec['AdditionsBase64'] = ConvertTo-PublicationAdditionsBase64 -Additions $Additions
+      }
+      $PendingPlan = [ordered]@{
+        PlanKey           = $PlanKey
+        SnapshotId        = $Receipt.SnapshotId
+        PackageIdentifier = $Identifier
+        PackageVersion    = $Version
+        SourceVersion     = $Task.CurrentState.Version
+        TargetBinding     = $TargetBinding
+        Actions           = @($InPlaceActionRec)
+      }
+      $Receipt.Branch = $Pull.head.ref
+      $Receipt.BaseCommit = $Reference.HeadSha
+      $Receipt.PullRequestNumber = $Pull.number
+      $Receipt.PullRequestUrl = $Pull.html_url
+      if ($NeedsInPlaceTitleReconcile) {
+        $Receipt.Commit = $Reference.HeadSha
+        if ($NeedsTitleUpdate) {
+          $Receipt.Status = 'AwaitingTitle'
+          Save-WinGetPublicationStateAtomically -Task $Task -Receipt $Receipt -PlanKey $PlanKey -PendingPlan $PendingPlan
+        }
+      } else {
+        $Receipt.Status = 'Prepared'
+        # Persist Prepared BEFORE calling Writer.Commit so a lost commit response is fully recoverable on the next unchanged poll!
+        Save-WinGetPublicationStateAtomically -Task $Task -Receipt $Receipt -PlanKey $PlanKey -PendingPlan $PendingPlan
 
-    try { $null = $Publication.PullRequest.SetPullRequestTitle($Pull.number, $ExpectedTitle) }
-    catch { throw "Manifest commit '$($Receipt.Commit)' reached PR #$($Pull.number), but its title could not be updated: $_. Retry the title through the selected pending-PR policy." }
-    $Receipt.Status = 'UpdatedPullRequest'
-    Save-WinGetPublicationStateAtomically -Task $Task -Receipt $Receipt -PlanKey $PlanKey -RemovePendingPlan
-    return $Receipt
+        $Receipt.Commit = $Publication.Writer.Commit($Pull.head.ref, $Reference.HeadSha, $InPlaceChanges)
+        $InPlaceActionRec['Commit'] = $Receipt.Commit
+        $null = $InPlaceActionRec.Remove('AdditionsBase64')
+        $null = $InPlaceActionRec.Remove('Additions')
+        if ($NeedsTitleUpdate) {
+          $Receipt.Status = 'AwaitingTitle'
+          $InPlaceActionRec['Status'] = 'AwaitingTitle'
+          Save-WinGetPublicationStateAtomically -Task $Task -Receipt $Receipt -PlanKey $PlanKey -PendingPlan $PendingPlan
+        }
+      }
+
+      if ($NeedsTitleUpdate) {
+        $PriorErrCount = if ($null -ne $global:Error) { $global:Error.Count } else { 0 }
+        $PriorErrTop = if ($PriorErrCount -gt 0) { $global:Error[0] } else { $null }
+        try {
+          Invoke-WinGetPullRequestTitleUpdate -Publication $Publication -Number ([int]$Pull.number) -Title $ExpectedTitle -ExpectedAuthor $AuthorizedAuthor -Token $TitleToken
+        } catch {
+          $SafeErr = Format-WinGetSanitizedCredentialError -ErrorRecord $_ -Token $TitleToken
+          throw "Manifest commit '$($Receipt.Commit)' reached PR #$($Pull.number), but its title could not be updated: $SafeErr. Retry the title through the selected pending-PR policy."
+        } finally {
+          Remove-WinGetErrorHistorySince -PriorTopError $PriorErrTop -PriorErrorCount $PriorErrCount
+        }
+      }
+      $Receipt.Status = 'UpdatedPullRequest'
+      Save-WinGetPublicationStateAtomically -Task $Task -Receipt $Receipt -PlanKey $PlanKey -RemovePendingPlan
+      return $Receipt
+    } finally {
+      if ($null -ne $TitleToken) { $TitleToken.Dispose() }
+    }
   }
 
   # Path 2: Single-action or multi-action branch-to-PR / commit plan — persist Prepared with full Additions BEFORE first remote mutation!
@@ -1437,73 +1907,99 @@ function Resume-DumplingsTaskPublicationPlan {
           if ($Pull.state -cne 'open' -or $Pull.head.ref -cne $Branch -or $Pull.head.repo.id -ne $Writer.RepositoryId -or $Pull.base.repo.id -ne $Target.RepositoryId -or $Pull.base.ref -cne $BaseRef) {
             throw "Pending in-place PR #$PrNum is no longer open on expected branch '$Branch'."
           }
+          $HasActRefPolicy = Test-WinGetPubKey $Act 'ReferencePolicy'
+          $ActRefPolicyVal = if ($HasActRefPolicy) { Get-WinGetPubField $Act 'ReferencePolicy' } else { $null }
+          $AuthorizedAuthor = Assert-WinGetInPlacePullRequestAuthorized -Publication $Publication -Owner $Owner -Pull $Pull -PrNumber $PrNum -HasReferencePolicy:$HasActRefPolicy -ReferencePolicyValue $ActRefPolicyVal
           $CommitSha = [string]$Act['Commit']
-          if ($Act['Status'] -ceq 'Prepared') {
-            $AddMap = ConvertFrom-PublicationAdditionsBase64 -ActionRecord $Act
-            $DelList = [string[]]@($Act['Deletions'] | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
-            $InPlaceChanges = @{ Message = $ExpectedTitle; Additions = $AddMap; Deletions = $DelList; BaseSha = [string]$Act['OriginalHeadSha'] }
-            if ($Pull.head.sha -ceq [string]$Act['OriginalHeadSha']) {
-              # Require a clean candidate-version PR conflict check before any outstanding mutation (never bypassed by Force/IgnorePRCheck).
-              $OpenPrs = Get-WinGetPublicationOpenPullRequests -Publication $Publication -Identifier $Identifier -Logger $Logger -CandidateVersion ([string]$Plan['PackageVersion']) -FailOnSearchError:$true
-              $BlockingPrs = @($OpenPrs.BlockingPullRequests | Where-Object { [int]$_.number -ne $PrNum })
-              if ($BlockingPrs.Count -gt 0) {
-                throw "Pending in-place update for '$Identifier/$($Plan['PackageVersion'])' is blocked by open pull request(s): #$($BlockingPrs.number -join ', #')."
+          $TitleToken = $null
+          $TitleCredentialResolved = $false
+          try {
+            if ($Act['Status'] -ceq 'Prepared') {
+              $AddMap = ConvertFrom-PublicationAdditionsBase64 -ActionRecord $Act
+              $DelList = [string[]]@($Act['Deletions'] | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+              $InPlaceChanges = @{ Message = $ExpectedTitle; Additions = $AddMap; Deletions = $DelList; BaseSha = [string]$Act['OriginalHeadSha'] }
+              if ($Pull.head.sha -ceq [string]$Act['OriginalHeadSha']) {
+                # Require a clean candidate-version PR conflict check before any outstanding mutation (never bypassed by Force/IgnorePRCheck).
+                $OpenPrs = Get-WinGetPublicationOpenPullRequests -Publication $Publication -Identifier $Identifier -Logger $Logger -CandidateVersion ([string]$Plan['PackageVersion']) -FailOnSearchError:$true
+                $BlockingPrs = @($OpenPrs.BlockingPullRequests | Where-Object { [int]$_.number -ne $PrNum })
+                if ($BlockingPrs.Count -gt 0) {
+                  throw "Pending in-place update for '$Identifier/$($Plan['PackageVersion'])' is blocked by open pull request(s): #$($BlockingPrs.number -join ', #')."
+                }
+                $IpPrefix = (Get-WinGetGitHubPackagePath -PackageIdentifier $Identifier -PackageVersion ([string]$Plan['PackageVersion']) -RootPath $Target.ManifestPath) + '/'
+                $IpDelSet = [Collections.Generic.HashSet[string]]::new([string[]]@($DelList), [StringComparer]::Ordinal)
+                $IpConflictingSelf = @($OpenPrs.SelfPullRequests | Where-Object {
+                    [int]$_.number -ne $PrNum -and
+                    @($_.Files | Where-Object {
+                        $_.filename.StartsWith($IpPrefix, [StringComparison]::Ordinal) -or
+                        ($_.previous_filename -and $_.previous_filename.StartsWith($IpPrefix, [StringComparison]::Ordinal)) -or
+                        $IpDelSet.Contains($_.filename) -or
+                        ($_.previous_filename -and $IpDelSet.Contains($_.previous_filename))
+                      }).Count -gt 0
+                  })
+                if ($IpConflictingSelf.Count -gt 0) {
+                  throw "Pending in-place update for '$Identifier/$($Plan['PackageVersion'])' conflicts with open self pull request(s): #$($IpConflictingSelf.number -join ', #')."
+                }
+                if (([string](Get-WinGetPubField $Pull 'title')) -cne $ExpectedTitle) {
+                  $TitleToken = Resolve-WinGetPullRequestTitleCredential -Publication $Publication -Pull $Pull
+                  $TitleCredentialResolved = $true
+                }
+                $CommitSha = $Publication.Writer.Commit($Branch, [string]$Act['OriginalHeadSha'], $InPlaceChanges)
+              } else {
+                # Lost commit response: verify exact commit landed on branch without creating a second commit!
+                $Verified = $Publication.Writer.GetPlanCommit($Branch, $InPlaceChanges)
+                if ([string]::IsNullOrWhiteSpace($Verified) -or $Verified -cne $Pull.head.sha) {
+                  throw "Pending in-place PR #$PrNum head '$($Pull.head.sha)' does not match the saved update delta."
+                }
+                $CommitSha = $Verified
               }
-              $IpPrefix = (Get-WinGetGitHubPackagePath -PackageIdentifier $Identifier -PackageVersion ([string]$Plan['PackageVersion']) -RootPath $Target.ManifestPath) + '/'
-              $IpDelSet = [Collections.Generic.HashSet[string]]::new([string[]]@($DelList), [StringComparer]::Ordinal)
-              $IpConflictingSelf = @($OpenPrs.SelfPullRequests | Where-Object {
+              $Act['Commit'] = $CommitSha
+              $Act['Status'] = 'AwaitingTitle'
+              $null = $Act.Remove('AdditionsBase64')
+              $null = $Act.Remove('Additions')
+              Save-WinGetPendingPublicationPlan -Task $Owner -PlanKey $PlanKey -Plan $Plan
+            } elseif ($Act['Status'] -ceq 'AwaitingTitle') {
+              if (-not [string]::IsNullOrWhiteSpace($CommitSha) -and $Pull.head.sha -cne $CommitSha) {
+                throw "Pending in-place PR #$PrNum head changed from '$CommitSha' to '$($Pull.head.sha)' before title update."
+              }
+            }
+            if (([string](Get-WinGetPubField $Pull 'title')) -cne $ExpectedTitle) {
+              # Check candidate-version PR blockers AND overlapping self PRs before any outstanding title write (never bypassed by Force/IgnorePRCheck).
+              $OpenPrsTitle = Get-WinGetPublicationOpenPullRequests -Publication $Publication -Identifier $Identifier -Logger $Logger -CandidateVersion ([string]$Plan['PackageVersion']) -FailOnSearchError:$true
+              $BlockingPrsTitle = @($OpenPrsTitle.BlockingPullRequests | Where-Object { [int]$_.number -ne $PrNum })
+              if ($BlockingPrsTitle.Count -gt 0) {
+                throw "Pending in-place title update for '$Identifier/$($Plan['PackageVersion'])' is blocked by open pull request(s): #$($BlockingPrsTitle.number -join ', #')."
+              }
+              $TitlePrefix = (Get-WinGetGitHubPackagePath -PackageIdentifier $Identifier -PackageVersion ([string]$Plan['PackageVersion']) -RootPath $Target.ManifestPath) + '/'
+              $TitleDelSet = [Collections.Generic.HashSet[string]]::new([string[]]@($Act['Deletions'] | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) }), [StringComparer]::Ordinal)
+              $TitleConflictingSelf = @($OpenPrsTitle.SelfPullRequests | Where-Object {
                   [int]$_.number -ne $PrNum -and
                   @($_.Files | Where-Object {
-                      $_.filename.StartsWith($IpPrefix, [StringComparison]::Ordinal) -or
-                      ($_.previous_filename -and $_.previous_filename.StartsWith($IpPrefix, [StringComparison]::Ordinal)) -or
-                      $IpDelSet.Contains($_.filename) -or
-                      ($_.previous_filename -and $IpDelSet.Contains($_.previous_filename))
+                      $_.filename.StartsWith($TitlePrefix, [StringComparison]::Ordinal) -or
+                      ($_.previous_filename -and $_.previous_filename.StartsWith($TitlePrefix, [StringComparison]::Ordinal)) -or
+                      $TitleDelSet.Contains($_.filename) -or
+                      ($_.previous_filename -and $TitleDelSet.Contains($_.previous_filename))
                     }).Count -gt 0
                 })
-              if ($IpConflictingSelf.Count -gt 0) {
-                throw "Pending in-place update for '$Identifier/$($Plan['PackageVersion'])' conflicts with open self pull request(s): #$($IpConflictingSelf.number -join ', #')."
+              if ($TitleConflictingSelf.Count -gt 0) {
+                throw "Pending in-place title update for '$Identifier/$($Plan['PackageVersion'])' conflicts with open self pull request(s): #$($TitleConflictingSelf.number -join ', #')."
               }
-              $CommitSha = $Publication.Writer.Commit($Branch, [string]$Act['OriginalHeadSha'], $InPlaceChanges)
-            } else {
-              # Lost commit response: verify exact commit landed on branch without creating a second commit!
-              $Verified = $Publication.Writer.GetPlanCommit($Branch, $InPlaceChanges)
-              if ([string]::IsNullOrWhiteSpace($Verified) -or $Verified -cne $Pull.head.sha) {
-                throw "Pending in-place PR #$PrNum head '$($Pull.head.sha)' does not match the saved update delta."
+              $PriorErrCount = if ($null -ne $global:Error) { $global:Error.Count } else { 0 }
+              $PriorErrTop = if ($PriorErrCount -gt 0) { $global:Error[0] } else { $null }
+              try {
+                if (-not $TitleCredentialResolved) {
+                  $TitleToken = Resolve-WinGetPullRequestTitleCredential -Publication $Publication -Pull $Pull
+                  $TitleCredentialResolved = $true
+                }
+                Invoke-WinGetPullRequestTitleUpdate -Publication $Publication -Number $PrNum -Title $ExpectedTitle -ExpectedAuthor $AuthorizedAuthor -Token $TitleToken
+              } catch {
+                $SafeErr = Format-WinGetSanitizedCredentialError -ErrorRecord $_ -Token $TitleToken
+                throw "Manifest commit '$CommitSha' reached PR #$PrNum, but its title could not be updated: $SafeErr"
+              } finally {
+                Remove-WinGetErrorHistorySince -PriorTopError $PriorErrTop -PriorErrorCount $PriorErrCount
               }
-              $CommitSha = $Verified
             }
-            $Act['Commit'] = $CommitSha
-            $Act['Status'] = 'AwaitingTitle'
-            $null = $Act.Remove('AdditionsBase64')
-            $null = $Act.Remove('Additions')
-            Save-WinGetPendingPublicationPlan -Task $Owner -PlanKey $PlanKey -Plan $Plan
-          } elseif ($Act['Status'] -ceq 'AwaitingTitle') {
-            if (-not [string]::IsNullOrWhiteSpace($CommitSha) -and $Pull.head.sha -cne $CommitSha) {
-              throw "Pending in-place PR #$PrNum head changed from '$CommitSha' to '$($Pull.head.sha)' before title update."
-            }
-          }
-          if ($Pull.title -cne $ExpectedTitle) {
-            # Check candidate-version PR blockers AND overlapping self PRs before any outstanding title write (never bypassed by Force/IgnorePRCheck).
-            $OpenPrsTitle = Get-WinGetPublicationOpenPullRequests -Publication $Publication -Identifier $Identifier -Logger $Logger -CandidateVersion ([string]$Plan['PackageVersion']) -FailOnSearchError:$true
-            $BlockingPrsTitle = @($OpenPrsTitle.BlockingPullRequests | Where-Object { [int]$_.number -ne $PrNum })
-            if ($BlockingPrsTitle.Count -gt 0) {
-              throw "Pending in-place title update for '$Identifier/$($Plan['PackageVersion'])' is blocked by open pull request(s): #$($BlockingPrsTitle.number -join ', #')."
-            }
-            $TitlePrefix = (Get-WinGetGitHubPackagePath -PackageIdentifier $Identifier -PackageVersion ([string]$Plan['PackageVersion']) -RootPath $Target.ManifestPath) + '/'
-            $TitleDelSet = [Collections.Generic.HashSet[string]]::new([string[]]@($Act['Deletions'] | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) }), [StringComparer]::Ordinal)
-            $TitleConflictingSelf = @($OpenPrsTitle.SelfPullRequests | Where-Object {
-                [int]$_.number -ne $PrNum -and
-                @($_.Files | Where-Object {
-                    $_.filename.StartsWith($TitlePrefix, [StringComparison]::Ordinal) -or
-                    ($_.previous_filename -and $_.previous_filename.StartsWith($TitlePrefix, [StringComparison]::Ordinal)) -or
-                    $TitleDelSet.Contains($_.filename) -or
-                    ($_.previous_filename -and $TitleDelSet.Contains($_.previous_filename))
-                  }).Count -gt 0
-              })
-            if ($TitleConflictingSelf.Count -gt 0) {
-              throw "Pending in-place title update for '$Identifier/$($Plan['PackageVersion'])' conflicts with open self pull request(s): #$($TitleConflictingSelf.number -join ', #')."
-            }
-            $null = $Publication.PullRequest.SetPullRequestTitle($PrNum, $ExpectedTitle)
+          } finally {
+            if ($null -ne $TitleToken) { $TitleToken.Dispose() }
           }
           $Act['Status'] = 'UpdatedPullRequest'
           $null = $Act.Remove('AdditionsBase64')

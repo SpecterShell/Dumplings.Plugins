@@ -72,17 +72,28 @@ ManifestType: defaultLocale
       CallerTitle = 'Original'; State = 'open'; IncompleteSearch = $false
       SearchTotal = 3; SearchItems = 3; WrongRevision = $false; IncompleteDocuments = $false
       BranchRevision = $Script:BaseRevision
+      AllowAuthorToken = $false
+      RecordedCalls = [Collections.Generic.List[object]]::new()
     }
     Mock -ModuleName Network.GitHub Initialize-GitHubApiRequest { throw 'Real GitHub transport is disabled in policy backend tests.' }
     Mock Invoke-GitHubApi {
-      if ($Token -isnot [securestring] -or [System.Net.NetworkCredential]::new('', $Token).Password -cne 'bound-policy-test-token') {
+      if ($Token -isnot [securestring]) {
+        throw 'The explicit policy credential was not supplied.'
+      }
+      $Plain = [System.Net.NetworkCredential]::new('', $Token).Password
+      $AllowedToken = ($Plain -ceq 'bound-policy-test-token') -or ($Script:PolicyServer.AllowAuthorToken -and $Plain -ceq 'author-override-test-token')
+      if (-not $AllowedToken) {
         throw 'The explicit policy credential was not supplied.'
       }
       $S = $Script:PolicyServer
+      $S.RecordedCalls.Add(@{ Method = [string]$Method; Path = $Uri.AbsolutePath; Uri = $Uri.AbsoluteUri; Token = $Plain; Body = $Body })
       $Base = $Script:BaseEndpoint
       $Fork = $Script:ForkEndpoint
       $Address = [string]$Uri
-      if ($Address -ceq 'https://api.github.com/user') { return @{ login = 'credential-user'; id = 111 } }
+      if ($Address -ceq 'https://api.github.com/user') {
+        if ($Plain -ceq 'author-override-test-token') { return @{ login = 'author-user'; id = 222 } }
+        return @{ login = 'credential-user'; id = 111 }
+      }
       if ($Address -like 'https://api.github.com/search/issues?*') {
         $Items = @(foreach ($I in 1..$S.SearchItems) {
             @{ number = $I; state = 'open'; pull_request = @{ url = 'unused' } }
@@ -303,5 +314,111 @@ ManifestType: defaultLocale
       $Body.Count -eq 1 -and $Body.state -ceq 'closed'
     }
     Should -Invoke Invoke-GitHubApi -Times 2 -Exactly -ParameterFilter { $Method -eq 'Patch' }
+  }
+
+  It 'supports explicit SecureString credentials for GetAuthenticatedUser and SetPullRequestTitle without switching bound reads' {
+    $Script:PolicyServer.AllowAuthorToken = $true
+    $AuthorToken = ConvertTo-SecureString 'author-override-test-token' -AsPlainText -Force
+    try {
+      $User = $Pulls.GetAuthenticatedUser($AuthorToken)
+      $User.login | Should -BeExactly 'author-user'
+      $User.id | Should -Be 222
+
+      $Updated = $Pulls.SetPullRequestTitle(42, 'Author renamed title', $AuthorToken)
+      $Updated.title | Should -BeExactly 'Author renamed title'
+      # Repeated edit is a no-op using only the normal bound read.
+      $Pulls.SetPullRequestTitle(42, 'Author renamed title', $AuthorToken).title | Should -BeExactly 'Author renamed title'
+
+      @($Script:PolicyServer.RecordedCalls | Where-Object {
+          $_.Method -eq 'Get' -and $_.Uri -ceq 'https://api.github.com/user' -and $_.Token -ceq 'author-override-test-token'
+        }).Count | Should -Be 1
+      @($Script:PolicyServer.RecordedCalls | Where-Object {
+          $_.Method -eq 'Patch' -and $_.Path -eq '/repos/catalog-owner/catalog/pulls/42' -and
+          $_.Body.title -ceq 'Author renamed title' -and $_.Token -ceq 'author-override-test-token'
+        }).Count | Should -Be 1
+      @($Script:PolicyServer.RecordedCalls | Where-Object {
+          $_.Method -eq 'Get' -and $_.Path -eq '/repos/catalog-owner/catalog/pulls/42' -and $_.Token -ceq 'bound-policy-test-token'
+        }).Count | Should -Be 2
+    } finally {
+      $AuthorToken.Dispose()
+    }
+
+    $EmptyToken = [securestring]::new()
+    try {
+      { $Pulls.GetAuthenticatedUser($EmptyToken) } | Should -Throw '*nonempty SecureString*'
+      { $Pulls.SetPullRequestTitle(42, 'Other title', $EmptyToken) } | Should -Throw '*nonempty SecureString*'
+    } finally {
+      $EmptyToken.Dispose()
+    }
+  }
+
+  It 'parses generic Dictionary authenticated-user responses under StrictMode and rejects array identity fields' {
+    $Script:PolicyServer.AllowAuthorToken = $true
+    $AuthorToken = ConvertTo-SecureString 'author-override-test-token' -AsPlainText -Force
+    try {
+      Mock Invoke-GitHubApi {
+        $Dict = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+        $Dict['login'] = 'generic-dict-user'
+        $Dict['id'] = 333L
+        return $Dict
+      }
+      $User = & {
+        Set-StrictMode -Version 3
+        $Pulls.GetAuthenticatedUser($AuthorToken)
+      }
+      $User.login | Should -BeExactly 'generic-dict-user'
+      $User.id | Should -Be 333
+
+      Mock Invoke-GitHubApi { @{ login = @('array-user'); id = 444 } }
+      { $Pulls.GetAuthenticatedUser($AuthorToken) } | Should -Throw '*authenticated account*'
+
+      Mock Invoke-GitHubApi { @{ login = 'scalar-user'; id = @(444) } }
+      { $Pulls.GetAuthenticatedUser($AuthorToken) } | Should -Throw '*authenticated account*'
+
+      Mock Invoke-GitHubApi { @{ login = "bad`nuser"; id = 444 } }
+      { $Pulls.GetAuthenticatedUser($AuthorToken) } | Should -Throw '*authenticated account*'
+    } finally {
+      $AuthorToken.Dispose()
+    }
+  }
+
+  It 'rejects draft, merged, closed, missing-flag, or author-mismatched PRs before PATCH on guarded SetPullRequestTitle overloads' {
+    $Script:PolicyServer.AllowAuthorToken = $true
+    $AuthorToken = ConvertTo-SecureString 'author-override-test-token' -AsPlainText -Force
+    try {
+      # Missing draft/merged flags must be rejected on guarded overloads.
+      { $Pulls.SetPullRequestTitle(42, 'Guarded Title', 'author-user') } | Should -Throw '*affirmatively non-draft and unmerged*'
+      { $Pulls.SetPullRequestTitle(42, 'Guarded Title', $AuthorToken, 'author-user') } | Should -Throw '*affirmatively non-draft and unmerged*'
+
+      # Author mismatch, draft, merged, closed must all be rejected before PATCH.
+      $BadPrCases = @(
+        @{ Name = 'draft'; Pull = @{ number = 42; state = 'open'; draft = $true; merged = $false; title = 'Old'; user = @{ login = 'author-user' }; base = @{ repo = @{ id = 7 } } }; Pattern = '*non-draft and unmerged*' }
+        @{ Name = 'merged'; Pull = @{ number = 42; state = 'open'; draft = $false; merged = $true; title = 'Old'; user = @{ login = 'author-user' }; base = @{ repo = @{ id = 7 } } }; Pattern = '*non-draft and unmerged*' }
+        @{ Name = 'closed'; Pull = @{ number = 42; state = 'closed'; draft = $false; merged = $false; title = 'Old'; user = @{ login = 'author-user' }; base = @{ repo = @{ id = 7 } } }; Pattern = '*not open*' }
+        @{ Name = 'boolean state'; Pull = @{ number = 42; state = $true; draft = $false; merged = $false; title = 'Old'; user = @{ login = 'author-user' }; base = @{ repo = @{ id = 7 } } }; Pattern = '*not open*' }
+        @{ Name = 'singleton array state'; Pull = @{ number = 42; state = @('open'); draft = $false; merged = $false; title = 'Old'; user = @{ login = 'author-user' }; base = @{ repo = @{ id = 7 } } }; Pattern = '*not open*' }
+        @{ Name = 'singleton array user'; Pull = @{ number = 42; state = 'open'; draft = $false; merged = $false; title = 'Old'; user = @(@{ login = 'author-user' }); base = @{ repo = @{ id = 7 } } }; Pattern = '*malformed author identity*'; AlsoUnguarded = $true }
+        @{ Name = 'PSCustomObject singleton array user'; Pull = [pscustomobject]@{ number = 42; state = 'open'; draft = $false; merged = $false; title = 'Old'; user = @([pscustomobject]@{ login = 'author-user' }); base = [pscustomobject]@{ repo = [pscustomobject]@{ id = 7 } } }; Pattern = '*malformed author identity*'; AlsoUnguarded = $true }
+        @{ Name = 'wrong author'; Pull = @{ number = 42; state = 'open'; draft = $false; merged = $false; title = 'Old'; user = @{ login = 'untrusted' }; base = @{ repo = @{ id = 7 } } }; Pattern = '*no longer matches expected author*' }
+      )
+      foreach ($Case in $BadPrCases) {
+        $Script:BadCasePull = $Case.Pull
+        $Script:BadPatchCount = 0
+        Mock Invoke-GitHubApi {
+          if ($Method -eq 'Patch') { $Script:BadPatchCount++; throw 'PATCH must not be called' }
+          if ([string]$Uri -ceq $Script:BaseEndpoint) { return @{ id = 7; full_name = 'catalog-owner/catalog' } }
+          return $Script:BadCasePull
+        }
+        { $Pulls.SetPullRequestTitle(42, 'Guarded Title', 'author-user') } | Should -Throw $Case.Pattern -Because "bot guarded $($Case.Name)"
+        { $Pulls.SetPullRequestTitle(42, 'Guarded Title', $AuthorToken, 'author-user') } | Should -Throw $Case.Pattern -Because "author guarded $($Case.Name)"
+        if ($Case.AlsoUnguarded) {
+          { $Pulls.SetPullRequestTitle(42, 'Unguarded Title') } | Should -Throw $Case.Pattern -Because "bot unguarded $($Case.Name)"
+          { $Pulls.SetPullRequestTitle(42, 'Unguarded Title', $AuthorToken) } | Should -Throw $Case.Pattern -Because "author unguarded $($Case.Name)"
+        }
+        $Script:BadPatchCount | Should -Be 0
+      }
+    } finally {
+      $AuthorToken.Dispose()
+    }
   }
 }
