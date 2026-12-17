@@ -82,6 +82,41 @@ function Get-InstallerTrackingFileIdentity {
   return "$($File.FullName)|$($File.Length)|$($File.CreationTimeUtc.Ticks)|$($File.LastWriteTimeUtc.Ticks)"
 }
 
+function Get-InstallerTrackingSelectorKey {
+  param ([Collections.IDictionary]$Installer)
+  if ($Installer.Contains('Query')) { return $null }
+  $Selectors = [ordered]@{}
+  foreach ($Name in 'InstallerLocale', 'Architecture', 'InstallerType', 'NestedInstallerType', 'Scope') {
+    if (-not $Installer.Contains($Name)) { continue }
+    $Val = $Installer[$Name]
+    if ($null -eq $Val) { continue }
+    if ($Val -isnot [string]) { return $null }
+    if ([string]::IsNullOrWhiteSpace($Val)) { continue }
+    $Selectors[$Name] = $Val
+  }
+  if ($Selectors.Count -eq 0) { return $null }
+  return 'auto:' + (Get-InstallerTrackingDigest ($Selectors | ConvertTo-Json -Compress))
+}
+
+function Test-InstallerTrackingSelectorCompatible {
+  param ([Collections.IDictionary]$CandidateInstaller, [Collections.IDictionary]$LastInstaller)
+  if ($CandidateInstaller.Contains('Query') -or $LastInstaller.Contains('Query')) { return $false }
+  foreach ($Name in 'InstallerLocale', 'Architecture', 'InstallerType', 'NestedInstallerType', 'Scope') {
+    $HasCand = $CandidateInstaller.Contains($Name) -and $null -ne $CandidateInstaller[$Name]
+    $HasLast = $LastInstaller.Contains($Name) -and $null -ne $LastInstaller[$Name]
+    if ($HasCand -and $CandidateInstaller[$Name] -isnot [string]) { return $false }
+    if ($HasLast -and $LastInstaller[$Name] -isnot [string]) { return $false }
+    if ($HasCand -and $HasLast) {
+      $CandVal = [string]$CandidateInstaller[$Name]
+      $LastVal = [string]$LastInstaller[$Name]
+      if (-not [string]::IsNullOrWhiteSpace($CandVal) -and -not [string]::IsNullOrWhiteSpace($LastVal) -and $CandVal -ine $LastVal) {
+        return $false
+      }
+    }
+  }
+  return $true
+}
+
 function Get-InstallerTrackingKey {
   param ([Collections.IDictionary]$Installer, [string]$Key)
   if (-not [string]::IsNullOrWhiteSpace($Key)) { return $Key }
@@ -168,7 +203,16 @@ function Get-InstallerTrackingValidator {
       Hash { '' }
     }
     if (-not $Name) { continue }
+    if (-not $Headers.ContainsKey($Name) -or $null -eq $Headers[$Name]) { continue }
     $RawValue = $Headers[$Name]
+    $HasNonBlankHeader = $false
+    foreach ($HeaderItem in @($RawValue)) {
+      if ($null -ne $HeaderItem -and -not [string]::IsNullOrWhiteSpace([string]$HeaderItem)) {
+        $HasNonBlankHeader = $true
+        break
+      }
+    }
+    if (-not $HasNonBlankHeader) { continue }
     if ($Kind -eq 'Header' -and $Options.SelectValue) { $RawValue = & $Options.SelectValue $RawValue }
     $Value = ConvertTo-InstallerTrackingValidator $Kind $RawValue
     if ($null -ne $Value) { return [ordered]@{ Kind = $Kind; Name = $Name; Value = $Value } }
@@ -226,7 +270,7 @@ function Get-PackageTaskInstallerUpdate {
     [DateTimeOffset]$NowUtc = [DateTimeOffset]::UtcNow
   )
 
-  $Allowed = @('Validator', 'ValidatorValue', 'ReadVersion', 'HeaderName', 'SelectValue', 'Method', 'Headers', 'UserAgent', 'Proxy', 'Probe', 'Download', 'RequestKey', 'VersionKey', 'AllowRollback', 'SubmitOnChanged', 'SkipOlderLastModified', 'Installers', 'Key', 'InstallerIndex', 'Verification')
+  $Allowed = @('Validator', 'ValidatorValue', 'ReadVersion', 'HeaderName', 'SelectValue', 'Method', 'Headers', 'UserAgent', 'Proxy', 'Probe', 'Download', 'RequestKey', 'VersionKey', 'AllowRollback', 'SubmitOnChanged', 'SkipOlderLastModified', 'Installers', 'Key', 'InstallerIndex', 'Verification', 'LegacyBaseline')
   foreach ($Name in $Options.psbase.Keys) { if ($Name -notin $Allowed -or $Name -eq 'InstallerIndex') { throw "Unknown installer tracking option '$Name'." } }
   foreach ($BoolOpt in 'AllowRollback', 'SubmitOnChanged') {
     if ($Options.Contains($BoolOpt) -and $Options[$BoolOpt] -isnot [bool]) {
@@ -239,7 +283,7 @@ function Get-PackageTaskInstallerUpdate {
   foreach ($Override in @($Options.Installers)) {
     if ($null -eq $Override) { continue }
     if ($Override -isnot [Collections.IDictionary] -or -not $Override.Contains('InstallerIndex')) { throw 'An installer tracking override requires InstallerIndex.' }
-    foreach ($Name in $Override.psbase.Keys) { if ($Name -notin $Allowed -or $Name -in 'Installers', 'AllowRollback', 'SubmitOnChanged') { throw "Unknown per-installer tracking option '$Name'." } }
+    foreach ($Name in $Override.psbase.Keys) { if ($Name -notin $Allowed -or $Name -in 'Installers', 'AllowRollback', 'SubmitOnChanged', 'LegacyBaseline') { throw "Unknown per-installer tracking option '$Name'." } }
     $Index = [int]$Override.InstallerIndex
     if ($Index -lt 0 -or $Index -ge $Task.CurrentState.Installer.Count -or $Overrides.Contains($Index)) { throw 'Invalid or duplicate installer tracking override index.' }
     $Overrides[$Index] = $Override
@@ -309,7 +353,17 @@ function Get-PackageTaskInstallerUpdate {
         }
         foreach ($Name in $Override.psbase.Keys) { $Settings[$Name] = $Override[$Name] }
       }
-      if ($Settings.Validator -notin 'Auto', 'ETag', 'LastModified', 'ContentLength', 'Header', 'Hash', 'Value') { throw 'Unknown installer tracking validator.' }
+      $CanonicalTrackingValidators = @{
+        Auto          = 'Auto'
+        ETag          = 'ETag'
+        LastModified  = 'LastModified'
+        ContentLength = 'ContentLength'
+        Header        = 'Header'
+        Hash          = 'Hash'
+        Value         = 'Value'
+      }
+      if ($Settings.Validator -isnot [string] -or -not $CanonicalTrackingValidators.ContainsKey($Settings.Validator)) { throw 'Unknown installer tracking validator.' }
+      $Settings['Validator'] = $CanonicalTrackingValidators[$Settings.Validator]
       if ($Settings.Validator -eq 'Value') {
         if (-not $Settings.Contains('ValidatorValue') -or $null -eq (ConvertTo-InstallerTrackingValidator 'Value' $Settings['ValidatorValue'])) {
           throw 'Value tracking requires a non-empty scalar string ValidatorValue without control characters (max 4096 chars).'
@@ -380,7 +434,10 @@ function Get-PackageTaskInstallerUpdate {
           Key = $Key; InstallerIndex = $Index; Uri = $Uri; CanonicalUrl = $CanonicalUrl; DeclaredSha256 = $DeclaredSha256
           VerificationSpec = $VerificationSpec; Options = $Settings; Previous = $Previous; RequestIdentity = $Identity
           HasPrevious = $false; SameReader = $false; ReaderIdentity = ''; SourceIdentity = ''; FastMatch = $false
-          EffectiveFastMatch = $false; VerifiedReceipt = $null
+          EffectiveFastMatch = $false; VerifiedReceipt = $null; Sha256 = ''
+          LegacyLastIndex = $null; LegacySha256 = ''; LegacyUrl = ''; LegacyRowHasUrl = $false; LegacyBaseline = $null
+          LegacyProbeMatched = $false; LegacyBootstrapState = ''; LegacyBootstrapReason = ''
+          DeferredValidatorValue = $null
         })
     }
     foreach ($Pair in $NormalizedTaskVerifications.GetEnumerator()) {
@@ -403,11 +460,242 @@ function Get-PackageTaskInstallerUpdate {
     $BytesChanged = $false
     $UrlsChanged = $false
     $NewTask = $Task.Status.Contains('New') -or [string]::IsNullOrWhiteSpace([string]$Task.LastState.Version)
+    $IsLegacyBootstrap = ($null -eq $Tracking) -and (-not $NewTask) -and (-not $Force)
+
+    # Validate selector-keyed LegacyBaseline (even when already bootstrapped so schema errors never hide).
+    $RecordByKey = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($Record in $Records) { $RecordByKey[$Record.Key] = $Record }
+    if ($Options.Contains('LegacyBaseline') -and $null -ne $Options['LegacyBaseline']) {
+      $RawLegacyBaseline = $Options['LegacyBaseline']
+      $BaselineList = if ($RawLegacyBaseline -is [Collections.IDictionary]) {
+        @($RawLegacyBaseline)
+      } elseif ($RawLegacyBaseline -is [Collections.IEnumerable] -and $RawLegacyBaseline -isnot [string]) {
+        @($RawLegacyBaseline)
+      } else {
+        throw 'LegacyBaseline must be a dictionary or list of selector-keyed dictionaries.'
+      }
+      $AllowedBaselineKeys = @('Key', 'InstallerLocale', 'Architecture', 'InstallerType', 'NestedInstallerType', 'Scope', 'Validator', 'HeaderName', 'SelectValue', 'Values', 'InstallerUrl')
+      $BaselineSelectorKeys = @('InstallerLocale', 'Architecture', 'InstallerType', 'NestedInstallerType', 'Scope')
+      $SeenBaselineKeys = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+      foreach ($Entry in $BaselineList) {
+        if ($null -eq $Entry) { continue }
+        if ($Entry -isnot [Collections.IDictionary]) { throw 'Each LegacyBaseline entry must be a dictionary.' }
+        foreach ($BKey in $Entry.psbase.Keys) {
+          if ($BKey -notin $AllowedBaselineKeys) { throw "Unknown LegacyBaseline option '$BKey'." }
+        }
+        $HasExplicitKey = $Entry.Contains('Key')
+        $ExplicitKey = $null
+        if ($HasExplicitKey) {
+          if ($Entry['Key'] -isnot [string] -or [string]::IsNullOrWhiteSpace($Entry['Key'])) {
+            throw 'LegacyBaseline Key must be a non-empty string.'
+          }
+          $ExplicitKey = $Entry['Key']
+        }
+        $SelectorDict = [ordered]@{}
+        foreach ($SelName in $BaselineSelectorKeys) {
+          if (-not $Entry.Contains($SelName)) { continue }
+          if ($Entry[$SelName] -isnot [string] -or [string]::IsNullOrWhiteSpace($Entry[$SelName])) {
+            throw "LegacyBaseline selector '$SelName' must be a non-empty string."
+          }
+          $SelectorDict[$SelName] = $Entry[$SelName]
+        }
+        if ($HasExplicitKey -and $SelectorDict.Count -gt 0) {
+          throw 'LegacyBaseline entry cannot specify both Key and selector properties.'
+        }
+        $EntryKey = Get-InstallerTrackingKey $SelectorDict $ExplicitKey
+        if (-not $SeenBaselineKeys.Add($EntryKey)) {
+          throw "Duplicate LegacyBaseline entry for selector/key '$EntryKey'."
+        }
+        $CanonicalLegacyValidators = @{
+          ETag          = 'ETag'
+          LastModified  = 'LastModified'
+          ContentLength = 'ContentLength'
+          Header        = 'Header'
+        }
+        $ExplicitValidator = $null
+        if ($Entry.Contains('Validator') -and $null -ne $Entry['Validator']) {
+          if ($Entry['Validator'] -isnot [string] -or -not $CanonicalLegacyValidators.ContainsKey($Entry['Validator'])) {
+            throw 'LegacyBaseline Validator must be one of ETag, LastModified, ContentLength, or Header.'
+          }
+          $ExplicitValidator = $CanonicalLegacyValidators[$Entry['Validator']]
+        }
+        $ExplicitHeaderName = $null
+        if ($Entry.Contains('HeaderName') -and $null -ne $Entry['HeaderName']) {
+          if ($Entry['HeaderName'] -isnot [string] -or [string]::IsNullOrWhiteSpace($Entry['HeaderName'])) {
+            throw 'LegacyBaseline HeaderName must be a non-empty string.'
+          }
+          $ExplicitHeaderName = $Entry['HeaderName']
+        }
+        $ExplicitSelectValue = $null
+        if ($Entry.Contains('SelectValue') -and $null -ne $Entry['SelectValue']) {
+          if ($Entry['SelectValue'] -isnot [scriptblock]) {
+            throw 'LegacyBaseline SelectValue must be a scriptblock.'
+          }
+          $ExplicitSelectValue = $Entry['SelectValue']
+        }
+        $ExplicitUrl = ''
+        if ($Entry.Contains('InstallerUrl') -and $null -ne $Entry['InstallerUrl']) {
+          if ($Entry['InstallerUrl'] -isnot [string]) {
+            throw 'LegacyBaseline InstallerUrl must be a string.'
+          }
+          if (-not [string]::IsNullOrWhiteSpace($Entry['InstallerUrl'])) {
+            $LegacyUri = $null
+            if (-not [uri]::TryCreate($Entry['InstallerUrl'], [UriKind]::Absolute, [ref]$LegacyUri) -or $LegacyUri.Scheme -notin 'https', 'http' -or $LegacyUri.UserInfo) {
+              throw 'LegacyBaseline InstallerUrl must be an absolute HTTP(S) URL without embedded credentials.'
+            }
+            $ExplicitUrl = $Entry['InstallerUrl']
+          }
+        }
+        $RawValues = if ($Entry.Contains('Values') -and $null -ne $Entry['Values']) {
+          if ($Entry['Values'] -is [Collections.IDictionary]) { throw 'LegacyBaseline Values must be a scalar or list of validator values, not a dictionary.' }
+          @($Entry['Values'])
+        } else { @() }
+        foreach ($RawItem in $RawValues) {
+          if ($RawItem -is [Collections.IDictionary]) { throw 'LegacyBaseline Values entries cannot be dictionaries.' }
+        }
+        if ($ExplicitValidator -ceq 'Header' -and [string]::IsNullOrWhiteSpace($ExplicitHeaderName)) {
+          # Allow inheriting HeaderName only when matched to a Header-tracked record below.
+        } elseif ($null -ne $ExplicitValidator -and $ExplicitValidator -cne 'Header' -and ($null -ne $ExplicitHeaderName -or $null -ne $ExplicitSelectValue)) {
+          throw 'LegacyBaseline HeaderName and SelectValue require Validator = Header.'
+        }
+
+        [object]$MatchedRecord = $null
+        if ($RecordByKey.TryGetValue($EntryKey, [ref]$MatchedRecord)) {
+          $ResolvedValidator = if ($null -ne $ExplicitValidator) { $ExplicitValidator } else { $MatchedRecord.Options.Validator }
+          if (-not $CanonicalLegacyValidators.ContainsKey($ResolvedValidator)) {
+            throw "LegacyBaseline entry '$EntryKey' requires an explicit HTTP Validator (ETag, LastModified, ContentLength, or Header) when tracking uses '$ResolvedValidator'."
+          }
+          $ResolvedValidator = $CanonicalLegacyValidators[$ResolvedValidator]
+          $ResolvedHeaderName = if ($ResolvedValidator -ceq 'Header') {
+            if (-not [string]::IsNullOrWhiteSpace($ExplicitHeaderName)) { $ExplicitHeaderName }
+            elseif ($MatchedRecord.Options.Validator -ceq 'Header' -and -not [string]::IsNullOrWhiteSpace([string]$MatchedRecord.Options.HeaderName)) { [string]$MatchedRecord.Options.HeaderName }
+            else { throw "LegacyBaseline entry '$EntryKey' with Validator = 'Header' requires HeaderName." }
+          } else { $null }
+          if ($ResolvedValidator -cne 'Header' -and ($null -ne $ExplicitHeaderName -or $null -ne $ExplicitSelectValue)) {
+            throw "LegacyBaseline entry '$EntryKey' cannot specify HeaderName or SelectValue with Validator = '$ResolvedValidator'."
+          }
+          $ResolvedSelectValue = if ($ResolvedValidator -ceq 'Header') {
+            if ($null -ne $ExplicitSelectValue) { $ExplicitSelectValue }
+            elseif ($MatchedRecord.Options.Validator -ceq 'Header' -and $MatchedRecord.Options.HeaderName -ieq $ResolvedHeaderName) { $MatchedRecord.Options.SelectValue }
+            else { $null }
+          } else { $null }
+          $NormalizedValues = [Collections.Generic.List[string]]::new()
+          foreach ($RawItem in $RawValues) {
+            if ($null -eq $RawItem) { continue }
+            $Norm = ConvertTo-InstallerTrackingValidator $ResolvedValidator $RawItem
+            if ($null -ne $Norm -and -not (Test-InstallerTrackingAcceptedValue -AcceptedValues $NormalizedValues -Candidate $Norm)) {
+              $NormalizedValues.Add($Norm)
+            }
+          }
+          $ValOpts = [ordered]@{ Validator = $ResolvedValidator; HeaderName = $ResolvedHeaderName; SelectValue = $ResolvedSelectValue }
+          $MatchedRecord.LegacyBaseline = [pscustomobject]@{
+            Key              = $EntryKey
+            Validator        = $ResolvedValidator
+            HeaderName       = $ResolvedHeaderName
+            SelectValue      = $ResolvedSelectValue
+            InstallerUrl     = $ExplicitUrl
+            NormalizedValues = $NormalizedValues.ToArray()
+            ValidatorOptions = $ValOpts
+          }
+        } elseif ($IsLegacyBootstrap) {
+          throw "LegacyBaseline entry '$EntryKey' does not match any tracked installer selector/key."
+        }
+      }
+    }
+
+    # Unambiguously match tracked candidate rows to LastState.Installer rows during legacy bootstrap.
+    if ($IsLegacyBootstrap) {
+      $RawLastInstallerValue = $Task.LastState['Installer']
+      if ($RawLastInstallerValue -is [Collections.IDictionary] -or $RawLastInstallerValue -is [string]) {
+        throw 'Malformed LastState installer collection.'
+      }
+      $LastInstallers = @(if ($null -ne $RawLastInstallerValue) { $RawLastInstallerValue })
+      for ($Idx = 0; $Idx -lt $LastInstallers.Count; $Idx++) {
+        if ($LastInstallers[$Idx] -isnot [Collections.IDictionary]) {
+          throw "Malformed LastState installer entry at index $Idx."
+        }
+      }
+      if ($LastInstallers.Count -ne $Candidate.Installer.Count) { $UrlsChanged = $true }
+      $CandSelCounts = [Collections.Generic.Dictionary[string, int]]::new([StringComparer]::Ordinal)
+      $CandUrlCounts = [Collections.Generic.Dictionary[string, int]]::new([StringComparer]::Ordinal)
+      $CandSelKeys = @{}
+      for ($Idx = 0; $Idx -lt $Candidate.Installer.Count; $Idx++) {
+        $SelK = Get-InstallerTrackingSelectorKey $Candidate.Installer[$Idx]
+        $CandSelKeys[$Idx] = $SelK
+        if ($null -ne $SelK) { $CandSelCounts[$SelK] = ($CandSelCounts.ContainsKey($SelK) ? $CandSelCounts[$SelK] : 0) + 1 }
+        $U = [string]$Candidate.Installer[$Idx].InstallerUrl
+        $CandUrlCounts[$U] = ($CandUrlCounts.ContainsKey($U) ? $CandUrlCounts[$U] : 0) + 1
+      }
+      $LastSelIndices = [Collections.Generic.Dictionary[string, Collections.Generic.List[int]]]::new([StringComparer]::Ordinal)
+      $LastUrlIndices = [Collections.Generic.Dictionary[string, Collections.Generic.List[int]]]::new([StringComparer]::Ordinal)
+      for ($Idx = 0; $Idx -lt $LastInstallers.Count; $Idx++) {
+        $SelK = Get-InstallerTrackingSelectorKey $LastInstallers[$Idx]
+        if ($null -ne $SelK) {
+          if (-not $LastSelIndices.ContainsKey($SelK)) { $LastSelIndices[$SelK] = [Collections.Generic.List[int]]::new() }
+          $LastSelIndices[$SelK].Add($Idx)
+        }
+        $U = if ($LastInstallers[$Idx].Contains('InstallerUrl') -and $LastInstallers[$Idx]['InstallerUrl'] -is [string]) { $LastInstallers[$Idx]['InstallerUrl'] } else { '' }
+        if (-not [string]::IsNullOrWhiteSpace($U)) {
+          if (-not $LastUrlIndices.ContainsKey($U)) { $LastUrlIndices[$U] = [Collections.Generic.List[int]]::new() }
+          $LastUrlIndices[$U].Add($Idx)
+        }
+      }
+      $ProposedLastIdx = @{}
+      $LastIdxClaims = [Collections.Generic.Dictionary[int, int]]::new()
+      foreach ($Record in $Records) {
+        $CandIdx = $Record.InstallerIndex
+        $MatchedLastIdx = $null
+        $CandSelK = $CandSelKeys[$CandIdx]
+        if ($null -ne $CandSelK -and $CandSelCounts[$CandSelK] -eq 1 -and $LastSelIndices.ContainsKey($CandSelK) -and $LastSelIndices[$CandSelK].Count -eq 1) {
+          $MatchedLastIdx = $LastSelIndices[$CandSelK][0]
+        } elseif ($Candidate.Installer.Count -eq 1 -and $LastInstallers.Count -eq 1 -and (Test-InstallerTrackingSelectorCompatible $Candidate.Installer[0] $LastInstallers[0])) {
+          $MatchedLastIdx = 0
+        } elseif ($null -ne $Record.LegacyBaseline -and -not [string]::IsNullOrWhiteSpace($Record.LegacyBaseline.InstallerUrl)) {
+          $BLUrl = $Record.LegacyBaseline.InstallerUrl
+          if ($LastUrlIndices.ContainsKey($BLUrl) -and $LastUrlIndices[$BLUrl].Count -eq 1 -and (Test-InstallerTrackingSelectorCompatible $Candidate.Installer[$CandIdx] $LastInstallers[$LastUrlIndices[$BLUrl][0]])) {
+            $MatchedLastIdx = $LastUrlIndices[$BLUrl][0]
+          }
+        } else {
+          $CandU = [string]$Candidate.Installer[$CandIdx].InstallerUrl
+          if ($CandUrlCounts[$CandU] -eq 1 -and $LastUrlIndices.ContainsKey($CandU) -and $LastUrlIndices[$CandU].Count -eq 1 -and (Test-InstallerTrackingSelectorCompatible $Candidate.Installer[$CandIdx] $LastInstallers[$LastUrlIndices[$CandU][0]])) {
+            $MatchedLastIdx = $LastUrlIndices[$CandU][0]
+          }
+        }
+        if ($null -ne $MatchedLastIdx) {
+          $ProposedLastIdx[$CandIdx] = $MatchedLastIdx
+          $LastIdxClaims[$MatchedLastIdx] = ($LastIdxClaims.ContainsKey($MatchedLastIdx) ? $LastIdxClaims[$MatchedLastIdx] : 0) + 1
+        }
+      }
+      foreach ($Record in $Records) {
+        $CandIdx = $Record.InstallerIndex
+        if ($ProposedLastIdx.Contains($CandIdx) -and $LastIdxClaims[$ProposedLastIdx[$CandIdx]] -eq 1) {
+          $LastIdx = $ProposedLastIdx[$CandIdx]
+          $LastRow = $LastInstallers[$LastIdx]
+          $Record.LegacyLastIndex = $LastIdx
+          if ($LastRow.Contains('InstallerSha256') -and $LastRow['InstallerSha256'] -is [string] -and $LastRow['InstallerSha256'] -cmatch '\A[a-fA-F0-9]{64}\z') {
+            $Record.LegacySha256 = $LastRow['InstallerSha256'].ToUpperInvariant()
+          }
+          $LastRowUrl = if ($LastRow.Contains('InstallerUrl') -and $LastRow['InstallerUrl'] -is [string]) { $LastRow['InstallerUrl'] } else { '' }
+          if ($null -ne $Record.LegacyBaseline -and -not [string]::IsNullOrWhiteSpace($Record.LegacyBaseline.InstallerUrl)) {
+            if (-not [string]::IsNullOrWhiteSpace($LastRowUrl) -and $Record.LegacyBaseline.InstallerUrl -cne $LastRowUrl) {
+              throw "LegacyBaseline InstallerUrl '$($Record.LegacyBaseline.InstallerUrl)' contradicts matched LastState installer URL '$LastRowUrl'."
+            }
+          }
+          $Record.LegacyRowHasUrl = -not [string]::IsNullOrWhiteSpace($LastRowUrl)
+          $Record.LegacyUrl = if ($Record.LegacyRowHasUrl) {
+            $LastRowUrl
+          } elseif ($null -ne $Record.LegacyBaseline -and -not [string]::IsNullOrWhiteSpace($Record.LegacyBaseline.InstallerUrl)) {
+            $Record.LegacyBaseline.InstallerUrl
+          } else { '' }
+        }
+      }
+    }
+
     $VerifyRequests = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($Record in $Records) {
       $Settings = $Record.Options
       $Previous = $Record.Previous
-      $HasPrevious = $Previous -and [string]$Previous.Sha256 -match '^[a-fA-F0-9]{64}$' -and -not [string]::IsNullOrWhiteSpace([string]$Previous.Version)
+      $HasPrevious = $Previous -and $Previous.Sha256 -is [string] -and $Previous.Sha256 -cmatch '\A[a-fA-F0-9]{64}\z' -and -not [string]::IsNullOrWhiteSpace([string]$Previous.Version)
       $ReaderIdentity = Get-InstallerTrackingDigest ([string]$Settings.ReadVersion + '|' + [string]$Settings.VersionKey)
       $SameReader = $HasPrevious -and $Previous.VersionReaderIdentity -ceq $ReaderIdentity
       $SourceIdentity = Get-InstallerTrackingDigest ([string]$Candidate.Installer[$Record.InstallerIndex].InstallerUrl)
@@ -420,6 +708,10 @@ function Get-PackageTaskInstallerUpdate {
       } elseif ($Settings.Validator -ne 'Hash' -and -not $Force -and -not $NewTask) {
         if (-not $Request.Probe) { $Request.Probe = Invoke-InstallerTrackingProbe $Record.Uri $Settings }
         $Validator = Get-InstallerTrackingValidator $Request.Probe $Settings
+      }
+      if ($IsLegacyBootstrap -and $null -ne $Record.LegacyBaseline -and $Record.LegacyBaseline.NormalizedValues.Count -gt 0 -and $null -ne $Request.Probe -and $Record.LegacyBaseline.Validator -cne 'Value') {
+        $ProbeLegacyValidator = Get-InstallerTrackingValidator $Request.Probe $Record.LegacyBaseline.ValidatorOptions
+        $Record.LegacyProbeMatched = ($ProbeLegacyValidator.Kind -ceq $Record.LegacyBaseline.Validator) -and ($null -ne $ProbeLegacyValidator.Value) -and (Test-InstallerTrackingAcceptedValue -AcceptedValues $Record.LegacyBaseline.NormalizedValues -Candidate $ProbeLegacyValidator.Value)
       }
       $RegressedDate = $false
       if (($HasPrevious -or $Settings.SkipOlderLastModified) -and $Validator.Kind -eq 'LastModified' -and $Previous.ValidatorKind -eq 'LastModified' -and @($Previous.AcceptedValues).Count) {
@@ -436,6 +728,17 @@ function Get-PackageTaskInstallerUpdate {
           }
         }
         if ($RegressedDate) { $Messages.Add("Artifact '$($Record.Key)' returned an older Last-Modified value; verifying its bytes.") }
+      } elseif ($IsLegacyBootstrap -and $Settings.SkipOlderLastModified -and $Validator.Kind -eq 'LastModified' -and $null -ne $Record.LegacyBaseline -and $Record.LegacyBaseline.Validator -ceq 'LastModified' -and $Record.LegacyBaseline.NormalizedValues.Count -gt 0) {
+        $LegacyNewest = @($Record.LegacyBaseline.NormalizedValues | Sort-Object -Descending)[0]
+        $LegacySourceIdentity = if (-not [string]::IsNullOrWhiteSpace($Record.LegacyUrl)) { Get-InstallerTrackingDigest $Record.LegacyUrl } else { '' }
+        if ($Validator.Value -clt $LegacyNewest -and $SourceIdentity -ceq $LegacySourceIdentity) {
+          $Messages.Add("Artifact '$($Record.Key)' returned an older Last-Modified value; retaining the accepted release.")
+          return [pscustomobject]@{
+            Outcome = 'OlderLastModified'; NeedsMetadata = $false; ShouldWrite = $false; ShouldMessage = $false; ShouldSubmit = $false
+            Accepted = $false; CandidateState = $Candidate; Artifacts = @(); Warnings = $Messages.ToArray()
+            Files = $Files; FileEvidence = $FileEvidence; OwnedFiles = @(); Completed = $false
+          }
+        }
       }
       $VerificationFastMatchOk = $true
       if ($null -ne $Record.VerificationSpec) {
@@ -521,7 +824,7 @@ function Get-PackageTaskInstallerUpdate {
             } else {
               $Downloaded.Sha256
             }
-            if ([string]$Sha256 -notmatch '^[a-fA-F0-9]{64}$') { $Sha256 = (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash }
+            if ($Sha256 -isnot [string] -or $Sha256 -cnotmatch '\A[a-fA-F0-9]{64}\z') { $Sha256 = (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash }
             $Response = ConvertFrom-HttpInstallerDownloadResponseHeader -Result $Downloaded -Uri $Record.Uri
             if ($null -eq $Response.StatusCode) { $Response = $null }
             elseif ($Response.StatusCode -eq 206) { $null = $Response.Headers.Remove('Content-Length') }
@@ -616,8 +919,53 @@ function Get-PackageTaskInstallerUpdate {
         if (($Task -is [Collections.IDictionary] -and ([Collections.IDictionary]$Task).Contains('InstallerSignatureRecords')) -or $Task.PSObject.Properties['InstallerSignatureRecords']) {
           Register-PackageTaskInstallerSignature -Task $Task -Installer $Candidate.Installer[$Record.InstallerIndex] -Path $Path
         }
-        $SameBytes = $HasPrevious -and $Sha256 -ieq $Previous.Sha256
-        if (-not $SameBytes) { $BytesChanged = $true }
+        if ($IsLegacyBootstrap) {
+          if (-not [string]::IsNullOrWhiteSpace($Record.LegacySha256)) {
+            $SameBytes = $Sha256 -ieq $Record.LegacySha256
+            if ($SameBytes) {
+              $Record.LegacyBootstrapState = 'ConfirmedSameBytes'
+              if (-not $Record.LegacyRowHasUrl -or (Get-InstallerTrackingDigest $Record.LegacyUrl) -cne $SourceIdentity) {
+                $UrlsChanged = $true
+              }
+            } else {
+              $Record.LegacyBootstrapState = 'ConfirmedDifferentBytes'
+              $BytesChanged = $true
+            }
+          } elseif ($null -ne $Record.LegacyBaseline -and $Record.LegacyBaseline.NormalizedValues.Count -gt 0 -and $null -ne $Record.LegacyLastIndex) {
+            if ([string]::IsNullOrWhiteSpace($Record.LegacyUrl) -or (Get-InstallerTrackingDigest $Record.LegacyUrl) -cne $SourceIdentity) {
+              $SameBytes = $false
+              $Record.LegacyBootstrapState = 'Inconclusive'
+              $Record.LegacyBootstrapReason = 'URL changed without prior InstallerSha256; HTTP validator cannot certify unchanged bytes across different URLs'
+            } else {
+              $DownloadLegacyValidator = if ($null -ne $File.Response) {
+                Get-InstallerTrackingValidator $File.Response $Record.LegacyBaseline.ValidatorOptions
+              } else {
+                [ordered]@{ Kind = 'Hash'; Name = 'SHA256'; Value = $null }
+              }
+              $DownloadMatched = ($DownloadLegacyValidator.Kind -ceq $Record.LegacyBaseline.Validator) -and ($null -ne $DownloadLegacyValidator.Value) -and (Test-InstallerTrackingAcceptedValue -AcceptedValues $Record.LegacyBaseline.NormalizedValues -Candidate $DownloadLegacyValidator.Value)
+              if ($DownloadMatched) {
+                $SameBytes = $true
+                $Record.LegacyBootstrapState = 'ConfirmedSameBytes'
+                if (-not $Record.LegacyRowHasUrl) { $UrlsChanged = $true }
+              } else {
+                $SameBytes = $false
+                $Record.LegacyBootstrapState = 'Inconclusive'
+                $Record.LegacyBootstrapReason = if ($Record.LegacyProbeMatched) {
+                  "HEAD probe matched legacy validator '$($Record.LegacyBaseline.Validator)', but the download response validator did not match"
+                } else {
+                  "download response validator '$($Record.LegacyBaseline.Validator)' did not match LegacyBaseline"
+                }
+              }
+            }
+          } else {
+            $SameBytes = $false
+            $Record.LegacyBootstrapState = 'Inconclusive'
+            $Record.LegacyBootstrapReason = 'no unambiguous prior InstallerSha256 or matching LegacyBaseline'
+          }
+        } else {
+          $SameBytes = $HasPrevious -and $Sha256 -ieq $Previous.Sha256
+          if (-not $SameBytes) { $BytesChanged = $true }
+        }
         if ($SameBytes -and $SameReader -and -not $Force) { $Version = [string]$Previous.Version; $RealVersion = [string]$Previous.RealVersion }
         else {
           $Resolved = & $Settings.ReadVersion $Path (Copy-Object $Candidate.Installer[$Record.InstallerIndex])
@@ -637,7 +985,9 @@ function Get-PackageTaskInstallerUpdate {
         $Validator = Get-InstallerTrackingValidator $File.Response $Settings
         $Accepted = [Collections.Generic.List[string]]::new()
         if ($Validator.Kind -ceq 'Value') {
-          if (-not $HasPrevious -or -not $SameBytes) {
+          if ($IsLegacyBootstrap -and $Record.LegacyBootstrapState -cne 'ConfirmedDifferentBytes') {
+            $Record.DeferredValidatorValue = $Validator.Value
+          } elseif (-not $HasPrevious -or -not $SameBytes) {
             if ($null -ne $Validator.Value) { $Accepted.Add($Validator.Value) }
           } elseif ($Previous.ValidatorKind -ceq 'Value' -and (Test-InstallerTrackingAcceptedValue -AcceptedValues $Previous.AcceptedValues -Candidate $Validator.Value)) {
             foreach ($Value in @($Previous.AcceptedValues)) {
@@ -656,7 +1006,7 @@ function Get-PackageTaskInstallerUpdate {
             $Messages.Add("Artifact '$($Record.Key)' ValidatorValue changed while downloaded bytes were unchanged; retaining prior accepted values until installer bytes update.")
           }
         } else {
-          if ($SameBytes -and $Previous.RequestIdentity -ceq $Record.RequestIdentity -and $Previous.ValidatorKind -ceq $Validator.Kind -and $Previous.ValidatorName -ieq $Validator.Name) {
+          if ($SameBytes -and $Previous -and $Previous.RequestIdentity -ceq $Record.RequestIdentity -and $Previous.ValidatorKind -ceq $Validator.Kind -and $Previous.ValidatorName -ieq $Validator.Name) {
             foreach ($Value in @($Previous.AcceptedValues)) {
               if ($Value -is [string] -and -not [string]::IsNullOrWhiteSpace($Value) -and -not [StringComparer]::Ordinal.Equals($Value, $Validator.Value) -and -not (Test-InstallerTrackingAcceptedValue -AcceptedValues $Accepted -Candidate $Value)) {
                 $Accepted.Add($Value)
@@ -674,6 +1024,7 @@ function Get-PackageTaskInstallerUpdate {
           }
         }
       }
+      $Record.Sha256 = $Sha256
       $Candidate.Installer[$Record.InstallerIndex]['InstallerSha256'] = $Sha256
       $NewTracking.Artifacts[$Record.Key] = $State
       $Artifacts.Add([pscustomobject]@{ Key = $Record.Key; InstallerIndex = $Record.InstallerIndex; Downloaded = -not $FastMatch; Path = $Path; Sha256 = $Sha256; Version = $Version; RealVersion = $RealVersion })
@@ -690,15 +1041,46 @@ function Get-PackageTaskInstallerUpdate {
     $Candidate['InstallerTracking'] = $NewTracking
     $Comparison = if ($NewTask) { 0 } else { ([ChunkVersion]$Version).CompareTo([ChunkVersion]$Task.LastState.Version) }
     if ($Tracking -and $Tracking.Artifacts.Count -ne $NewTracking.Artifacts.Count) { $UrlsChanged = $true }
-    $Outcome = if ($Force) { 'Forced' } elseif ($NewTask) { 'New' } elseif ($Comparison -lt 0) { 'Rollbacked' } elseif ($Comparison -gt 0 -or $RealVersion -cne [string]$Task.LastState['RealVersion']) { 'Updated' } elseif ($BytesChanged) { 'Rebuilt' } elseif ($UrlsChanged) { 'Changed' } elseif (-not (Test-ObjectValueEqual $Tracking $NewTracking)) { 'EvidenceChanged' } else { 'Unchanged' }
+    $BootstrapInconclusiveRecords = @(if ($IsLegacyBootstrap) { $Records | Where-Object { $_.LegacyBootstrapState -ceq 'Inconclusive' } })
+    $Outcome = if ($Force) { 'Forced' }
+      elseif ($NewTask) { 'New' }
+      elseif ($Comparison -lt 0) { 'Rollbacked' }
+      elseif ($Comparison -gt 0 -or $RealVersion -cne [string]$Task.LastState['RealVersion']) { 'Updated' }
+      elseif ($BytesChanged) { 'Rebuilt' }
+      elseif ($BootstrapInconclusiveRecords.Count -gt 0) { 'BootstrapInconclusive' }
+      elseif ($UrlsChanged) { 'Changed' }
+      elseif (-not (Test-ObjectValueEqual $Tracking $NewTracking)) { 'EvidenceChanged' }
+      else { 'Unchanged' }
     $AllowedRollback = [bool]($Options['AllowRollback'] ?? $false)
     $SubmitChanged = [bool]($Options['SubmitOnChanged'] ?? $false)
-    $Accepted = $Outcome -ne 'Rollbacked' -or $AllowedRollback
-    if (-not $Accepted) { $Messages.Add("Installer version regressed from '$($Task.LastState.Version)' to '$Version'; accepted state is retained.") }
-    if ($Outcome -in 'Unchanged', 'EvidenceChanged') {
+    $Accepted = ($Outcome -ne 'Rollbacked' -or $AllowedRollback) -and ($Outcome -ne 'BootstrapInconclusive')
+    if ($IsLegacyBootstrap) {
+      foreach ($Record in $Records) {
+        if ($null -eq $Record.DeferredValidatorValue) { continue }
+        if ($Accepted -and $Outcome -in 'Updated', 'Rollbacked' -and $Comparison -ne 0 -and $Record.LegacyBootstrapState -cne 'ConfirmedSameBytes') {
+          $NewTracking.Artifacts[$Record.Key]['AcceptedValues'] = [string[]]@($Record.DeferredValidatorValue)
+        } elseif ($Accepted) {
+          $Messages.Add("Artifact '$($Record.Key)' migrated to Value tracking without confirmed byte change on this artifact; deferring caching of ValidatorValue until installer bytes update.")
+        }
+      }
+    }
+    if ($Outcome -eq 'Rollbacked' -and -not $Accepted) { $Messages.Add("Installer version regressed from '$($Task.LastState.Version)' to '$Version'; accepted state is retained.") }
+    if ($Outcome -eq 'BootstrapInconclusive') {
+      foreach ($IncRec in $BootstrapInconclusiveRecords) {
+        $Messages.Add("Artifact '$($IncRec.Key)' legacy bootstrap was inconclusive ($($IncRec.LegacyBootstrapReason)); retaining accepted state without publishing.")
+      }
+      $Candidate = Copy-Object $Task.LastState
+    } elseif ($Outcome -in 'Unchanged', 'EvidenceChanged') {
       # Header churn must not erase locale/ARP fields absent from today's discovery.
       $Candidate = Copy-Object $Task.LastState
       $Candidate['InstallerTracking'] = $NewTracking
+      if ($IsLegacyBootstrap -and $Outcome -eq 'EvidenceChanged') {
+        foreach ($Record in $Records) {
+          if ($null -ne $Record.LegacyLastIndex -and $Candidate.Installer[$Record.LegacyLastIndex] -is [Collections.IDictionary]) {
+            $Candidate.Installer[$Record.LegacyLastIndex]['InstallerSha256'] = $Record.Sha256
+          }
+        }
+      }
     }
     $Publish = $Outcome -in 'Forced', 'Updated', 'Rebuilt' -or ($Outcome -eq 'Rollbacked' -and $AllowedRollback) -or ($Outcome -eq 'Changed' -and $SubmitChanged)
     $KeepFiles = $Accepted
