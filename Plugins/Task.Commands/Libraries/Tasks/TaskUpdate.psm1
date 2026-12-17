@@ -3,6 +3,10 @@
 
 Import-Module (Join-Path $PSScriptRoot 'TaskArtifactOwner.psm1') -Scope Local -ErrorAction Stop
 
+# Authoritative per-decision checked baselines kept module-private so callers cannot bypass
+# tracking/verification invariants by mutating or clearing public properties on $Update.
+$Script:CheckedUpdateBaselines = [System.Runtime.CompilerServices.ConditionalWeakTable[object, object]]::new()
+
 function Compare-PackageTaskState {
   <#
   .SYNOPSIS
@@ -197,7 +201,13 @@ function Get-DumplingsTaskUpdate {
   try {
     if ($Tracked) {
       # Rejected downloads and unused callback destinations have already been released.
-      $Result.OwnedFiles = [string[]]@($Result.OwnedFiles | Where-Object { $Result.Accepted -and $_ -in $Result.Files.Values })
+      $RetainedPathSet = [Collections.Generic.HashSet[string]]::new($(if ($IsWindows) { [StringComparer]::OrdinalIgnoreCase } else { [StringComparer]::Ordinal }))
+      if ($Result.Accepted -and $Result.Files -is [Collections.IDictionary]) {
+        foreach ($FP in $Result.Files.Values) {
+          if (-not [string]::IsNullOrWhiteSpace([string]$FP)) { $null = $RetainedPathSet.Add([string]$FP) }
+        }
+      }
+      $Result.OwnedFiles = [string[]]@($Result.OwnedFiles | Where-Object { $Result.Accepted -and $RetainedPathSet.Contains([string]$_) })
       $Warnings.AddRange([string[]]$Result.Warnings)
       foreach ($Warning in $Result.Warnings) { $LogEntries.Add(@{ Message = $Warning; Level = 'Warning' }) }
       $Candidate = $Result.CandidateState
@@ -239,20 +249,88 @@ function Get-DumplingsTaskUpdate {
     }
     # Enrichment can edit CandidateState in place, so it cannot serve as the evidence baseline.
     $CheckedTracking = if ($Tracked -and $Result.Accepted) {
-      @{
-        Record = Copy-Object $Candidate.InstallerTracking
-        Hashes = [string[]]@(foreach ($Entry in $Candidate.Installer) { [string]$Entry.InstallerSha256 })
+      $CheckedHashes = [Collections.Generic.List[string]]::new()
+      $CheckedHasHash = [Collections.Generic.List[bool]]::new()
+      foreach ($Entry in $Candidate.Installer) {
+        $HasH = ($Entry -is [Collections.IDictionary]) -and $Entry.Contains('InstallerSha256') -and -not [string]::IsNullOrWhiteSpace([string]$Entry['InstallerSha256'])
+        $CheckedHasHash.Add($HasH)
+        $CheckedHashes.Add(($HasH ? [string]$Entry['InstallerSha256'] : ''))
       }
+      $FrozenResolved = New-InstallerOrdinalDictionary
+      $RawResolvedVer = Get-TaskUpdateField $Result ResolvedVerifications
+      if ($RawResolvedVer -is [Collections.IDictionary]) {
+        foreach ($Pair in $RawResolvedVer.GetEnumerator()) {
+          $FrozenResolved[(Get-InstallerVerificationUrlKey -Uri ([string]$Pair.Key))] = Copy-Object $Pair.Value
+        }
+      }
+      $FrozenSatisfied = New-InstallerOrdinalDictionary
+      $RawSatisfied = Get-TaskUpdateField $Result SatisfiedProbeVerifications
+      if ($RawSatisfied -is [Collections.IDictionary]) {
+        foreach ($Pair in $RawSatisfied.GetEnumerator()) {
+          $FrozenSatisfied[(Get-InstallerVerificationUrlKey -Uri ([string]$Pair.Key))] = [string]$Pair.Value
+        }
+      }
+      $RequiredDestPolicies = [Collections.Generic.List[object]]::new()
+      if ($Candidate.Contains('InstallerTracking') -and $Candidate['InstallerTracking'] -is [Collections.IDictionary] -and $Candidate['InstallerTracking']['Artifacts'] -is [Collections.IDictionary]) {
+        foreach ($Art in $Candidate['InstallerTracking']['Artifacts'].psbase.Values) {
+          if ($Art -isnot [Collections.IDictionary]) { continue }
+          if ($Art.Contains('Promoted') -and $Art['Promoted'] -eq $true) {
+            $RecDigest = if ($Art.Contains('DestinationVerificationPolicyDigest') -and $null -ne $Art['DestinationVerificationPolicyDigest']) { [string]$Art['DestinationVerificationPolicyDigest'] } else { '' }
+            $RequiredDestPolicies.Add([ordered]@{
+                Url          = Get-InstallerVerificationUrlKey -Uri ([string]$Art['SubmittedUrl'])
+                PolicyDigest = $RecDigest
+              })
+          } elseif ($Art.Contains('VerificationPolicyDigest') -and -not [string]::IsNullOrWhiteSpace([string]$Art['VerificationPolicyDigest'])) {
+            $DirectUrl = if ($Art.Contains('SubmittedUrl') -and -not [string]::IsNullOrWhiteSpace([string]$Art['SubmittedUrl'])) {
+              Get-InstallerVerificationUrlKey -Uri ([string]$Art['SubmittedUrl'])
+            } else {
+              $ArtSrcId = if ($Art.Contains('SourceIdentity')) { [string]$Art['SourceIdentity'] } else { '' }
+              $MatchedDirectUrl = ''
+              foreach ($CandInst in @($Candidate.Installer)) {
+                if ($CandInst -is [Collections.IDictionary] -and -not [string]::IsNullOrWhiteSpace([string]$CandInst['InstallerUrl'])) {
+                  $CandU = [string]$CandInst['InstallerUrl']
+                  $CandDigest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($CandU)))
+                  if ($CandDigest -ceq $ArtSrcId) { $MatchedDirectUrl = Get-InstallerVerificationUrlKey -Uri $CandU; break }
+                }
+              }
+              $MatchedDirectUrl
+            }
+            if (-not [string]::IsNullOrWhiteSpace($DirectUrl)) {
+              $RequiredDestPolicies.Add([ordered]@{
+                  Url          = $DirectUrl
+                  PolicyDigest = [string]$Art['VerificationPolicyDigest']
+                })
+            }
+          }
+        }
+      }
+      @{
+        Record                      = Copy-Object $Candidate.InstallerTracking
+        Hashes                      = $CheckedHashes.ToArray()
+        HasHash                     = $CheckedHasHash.ToArray()
+        HasRealVersion              = $Candidate.Contains('RealVersion')
+        RealVersion                 = if ($Candidate.Contains('RealVersion')) { [string]$Candidate['RealVersion'] } else { '' }
+        ResolvedVerifications       = $FrozenResolved
+        SatisfiedProbeVerifications = $FrozenSatisfied
+        RequiredDestinationPolicies = $RequiredDestPolicies.ToArray()
+      }
+    }
+    $AuthoritativeBaseline = [pscustomobject]@{
+      IsTracked       = [bool]$Tracked
+      CheckedVersion  = [string]$Candidate.Version
+      CheckedUrls     = [string[]]@(foreach ($Entry in $Candidate.Installer) { [string]$Entry.InstallerUrl })
+      CheckedTracking = $CheckedTracking
     }
     $Result | Add-Member -NotePropertyMembers @{
       LastState = $LastState; StatusFlags = $Flags.ToArray(); Diagnostics = $Warnings.ToArray(); Warnings = $Warnings.ToArray()
       LogEntries = $LogEntries.ToArray(); LogOffset = $Context.Logs.Count
-      CheckedVersion  = [string]$Candidate.Version
-      CheckedUrls     = [string[]]@(foreach ($Entry in $Candidate.Installer) { [string]$Entry.InstallerUrl })
-      CheckedTracking = $CheckedTracking
+      CheckedVersion  = $AuthoritativeBaseline.CheckedVersion
+      CheckedUrls     = @($AuthoritativeBaseline.CheckedUrls)
+      CheckedTracking = if ($null -ne $CheckedTracking) { Copy-Object $CheckedTracking } else { $null }
       TrackingOwner   = $Tracked ? $Owner : $null
       RecordCheck     = $RecordCheck.IsPresent
     } -Force -ErrorAction Stop
+    $Script:CheckedUpdateBaselines.AddOrUpdate($Result, $AuthoritativeBaseline)
     if ($Context -is [Collections.IDictionary]) {
       $Context['PendingTaskUpdate'] = $Result
       $PendingMutated = $true
@@ -316,20 +394,35 @@ function Complete-DumplingsTaskUpdate {
   if ($Update.TrackingOwner -and (-not [object]::ReferenceEquals($Context.ArtifactOwner, $Update.TrackingOwner) -or $Update.TrackingOwner.IsDisposed)) {
     throw 'The artifact owner for this task update has changed or has been disposed.'
   }
+  $AuthBaseline = $null
+  if (-not $Script:CheckedUpdateBaselines.TryGetValue($Update, [ref]$AuthBaseline) -or $null -eq $AuthBaseline) {
+    throw 'Task update does not carry a valid checked baseline from Get-DumplingsTaskUpdate.'
+  }
+  $AuthTracked = $AuthBaseline.CheckedTracking
   $VerifiedBatch = $null
   $AdoptedVerifiedFiles = $false
   try {
     if ($Update.Accepted) {
       $Urls = [string[]]@(foreach ($Entry in $CurrentState.Installer) { [string]$Entry.InstallerUrl })
-      if ([string]$CurrentState.Version -cne $Update.CheckedVersion -or -not (Test-ObjectValueEqual $Urls $Update.CheckedUrls)) {
+      if ([string]$CurrentState.Version -cne $AuthBaseline.CheckedVersion -or -not (Test-ObjectValueEqual $Urls $AuthBaseline.CheckedUrls)) {
         throw 'The version or installer URLs changed after the check. Get a new task update before completing it.'
       }
-      if ($Update.CheckedTracking) {
-        if (-not (Test-ObjectValueEqual $CurrentState.InstallerTracking $Update.CheckedTracking.Record)) {
+      if ($AuthBaseline.IsTracked -and $null -eq $AuthTracked) {
+        throw 'Tracked task update is missing its authoritative checked tracking baseline.'
+      }
+      if ($null -ne $AuthTracked) {
+        if (-not (Test-ObjectValueEqual $CurrentState.InstallerTracking $AuthTracked.Record)) {
           throw 'The state must retain the checked installer tracking record.'
         }
-        for ($Index = 0; $Index -lt $Update.CheckedTracking.Hashes.Count; $Index++) {
-          if ($Update.CheckedTracking.Hashes[$Index] -ine $CurrentState.Installer[$Index].InstallerSha256) {
+        $CurrHasRealVer = $CurrentState.Contains('RealVersion')
+        $CurrRealVer = if ($CurrHasRealVer) { [string]$CurrentState['RealVersion'] } else { '' }
+        if ($CurrHasRealVer -ne [bool]$AuthTracked.HasRealVersion -or ($CurrHasRealVer -and $CurrRealVer -cne [string]$AuthTracked.RealVersion)) {
+          throw 'The state must retain the checked RealVersion.'
+        }
+        for ($Index = 0; $Index -lt $AuthTracked.Hashes.Count; $Index++) {
+          $CurrEntry = $CurrentState.Installer[$Index]
+          $CurrHasH = ($CurrEntry -is [Collections.IDictionary]) -and $CurrEntry.Contains('InstallerSha256') -and -not [string]::IsNullOrWhiteSpace([string]$CurrEntry['InstallerSha256'])
+          if ($CurrHasH -ne [bool]$AuthTracked.HasHash[$Index] -or ($CurrHasH -and $AuthTracked.Hashes[$Index] -ine [string]$CurrEntry['InstallerSha256'])) {
             throw 'The state must retain the checked installer hashes.'
           }
         }
@@ -350,15 +443,67 @@ function Complete-DumplingsTaskUpdate {
       $TaskPath = [string](Get-TaskUpdateField $Context Path)
       $ResolvedVerConfig = Resolve-InstallerVerificationConfig -Config $TaskVerConfig -TaskRootPath $TaskPath
       $MergedVerifications = New-InstallerOrdinalDictionary
+
+      # Verify that mutable verification properties on $Update were not tampered with after check,
+      # and ALWAYS read authoritative registries ONLY from the module-private CheckedUpdateBaselines snapshot
+      # (ordinary non-tracked decisions have NO satisfied probe exemptions or tracked resolved verifications).
+      $SatisfiedProbes = $null
+      $UpdateVerifications = $null
+      if ($null -ne $AuthTracked) {
+        $PublicSatisfied = Get-TaskUpdateField $Update SatisfiedProbeVerifications
+        $PublicResolved = Get-TaskUpdateField $Update ResolvedVerifications
+        $FrozenResolved = $AuthTracked.ResolvedVerifications
+        $FrozenSatisfied = $AuthTracked.SatisfiedProbeVerifications
+        $MutatedResolved = $false
+        if ($null -eq $PublicResolved -or $PublicResolved -isnot [Collections.IDictionary] -or $PublicResolved.Count -ne $FrozenResolved.Count) {
+          $MutatedResolved = $true
+        } else {
+          foreach ($Pair in $FrozenResolved.GetEnumerator()) {
+            $FK = [string]$Pair.Key
+            if (-not $PublicResolved.Contains($FK) -or -not (Test-ObjectValueEqual $PublicResolved[$FK] $Pair.Value)) {
+              $MutatedResolved = $true; break
+            }
+          }
+        }
+        if ($MutatedResolved) {
+          throw 'The tracked decision ResolvedVerifications were modified after the check.'
+        }
+        $MutatedSatisfied = $false
+        if ($null -eq $PublicSatisfied -or $PublicSatisfied -isnot [Collections.IDictionary] -or $PublicSatisfied.Count -ne $FrozenSatisfied.Count) {
+          $MutatedSatisfied = $true
+        } else {
+          foreach ($Pair in $FrozenSatisfied.GetEnumerator()) {
+            $FK = [string]$Pair.Key
+            if (-not $PublicSatisfied.Contains($FK) -or [string]$PublicSatisfied[$FK] -cne [string]$Pair.Value) {
+              $MutatedSatisfied = $true; break
+            }
+          }
+        }
+        if ($MutatedSatisfied) {
+          throw 'The tracked decision SatisfiedProbeVerifications were modified after the check.'
+        }
+        $UpdateVerifications = $FrozenResolved
+        $SatisfiedProbes = $FrozenSatisfied
+      }
+
       $TaskVerifications = Get-TaskUpdateField $Context InstallerVerifications
       if ($TaskVerifications -is [Collections.IDictionary]) {
         foreach ($Pair in $TaskVerifications.GetEnumerator()) {
           $K = Get-InstallerVerificationUrlKey -Uri ([string]$Pair.Key)
           $RawSpec = if ($Pair.Value -is [Collections.IDictionary] -and ([Collections.IDictionary]$Pair.Value).Contains('RawSpec')) { $Pair.Value['RawSpec'] } else { $Pair.Value }
-          $MergedVerifications[$K] = New-InstallerVerificationSpec -InstallerUrl $K -RawSpec $RawSpec -ResolvedConfig $ResolvedVerConfig
+          $FreshTaskSpec = New-InstallerVerificationSpec -InstallerUrl $K -RawSpec $RawSpec -ResolvedConfig $ResolvedVerConfig
+          if ($SatisfiedProbes -is [Collections.IDictionary] -and $SatisfiedProbes.Contains($K)) {
+            if ([string]$SatisfiedProbes[$K] -ceq $FreshTaskSpec.PolicyDigest) {
+              continue
+            }
+            throw "Installer verification registration for satisfied probe '$K' was modified or downgraded after the check."
+          }
+          if ($MergedVerifications.Contains($K) -and $MergedVerifications[$K].PolicyDigest -cne $FreshTaskSpec.PolicyDigest) {
+            throw "Conflicting installer verification specifications registered for '$K'."
+          }
+          $MergedVerifications[$K] = $FreshTaskSpec
         }
       }
-      $UpdateVerifications = Get-TaskUpdateField $Update ResolvedVerifications
       if ($UpdateVerifications -is [Collections.IDictionary]) {
         foreach ($Pair in $UpdateVerifications.GetEnumerator()) {
           $K = Get-InstallerVerificationUrlKey -Uri ([string]$Pair.Key)
@@ -371,10 +516,48 @@ function Complete-DumplingsTaskUpdate {
         }
       }
 
+      # Reject unmatched enforced registrations on ALL accepted completions (including Unchanged),
+      # and prune unmatched non-enforced (Warn) entries so authoritative context holds only active candidate obligations.
+      $CandidateUrlSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+      foreach ($InstEntry in @($Snapshot.Installer)) {
+        if ($InstEntry -is [Collections.IDictionary] -and -not [string]::IsNullOrWhiteSpace([string]$InstEntry['InstallerUrl'])) {
+          $null = $CandidateUrlSet.Add((Get-InstallerVerificationUrlKey -Uri ([string]$InstEntry['InstallerUrl'])))
+        }
+      }
+      $UnmatchedWarnKeys = [Collections.Generic.List[string]]::new()
+      foreach ($Pair in $MergedVerifications.GetEnumerator()) {
+        $MK = [string]$Pair.Key
+        if (-not $CandidateUrlSet.Contains($MK)) {
+          if ($Pair.Value.Mode -ceq 'Enforce') {
+            throw "Enforced installer verification registration for '$MK' did not match any installer in the candidate release."
+          }
+          $UnmatchedWarnKeys.Add($MK)
+        }
+      }
+      foreach ($WK in $UnmatchedWarnKeys) { $null = $MergedVerifications.Remove($WK) }
+
       $WillSubmit = if ($SkipSubmit) { $false } elseif ($ForceSubmit) { $true } else { [bool]$Update.ShouldSubmit }
       $SubmitEnabled = [bool]($Global:DumplingsPreference -and $Global:DumplingsPreference['EnableSubmit'])
+      $WillPerformEffects = $Update.ShouldWrite -or $Update.ShouldMessage -or $WillSubmit
 
-      if ($Update.ShouldWrite -or $Update.ShouldMessage -or $WillSubmit) {
+      if ($WillPerformEffects -and $null -ne $AuthTracked -and $AuthTracked.RequiredDestinationPolicies) {
+        foreach ($ReqDest in $AuthTracked.RequiredDestinationPolicies) {
+          $RecordedDestDigest = [string]$ReqDest.PolicyDigest
+          $RequiresDestPolicy = (-not [string]::IsNullOrWhiteSpace($RecordedDestDigest)) -or ($null -ne $ResolvedVerConfig -and $ResolvedVerConfig.Required)
+          if (-not $RequiresDestPolicy) { continue }
+          $DestKey = [string]$ReqDest.Url
+          $ActiveSpec = if ($MergedVerifications.Contains($DestKey)) { $MergedVerifications[$DestKey] } else { $null }
+          $PolicyOk = ($null -ne $ActiveSpec) -and ($ActiveSpec.Mode -ceq 'Enforce') -and ([string]::IsNullOrWhiteSpace($RecordedDestDigest) -or $ActiveSpec.PolicyDigest -ceq $RecordedDestDigest)
+          if (-not $PolicyOk) {
+            if ($ForceSubmit) {
+              throw "Cannot -ForceSubmit a promoted fast-matched release without a matching enforced destination verification specification for '$DestKey'; re-check with -Force."
+            }
+            throw "Cannot complete a promoted release without a matching enforced destination verification specification for '$DestKey'."
+          }
+        }
+      }
+
+      if ($WillPerformEffects) {
         if ($null -ne $TaskVerConfig -or $MergedVerifications.Count -gt 0) {
           $PolicySource = if ($WillSubmit -and $SubmitEnabled) { $EffectiveConfig } else { $TaskConfig }
           $AcquisitionPolicy = if ($PolicySource -is [Collections.IDictionary] -and ([Collections.IDictionary]$PolicySource).Contains('WinGetInstallerAcquisitionPolicy')) {
@@ -484,15 +667,14 @@ function Complete-DumplingsTaskUpdate {
             Merge-InstallerFileEvidence -Destination $Context.InstallerFileEvidence -Path $Path -Entry $Update.FileEvidence[$Path]
           }
         }
-        if ($null -ne $MergedVerifications -and $MergedVerifications.Count -gt 0) {
-          $CtxVerReg = Get-TaskUpdateField $Context InstallerVerifications
-          if ($CtxVerReg -isnot [Collections.IDictionary]) {
-            $CtxVerReg = New-InstallerOrdinalDictionary
-            Set-TaskUpdateField -Target $Context -Name InstallerVerifications -Value $CtxVerReg
+        if ($Update.TrackingOwner -or $null -ne $SatisfiedProbes -or $null -ne $UpdateVerifications -or ($null -ne $MergedVerifications -and $MergedVerifications.Count -gt 0)) {
+          $AuthoritativeVerReg = New-InstallerOrdinalDictionary
+          if ($null -ne $MergedVerifications) {
+            foreach ($Pair in $MergedVerifications.GetEnumerator()) {
+              $AuthoritativeVerReg[[string]$Pair.Key] = $Pair.Value
+            }
           }
-          foreach ($Pair in $MergedVerifications.GetEnumerator()) {
-            $CtxVerReg[[string]$Pair.Key] = $Pair.Value
-          }
+          Set-TaskUpdateField -Target $Context -Name InstallerVerifications -Value $AuthoritativeVerReg
         }
         if ($null -ne $VerifiedBatch -and $VerifiedBatch.Protected) {
           foreach ($Pair in $VerifiedBatch.StagedFiles.GetEnumerator()) {
