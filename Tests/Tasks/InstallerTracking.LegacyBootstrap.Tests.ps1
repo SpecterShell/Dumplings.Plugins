@@ -933,4 +933,454 @@ Describe 'InstallerTracking legacy snapshot bootstrap (Wave 0B)' -Tag Unit, Offl
       } finally { $Task3.ArtifactOwner.Dispose() }
     }
   }
+
+  Context 'Feature B: SkipOlderLastModifiedScope cross-URL timestamp veto' {
+    It 'validates SkipOlderLastModifiedScope values, requirement on SkipOlderLastModified, and override reset' {
+      $Url = 'https://example.test/app-v2.exe'
+      $Bytes = [byte[]](10, 20, 30)
+      $Sha = Get-BytesSha256 $Bytes
+      $Global:BootstrapPayloads[$Url] = $Bytes
+      $Global:BootstrapProbeHeaders[$Url] = @{ 'Last-Modified' = @('Tue, 22 Sep 2026 10:00:00 GMT') }
+      $Global:BootstrapGetHeaders[$Url] = 'Last-Modified: Tue, 22 Sep 2026 10:00:00 GMT'
+
+      $LastState = [ordered]@{
+        Version   = '2.0.0'
+        Installer = @([ordered]@{ Architecture = 'x64'; InstallerUrl = $Url; InstallerSha256 = $Sha })
+        Locale    = @()
+      }
+      $Task = New-BootstrapTask -Name 'Scope.Validation' -LastState $LastState -CurrentInstallers @([ordered]@{ Architecture = 'x64'; InstallerUrl = $Url })
+      try {
+        {
+          Get-DumplingsTaskUpdate -Context $Task -InstallerTracking @{
+            Validator                  = 'LastModified'
+            SkipOlderLastModified      = $true
+            SkipOlderLastModifiedScope = 'AllUrls'
+            ReadVersion                = { '2.0.0' }
+          }
+        } | Should -Throw "*SkipOlderLastModifiedScope*must be 'SameUrl' or 'AnyUrl'*"
+
+        {
+          Get-DumplingsTaskUpdate -Context $Task -InstallerTracking @{
+            Validator                  = 'LastModified'
+            SkipOlderLastModified      = $false
+            SkipOlderLastModifiedScope = 'AnyUrl'
+            ReadVersion                = { '2.0.0' }
+          }
+        } | Should -Throw "*SkipOlderLastModifiedScope = 'AnyUrl' requires SkipOlderLastModified*"
+
+        {
+          Get-DumplingsTaskUpdate -Context $Task -InstallerTracking @{
+            Validator                  = 'LastModified'
+            SkipOlderLastModified      = 'false'
+            SkipOlderLastModifiedScope = 'AnyUrl'
+            ReadVersion                = { '2.0.0' }
+          }
+        } | Should -Throw "*SkipOlderLastModified*must be a boolean*"
+
+        {
+          Get-DumplingsTaskUpdate -Context $Task -InstallerTracking @{
+            Validator                  = 'LastModified'
+            SkipOlderLastModified      = $true
+            SkipOlderLastModifiedScope = 'AnyUrl'
+            ReadVersion                = { '2.0.0' }
+            Installers                 = @(@{ InstallerIndex = 0; SkipOlderLastModified = 'false' })
+          }
+        } | Should -Throw "*SkipOlderLastModified*must be a boolean*"
+
+        {
+          Get-DumplingsTaskUpdate -Context $Task -InstallerTracking @{
+            Validator                  = 'LastModified'
+            SkipOlderLastModified      = 'false'
+            SkipOlderLastModifiedScope = 'AnyUrl'
+            ReadVersion                = { '2.0.0' }
+            Installers                 = @(@{ InstallerIndex = 0; SkipOlderLastModified = $false })
+          }
+        } | Should -Throw "*SkipOlderLastModified*must be a boolean*"
+
+        # Override disabling SkipOlderLastModified inherits clean default SameUrl instead of throwing
+        $U = Get-DumplingsTaskUpdate -Context $Task -InstallerTracking @{
+          Validator                  = 'LastModified'
+          SkipOlderLastModified      = $true
+          SkipOlderLastModifiedScope = 'anyurl'
+          ReadVersion                = { '2.0.0' }
+          Installers                 = @(@{ InstallerIndex = 0; SkipOlderLastModified = $false })
+        }
+        $U.Outcome | Should -BeExactly 'EvidenceChanged'
+      } finally { $Task.ArtifactOwner.Dispose() }
+    }
+
+    It 'vetoes older Last-Modified across different URLs under AnyUrl (but not SameUrl), while allowing Force, missing headers, and equal timestamps' {
+      $UrlV2 = 'https://example.test/midas-9.8.5.zip'
+      $UrlV1 = 'https://example.test/midas-9.7.5.zip'
+      $UrlEq = 'https://example.test/midas-9.8.6.zip'
+      $BytesV2 = [byte[]](2, 2, 2, 2)
+      $BytesV1 = [byte[]](1, 1, 1, 1)
+      $BytesEq = [byte[]](3, 3, 3, 3)
+      $ShaV2 = Get-BytesSha256 $BytesV2
+
+      $Global:BootstrapPayloads[$UrlV2] = $BytesV2
+      $Global:BootstrapPayloads[$UrlV1] = $BytesV1
+      $Global:BootstrapPayloads[$UrlEq] = $BytesEq
+      $Global:BootstrapProbeHeaders[$UrlV2] = @{ 'Last-Modified' = @('Tue, 22 Sep 2026 10:00:00 GMT') }
+      $Global:BootstrapGetHeaders[$UrlV2] = 'Last-Modified: Tue, 22 Sep 2026 10:00:00 GMT'
+      $Global:BootstrapProbeHeaders[$UrlV1] = @{ 'Last-Modified' = @('Mon, 21 Sep 2026 10:00:00 GMT') }
+      $Global:BootstrapGetHeaders[$UrlV1] = 'Last-Modified: Mon, 21 Sep 2026 10:00:00 GMT'
+      $Global:BootstrapProbeHeaders[$UrlEq] = @{ 'Last-Modified' = @('Tue, 22 Sep 2026 10:00:00 GMT') }
+      $Global:BootstrapGetHeaders[$UrlEq] = 'Last-Modified: Tue, 22 Sep 2026 10:00:00 GMT'
+
+      # Bootstrap v2 first into tracked state
+      $LastState = [ordered]@{
+        Version   = '9.8.5'
+        Installer = @([ordered]@{ InstallerUrl = $UrlV2; InstallerSha256 = $ShaV2 })
+        Locale    = @()
+      }
+      $Task1 = New-BootstrapTask -Name 'Midas.CrossUrl' -LastState $LastState -CurrentInstallers @([ordered]@{ InstallerUrl = $UrlV2 })
+      try {
+        $U1 = Get-DumplingsTaskUpdate -Context $Task1 -InstallerTracking @{
+          Validator                  = 'LastModified'
+          SkipOlderLastModified      = $true
+          SkipOlderLastModifiedScope = 'AnyUrl'
+          ReadVersion                = { '9.8.5' }
+        }
+        $U1.Outcome | Should -BeExactly 'EvidenceChanged'
+        $TrackedState = Copy-Object $U1.CandidateState
+      } finally { $Task1.ArtifactOwner.Dispose() }
+
+      # Poll 2a: AnyUrl vetoes older timestamp on different URL with 0 downloads
+      $TaskAny = New-BootstrapTask -Name 'Midas.AnyUrl' -LastState $TrackedState -CurrentInstallers @([ordered]@{ InstallerUrl = $UrlV1 })
+      try {
+        $UAny = Get-DumplingsTaskUpdate -Context $TaskAny -InstallerTracking @{
+          Validator                  = 'LastModified'
+          SkipOlderLastModified      = $true
+          SkipOlderLastModifiedScope = 'anyurl'
+          ReadVersion                = { '9.7.5' }
+        }
+        $UAny.Outcome | Should -BeExactly 'OlderLastModified'
+        $UAny.Accepted | Should -BeFalse
+        $UAny.ShouldWrite | Should -BeFalse
+        $UAny.ShouldSubmit | Should -BeFalse
+        Should -Invoke Invoke-HttpInstallerDownload -ModuleName InstallerTracking -Times 1 -Exactly
+      } finally { $TaskAny.ArtifactOwner.Dispose() }
+
+      # Poll 2b: SameUrl (default) does NOT veto older timestamp on different URL
+      $TaskSame = New-BootstrapTask -Name 'Midas.SameUrl' -LastState $TrackedState -CurrentInstallers @([ordered]@{ InstallerUrl = $UrlV1 })
+      try {
+        $USame = Get-DumplingsTaskUpdate -Context $TaskSame -AllowRollback -InstallerTracking @{
+          Validator             = 'LastModified'
+          SkipOlderLastModified = $true
+          ReadVersion           = { '9.7.5' }
+        }
+        $USame.Outcome | Should -BeExactly 'Rollbacked'
+        $USame.Accepted | Should -BeTrue
+      } finally { $TaskSame.ArtifactOwner.Dispose() }
+
+      # Poll 2c: Force bypasses AnyUrl timestamp veto
+      $TaskForce = New-BootstrapTask -Name 'Midas.Force' -LastState $TrackedState -CurrentInstallers @([ordered]@{ InstallerUrl = $UrlV1 })
+      try {
+        $UForce = Get-DumplingsTaskUpdate -Context $TaskForce -Force -InstallerTracking @{
+          Validator                  = 'LastModified'
+          SkipOlderLastModified      = $true
+          SkipOlderLastModifiedScope = 'AnyUrl'
+          ReadVersion                = { '9.7.5' }
+        }
+        $UForce.Outcome | Should -BeExactly 'Forced'
+        $UForce.Accepted | Should -BeTrue
+      } finally { $TaskForce.ArtifactOwner.Dispose() }
+
+      # Poll 2d: Missing Last-Modified header falls back to Hash instead of vetoing
+      $Global:BootstrapProbeHeaders[$UrlV1] = @{}
+      $TaskNoHdr = New-BootstrapTask -Name 'Midas.NoHeader' -LastState $TrackedState -CurrentInstallers @([ordered]@{ InstallerUrl = $UrlV1 })
+      try {
+        $UNoHdr = Get-DumplingsTaskUpdate -Context $TaskNoHdr -AllowRollback -InstallerTracking @{
+          Validator                  = 'LastModified'
+          SkipOlderLastModified      = $true
+          SkipOlderLastModifiedScope = 'AnyUrl'
+          ReadVersion                = { '9.7.5' }
+        }
+        $UNoHdr.Outcome | Should -BeExactly 'Rollbacked'
+      } finally { $TaskNoHdr.ArtifactOwner.Dispose() }
+
+      # Poll 2e: Equal Last-Modified on a different URL proceeds to download and inspect
+      $TaskEq = New-BootstrapTask -Name 'Midas.EqualTimestamp' -LastState $TrackedState -CurrentInstallers @([ordered]@{ InstallerUrl = $UrlEq })
+      try {
+        $UEq = Get-DumplingsTaskUpdate -Context $TaskEq -InstallerTracking @{
+          Validator                  = 'LastModified'
+          SkipOlderLastModified      = $true
+          SkipOlderLastModifiedScope = 'AnyUrl'
+          ReadVersion                = { '9.8.6' }
+        }
+        $UEq.Outcome | Should -BeExactly 'Updated'
+        $UEq.CandidateState.Version | Should -BeExactly '9.8.6'
+      } finally { $TaskEq.ArtifactOwner.Dispose() }
+    }
+
+    It 'applies legacy bootstrap AnyUrl veto only when a historical row matched the artifact key' {
+      $UrlOld = 'https://example.test/legacy-2.0.exe'
+      $UrlRegressed = 'https://example.test/legacy-1.9.exe'
+      $BytesOld = [byte[]](5, 5, 5)
+      $BytesReg = [byte[]](4, 4, 4)
+      $ShaOld = Get-BytesSha256 $BytesOld
+      $Global:BootstrapPayloads[$UrlRegressed] = $BytesReg
+      $Global:BootstrapProbeHeaders[$UrlRegressed] = @{ 'Last-Modified' = @('Mon, 21 Sep 2026 10:00:00 GMT') }
+      $Global:BootstrapGetHeaders[$UrlRegressed] = 'Last-Modified: Mon, 21 Sep 2026 10:00:00 GMT'
+
+      # Matched historical row -> AnyUrl vetoes with 0 downloads
+      $LastMatched = [ordered]@{
+        Version      = '2.0.0'
+        Installer    = @([ordered]@{ Architecture = 'x64'; InstallerUrl = $UrlOld; InstallerSha256 = $ShaOld })
+        Locale       = @()
+        LastModified = 'Tue, 22 Sep 2026 10:00:00 GMT'
+      }
+      $TaskMatched = New-BootstrapTask -Name 'Legacy.AnyUrl.Matched' -LastState $LastMatched -CurrentInstallers @([ordered]@{ Architecture = 'x64'; InstallerUrl = $UrlRegressed })
+      try {
+        $UM = Get-DumplingsTaskUpdate -Context $TaskMatched -InstallerTracking @{
+          Validator                  = 'LastModified'
+          SkipOlderLastModified      = $true
+          SkipOlderLastModifiedScope = 'AnyUrl'
+          ReadVersion                = { '1.9.0' }
+          LegacyBaseline             = @(@{ Architecture = 'x64'; Validator = 'LastModified'; Values = @($TaskMatched.LastState['LastModified']) })
+        }
+        $UM.Outcome | Should -BeExactly 'OlderLastModified'
+        $UM.Accepted | Should -BeFalse
+        Should -Invoke Invoke-HttpInstallerDownload -ModuleName InstallerTracking -Times 0 -Exactly
+      } finally { $TaskMatched.ArtifactOwner.Dispose() }
+
+      # Unmatched selector (arm64 candidate vs x64-only history) -> must NOT veto via unmatched baseline
+      $TaskUnmatched = New-BootstrapTask -Name 'Legacy.AnyUrl.Unmatched' -LastState $LastMatched -CurrentInstallers @([ordered]@{ Architecture = 'arm64'; InstallerUrl = $UrlRegressed })
+      try {
+        $UU = Get-DumplingsTaskUpdate -Context $TaskUnmatched -InstallerTracking @{
+          Validator                  = 'LastModified'
+          SkipOlderLastModified      = $true
+          SkipOlderLastModifiedScope = 'AnyUrl'
+          ReadVersion                = { '2.0.0' }
+          LegacyBaseline             = @(@{ Architecture = 'arm64'; Validator = 'LastModified'; Values = @($TaskUnmatched.LastState['LastModified']) })
+        }
+        $UU.Outcome | Should -Not -BeExactly 'OlderLastModified'
+        $UU.Outcome | Should -BeExactly 'BootstrapInconclusive'
+        Should -Invoke Invoke-HttpInstallerDownload -ModuleName InstallerTracking -Times 1 -Exactly
+      } finally { $TaskUnmatched.ArtifactOwner.Dispose() }
+    }
+  }
+
+  Context 'Feature C: Verified-digest Value tracking bootstrap' {
+    It 'caches ValidatorValue immediately on Enforced SHA-256 verification and fast-matches Poll 2 with zero downloads' {
+      $Url = 'https://example.test/tosutil'
+      $Bytes = [byte[]](7, 8, 9, 10, 11)
+      $Sha = Get-BytesSha256 $Bytes
+      $Global:BootstrapPayloads[$Url] = $Bytes
+
+      $LastState = [ordered]@{
+        Version   = '1.0.19'
+        Installer = @([ordered]@{ InstallerUrl = $Url; InstallerSha256 = $Sha })
+        Locale    = @()
+      }
+      $Task1 = New-BootstrapTask -Name 'ByteDance.Tosutil.Poll1' -LastState $LastState -CurrentInstallers @([ordered]@{ InstallerUrl = $Url })
+      try {
+        $U1 = Get-DumplingsTaskUpdate -Context $Task1 -InstallerTracking @{
+          Validator      = 'Value'
+          ValidatorValue = $Sha
+          ReadVersion    = { '1.0.19' }
+          Verification   = [ordered]@{
+            ExpectedHash      = $Sha
+            ChecksumAlgorithm = 'SHA256'
+            Mode              = 'Enforce'
+          }
+        }
+        $U1.Outcome | Should -BeExactly 'EvidenceChanged'
+        $U1.Accepted | Should -BeTrue
+        $U1.ShouldWrite | Should -BeTrue
+        $U1.ShouldSubmit | Should -BeFalse
+        $ArtKey = $U1.Artifacts[0].Key
+        $U1.CandidateState.InstallerTracking.Artifacts[$ArtKey].AcceptedValues | Should -Be @($Sha)
+        ($U1.Warnings -join "`n") | Should -Not -Match 'deferring caching'
+        Complete-DumplingsTaskUpdate -Context $Task1 -Update $U1
+        Should -Invoke Invoke-HttpInstallerDownload -ModuleName InstallerTracking -Times 1 -Exactly
+
+        # Poll 2 with persisted state and same publisher digest -> 0 downloads
+        $SavedState = Copy-Object $U1.CandidateState
+      } finally { $Task1.ArtifactOwner.Dispose() }
+
+      $Task2 = New-BootstrapTask -Name 'ByteDance.Tosutil.Poll2' -LastState $SavedState -CurrentInstallers @([ordered]@{ InstallerUrl = $Url })
+      try {
+        $U2 = Get-DumplingsTaskUpdate -Context $Task2 -InstallerTracking @{
+          Validator      = 'Value'
+          ValidatorValue = $Sha
+          ReadVersion    = { '1.0.19' }
+          Verification   = [ordered]@{
+            ExpectedHash      = $Sha
+            ChecksumAlgorithm = 'SHA256'
+            Mode              = 'Enforce'
+          }
+        }
+        $U2.Outcome | Should -BeExactly 'Unchanged'
+        $U2.Accepted | Should -BeTrue
+        $U2.ShouldWrite | Should -BeFalse
+        $U2.ShouldSubmit | Should -BeFalse
+        Should -Invoke Invoke-HttpInstallerDownload -ModuleName InstallerTracking -Times 1 -Exactly
+      } finally { $Task2.ArtifactOwner.Dispose() }
+    }
+
+    It 'throws before adoption on an Enforce checksum mismatch without writing state or triggering release effects' {
+      $Url = 'https://example.test/tosutil-bad'
+      $Bytes = [byte[]](7, 8, 9, 10, 12)
+      $RealSha = Get-BytesSha256 $Bytes
+      $WrongSha = '0' * 64
+      $Global:BootstrapPayloads[$Url] = $Bytes
+
+      $LastState = [ordered]@{
+        Version   = '1.0.19'
+        Installer = @([ordered]@{ InstallerUrl = $Url; InstallerSha256 = $RealSha })
+        Locale    = @()
+      }
+      $Task = New-BootstrapTask -Name 'ByteDance.Tosutil.Mismatch' -LastState $LastState -CurrentInstallers @([ordered]@{ InstallerUrl = $Url })
+      try {
+        $LogBefore = Get-Content (Join-Path $Task.Path 'Log_1.yaml') -Raw
+        {
+          Get-DumplingsTaskUpdate -Context $Task -InstallerTracking @{
+            Validator      = 'Value'
+            ValidatorValue = $WrongSha
+            ReadVersion    = { '1.0.19' }
+            Verification   = [ordered]@{
+              ExpectedHash      = $WrongSha
+              ChecksumAlgorithm = 'SHA256'
+              Mode              = 'Enforce'
+            }
+          }
+        } | Should -Throw '*mismatch*'
+        (Get-Content (Join-Path $Task.Path 'Log_1.yaml') -Raw) | Should -BeExactly $LogBefore
+        Should -Invoke Invoke-WinGetManifestPublication -ModuleName WinGet.Publication -Times 0 -Exactly
+        Should -Invoke Send-QueuedTelegramMessage -ModuleName TaskEffects -Times 0 -Exactly
+      } finally { $Task.ArtifactOwner.Dispose() }
+    }
+
+    It 'still defers ValidatorValue under Warn mode or for opaque non-digest tokens, and scopes qualification per row' {
+      $UrlA = 'https://example.test/row-a.exe'
+      $UrlB = 'https://example.test/row-b.exe'
+      $BytesA = [byte[]](11, 22, 33)
+      $BytesB = [byte[]](44, 55, 66)
+      $ShaA = Get-BytesSha256 $BytesA
+      $ShaB = Get-BytesSha256 $BytesB
+      $Global:BootstrapPayloads[$UrlA] = $BytesA
+      $Global:BootstrapPayloads[$UrlB] = $BytesB
+
+      # Case 1: Warn mode -> defers caching
+      $LastWarn = [ordered]@{
+        Version   = '1.0.0'
+        Installer = @([ordered]@{ InstallerUrl = $UrlA; InstallerSha256 = $ShaA })
+        Locale    = @()
+      }
+      $TaskWarn = New-BootstrapTask -Name 'Digest.WarnMode' -LastState $LastWarn -CurrentInstallers @([ordered]@{ InstallerUrl = $UrlA })
+      try {
+        $UWarn = Get-DumplingsTaskUpdate -Context $TaskWarn -InstallerTracking @{
+          Validator      = 'Value'
+          ValidatorValue = $ShaA
+          ReadVersion    = { '1.0.0' }
+          Verification   = [ordered]@{ ExpectedHash = $ShaA; ChecksumAlgorithm = 'SHA256'; Mode = 'Warn' }
+        }
+        $UWarn.Outcome | Should -BeExactly 'EvidenceChanged'
+        $KeyWarn = $UWarn.Artifacts[0].Key
+        $UWarn.CandidateState.InstallerTracking.Artifacts[$KeyWarn].AcceptedValues | Should -HaveCount 0
+      } finally { $TaskWarn.ArtifactOwner.Dispose() }
+
+      # Case 2: Opaque token with Enforce verification -> defers caching
+      $TaskOpaque = New-BootstrapTask -Name 'Digest.OpaqueToken' -LastState $LastWarn -CurrentInstallers @([ordered]@{ InstallerUrl = $UrlA })
+      try {
+        $UOpaque = Get-DumplingsTaskUpdate -Context $TaskOpaque -InstallerTracking @{
+          Validator      = 'Value'
+          ValidatorValue = 'opaque-build-token'
+          ReadVersion    = { '1.0.0' }
+          Verification   = [ordered]@{ ExpectedHash = $ShaA; ChecksumAlgorithm = 'SHA256'; Mode = 'Enforce' }
+        }
+        $UOpaque.Outcome | Should -BeExactly 'EvidenceChanged'
+        $KeyOpaque = $UOpaque.Artifacts[0].Key
+        $UOpaque.CandidateState.InstallerTracking.Artifacts[$KeyOpaque].AcceptedValues | Should -HaveCount 0
+      } finally { $TaskOpaque.ArtifactOwner.Dispose() }
+
+      # Case 3: Mixed 2-row release (Row 0 verified digest, Row 1 opaque token) -> only Row 0 caches immediately
+      $LastMixed = [ordered]@{
+        Version   = '1.0.0'
+        Installer = @(
+          [ordered]@{ Architecture = 'x64'; InstallerUrl = $UrlA; InstallerSha256 = $ShaA }
+          [ordered]@{ Architecture = 'x86'; InstallerUrl = $UrlB; InstallerSha256 = $ShaB }
+        )
+        Locale    = @()
+      }
+      $TaskMixed = New-BootstrapTask -Name 'Digest.MixedTwoRow' -LastState $LastMixed -CurrentInstallers @(
+        [ordered]@{ Architecture = 'x64'; InstallerUrl = $UrlA }
+        [ordered]@{ Architecture = 'x86'; InstallerUrl = $UrlB }
+      )
+      try {
+        $UMixed = Get-DumplingsTaskUpdate -Context $TaskMixed -InstallerTracking @{
+          Validator   = 'Value'
+          ReadVersion = { '1.0.0' }
+          Installers  = @(
+            @{ InstallerIndex = 0; ValidatorValue = $ShaA; Verification = [ordered]@{ ExpectedHash = $ShaA; ChecksumAlgorithm = 'SHA256'; Mode = 'Enforce' } }
+            @{ InstallerIndex = 1; ValidatorValue = 'opaque-x86-token' }
+          )
+        }
+        $UMixed.Outcome | Should -BeExactly 'EvidenceChanged'
+        $KeyA = $UMixed.Artifacts[0].Key
+        $KeyB = $UMixed.Artifacts[1].Key
+        $UMixed.CandidateState.InstallerTracking.Artifacts[$KeyA].AcceptedValues | Should -Be @($ShaA)
+        $UMixed.CandidateState.InstallerTracking.Artifacts[$KeyB].AcceptedValues | Should -HaveCount 0
+      } finally { $TaskMixed.ArtifactOwner.Dispose() }
+
+      # Case 4: Row 0 qualifies, Row 1 is Inconclusive -> whole bootstrap rejected (BootstrapInconclusive), nothing cached
+      $LastInc = [ordered]@{
+        Version   = '1.0.0'
+        Installer = @(
+          [ordered]@{ Architecture = 'x64'; InstallerUrl = $UrlA; InstallerSha256 = $ShaA }
+          [ordered]@{ Architecture = 'x86'; InstallerUrl = $UrlB }
+        )
+        Locale    = @()
+      }
+      $TaskInc = New-BootstrapTask -Name 'Digest.OneInconclusive' -LastState $LastInc -CurrentInstallers @(
+        [ordered]@{ Architecture = 'x64'; InstallerUrl = $UrlA }
+        [ordered]@{ Architecture = 'x86'; InstallerUrl = $UrlB }
+      )
+      try {
+        $UInc = Get-DumplingsTaskUpdate -Context $TaskInc -InstallerTracking @{
+          Validator   = 'Value'
+          ReadVersion = { '1.0.0' }
+          Installers  = @(
+            @{ InstallerIndex = 0; ValidatorValue = $ShaA; Verification = [ordered]@{ ExpectedHash = $ShaA; ChecksumAlgorithm = 'SHA256'; Mode = 'Enforce' } }
+            @{ InstallerIndex = 1; ValidatorValue = $ShaB; Verification = [ordered]@{ ExpectedHash = $ShaB; ChecksumAlgorithm = 'SHA256'; Mode = 'Enforce' } }
+          )
+        }
+        $UInc.Outcome | Should -BeExactly 'BootstrapInconclusive'
+        $UInc.Accepted | Should -BeFalse
+        $UInc.CandidateState.Contains('InstallerTracking') | Should -BeFalse
+      } finally { $TaskInc.ArtifactOwner.Dispose() }
+
+      # Case 5: Row 0 triggers Rebuilt, Row 1 has Enforce SHA-256 receipt but no legacy history (Inconclusive) -> Row 1 stays uncached
+      $OldShaA = Get-BytesSha256 ([byte[]](99, 98, 97))
+      $LastSiblingRebuild = [ordered]@{
+        Version   = '1.0.0'
+        Installer = @(
+          [ordered]@{ Architecture = 'x64'; InstallerUrl = $UrlA; InstallerSha256 = $OldShaA }
+          [ordered]@{ Architecture = 'x86'; InstallerUrl = $UrlB }
+        )
+        Locale    = @()
+      }
+      $TaskSib = New-BootstrapTask -Name 'Digest.SiblingRebuildInconclusive' -LastState $LastSiblingRebuild -CurrentInstallers @(
+        [ordered]@{ Architecture = 'x64'; InstallerUrl = $UrlA }
+        [ordered]@{ Architecture = 'x86'; InstallerUrl = $UrlB }
+      )
+      try {
+        $USib = Get-DumplingsTaskUpdate -Context $TaskSib -InstallerTracking @{
+          Validator   = 'Value'
+          ReadVersion = { '1.0.0' }
+          Installers  = @(
+            @{ InstallerIndex = 0; ValidatorValue = $ShaA; Verification = [ordered]@{ ExpectedHash = $ShaA; ChecksumAlgorithm = 'SHA256'; Mode = 'Enforce' } }
+            @{ InstallerIndex = 1; ValidatorValue = $ShaB; Verification = [ordered]@{ ExpectedHash = $ShaB; ChecksumAlgorithm = 'SHA256'; Mode = 'Enforce' } }
+          )
+        }
+        $USib.Outcome | Should -BeExactly 'Rebuilt'
+        $KeySibA = $USib.Artifacts[0].Key
+        $KeySibB = $USib.Artifacts[1].Key
+        $USib.CandidateState.InstallerTracking.Artifacts[$KeySibA].AcceptedValues | Should -Be @($ShaA)
+        $USib.CandidateState.InstallerTracking.Artifacts[$KeySibB].AcceptedValues | Should -HaveCount 0
+      } finally { $TaskSib.ArtifactOwner.Dispose() }
+    }
+  }
 }

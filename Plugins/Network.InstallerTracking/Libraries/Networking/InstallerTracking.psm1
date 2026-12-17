@@ -248,6 +248,7 @@ function Get-PackageTaskInstallerUpdate {
     ReadVersion(Path, Installer), ValidatorValue (non-secret scalar string for
     Value tracking), HeaderName, SelectValue(values), Method,
     SkipOlderLastModified preserves a LastModified task's no-publish guard on a regressed probe timestamp, unless forced.
+    SkipOlderLastModifiedScope controls whether SkipOlderLastModified applies only to the same URL ('SameUrl', default) or across URL changes on the same artifact key ('AnyUrl').
     Headers, UserAgent, Proxy, Probe(Uri, Options), Download(Uri, DestinationPath,
     Options), RequestKey, VersionKey, AllowRollback and per-entry Installers overrides.
     Overrides require InstallerIndex; Key disambiguates nonliteral selectors.
@@ -270,9 +271,9 @@ function Get-PackageTaskInstallerUpdate {
     [DateTimeOffset]$NowUtc = [DateTimeOffset]::UtcNow
   )
 
-  $Allowed = @('Validator', 'ValidatorValue', 'ReadVersion', 'HeaderName', 'SelectValue', 'Method', 'Headers', 'UserAgent', 'Proxy', 'Probe', 'Download', 'RequestKey', 'VersionKey', 'AllowRollback', 'SubmitOnChanged', 'SkipOlderLastModified', 'Installers', 'Key', 'InstallerIndex', 'Verification', 'LegacyBaseline')
+  $Allowed = @('Validator', 'ValidatorValue', 'ReadVersion', 'HeaderName', 'SelectValue', 'Method', 'Headers', 'UserAgent', 'Proxy', 'Probe', 'Download', 'RequestKey', 'VersionKey', 'AllowRollback', 'SubmitOnChanged', 'SkipOlderLastModified', 'SkipOlderLastModifiedScope', 'Installers', 'Key', 'InstallerIndex', 'Verification', 'LegacyBaseline')
   foreach ($Name in $Options.psbase.Keys) { if ($Name -notin $Allowed -or $Name -eq 'InstallerIndex') { throw "Unknown installer tracking option '$Name'." } }
-  foreach ($BoolOpt in 'AllowRollback', 'SubmitOnChanged') {
+  foreach ($BoolOpt in 'AllowRollback', 'SubmitOnChanged', 'SkipOlderLastModified') {
     if ($Options.Contains($BoolOpt) -and $Options[$BoolOpt] -isnot [bool]) {
       throw "Installer tracking option '$BoolOpt' must be a boolean."
     }
@@ -351,6 +352,14 @@ function Get-PackageTaskInstallerUpdate {
             }
           }
         }
+        if ($Override.Contains('SkipOlderLastModified')) {
+          if ($Override['SkipOlderLastModified'] -isnot [bool]) {
+            throw "Installer tracking option 'SkipOlderLastModified' must be a boolean."
+          }
+          if (-not $Override['SkipOlderLastModified'] -and -not $Override.Contains('SkipOlderLastModifiedScope')) {
+            $null = $Settings.Remove('SkipOlderLastModifiedScope')
+          }
+        }
         foreach ($Name in $Override.psbase.Keys) { $Settings[$Name] = $Override[$Name] }
       }
       $CanonicalTrackingValidators = @{
@@ -375,6 +384,21 @@ function Get-PackageTaskInstallerUpdate {
         throw "ValidatorValue requires Validator = 'Value'."
       }
       if ($Settings.SkipOlderLastModified -and $Settings.Validator -ne 'LastModified') { throw 'SkipOlderLastModified requires the LastModified validator.' }
+      $CanonicalSkipOlderScopes = @{
+        SameUrl = 'SameUrl'
+        AnyUrl  = 'AnyUrl'
+      }
+      if ($Settings.Contains('SkipOlderLastModifiedScope') -and $null -ne $Settings['SkipOlderLastModifiedScope']) {
+        if ($Settings['SkipOlderLastModifiedScope'] -isnot [string] -or -not $CanonicalSkipOlderScopes.ContainsKey($Settings['SkipOlderLastModifiedScope'])) {
+          throw "Installer tracking option 'SkipOlderLastModifiedScope' must be 'SameUrl' or 'AnyUrl'."
+        }
+        $Settings['SkipOlderLastModifiedScope'] = $CanonicalSkipOlderScopes[$Settings['SkipOlderLastModifiedScope']]
+      } else {
+        $Settings['SkipOlderLastModifiedScope'] = 'SameUrl'
+      }
+      if ($Settings['SkipOlderLastModifiedScope'] -ceq 'AnyUrl' -and -not $Settings.SkipOlderLastModified) {
+        throw "SkipOlderLastModifiedScope = 'AnyUrl' requires SkipOlderLastModified = `$true."
+      }
       if ($Settings.Method -notin 'HEAD', 'GET') { throw 'Installer tracking Method must be HEAD or GET.' }
       if ($Settings.ReadVersion -isnot [scriptblock]) { throw 'Installer tracking requires a ReadVersion scriptblock.' }
       if ($Settings.Headers -isnot [Collections.IDictionary]) { throw 'Installer tracking Headers must be a dictionary.' }
@@ -437,7 +461,7 @@ function Get-PackageTaskInstallerUpdate {
           EffectiveFastMatch = $false; VerifiedReceipt = $null; Sha256 = ''
           LegacyLastIndex = $null; LegacySha256 = ''; LegacyUrl = ''; LegacyRowHasUrl = $false; LegacyBaseline = $null
           LegacyProbeMatched = $false; LegacyBootstrapState = ''; LegacyBootstrapReason = ''
-          DeferredValidatorValue = $null
+          DeferredValidatorValue = $null; VerifiedDigestValue = $false
         })
     }
     foreach ($Pair in $NormalizedTaskVerifications.GetEnumerator()) {
@@ -714,10 +738,11 @@ function Get-PackageTaskInstallerUpdate {
         $Record.LegacyProbeMatched = ($ProbeLegacyValidator.Kind -ceq $Record.LegacyBaseline.Validator) -and ($null -ne $ProbeLegacyValidator.Value) -and (Test-InstallerTrackingAcceptedValue -AcceptedValues $Record.LegacyBaseline.NormalizedValues -Candidate $ProbeLegacyValidator.Value)
       }
       $RegressedDate = $false
-      if (($HasPrevious -or $Settings.SkipOlderLastModified) -and $Validator.Kind -eq 'LastModified' -and $Previous.ValidatorKind -eq 'LastModified' -and @($Previous.AcceptedValues).Count) {
+      if (($HasPrevious -or $Settings.SkipOlderLastModified) -and $null -ne $Previous -and $Validator.Kind -eq 'LastModified' -and $Previous.ValidatorKind -eq 'LastModified' -and @($Previous.AcceptedValues).Count) {
         $Newest = @($Previous.AcceptedValues | Sort-Object -Descending)[0]
         $RegressedDate = $Validator.Value -clt $Newest
-        if ($RegressedDate -and $Settings.SkipOlderLastModified -and $SourceIdentity -ceq $Previous.SourceIdentity) {
+        $ScopeMatches = ($Settings.SkipOlderLastModifiedScope -ceq 'AnyUrl') -or ($SourceIdentity -ceq $Previous.SourceIdentity)
+        if ($RegressedDate -and $Settings.SkipOlderLastModified -and $ScopeMatches) {
           # This is a timestamp guard, independent of permission to publish a lower package version.
           # Probes run before any downloads, so rejecting one artifact leaves the entire release untouched.
           $Messages.Add("Artifact '$($Record.Key)' returned an older Last-Modified value; retaining the accepted release.")
@@ -728,10 +753,11 @@ function Get-PackageTaskInstallerUpdate {
           }
         }
         if ($RegressedDate) { $Messages.Add("Artifact '$($Record.Key)' returned an older Last-Modified value; verifying its bytes.") }
-      } elseif ($IsLegacyBootstrap -and $Settings.SkipOlderLastModified -and $Validator.Kind -eq 'LastModified' -and $null -ne $Record.LegacyBaseline -and $Record.LegacyBaseline.Validator -ceq 'LastModified' -and $Record.LegacyBaseline.NormalizedValues.Count -gt 0) {
+      } elseif ($IsLegacyBootstrap -and $Settings.SkipOlderLastModified -and $Validator.Kind -eq 'LastModified' -and $null -ne $Record.LegacyLastIndex -and $null -ne $Record.LegacyBaseline -and $Record.LegacyBaseline.Validator -ceq 'LastModified' -and $Record.LegacyBaseline.NormalizedValues.Count -gt 0) {
         $LegacyNewest = @($Record.LegacyBaseline.NormalizedValues | Sort-Object -Descending)[0]
         $LegacySourceIdentity = if (-not [string]::IsNullOrWhiteSpace($Record.LegacyUrl)) { Get-InstallerTrackingDigest $Record.LegacyUrl } else { '' }
-        if ($Validator.Value -clt $LegacyNewest -and $SourceIdentity -ceq $LegacySourceIdentity) {
+        $LegacyScopeMatches = ($Settings.SkipOlderLastModifiedScope -ceq 'AnyUrl') -or (-not [string]::IsNullOrWhiteSpace($LegacySourceIdentity) -and $SourceIdentity -ceq $LegacySourceIdentity)
+        if ($Validator.Value -clt $LegacyNewest -and $LegacyScopeMatches) {
           $Messages.Add("Artifact '$($Record.Key)' returned an older Last-Modified value; retaining the accepted release.")
           return [pscustomobject]@{
             Outcome = 'OlderLastModified'; NeedsMetadata = $false; ShouldWrite = $false; ShouldMessage = $false; ShouldSubmit = $false
@@ -987,6 +1013,14 @@ function Get-PackageTaskInstallerUpdate {
         if ($Validator.Kind -ceq 'Value') {
           if ($IsLegacyBootstrap -and $Record.LegacyBootstrapState -cne 'ConfirmedDifferentBytes') {
             $Record.DeferredValidatorValue = $Validator.Value
+            if ($Record.LegacyBootstrapState -ceq 'ConfirmedSameBytes' -and
+              $null -ne $Record.VerificationSpec -and
+              $null -ne $VerReceipt -and
+              (Test-InstallerVerificationReceiptValid -Receipt $VerReceipt -PolicyDigest $Record.VerificationSpec.PolicyDigest -ContentSha256 $Sha256 -NowUtc $NowUtc) -and
+              $null -ne $Validator.Value -and
+              [StringComparer]::OrdinalIgnoreCase.Equals([string]$Validator.Value, $Sha256)) {
+              $Record.VerifiedDigestValue = $true
+            }
           } elseif (-not $HasPrevious -or -not $SameBytes) {
             if ($null -ne $Validator.Value) { $Accepted.Add($Validator.Value) }
           } elseif ($Previous.ValidatorKind -ceq 'Value' -and (Test-InstallerTrackingAcceptedValue -AcceptedValues $Previous.AcceptedValues -Candidate $Validator.Value)) {
@@ -1057,7 +1091,10 @@ function Get-PackageTaskInstallerUpdate {
     if ($IsLegacyBootstrap) {
       foreach ($Record in $Records) {
         if ($null -eq $Record.DeferredValidatorValue) { continue }
-        if ($Accepted -and $Outcome -in 'Updated', 'Rollbacked' -and $Comparison -ne 0 -and $Record.LegacyBootstrapState -cne 'ConfirmedSameBytes') {
+        if ($Accepted -and (
+            $Record.VerifiedDigestValue -or
+            ($Outcome -in 'Updated', 'Rollbacked' -and $Comparison -ne 0 -and $Record.LegacyBootstrapState -cne 'ConfirmedSameBytes')
+          )) {
           $NewTracking.Artifacts[$Record.Key]['AcceptedValues'] = [string[]]@($Record.DeferredValidatorValue)
         } elseif ($Accepted) {
           $Messages.Add("Artifact '$($Record.Key)' migrated to Value tracking without confirmed byte change on this artifact; deferring caching of ValidatorValue until installer bytes update.")
