@@ -93,7 +93,7 @@ function New-WinGetPublicationManifest {
   $TaskPathVal = [string](& $ReadField $Task 'Path')
   if (-not [string]::IsNullOrWhiteSpace($TaskPathVal)) { $Options.TaskRootPath = $TaskPathVal }
   if (($Task -is [Collections.IDictionary] -and ([Collections.IDictionary]$Task).Contains('InstallerSignatureRecords')) -or $Task.PSObject.Properties['InstallerSignatureRecords']) { $Options.SignatureTask = $Task }
-  if (& $HasKey $TaskCfg 'WinGetInstallerAcquisitionPolicy') { $Options.InstallerAcquisitionPolicy = $TaskCfg['WinGetInstallerAcquisitionPolicy'] }
+  if (& $HasKey $TaskCfg 'WinGetInstallerAcquisitionPolicy') { $Options.InstallerAcquisitionPolicy = Resolve-InstallerAcquisitionPolicy -Policy $TaskCfg['WinGetInstallerAcquisitionPolicy'] }
   if ($PSBoundParameters.ContainsKey('ManifestVersion')) {
     $Options.ManifestVersion = Get-WinGetAuthoringManifestVersion -ManifestVersion $ManifestVersion
   } elseif (& $HasKey $TaskCfg 'WinGetManifestVersion') {

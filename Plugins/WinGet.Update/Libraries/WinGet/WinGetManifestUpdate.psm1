@@ -55,7 +55,7 @@ function New-WinGetManifestUpdateContext {
     Hashes                         = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
     VerifiedHashes                 = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     FileEvidence                   = @{}
-    AcquisitionPolicy              = 'Legacy'
+    AcquisitionPolicy              = 'Full'
     AnalysisMode                   = 'Full'
     PartialReader                  = $null
     PartialBinder                  = $null
@@ -1730,11 +1730,10 @@ function Update-WinGetInstallerManifestInstallerMetadata {
       }
     }
 
-    # Only the legacy compatibility policy infers a download decision from the hash.
+    # Full acquires complete local bytes when not already cached; CachedOnly never downloads.
     # An active installer verification obligation always requires complete local bytes.
     $MustAcquireForVerification = $null -ne $VerificationSpec
-    $Acquire = $Operation.AcquisitionPolicy -eq 'Full' -or
-    ($Operation.AcquisitionPolicy -eq 'Legacy' -and (!$DeclaredHash -or $MustAcquireForVerification))
+    $Acquire = $Operation.AcquisitionPolicy -ceq 'Full'
     $DownloadResult = $null
     if (!$Artifact -and $Acquire) {
       $Logger.Invoke("Downloading $($Installer.InstallerUrl)", 'Verbose')
@@ -2511,12 +2510,10 @@ function Update-WinGetManifest {
     identity. Mark partial files with IsComplete = false or IsPartial = true.
     Never populate this dictionary from an untrusted manifest or state.
   .PARAMETER InstallerAcquisitionPolicy
-    Full requires complete bytes, even when the task supplies InstallerSha256.
+    Full (default) requires complete bytes, even when the task supplies InstallerSha256.
     CachedOnly does not acquire a new installer file and requires a complete
     cached file or a declared hash. If it uses the declaration alone, no hash
     verification, signature observation or installer parsing is performed.
-    Legacy retains the prior behavior: download only when neither a cached
-    complete file nor a valid declared hash is available.
   .PARAMETER InstallerAnalysisMode
     Full retains normal parsing. Partial requires an explicitly bound
     WinGet.Update.Partial service and refreshes only qualified existing identity
@@ -2577,13 +2574,12 @@ function Update-WinGetManifest {
     [ValidateScript({ Get-Member -InputObject $_ -Name 'Invoke' -MemberType Method })]
     $Logger = { param($Message, $Level) Write-Host $Message },
     [Collections.IDictionary]$Services,
-    [ValidateScript({ $_ -in @('Legacy', 'Full', 'CachedOnly') }, ErrorMessage = "InstallerAcquisitionPolicy '{0}' must be one of: Legacy, Full, CachedOnly.")]
+    [ValidateScript({ $_ -in @('Full', 'CachedOnly') }, ErrorMessage = "InstallerAcquisitionPolicy '{0}' must be one of: Full, CachedOnly.")]
     [ArgumentCompleter({
         param($commandName, $parameterName, $wordToComplete, $commandAst, $fakeBoundParameters)
         $Prefix = if ($null -eq $wordToComplete) { '' } else { $wordToComplete.Trim("'", '"') }
         $Policies = [ordered]@{
-          Legacy     = 'Download only when neither a complete cached file nor a valid declared hash exists'
-          Full       = 'Always acquire complete installer bytes even when InstallerSha256 is declared'
+          Full       = 'Always acquire complete installer bytes even when InstallerSha256 is declared (default)'
           CachedOnly = 'Never download; require an existing complete cached file or declared hash'
         }
         foreach ($Key in $Policies.Keys) {
@@ -2592,7 +2588,7 @@ function Update-WinGetManifest {
           }
         }
       })]
-    [string]$InstallerAcquisitionPolicy = 'Legacy',
+    [string]$InstallerAcquisitionPolicy = 'Full',
     [ValidateScript({ $_ -in @('Full', 'Partial') }, ErrorMessage = "InstallerAnalysisMode '{0}' must be one of: Full, Partial.")]
     [ArgumentCompleter({
         param($commandName, $parameterName, $wordToComplete, $commandAst, $fakeBoundParameters)

@@ -94,13 +94,16 @@ function Resolve-InstallerAcquisitionPolicy {
     Normalize and validate WinGetInstallerAcquisitionPolicy case-insensitively.
   #>
   [OutputType([string])]
-  param ([AllowNull()][AllowEmptyString()][string]$Policy)
-  if ([string]::IsNullOrWhiteSpace($Policy)) { return 'Legacy' }
+  param ([AllowNull()][object]$Policy)
+  if ($null -eq $Policy) { return 'Full' }
+  if ($Policy -isnot [string]) {
+    throw "Unsupported WinGetInstallerAcquisitionPolicy value of type '$($Policy.GetType().Name)'. Allowed: Full, CachedOnly."
+  }
+  if ([string]::IsNullOrWhiteSpace($Policy)) { return 'Full' }
   switch ($Policy.Trim().ToLowerInvariant()) {
-    'legacy' { return 'Legacy' }
     'full' { return 'Full' }
     'cachedonly' { return 'CachedOnly' }
-    default { throw "Unsupported WinGetInstallerAcquisitionPolicy '$Policy'. Allowed: Legacy, Full, CachedOnly." }
+    default { throw "Unsupported WinGetInstallerAcquisitionPolicy '$Policy'. Allowed: Full, CachedOnly." }
   }
 }
 
@@ -2254,7 +2257,7 @@ function Invoke-PackageTaskInstallerVerification {
     [AllowNull()][Collections.IDictionary]$VerificationConfig,
     [AllowNull()][Collections.IDictionary]$Verifications,
     [AllowNull()][string]$TaskRootPath,
-    [string]$AcquisitionPolicy = 'Legacy',
+    [string]$AcquisitionPolicy = 'Full',
     [AllowNull()][Collections.IDictionary[]]$ExistingFileMaps = @(),
     [AllowNull()][Collections.IDictionary]$ExistingFileEvidence = @{},
     [AllowNull()][Collections.IDictionary]$Services,

@@ -317,10 +317,17 @@ function Complete-DumplingsTaskUpdate {
       }
       $Snapshot = Copy-Object $CurrentState
 
+      # Validate and merge SubmissionOptions BEFORE verification, state writes, notifications, or submission.
+      $TaskConfig = Get-TaskUpdateField $Context Config
+      $EffectiveConfig = if ($null -ne $SubmissionOptions -and $SubmissionOptions.psbase.Count -gt 0) {
+        Get-TaskEffectConfigView -Context $Context -SubmissionOptions $SubmissionOptions
+      } else {
+        $TaskConfig
+      }
+
       # Enforce installer verification and hash-binding BEFORE adopting candidate state,
       # writing state files, queueing release notifications, or submitting manifests.
-      $TaskConfig = Get-TaskUpdateField $Context Config
-      $TaskVerConfig = if ($TaskConfig -is [Collections.IDictionary] -and $TaskConfig.Contains('InstallerVerification')) { $TaskConfig['InstallerVerification'] } else { $null }
+      $TaskVerConfig = if ($TaskConfig -is [Collections.IDictionary] -and ([Collections.IDictionary]$TaskConfig).Contains('InstallerVerification')) { $TaskConfig['InstallerVerification'] } else { $null }
       $TaskPath = [string](Get-TaskUpdateField $Context Path)
       $ResolvedVerConfig = Resolve-InstallerVerificationConfig -Config $TaskVerConfig -TaskRootPath $TaskPath
       $MergedVerifications = New-InstallerOrdinalDictionary
@@ -328,7 +335,7 @@ function Complete-DumplingsTaskUpdate {
       if ($TaskVerifications -is [Collections.IDictionary]) {
         foreach ($Pair in $TaskVerifications.GetEnumerator()) {
           $K = Get-InstallerVerificationUrlKey -Uri ([string]$Pair.Key)
-          $RawSpec = if ($Pair.Value -is [Collections.IDictionary] -and $Pair.Value.Contains('RawSpec')) { $Pair.Value['RawSpec'] } else { $Pair.Value }
+          $RawSpec = if ($Pair.Value -is [Collections.IDictionary] -and ([Collections.IDictionary]$Pair.Value).Contains('RawSpec')) { $Pair.Value['RawSpec'] } else { $Pair.Value }
           $MergedVerifications[$K] = New-InstallerVerificationSpec -InstallerUrl $K -RawSpec $RawSpec -ResolvedConfig $ResolvedVerConfig
         }
       }
@@ -336,7 +343,7 @@ function Complete-DumplingsTaskUpdate {
       if ($UpdateVerifications -is [Collections.IDictionary]) {
         foreach ($Pair in $UpdateVerifications.GetEnumerator()) {
           $K = Get-InstallerVerificationUrlKey -Uri ([string]$Pair.Key)
-          $RawSpec = if ($Pair.Value -is [Collections.IDictionary] -and $Pair.Value.Contains('RawSpec')) { $Pair.Value['RawSpec'] } else { $Pair.Value }
+          $RawSpec = if ($Pair.Value -is [Collections.IDictionary] -and ([Collections.IDictionary]$Pair.Value).Contains('RawSpec')) { $Pair.Value['RawSpec'] } else { $Pair.Value }
           $FreshUpdateSpec = New-InstallerVerificationSpec -InstallerUrl $K -RawSpec $RawSpec -ResolvedConfig $ResolvedVerConfig
           if ($MergedVerifications.Contains($K) -and $MergedVerifications[$K].PolicyDigest -cne $FreshUpdateSpec.PolicyDigest) {
             throw "Conflicting installer verification specifications for '$K' between tracked decision and task registrations."
@@ -346,13 +353,14 @@ function Complete-DumplingsTaskUpdate {
       }
 
       $WillSubmit = if ($SkipSubmit) { $false } elseif ($ForceSubmit) { $true } else { [bool]$Update.ShouldSubmit }
+      $SubmitEnabled = [bool]($Global:DumplingsPreference -and $Global:DumplingsPreference['EnableSubmit'])
 
       if ($Update.ShouldWrite -or $Update.ShouldMessage -or $WillSubmit) {
         if ($null -ne $TaskVerConfig -or $MergedVerifications.Count -gt 0) {
-          $RawAcq = if ($TaskConfig -is [Collections.IDictionary] -and $TaskConfig.Contains('WinGetInstallerAcquisitionPolicy')) {
-            [string]$TaskConfig['WinGetInstallerAcquisitionPolicy']
-          } else { '' }
-          $AcquisitionPolicy = Resolve-InstallerAcquisitionPolicy -Policy $RawAcq
+          $PolicySource = if ($WillSubmit -and $SubmitEnabled) { $EffectiveConfig } else { $TaskConfig }
+          $AcquisitionPolicy = if ($PolicySource -is [Collections.IDictionary] -and ([Collections.IDictionary]$PolicySource).Contains('WinGetInstallerAcquisitionPolicy')) {
+            Resolve-InstallerAcquisitionPolicy -Policy $PolicySource['WinGetInstallerAcquisitionPolicy']
+          } else { 'Full' }
           $CombinedFileMaps = [Collections.Generic.List[Collections.IDictionary]]::new()
           $UpdateFiles = Get-TaskUpdateField $Update Files
           if ($UpdateFiles -is [Collections.IDictionary]) { $CombinedFileMaps.Add($UpdateFiles) }
@@ -392,11 +400,7 @@ function Complete-DumplingsTaskUpdate {
       if ($RecoverableSubmission -and $Update.ShouldWrite -and $WillSubmit -and
         $Global:DumplingsPreference['EnableWrite'] -and $Global:DumplingsPreference['EnableSubmit'] -and !$Global:DumplingsPreference['Dry'] -and
         $Update.LastState.Version -and [ChunkVersion]$Snapshot.Version -gt [ChunkVersion]$Update.LastState.Version) {
-        $EffectiveConfigForIntent = if ($null -ne $SubmissionOptions -and $SubmissionOptions.Count -gt 0) {
-          Get-TaskEffectConfigView -Context $Context -SubmissionOptions $SubmissionOptions
-        } else {
-          $Context.Config
-        }
+        $EffectiveConfigForIntent = $EffectiveConfig
         $IntentServices = Get-TaskUpdateField $Context Services
         $HasPublishForIntent = $false
         $IntentPublishBindings = $null
@@ -406,7 +410,7 @@ function Complete-DumplingsTaskUpdate {
             $HasPublishForIntent = $true
             $IntentPublishBindings = $FoundIntentPub
           }
-        } elseif ($IntentServices -is [Collections.IDictionary] -and $IntentServices.Contains('publish')) {
+        } elseif ($IntentServices -is [Collections.IDictionary] -and ([Collections.IDictionary]$IntentServices).Contains('publish')) {
           $HasPublishForIntent = $true
           $IntentPublishBindings = $IntentServices['publish']
         }
@@ -414,10 +418,10 @@ function Complete-DumplingsTaskUpdate {
           throw 'RecoverableSubmission requires bound manifest publication services (Task.Package.bind.publish).'
         }
         $PubProvider = Get-DumplingsTaskDeliveryProvider -Kind 'Publication'
-        if (-not $PubProvider -or -not $PubProvider.Contains('GetIceBinding')) {
+        if (-not $PubProvider -or -not ([Collections.IDictionary]$PubProvider).Contains('GetIceBinding')) {
           throw 'No publication delivery provider is registered.'
         }
-        $SelectedIntentPubs = if ($PubProvider.Contains('SelectPublications')) {
+        $SelectedIntentPubs = if (([Collections.IDictionary]$PubProvider).Contains('SelectPublications')) {
           @(& $PubProvider['SelectPublications'] @($IntentPublishBindings) $EffectiveConfigForIntent)
         } else {
           @($IntentPublishBindings | Where-Object { $null -ne $_ })
@@ -430,7 +434,7 @@ function Complete-DumplingsTaskUpdate {
             PackageVersion      = [string]($Snapshot.RealVersion ?? $Snapshot.Version)
             SourceVersion       = [string]$Snapshot.Version
           }
-          if ($null -ne $SubmissionOptions -and $SubmissionOptions.Count -gt 0) {
+          if ($null -ne $SubmissionOptions -and $SubmissionOptions.psbase.Count -gt 0) {
             $Snapshot.FullSubmissionIntent['SubmissionOptions'] = Copy-Object $SubmissionOptions
           }
         }
@@ -501,7 +505,7 @@ function Complete-DumplingsTaskUpdate {
       Send-DumplingsTaskMessage -Context $Context -FollowLog
     }
     if ($WillSubmit) {
-      if ($null -ne $SubmissionOptions -and $SubmissionOptions.Count -gt 0) {
+      if ($null -ne $SubmissionOptions -and $SubmissionOptions.psbase.Count -gt 0) {
         Submit-DumplingsTaskManifest -Context $Context -SubmissionOptions $SubmissionOptions
       } else {
         Submit-DumplingsTaskManifest -Context $Context

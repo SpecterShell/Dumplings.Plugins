@@ -24,6 +24,7 @@ BeforeDiscovery {
   Import-Module (Join-Path $Script:DumplingsModuleRoot 'Plugins\Installer.ChromiumSetup\Libraries\Installers\ChromiumSetup.psm1') -Force -ErrorAction Stop
   Import-Module (Join-Path $Script:DumplingsModuleRoot 'Plugins\WinGet.Analysis\Libraries\WinGet\WinGetAnalysis.psm1') -Force
   Import-Module (Join-Path $Script:DumplingsModuleRoot 'Plugins\WinGet.Download\Libraries\WinGet\WinGetDownload.psm1') -Force
+  Import-Module (Join-Path $Script:DumplingsModuleRoot 'Plugins\Network.InstallerTracking\Libraries\Infrastructure\InstallerVerification.psm1') -Force
   Import-Module (Join-Path $Script:DumplingsModuleRoot 'Plugins\Network.InstallerTracking\Libraries\Networking\InstallerTracking.psm1') -Force
   Import-Module (Join-Path $Script:DumplingsModuleRoot 'Plugins\Network.InstallerTracking\Libraries\Infrastructure\InstallerSignature.psm1') -Force
   Import-Module (Join-Path $Script:DumplingsModuleRoot 'Plugins\WinGet.Update\Libraries\WinGet\WinGetManifestUpdate.psm1') -Force

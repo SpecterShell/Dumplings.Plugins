@@ -141,7 +141,9 @@ Describe 'Plugin store PowerShell tab completion' {
       $Locale.CompletionText | Should -Contain 'zh-TW'
 
       $Acq = Get-Completions 'Update-WinGetManifest -InstallerAcquisitionPolicy '
+      $Acq.CompletionText | Should -Contain 'Full'
       $Acq.CompletionText | Should -Contain 'CachedOnly'
+      $Acq.CompletionText | Should -Not -Contain 'Legacy'
       ($Acq | Where-Object CompletionText -ceq 'Full').ToolTip | Should -Match 'complete'
 
       $Mode = Get-Completions 'Update-WinGetManifest -InstallerAnalysisMode '

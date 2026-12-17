@@ -254,21 +254,20 @@ function Get-PackageTaskInstallerUpdate {
   $KeepFiles = $false
   $Messages = [Collections.Generic.List[string]]::new()
   $TaskConfig = Get-InstallerTrackingValue $Task Config
-  $TaskVerificationConfig = if ($TaskConfig -is [Collections.IDictionary] -and $TaskConfig.Contains('InstallerVerification')) { $TaskConfig['InstallerVerification'] } else { $null }
+  $TaskVerificationConfig = if ($TaskConfig -is [Collections.IDictionary] -and ([Collections.IDictionary]$TaskConfig).Contains('InstallerVerification')) { $TaskConfig['InstallerVerification'] } else { $null }
   $TaskRootPath = [string](Get-InstallerTrackingValue $Task Path)
   $ResolvedVerConfig = Resolve-InstallerVerificationConfig -Config $TaskVerificationConfig -TaskRootPath $TaskRootPath
   $TaskVerifications = Get-InstallerTrackingValue $Task InstallerVerifications
   $TaskExistingFiles = Get-InstallerTrackingValue $Task InstallerFiles
   $TaskExistingEvidence = Get-InstallerTrackingValue $Task InstallerFileEvidence
   $TaskServices = Get-InstallerTrackingValue $Task Services
-  $RawAcquisitionPolicy = if ($TaskConfig -is [Collections.IDictionary] -and $TaskConfig.Contains('WinGetInstallerAcquisitionPolicy')) {
-    [string]$TaskConfig['WinGetInstallerAcquisitionPolicy']
-  } else { '' }
-  $AcquisitionPolicy = Resolve-InstallerAcquisitionPolicy -Policy $RawAcquisitionPolicy
+  $AcquisitionPolicy = if ($TaskConfig -is [Collections.IDictionary] -and ([Collections.IDictionary]$TaskConfig).Contains('WinGetInstallerAcquisitionPolicy')) {
+    Resolve-InstallerAcquisitionPolicy -Policy $TaskConfig['WinGetInstallerAcquisitionPolicy']
+  } else { 'Full' }
   $SidecarFetcher = $null
   if ($TaskServices -is [Collections.IDictionary] -and $TaskServices.Keys -ccontains 'Network.InstallerTracking.SidecarFetcher') {
     $Svc = $TaskServices['Network.InstallerTracking.SidecarFetcher']
-    if ($Svc -is [Collections.IDictionary] -and $Svc.Contains('Fetch')) { $SidecarFetcher = $Svc['Fetch'] }
+    if ($Svc -is [Collections.IDictionary] -and ([Collections.IDictionary]$Svc).Contains('Fetch')) { $SidecarFetcher = $Svc['Fetch'] }
     elseif ($Svc -is [scriptblock]) { $SidecarFetcher = $Svc }
   }
   $VerificationCache = New-InstallerVerificationCache
@@ -277,7 +276,7 @@ function Get-PackageTaskInstallerUpdate {
   if ($TaskVerifications -is [Collections.IDictionary]) {
     foreach ($Pair in $TaskVerifications.GetEnumerator()) {
       $VKey = Get-InstallerVerificationUrlKey -Uri ([string]$Pair.Key)
-      $RawV = if ($Pair.Value -is [Collections.IDictionary] -and $Pair.Value.Contains('RawSpec')) { $Pair.Value['RawSpec'] } else { $Pair.Value }
+      $RawV = if ($Pair.Value -is [Collections.IDictionary] -and ([Collections.IDictionary]$Pair.Value).Contains('RawSpec')) { $Pair.Value['RawSpec'] } else { $Pair.Value }
       $VSpec = New-InstallerVerificationSpec -InstallerUrl $VKey -RawSpec $RawV -ResolvedConfig $ResolvedVerConfig
       if ($NormalizedTaskVerifications.Contains($VKey) -and $NormalizedTaskVerifications[$VKey].PolicyDigest -cne $VSpec.PolicyDigest) {
         throw "Conflicting installer verification registrations for '$VKey'."

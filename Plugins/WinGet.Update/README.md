@@ -10,7 +10,7 @@ The input entries describe changes (they are not complete physical YAML document
 
 ## Acquisition and analysis
 
-`-InstallerAcquisitionPolicy` separates byte acquisition from analysis. `Legacy` can skip downloading when the task supplies a hash. `Full` requires complete bytes. `CachedOnly` avoids acquiring a complete new file. When bytes are present, a declared hash must match (it is never replaced silently).
+`-InstallerAcquisitionPolicy` separates byte acquisition from analysis. `Full` (the default) requires complete bytes even when the task supplies `InstallerSha256`. `CachedOnly` is explicit opt-in and avoids acquiring a complete new file. When bytes are present, a declared hash must match (it is never replaced silently).
 
 Supplied `InstallerFiles` remain caller-owned. The operation reuses downloads and qualified parser evidence, then cleans up only its own files. Cache keys include file identity and parser inputs in addition to the URL.
 

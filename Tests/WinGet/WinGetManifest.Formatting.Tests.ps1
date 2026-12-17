@@ -108,7 +108,7 @@ Describe 'MSI elevation cleanup during manifest updates' -Tag Unit {
       ManifestType = 'singleton'; ManifestVersion = '1.12.0'
     }
     $Model = ConvertFrom-WinGetMergedManifest -Manifest $Source
-    $Result = Update-WinGetManifest -Manifest $Model -PackageVersion '2.0.0' -InstallerEntries @([ordered]@{ InstallerUrl = 'https://example.test/new.msi'; InstallerSha256 = 'B' * 64 }) -SkipInstallerAnalysis -Logger { $null = $args }
+    $Result = Update-WinGetManifest -Manifest $Model -PackageVersion '2.0.0' -InstallerEntries @([ordered]@{ InstallerUrl = 'https://example.test/new.msi'; InstallerSha256 = 'B' * 64 }) -InstallerAcquisitionPolicy CachedOnly -SkipInstallerAnalysis -Logger { $null = $args }
     $Result.Installers[0].Contains('ElevationRequirement') | Should -BeFalse
     $Result.InstallerDefaults.Contains('ElevationRequirement') | Should -BeFalse
     $Model.Installers[0].ElevationRequirement | Should -Be elevationRequired

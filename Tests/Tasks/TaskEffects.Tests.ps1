@@ -761,6 +761,254 @@ Describe 'Explicit task effects without class methods' -Tag Unit, Offline {
     $DetachedData.Count | Should -Be 0
   }
 
+  It 'validates WinGetInstallerAcquisitionPolicy in SubmissionOptions and proves Full default, Mozilla CachedOnly EXE, and uncached MSIX in one cold-cache run' {
+    $PubPluginRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../Plugins/WinGet.Publication'))
+    $PubManifest = Import-PowerShellDataFile -LiteralPath (Join-Path $PubPluginRoot 'Plugin.psd1')
+    foreach ($RelMod in @($PubManifest.Modules)) {
+      $null = Import-Module (Join-Path $PubPluginRoot $RelMod) -Global -ErrorAction Stop
+    }
+
+    $RefRoot = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+    $null = New-Item -Path $RefRoot -ItemType Directory -Force
+    $Refs = @(
+      @{ Id = 'Contoso.Hashless'; Type = 'nullsoft'; Url = 'https://example.invalid/hashless-1.0.exe' },
+      @{ Id = 'Mozilla.Firefox.zh-CN'; Type = 'nullsoft'; Url = 'https://example.invalid/firefox-1.0-zh-CN.exe' },
+      @{ Id = 'Mozilla.Firefox.MSIX'; Type = 'msix'; Url = 'https://example.invalid/firefox-1.0-multi.msix' }
+    )
+    foreach ($Ref in $Refs) {
+      New-WinGetManifestModel -PackageIdentifier $Ref.Id -PackageVersion '1.0' -ManifestVersion '1.12.0' -InstallerDefaults @{} -Installers @(
+        @{ Architecture = 'x64'; InstallerType = $Ref.Type; InstallerUrl = $Ref.Url; InstallerSha256 = ('A' * 64) }
+      ) -DefaultLocalization @{ PackageLocale = 'en-US'; Publisher = 'Offline'; PackageName = $Ref.Id; License = 'MIT'; ShortDescription = 'Stage 7.6 test' } |
+        ConvertTo-WinGetManifestYaml | Add-WinGetLocalManifests -PackageIdentifier $Ref.Id -PackageVersion '1.0' -RootPath (Join-Path $RefRoot 'manifests')
+    }
+    $LocalRepoMod = Import-Module (Join-Path $PSScriptRoot '../../Plugins/WinGet.Repository.Local/Libraries/WinGet/WinGetLocalManifestRepository.psm1') -Global -PassThru -ErrorAction Stop
+    $Reader = & $LocalRepoMod { param($c, $b) [WinGetLocalRepositoryReader]::new($c, $b) } @{ Path = $RefRoot; ManifestPath = 'manifests' } $RefRoot
+    $Desc = @{ Kind = 'GitHub'; Owner = 'offline'; Repository = 'winget-pkgs'; RepositoryId = 76; ManifestPath = 'manifests' }
+    $Writer = [pscustomobject]@{}
+    $Writer | Add-Member ScriptMethod GetDescriptor { $Desc.Clone() }.GetNewClosure() -Force
+    $Writer | Add-Member ScriptMethod GetIdentity { $Desc.Clone() }.GetNewClosure() -Force
+    $Writer | Add-Member ScriptMethod GetHead { param($r) @{ Sha = '1' * 40; TreeSha = '2' * 40 } } -Force
+    $Writer | Add-Member ScriptMethod ReadManifestsAt { param($id, $v, $r) $Reader.ReadManifests($id, $v) }.GetNewClosure() -Force
+    $Writer | Add-Member ScriptMethod ReadVersionFiles { param($id, $v, $r) @() } -Force
+    $Pub = [pscustomobject]@{ Id = 'stage76-pub'; ManifestPath = 'manifests'; Reader = $Reader; Writer = $Writer; PullRequest = $null; Config = [ordered]@{ Mode = 'Commit'; Branch = 'master' } }
+
+    $DownloadedUrls = [Collections.Generic.List[string]]::new()
+    $FakeDownloader = {
+      param($Uri, $DestinationPath)
+      $DownloadedUrls.Add([string]$Uri)
+      [IO.File]::WriteAllText($DestinationPath, "payload:$Uri")
+      [pscustomobject]@{ DestinationPath = $DestinationPath; HttpStatusCode = 200; IsComplete = $true }
+    }.GetNewClosure()
+
+    $TaskDir = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+    $null = New-Item -Path $TaskDir -ItemType Directory -Force
+    $SvcMap = @{
+      publish          = @($Pub)
+      'WinGet.Download' = @{ 'Invoke-WinGetInstallerDownload' = $FakeDownloader }
+    }
+    $BaseTask = [pscustomobject]@{
+      Name                      = 'Stage76.ColdCache'
+      Path                      = $TaskDir
+      ScriptPath                = (Join-Path $TaskDir 'Script.ps1')
+      Config                    = [ordered]@{ WinGetIdentifier = 'Contoso.Hashless' }
+      Services                  = $SvcMap
+      TaskData                  = $null
+      CurrentState              = [ordered]@{ Version = '2.0'; ReleaseTime = '2026-12-17'; Installer = @([ordered]@{ Architecture = 'x64'; InstallerUrl = 'https://example.invalid/hashless-2.0.exe' }); Locale = @() }
+      LastState                 = [ordered]@{ Version = '1.0'; Installer = @(); Locale = @() }
+      Status                    = [Collections.Generic.List[string]]@('Updated')
+      Logs                      = [Collections.Generic.List[string]]::new()
+      InstallerFiles            = [ordered]@{}
+      InstallerFileEvidence     = [ordered]@{}
+      InstallerSignatureRecords = [ordered]@{}
+      PublicationResults        = [Collections.Generic.List[object]]::new()
+      SnapshotId                = 1L
+      WrittenStatePath          = $null
+      MessageEnabled            = $false
+      MessageSessionGeneration  = 0L
+    }
+
+    $Global:DumplingsOutput = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+    $Global:DumplingsPreference = @{ EnableWrite = $false; Dry = $true; EnableMessage = $false; EnableSubmit = $true; SkipInstallerAnalysis = $true }
+
+    # Reject Legacy, empty, and non-string values in SubmissionOptions.
+    { Submit-DumplingsTaskManifest -Context $BaseTask -SubmissionOptions @{ WinGetInstallerAcquisitionPolicy = 'Legacy' } } | Should -Throw '*Full, CachedOnly*'
+    { Submit-DumplingsTaskManifest -Context $BaseTask -SubmissionOptions @{ WinGetInstallerAcquisitionPolicy = '' } } | Should -Throw '*must be Full or CachedOnly*'
+    { Submit-DumplingsTaskManifest -Context $BaseTask -SubmissionOptions @{ WinGetInstallerAcquisitionPolicy = $null } } | Should -Throw '*must be Full or CachedOnly*'
+
+    # 1. Ordinary cold-cache, hashless submission with policy omitted -> acquires bytes via Full default.
+    { Submit-DumplingsTaskManifest -Context $BaseTask } | Should -Not -Throw
+    @($DownloadedUrls) | Should -Be @('https://example.invalid/hashless-2.0.exe')
+    $BaseTask.PublicationResults[-1].Status | Should -BeExactly 'Planned'
+
+    # 2. Vendor-hashed Mozilla EXE locale with explicit CachedOnly -> 0 downloads in the same cold-cache run.
+    $MozExeState = [ordered]@{
+      Version     = '150.0'
+      ReleaseTime = '2026-12-17'
+      Installer   = @([ordered]@{ Architecture = 'x64'; InstallerType = 'nullsoft'; InstallerUrl = 'https://example.invalid/firefox-150.0-zh-CN.exe'; InstallerSha256 = ('C' * 64) })
+      Locale      = @()
+    }
+    { Submit-DumplingsTaskManifest -Context $BaseTask -CurrentState $MozExeState -SubmissionOptions @{ WinGetIdentifier = 'Mozilla.Firefox.zh-CN'; WinGetInstallerAcquisitionPolicy = 'cachedonly' } } | Should -Not -Throw
+    @($DownloadedUrls) | Should -Be @('https://example.invalid/hashless-2.0.exe')
+    $BaseTask.PublicationResults[-1].Status | Should -BeExactly 'Planned'
+
+    # 3. Uncached Mozilla MSIX (policy omitted -> Full default) in the same cold-cache run -> acquires MSIX bytes.
+    $MozMsixState = [ordered]@{
+      Version     = '150.0'
+      ReleaseTime = '2026-12-17'
+      Installer   = @([ordered]@{ Architecture = 'x64'; InstallerType = 'msix'; InstallerUrl = 'https://example.invalid/firefox-150.0-multi.msix' })
+      Locale      = @()
+    }
+    { Submit-DumplingsTaskManifest -Context $BaseTask -CurrentState $MozMsixState -SubmissionOptions @{ WinGetIdentifier = 'Mozilla.Firefox.MSIX' } } | Should -Not -Throw
+    @($DownloadedUrls) | Should -Be @('https://example.invalid/hashless-2.0.exe', 'https://example.invalid/firefox-150.0-multi.msix')
+    $BaseTask.PublicationResults[-1].Status | Should -BeExactly 'Planned'
+
+    # Reject YAML-array config value like @('CachedOnly') uniformly across Resolve-InstallerAcquisitionPolicy and New-WinGetPublicationManifest.
+    $ArrTask = [pscustomobject]@{
+      Name   = 'Contoso.ArrayPolicy'
+      Config = [ordered]@{ WinGetIdentifier = 'Contoso.Hashless'; WinGetInstallerAcquisitionPolicy = @('CachedOnly') }
+      CurrentState = [ordered]@{ Version = '2.0'; Installer = @([ordered]@{ Architecture = 'x64'; InstallerUrl = 'https://example.invalid/hashless-2.0.exe'; InstallerSha256 = ('C' * 64) }); Locale = @() }
+    }
+    $RefModel = $Reader.ReadManifests('Contoso.Hashless', '1.0').Documents | ConvertFrom-WinGetManifestYaml
+    { New-WinGetPublicationManifest -Task $ArrTask -Manifest $RefModel -SkipInstallerAnalysis } | Should -Throw '*Full, CachedOnly*'
+  }
+
+  It 'applies SubmissionOptions WinGetInstallerAcquisitionPolicy before verification/write/message in Complete-DumplingsTaskUpdate and supports generic Dictionary config' {
+    $BinPath = Join-Path $TestDrive 'complete-verified.exe'
+    [IO.File]::WriteAllText($BinPath, 'complete-verified-payload')
+    $BinSha = (Get-FileHash -LiteralPath $BinPath -Algorithm SHA256).Hash
+    $InstUrl = 'https://example.invalid/protected-2.0.exe'
+
+    $VerDownloads = [Collections.Generic.List[string]]::new()
+    $VerDownloader = {
+      param($Uri, $DestinationPath)
+      $VerDownloads.Add([string]$Uri)
+      [IO.File]::Copy($BinPath, $DestinationPath, $true)
+      [pscustomobject]@{ DestinationPath = $DestinationPath; HttpStatusCode = 200; IsComplete = $true }
+    }.GetNewClosure()
+
+    $Counters = @{ Write = 0; Msg = 0; Sub = 0 }
+    Mock Show-DumplingsTaskState -ModuleName TaskUpdate {}
+    Mock Write-DumplingsTaskState -ModuleName TaskUpdate { $Counters.Write++ }
+    Mock Send-DumplingsTaskMessage -ModuleName TaskUpdate { $Counters.Msg++ }
+    Mock Submit-DumplingsTaskManifest -ModuleName TaskUpdate { $Counters.Sub++ }
+
+    function New-ProtectedCompletionPair {
+      param ([string]$BasePolicy)
+      $Dir = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+      $null = New-Item -Path $Dir -ItemType Directory -Force
+      $Cfg = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+      $Cfg['WinGetIdentifier'] = 'Contoso.Protected'
+      $Cfg['WinGetInstallerAcquisitionPolicy'] = $BasePolicy
+      $Cfg['InstallerVerification'] = [ordered]@{ Required = $true }
+      $Ctx = [pscustomobject]@{
+        Name                      = 'Contoso.Protected'
+        Path                      = $Dir
+        ScriptPath                = (Join-Path $Dir 'Script.ps1')
+        Config                    = $Cfg
+        Services                  = @{ 'WinGet.Download' = @{ 'Invoke-WinGetInstallerDownload' = $VerDownloader } }
+        TaskData                  = $null
+        CurrentState              = [ordered]@{ Version = '2.0'; Installer = @([ordered]@{ Architecture = 'x64'; InstallerUrl = $InstUrl; InstallerSha256 = $BinSha }); Locale = @() }
+        LastState                 = [ordered]@{ Version = '1.0'; Installer = @(); Locale = @() }
+        Status                    = [Collections.Generic.List[string]]::new()
+        Logs                      = [Collections.Generic.List[string]]::new()
+        InstallerFiles            = [ordered]@{}
+        InstallerFileEvidence     = [ordered]@{}
+        InstallerSignatureRecords = [ordered]@{}
+        InstallerSignatureFiles   = [ordered]@{}
+        InstallerSignatureSources = [ordered]@{}
+        InstallerVerifications    = [ordered]@{
+          $InstUrl = [ordered]@{
+            ExpectedHash = $BinSha
+          }
+        }
+        WrittenStatePath          = $null
+        MessageEnabled            = $false
+        MessageSessionGeneration  = 0L
+      }
+      $Upd = [pscustomobject]@{
+        Completed             = $false
+        Accepted              = $true
+        NeedsMetadata         = $true
+        ShouldWrite           = $true
+        ShouldMessage         = $true
+        ShouldSubmit          = $true
+        StatusFlags           = @('Updated')
+        CheckedVersion        = '2.0'
+        CheckedUrls           = @($InstUrl)
+        CheckedTracking       = $null
+        CandidateState        = Copy-Object $Ctx.CurrentState
+        LastState             = Copy-Object $Ctx.LastState
+        LogEntries            = @()
+        LogOffset             = 0
+        TrackingOwner         = $null
+        Files                 = [ordered]@{}
+        FileEvidence          = [ordered]@{}
+        ResolvedVerifications = [ordered]@{}
+      }
+      $Ctx | Add-Member -NotePropertyName PendingTaskUpdate -NotePropertyValue $Upd -Force
+      return @{ Context = $Ctx; Update = $Upd }
+    }
+
+    # 1. Invalid SubmissionOptions (including shadowed Count/Keys entries) throws BEFORE verification, write, message, or submit.
+    $Global:DumplingsPreference = @{ EnableWrite = $true; Dry = $false; EnableMessage = $true; EnableSubmit = $true }
+    $P0 = New-ProtectedCompletionPair -BasePolicy 'Full'
+    { Complete-DumplingsTaskUpdate -Context $P0.Context -Update $P0.Update -SubmissionOptions @{ WinGetInstallerAcquisitionPolicy = 'Legacy' } } | Should -Throw '*Full, CachedOnly*'
+    $PShadowCount = New-ProtectedCompletionPair -BasePolicy 'Full'
+    { Complete-DumplingsTaskUpdate -Context $PShadowCount.Context -Update $PShadowCount.Update -SubmissionOptions @{ Count = 0; WinGetInstallerAcquisitionPolicy = 'CachedOnly' } } | Should -Throw "*Unsupported submission override 'Count'*"
+    $PShadowKeys = New-ProtectedCompletionPair -BasePolicy 'Full'
+    { Complete-DumplingsTaskUpdate -Context $PShadowKeys.Context -Update $PShadowKeys.Update -SubmissionOptions @{ Keys = 'WinGetIdentifier'; WinGetIdentifier = 'Example.App'; WinGetInstallerAcquisitionPolicy = 'CachedOnly' } } | Should -Throw "*Unsupported submission override 'Keys'*"
+    $PShadowKeysLegacy = New-ProtectedCompletionPair -BasePolicy 'Full'
+    { Complete-DumplingsTaskUpdate -Context $PShadowKeysLegacy.Context -Update $PShadowKeysLegacy.Update -SubmissionOptions @{ Keys = 'WinGetIdentifier'; WinGetIdentifier = 'Example.App'; WinGetInstallerAcquisitionPolicy = 'Legacy' } } | Should -Throw '*Unsupported*'
+    $VerDownloads.Count | Should -Be 0
+    $Counters.Write | Should -Be 0
+    $Counters.Msg | Should -Be 0
+    $Counters.Sub | Should -Be 0
+
+    # 2. Base Full + SubmissionOptions CachedOnly -> protected cache miss rejects WITHOUT downloading, writing, messaging, or submitting!
+    $P1 = New-ProtectedCompletionPair -BasePolicy 'Full'
+    { Complete-DumplingsTaskUpdate -Context $P1.Context -Update $P1.Update -SubmissionOptions @{ WinGetInstallerAcquisitionPolicy = 'CachedOnly' } } | Should -Throw "*AcquisitionPolicy 'CachedOnly'*"
+    $VerDownloads.Count | Should -Be 0
+    $Counters.Write | Should -Be 0
+    $Counters.Msg | Should -Be 0
+    $Counters.Sub | Should -Be 0
+
+    # 3. With EnableSubmit = $false, SubmissionOptions Full must NOT authorize a download over base CachedOnly.
+    $Global:DumplingsPreference = @{ EnableWrite = $true; Dry = $false; EnableMessage = $true; EnableSubmit = $false }
+    $PDis = New-ProtectedCompletionPair -BasePolicy 'CachedOnly'
+    { Complete-DumplingsTaskUpdate -Context $PDis.Context -Update $PDis.Update -SubmissionOptions @{ WinGetInstallerAcquisitionPolicy = 'Full' } } | Should -Throw "*AcquisitionPolicy 'CachedOnly'*"
+    $VerDownloads.Count | Should -Be 0
+    $Counters.Write | Should -Be 0
+    $Counters.Msg | Should -Be 0
+    $Counters.Sub | Should -Be 0
+
+    # 4. Base CachedOnly + SubmissionOptions Full (with EnableSubmit = $true) -> protected cache miss acquires bytes, verifies, writes, messages, and submits!
+    $Global:DumplingsPreference = @{ EnableWrite = $true; Dry = $false; EnableMessage = $true; EnableSubmit = $true }
+    $P2 = New-ProtectedCompletionPair -BasePolicy 'CachedOnly'
+    { Complete-DumplingsTaskUpdate -Context $P2.Context -Update $P2.Update -SubmissionOptions @{ WinGetInstallerAcquisitionPolicy = 'Full' } } | Should -Not -Throw
+    $VerDownloads.Count | Should -Be 1
+    $Counters.Write | Should -Be 1
+    $Counters.Msg | Should -Be 1
+    $Counters.Sub | Should -Be 1
+
+    # 5. Malformed array policy values (@('CachedOnly') and @()) in generic Dictionary Config must be rejected uniformly
+    #    across Complete-DumplingsTaskUpdate, Write-DumplingsTaskState, Write-DumplingsTaskSnapshot, and Get-DumplingsInstallerUpdate.
+    foreach ($BadPolicy in @(@('CachedOnly'), @())) {
+      $PArr = New-ProtectedCompletionPair -BasePolicy 'Full'
+      $PArr.Context.Config['WinGetInstallerAcquisitionPolicy'] = $BadPolicy
+      $ArrOwner = New-DumplingsTaskArtifactOwner
+      $PArr.Context.InstallerFiles = $ArrOwner.InstallerFiles
+      $PArr.Context | Add-Member -NotePropertyName ArtifactOwner -NotePropertyValue $ArrOwner -Force
+      try {
+        { Complete-DumplingsTaskUpdate -Context $PArr.Context -Update $PArr.Update } | Should -Throw '*Full, CachedOnly*'
+        { Write-DumplingsTaskState -Context $PArr.Context } | Should -Throw '*Full, CachedOnly*'
+        { Write-DumplingsTaskSnapshot -Context $PArr.Context -CurrentState $PArr.Context.CurrentState } | Should -Throw '*Full, CachedOnly*'
+        { Get-DumplingsTaskUpdate -Context $PArr.Context -InstallerTracking @{ Validator = 'ETag'; ReadVersion = { param($p, $i) '2.0' } } } | Should -Throw '*Full, CachedOnly*'
+      } finally {
+        $ArrOwner.Dispose()
+      }
+    }
+  }
+
   AfterAll {
     Remove-Item -Path Function:\Write-Log -ErrorAction Ignore
   }

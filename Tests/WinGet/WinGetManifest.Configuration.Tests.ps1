@@ -68,7 +68,7 @@ Describe 'Configured manifest authoring revision' -Tag Unit {
     $Global:DumplingsPreference.WinGetManifestVersion = $Version
     $Updated = Update-WinGetManifest -Manifest $Model -PackageVersion '2.0' -InstallerEntries @(@{
         InstallerUrl = 'https://example.test/new.exe'; InstallerSha256 = 'B' * 64; ReleaseDate = '2026-12-05'
-      }) -SkipInstallerAnalysis -Logger {}
+      }) -InstallerAcquisitionPolicy CachedOnly -SkipInstallerAnalysis -Logger {}
     $Updated.ManifestVersion | Should -BeExactly $Version
     $Documents = ConvertTo-WinGetManifestDocumentSet -Manifest $Updated
     foreach ($Document in $Documents.Version, $Documents.Installer, $Documents.DefaultLocale) { $Document.ManifestVersion | Should -BeExactly $Version }
@@ -85,7 +85,7 @@ Describe 'Configured manifest authoring revision' -Tag Unit {
     $Global:DumplingsPreference.WinGetManifestVersion = '1.12.0'
     $Updated = Update-WinGetManifest -Manifest $Model -PackageVersion '2.0' -InstallerEntries @(@{
         InstallerUrl = 'https://example.test/new.exe'; InstallerSha256 = 'B' * 64; ReleaseDate = '2026-12-05'
-      }) -SkipInstallerAnalysis -Logger { $Global:DumplingsPreference.WinGetManifestVersion = '1.28.0' }
+      }) -InstallerAcquisitionPolicy CachedOnly -SkipInstallerAnalysis -Logger { $Global:DumplingsPreference.WinGetManifestVersion = '1.28.0' }
     $Updated.ManifestVersion | Should -BeExactly '1.12.0'
     $Global:DumplingsPreference.WinGetManifestVersion | Should -BeExactly '1.28.0'
   }

@@ -426,10 +426,9 @@ function Write-DumplingsTaskSnapshot {
   $TaskVerificationConfig = if ($TaskConfig -is [Collections.IDictionary] -and ([Collections.IDictionary]$TaskConfig).Contains('InstallerVerification')) { $TaskConfig['InstallerVerification'] } else { $null }
   $HasProtection = ($null -ne $TaskVerificationConfig) -or ($null -ne $TaskVerifications -and $TaskVerifications.Count -gt 0)
   if ($HasProtection) {
-    $RawAcquisitionPolicy = if ($TaskConfig -is [Collections.IDictionary] -and ([Collections.IDictionary]$TaskConfig).Contains('WinGetInstallerAcquisitionPolicy')) {
-      [string]$TaskConfig['WinGetInstallerAcquisitionPolicy']
-    } else { '' }
-    $AcquisitionPolicy = Resolve-InstallerAcquisitionPolicy -Policy $RawAcquisitionPolicy
+    $AcquisitionPolicy = if ($TaskConfig -is [Collections.IDictionary] -and ([Collections.IDictionary]$TaskConfig).Contains('WinGetInstallerAcquisitionPolicy')) {
+      Resolve-InstallerAcquisitionPolicy -Policy $TaskConfig['WinGetInstallerAcquisitionPolicy']
+    } else { 'Full' }
     $ExistingFilesValue = Get-TaskStateField $Context 'InstallerFiles'
     $ExistingFiles = if ($null -ne $ExistingFilesValue) { @($ExistingFilesValue) } else { @() }
     $ExistingEvidenceValue = Get-TaskStateField $Context 'InstallerFileEvidence'

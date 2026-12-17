@@ -47,7 +47,7 @@ Describe 'Manifest update installer hash enforcement' -Tag Unit {
     }
 
     It 'rejects a borrowed-file mismatch before signing or parsing under <Policy>' -ForEach @(
-      @{ Policy = 'Legacy' }
+      @{ Policy = 'Full' }
       @{ Policy = 'CachedOnly' }
     ) {
       $Entry.InstallerSha256 = 'B' * 64
@@ -62,14 +62,61 @@ Describe 'Manifest update installer hash enforcement' -Tag Unit {
       Test-Path -LiteralPath $Path | Should -BeTrue
     }
 
-    It 'keeps a declared hash without acquiring a full file' {
+    It 'acquires and verifies a declared hash by default when InstallerAcquisitionPolicy is omitted' {
+      $Entry.InstallerSha256 = $ObservedHash.ToLowerInvariant()
+
+      (Update-WinGetManifest @Arguments).Installers[0].InstallerSha256 | Should -BeExactly $ObservedHash
+
+      Should -Invoke Invoke-WinGetInstallerDownload -ModuleName WinGetManifestUpdate -Times 1 -Exactly
+      Should -Invoke Register-PackageTaskInstallerSignature -ModuleName WinGetManifestUpdate -Times 1 -Exactly
+      Should -Invoke Invoke-WinGetUpdateParser -ModuleName WinGetManifestUpdate -Times 1 -Exactly
+      Test-Path -LiteralPath $DownloadPath | Should -BeFalse
+    }
+
+    It 'acquires and hashes a cold-cache hashless installer by default when InstallerAcquisitionPolicy is omitted' {
+      (Update-WinGetManifest @Arguments).Installers[0].InstallerSha256 | Should -BeExactly $ObservedHash
+
+      Should -Invoke Invoke-WinGetInstallerDownload -ModuleName WinGetManifestUpdate -Times 1 -Exactly
+      Should -Invoke Register-PackageTaskInstallerSignature -ModuleName WinGetManifestUpdate -Times 1 -Exactly
+      Should -Invoke Invoke-WinGetUpdateParser -ModuleName WinGetManifestUpdate -Times 1 -Exactly
+      Test-Path -LiteralPath $DownloadPath | Should -BeFalse
+    }
+
+    It 'keeps a declared hash without acquiring a full file under CachedOnly' {
       $Entry.InstallerSha256 = 'B' * 64
+      $Arguments.InstallerAcquisitionPolicy = 'CachedOnly'
 
       (Update-WinGetManifest @Arguments).Installers[0].InstallerSha256 | Should -BeExactly $Entry.InstallerSha256
 
       Should -Invoke Register-PackageTaskInstallerSignature -ModuleName WinGetManifestUpdate -Times 0 -Exactly
       Should -Invoke Invoke-WinGetUpdateParser -ModuleName WinGetManifestUpdate -Times 0 -Exactly
       Should -Invoke Invoke-WinGetInstallerDownload -ModuleName WinGetManifestUpdate -Times 0 -Exactly
+    }
+
+    It 'rejects the retired Legacy acquisition policy and non-string policy values' {
+      $Arguments.InstallerAcquisitionPolicy = 'Legacy'
+      { Update-WinGetManifest @Arguments } | Should -Throw '*Full, CachedOnly*'
+      { Resolve-InstallerAcquisitionPolicy -Policy 'Legacy' } | Should -Throw '*Full, CachedOnly*'
+      { Resolve-InstallerAcquisitionPolicy -Policy @('CachedOnly') } | Should -Throw '*Full, CachedOnly*'
+    }
+
+    It 'reconciles a deferred CachedOnly declaration when a later URL spelling resolves a borrowed cached file' {
+      $MachineInstaller = $OldInstaller | Copy-Object
+      $MachineInstaller.Scope = 'machine'
+      $Arguments.Manifest.Installers = @($OldInstaller, $MachineInstaller)
+      $MachineEntry = $Entry | Copy-Object
+      $MachineEntry.Query.Scope = 'machine'
+      $MachineEntry.InstallerUrl = 'https://example.test:443/setup.exe'
+      $Arguments.InstallerEntries += $MachineEntry
+      $Arguments.InstallerAcquisitionPolicy = 'CachedOnly'
+      # Only the second spelling is keyed in InstallerFiles; the first variant defers its conflicting hash.
+      $Arguments.InstallerFiles = @{ 'https://example.test:443/setup.exe' = $Path }
+      $Entry.InstallerSha256 = 'B' * 64
+
+      { Update-WinGetManifest @Arguments } | Should -Throw "*InstallerSha256 mismatch*'$($Entry.InstallerSha256)'*'$ObservedHash'*"
+
+      Should -Invoke Invoke-WinGetInstallerDownload -ModuleName WinGetManifestUpdate -Times 0 -Exactly
+      Should -Invoke Register-PackageTaskInstallerSignature -ModuleName WinGetManifestUpdate -Times 0 -Exactly
     }
 
     It 'verifies a declaration on a fresh Full download even when analysis is disabled' {

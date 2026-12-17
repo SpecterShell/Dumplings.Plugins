@@ -70,6 +70,7 @@ Describe 'Task preset to local-first publication dry replay' -Tag Unit, Offline 
   config:
     WinGetIdentifier: Example.Scoped
     WinGetRootPath: fonts
+    WinGetInstallerAcquisitionPolicy: CachedOnly
 '@
     Set-Content (Join-Path $TaskDirectory 'Script.ps1') 'param($Context) Submit-DumplingsTaskManifest -Context $Context'
     $Plan = Get-DumplingsPluginLoadPlan -Path $Preset

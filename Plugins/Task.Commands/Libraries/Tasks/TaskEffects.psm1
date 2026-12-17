@@ -199,15 +199,15 @@ function Write-TaskEffectConsole {
 function Get-TaskEffectConfigView {
   param ($Context, [Collections.IDictionary]$SubmissionOptions)
 
-  if ($null -eq $SubmissionOptions -or $SubmissionOptions.Count -eq 0) {
+  if ($null -eq $SubmissionOptions -or $SubmissionOptions.psbase.Count -eq 0) {
     return $Context.Config
   }
-  $Allowed = @('IgnorePRCheck', 'WinGetIdentifier', 'WinGetNewPackageIdentifier', 'RemoveLastVersion', 'HistoricalUpdate', 'WinGetExistingPackageAction')
+  $Allowed = @('IgnorePRCheck', 'WinGetIdentifier', 'WinGetNewPackageIdentifier', 'RemoveLastVersion', 'HistoricalUpdate', 'WinGetExistingPackageAction', 'WinGetInstallerAcquisitionPolicy')
   $Merged = [ordered]@{}
   if ($Context.Config -is [Collections.IDictionary]) {
-    foreach ($Key in $Context.Config.Keys) { $Merged[$Key] = $Context.Config[$Key] }
+    foreach ($Key in $Context.Config.psbase.Keys) { $Merged[$Key] = $Context.Config[$Key] }
   }
-  foreach ($Key in $SubmissionOptions.Keys) {
+  foreach ($Key in $SubmissionOptions.psbase.Keys) {
     if ($Key -cnotin $Allowed) {
       throw "Unsupported submission override '$Key'. Allowed keys: $($Allowed -join ', ')."
     }
@@ -219,6 +219,14 @@ function Get-TaskEffectConfigView {
     }
     if ($Key -ceq 'WinGetExistingPackageAction' -and [string]$SubmissionOptions[$Key] -cnotin 'NewPullRequest', 'UpdatePullRequest') {
       throw "Submission override WinGetExistingPackageAction must be NewPullRequest or UpdatePullRequest."
+    }
+    if ($Key -ceq 'WinGetInstallerAcquisitionPolicy') {
+      $RawPolicy = $SubmissionOptions[$Key]
+      if ($RawPolicy -isnot [string] -or [string]::IsNullOrWhiteSpace($RawPolicy)) {
+        throw 'Submission override WinGetInstallerAcquisitionPolicy must be Full or CachedOnly.'
+      }
+      $Merged[$Key] = Resolve-InstallerAcquisitionPolicy -Policy $RawPolicy
+      continue
     }
     $Merged[$Key] = $SubmissionOptions[$Key]
   }
@@ -312,7 +320,7 @@ function Register-DumplingsInstallerVerification {
 function Get-TaskEffectView {
   param ($Context, [Collections.IDictionary]$Arguments)
 
-  $HasSubmissionOverrides = $Arguments.ContainsKey('SubmissionOptions') -and $null -ne $Arguments['SubmissionOptions'] -and $Arguments['SubmissionOptions'].Count -gt 0
+  $HasSubmissionOverrides = $Arguments.ContainsKey('SubmissionOptions') -and $null -ne $Arguments['SubmissionOptions'] -and $Arguments['SubmissionOptions'].psbase.Count -gt 0
   if (-not ($Arguments.ContainsKey('CurrentState') -or $Arguments.ContainsKey('LastState') -or $Arguments.ContainsKey('InstallerFiles') -or $Arguments.ContainsKey('InstallerVerifications') -or $HasSubmissionOverrides)) {
     # The adopted release owns late signer observations, its saved log, and verified file evidence.
     return $Context
@@ -563,10 +571,9 @@ function Write-DumplingsTaskState {
   $TaskVerConfig = if (Test-TaskEffectKey $Task.Config 'InstallerVerification') { $Task.Config['InstallerVerification'] } else { $null }
   $TaskVerifications = Get-TaskEffectField $Task InstallerVerifications
   if ($null -ne $TaskVerConfig -or ($null -ne $TaskVerifications -and $TaskVerifications.Count -gt 0)) {
-    $RawAcq = if (Test-TaskEffectKey $Task.Config 'WinGetInstallerAcquisitionPolicy') {
-      [string]$Task.Config['WinGetInstallerAcquisitionPolicy']
-    } else { '' }
-    $AcquisitionPolicy = Resolve-InstallerAcquisitionPolicy -Policy $RawAcq
+    $AcquisitionPolicy = if (Test-TaskEffectKey $Task.Config 'WinGetInstallerAcquisitionPolicy') {
+      Resolve-InstallerAcquisitionPolicy -Policy $Task.Config['WinGetInstallerAcquisitionPolicy']
+    } else { 'Full' }
     $StagingLogger = {
       param($Message, $Level)
       Write-DumplingsTaskLog -Context $Task -Message $Message -Level $Level -NoNotify
@@ -960,7 +967,7 @@ function Resume-DumplingsTaskSubmission {
   if (-not (Test-TaskEffectKey $Intent 'PublicationBindings')) {
     throw 'Legacy repository-scoped FullSubmissionIntent is no longer supported.'
   }
-  $SavedSubOptions = if ((Test-TaskEffectKey $Intent 'SubmissionOptions') -and $Intent['SubmissionOptions'] -is [Collections.IDictionary] -and $Intent['SubmissionOptions'].Count -gt 0) {
+  $SavedSubOptions = if ((Test-TaskEffectKey $Intent 'SubmissionOptions') -and $Intent['SubmissionOptions'] -is [Collections.IDictionary] -and $Intent['SubmissionOptions'].psbase.Count -gt 0) {
     $Intent['SubmissionOptions']
   } else { $null }
   $EffectiveConfigForIntent = if ($null -ne $SavedSubOptions) {

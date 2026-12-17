@@ -526,9 +526,9 @@ Describe 'Signer observations in manifest downloads and reuse' {
     Should -Invoke Expand-TempArchive -ModuleName WinGetManifestUpdate -Times 0 -Exactly
     Should -Invoke Get-InstallerSignatureObservation -ModuleName InstallerSignature -Times 0 -Exactly
   }
-  It 'does not download when a supplied hash has no local artifact' {
+  It 'does not download when a supplied hash has no local artifact under CachedOnly' {
     $Task.CurrentState.Installer[0]['InstallerSha256'] = 'B' * 64
-    $null = Update-WinGetManifest -Manifest $Manifest -PackageVersion '2.0' -InstallerEntries $Task.CurrentState.Installer -SignatureTask $Task -SkipInstallerAnalysis -Logger (New-DumplingsTaskLogger -Context $Task)
+    $null = Update-WinGetManifest -Manifest $Manifest -PackageVersion '2.0' -InstallerEntries $Task.CurrentState.Installer -InstallerAcquisitionPolicy CachedOnly -SignatureTask $Task -SkipInstallerAnalysis -Logger (New-DumplingsTaskLogger -Context $Task)
     $Task.InstallerSignatureRecords.Count | Should -Be 0
     Should -Invoke Invoke-WinGetInstallerDownload -ModuleName WinGetManifestUpdate -Times 0 -Exactly
   }

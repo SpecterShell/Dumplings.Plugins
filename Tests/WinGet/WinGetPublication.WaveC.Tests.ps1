@@ -123,6 +123,7 @@ Describe 'Wave C WinGet PR adaptations, dynamic PR planner, and Copyright Releas
         [ordered]@{ Architecture = 'x64'; InstallerUrl = 'https://example.test/x64-2.exe'; InstallerSha256 = ('C' * 64); ReleaseDate = '2025-05-01' }
         [ordered]@{ Architecture = 'arm64'; InstallerUrl = 'https://example.test/arm64-2.exe'; InstallerSha256 = ('D' * 64); ReleaseDate = '2024-02-01' }
       ) `
+        -InstallerAcquisitionPolicy CachedOnly `
         -SkipInstallerAnalysis `
         -Logger { param($m, $l) }
 
@@ -137,6 +138,7 @@ Describe 'Wave C WinGet PR adaptations, dynamic PR planner, and Copyright Releas
         [ordered]@{ Architecture = 'x64'; InstallerUrl = 'https://example.test/x64-201.exe'; InstallerSha256 = ('E' * 64) }
         [ordered]@{ Architecture = 'arm64'; InstallerUrl = 'https://example.test/arm64-201.exe'; InstallerSha256 = ('F' * 64) }
       ) `
+        -InstallerAcquisitionPolicy CachedOnly `
         -SkipInstallerAnalysis `
         -Logger { param($m, $l) }
 
