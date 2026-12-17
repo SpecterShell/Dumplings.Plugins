@@ -349,6 +349,73 @@ function ConvertFrom-PublicationAdditionsBase64 {
   return $Out
 }
 
+function Get-WinGetPublicationTitle {
+  param (
+    [Parameter(Mandatory)][string]$Identifier,
+    [Parameter(Mandatory)][string]$Version,
+    [AllowNull()][string]$ReferenceIdentifier,
+    [AllowNull()][string[]]$PublishedVersions,
+    [AllowNull()][string]$PublishedPackageVersion,
+    [switch]$PackageIsMissing,
+    [AllowNull()][string]$SourceVersion,
+    [switch]$HasRealVersion,
+    [AllowNull()][string]$OverrideCommitType
+  )
+
+  $CommitType = if (-not [string]::IsNullOrWhiteSpace($OverrideCommitType)) {
+    $OverrideCommitType.Trim()
+  } elseif ($PackageIsMissing -or (-not [string]::IsNullOrWhiteSpace($ReferenceIdentifier) -and $Identifier -cne $ReferenceIdentifier)) {
+    'New package'
+  } else {
+    $NormalizedPublished = [string[]]@($PublishedVersions | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+    if ($NormalizedPublished.Count -eq 0 -and [string]::IsNullOrWhiteSpace($PublishedPackageVersion)) {
+      'New package'
+    } elseif ($NormalizedPublished -ccontains $Version) {
+      'Update'
+    } else {
+      $HighestPublished = if ($NormalizedPublished.Count -gt 0) {
+        [string]($NormalizedPublished | Sort-Object { [WinGetVersion]$_ } -Stable | Select-Object -Last 1)
+      } else {
+        $PublishedPackageVersion
+      }
+      if ([string]::IsNullOrWhiteSpace($HighestPublished)) {
+        'New package'
+      } else {
+        switch (([WinGetVersion]$Version).CompareTo([WinGetVersion]$HighestPublished)) {
+          { $_ -gt 0 } { 'New version'; continue }
+          0 { 'Update'; continue }
+          { $_ -lt 0 } { 'Add version'; continue }
+        }
+      }
+    }
+  }
+
+  $Suffix = if ($HasRealVersion -and -not [string]::IsNullOrWhiteSpace($SourceVersion)) { " ($SourceVersion)" } else { '' }
+  return "${CommitType}: ${Identifier} version ${Version}${Suffix}"
+}
+
+function Get-WinGetPublicationPullRequestBody {
+  param (
+    [AllowNull()][Collections.IDictionary]$Writer,
+    [AllowNull()]$Reference
+  )
+
+  $OriginOwner = if ($Writer -is [Collections.IDictionary] -and (Test-WinGetPubKey $Writer 'Owner') -and -not [string]::IsNullOrWhiteSpace([string]$Writer['Owner'])) {
+    [string]$Writer['Owner']
+  } else {
+    'SpecterShell'
+  }
+  $Body = if (Test-Path -Path 'Env:\GITHUB_ACTIONS') {
+    "Automated by [🥟 ${Env:GITHUB_REPOSITORY_OWNER}/Dumplings](https://github.com/${Env:GITHUB_REPOSITORY_OWNER}/Dumplings) in workflow run [#${Env:GITHUB_RUN_NUMBER}](https://github.com/${Env:GITHUB_REPOSITORY_OWNER}/Dumplings/actions/runs/${Env:GITHUB_RUN_ID})."
+  } else {
+    "Created by [🥟 Dumplings](https://github.com/${OriginOwner}/Dumplings)."
+  }
+  if ($null -ne $Reference -and $Reference.PullRequest) {
+    $Body += "`n`nReference manifests: $($Reference.PullRequest.html_url), version $($Reference.PackageVersion), commit $($Reference.HeadSha). The referenced PR remains open."
+  }
+  return $Body
+}
+
 function Invoke-WinGetBranchPlanAction {
   param (
     [Parameter(Mandatory)]$Publication,
@@ -479,10 +546,10 @@ function Invoke-WinGetBranchPlanAction {
   Save-WinGetPublicationStateAtomically -Task $Task -Receipt $(if ($PersistReceipt) { $Receipt }) -PlanKey $PlanKey -PendingPlan $PendingPlan
 
   $Title = if (-not [string]::IsNullOrWhiteSpace($Message)) { $Message } else { "$($Receipt.PackageIdentifier) version $($Receipt.PackageVersion)" }
-  $Body = if ($ActionRecord['Shape'] -ceq 'Remove') {
-    "Remove $($Receipt.PackageIdentifier) version $($ActionRecord['RemoveVersion'])."
+  $Body = if ((Test-WinGetPubKey $ActionRecord 'Body') -and -not [string]::IsNullOrWhiteSpace([string]$ActionRecord['Body'])) {
+    [string]$ActionRecord['Body']
   } else {
-    "Update $($Receipt.PackageIdentifier) to $($Receipt.PackageVersion)."
+    Get-WinGetPublicationPullRequestBody -Writer $Writer
   }
   $Result = Complete-WinGetPublicationPullRequest -Publication $Publication -Receipt $Receipt -Title $Title -Body $Body
   $ActionRecord['Status'] = $Result.Status
@@ -814,13 +881,21 @@ function Invoke-WinGetManifestPublication {
   if ($Removal.RemoveVersion) { $RequestedRemovals.Add([string]$Removal.RemoveVersion) }
   $MaxRollbackRemovals = if (Test-WinGetPubKey $PubCfg 'MaxRollbackRemovalPullRequests') { [int]$PubCfg['MaxRollbackRemovalPullRequests'] } else { 2 }
   $PlanPublishedVersions = if ($RecoveryDestCheckedVersions) { $RecoveryDestVersions } else { $PublishedVersions }
+  $PackageIsMissingAtTarget = ($null -eq $PublishedManifest) -or ($RecoveryDestCheckedVersions -and $PlanPublishedVersions.Count -eq 0)
+  $TitlePublishedVersion = if ($RecoveryDestCheckedVersions) {
+    if ($PlanPublishedVersions.Count -gt 0) {
+      [string]($PlanPublishedVersions | Sort-Object { [WinGetVersion]$_ } -Stable | Select-Object -Last 1)
+    } else { $null }
+  } elseif ($PublishedManifest) {
+    [string]$PublishedManifest.PackageVersion
+  } else { $null }
   $SubmissionPlan = New-WinGetSubmissionPlan `
     -PackageIdentifier $Identifier `
     -TargetVersion $Version `
     -PublishedVersions $PlanPublishedVersions `
     -RemoveVersions ([string[]]$RequestedRemovals.ToArray()) `
     -MaxRollbackRemovalPullRequests $MaxRollbackRemovals `
-    -PackageIsMissing:($null -eq $PublishedManifest) `
+    -PackageIsMissing:$PackageIsMissingAtTarget `
     -IsIdentifierChange:($ReferenceId -cne $Identifier) `
     -HistoricalUpdate:$IsHistorical
 
@@ -955,6 +1030,16 @@ function Invoke-WinGetManifestPublication {
           continue
         }
         if (-not $ShouldCloseOld) { continue }
+        if ($Reference -and $Reference.PullRequest -and [int]$Pull.number -eq [int]$Reference.PullRequest.number) { continue }
+        $PullTitle = [string](Get-WinGetPubField $Pull 'title')
+        $PullBody = [string](Get-WinGetPubField $Pull 'body')
+        $PullHeadRef = if ($null -ne $Pull.head) { [string](Get-WinGetPubField $Pull.head 'ref') } else { '' }
+        $IsDeferredMetadataPr = (
+          $PullTitle -clike '* (deferred metadata)' -or
+          $PullBody -clike '*<!-- dumplings:ice-metadata -->*' -or
+          ($MatchesConfiguredWriter -and $PullHeadRef.StartsWith('dumplings-ice/', [StringComparison]::Ordinal) -and $PullTitle -clike 'Fill release metadata for *')
+        )
+        if ($IsDeferredMetadataPr) { continue }
         $OtherFiles = @($Pull.Files | Where-Object { $_.filename -cnotmatch $PackageFile -or ($_.previous_filename -and $_.previous_filename -cnotmatch $PackageFile) })
         $SameVersion = @($Pull.Files | Where-Object { $_.filename.StartsWith($VersionPrefix, [StringComparison]::Ordinal) }).Count -gt 0
         $Newer = @($Pull.Files | Where-Object {
@@ -971,7 +1056,33 @@ function Invoke-WinGetManifestPublication {
     }
   }
 
-  if ($MatchedSelfPr -and $StandaloneRemovalActions.Count -eq 0) {
+  $PendingAction = if ($PublishedManifest) { $EffectiveExistingAction } else {
+    if ($Publication.Config['PendingPackage'] -and $Publication.Config.PendingPackage['Action']) { $Publication.Config.PendingPackage.Action } else { 'UpdatePullRequest' }
+  }
+  $OverrideCommitType = if ($Preference -is [Collections.IDictionary] -and (Test-WinGetPubKey $Preference 'NewCommitType')) { [string]$Preference['NewCommitType'] } else { $null }
+  $HasRealVersion = (Test-WinGetPubKey $TaskState 'RealVersion') -and -not [string]::IsNullOrWhiteSpace([string]$TaskState['RealVersion'])
+  $PrimaryTitle = Get-WinGetPublicationTitle `
+    -Identifier $Identifier `
+    -Version $Version `
+    -ReferenceIdentifier $ReferenceId `
+    -PublishedVersions $PlanPublishedVersions `
+    -PublishedPackageVersion $TitlePublishedVersion `
+    -PackageIsMissing:$PackageIsMissingAtTarget `
+    -SourceVersion ([string](Get-WinGetPubField $TaskState 'Version')) `
+    -HasRealVersion:$HasRealVersion `
+    -OverrideCommitType $OverrideCommitType
+
+  $NeedsInPlaceTitleReconcile = (
+    $null -ne $MatchedSelfPr -and
+    $null -ne $Reference -and
+    $null -ne $Reference.PullRequest -and
+    $PendingAction -ceq 'UpdatePullRequest' -and
+    $StandaloneRemovalActions.Count -eq 0 -and
+    [int]$MatchedSelfPr.number -eq [int]$Reference.PullRequest.number -and
+    [string](Get-WinGetPubField $MatchedSelfPr 'title') -cne $PrimaryTitle
+  )
+
+  if ($MatchedSelfPr -and $StandaloneRemovalActions.Count -eq 0 -and -not $NeedsInPlaceTitleReconcile) {
     $Receipt.Status = 'ExistingPullRequest'
     $Receipt.PullRequestNumber = $MatchedSelfPr.number
     $Receipt.PullRequestUrl = $MatchedSelfPr.html_url
@@ -1007,11 +1118,8 @@ function Invoke-WinGetManifestPublication {
   foreach ($Locale in $Content.Locale.Keys) { $Additions["$Prefix/$Identifier.locale.$Locale.yaml"] = $Content.Locale[$Locale] }
 
   $TargetBinding = Get-WinGetPublicationBinding -Publication $Publication
-  $PendingAction = if ($PublishedManifest) { $EffectiveExistingAction } else {
-    if ($Publication.Config['PendingPackage'] -and $Publication.Config.PendingPackage['Action']) { $Publication.Config.PendingPackage.Action } else { 'UpdatePullRequest' }
-  }
 
-  # Path 1: In-place PR update (single-action) — persist Prepared BEFORE Writer.Commit!
+  # Path 1: In-place PR update (single-action) — persist Prepared BEFORE Writer.Commit (or AwaitingTitle for title-only reconcile)!
   if ($Reference -and $PendingAction -ceq 'UpdatePullRequest' -and $StandaloneRemovalActions.Count -eq 0) {
     $Pull = $Publication.PullRequest.GetPullRequest($Reference.PullRequest.number)
     if ($Pull.state -cne 'open' -or $Pull.head.sha -cne $Reference.HeadSha -or $Pull.head.repo.id -ne $Writer.RepositoryId -or $Pull.base.ref -cne $BaseRef -or
@@ -1020,7 +1128,7 @@ function Invoke-WinGetManifestPublication {
     if ($Identifier -cne $Reference.Manifest.PackageIdentifier) { throw 'In-place pending PR updates cannot change package identity.' }
     $InPlaceDeletions = @($Receipt.Deletions) + @($Reference.Paths | Where-Object { $_ -cnotin $Additions.Keys })
     $InPlaceDeletions = [string[]]@($InPlaceDeletions | Select-Object -Unique)
-    $ExpectedTitle = "$Identifier version $Version"
+    $ExpectedTitle = $PrimaryTitle
     $InPlaceChanges = @{ Message = $ExpectedTitle; Additions = $Additions; Deletions = $InPlaceDeletions; BaseSha = $Reference.HeadSha }
 
     $PlanKey = Get-WinGetPublicationPendingPlanKey -TargetBinding $TargetBinding -PackageIdentifier $Identifier -PackageVersion $Version -SnapshotId $Receipt.SnapshotId -PlanHash $Receipt.PlanHash
@@ -1036,12 +1144,14 @@ function Invoke-WinGetManifestPublication {
       BaseSha           = [string]$Reference.HeadSha
       ExpectedTitle     = $ExpectedTitle
       Message           = $ExpectedTitle
-      AdditionsBase64   = ConvertTo-PublicationAdditionsBase64 -Additions $Additions
       Deletions         = $InPlaceDeletions
       PlanHash          = $Receipt.PlanHash
       ContentHash       = $ContentHash
-      Status            = 'Prepared'
-      Commit            = $null
+      Status            = if ($NeedsInPlaceTitleReconcile) { 'AwaitingTitle' } else { 'Prepared' }
+      Commit            = if ($NeedsInPlaceTitleReconcile) { [string]$Reference.HeadSha } else { $null }
+    }
+    if (-not $NeedsInPlaceTitleReconcile) {
+      $InPlaceActionRec['AdditionsBase64'] = ConvertTo-PublicationAdditionsBase64 -Additions $Additions
     }
     $PendingPlan = [ordered]@{
       PlanKey           = $PlanKey
@@ -1056,17 +1166,23 @@ function Invoke-WinGetManifestPublication {
     $Receipt.BaseCommit = $Reference.HeadSha
     $Receipt.PullRequestNumber = $Pull.number
     $Receipt.PullRequestUrl = $Pull.html_url
-    $Receipt.Status = 'Prepared'
-    # Persist Prepared BEFORE calling Writer.Commit so a lost commit response is fully recoverable on the next unchanged poll!
-    Save-WinGetPublicationStateAtomically -Task $Task -Receipt $Receipt -PlanKey $PlanKey -PendingPlan $PendingPlan
+    if ($NeedsInPlaceTitleReconcile) {
+      $Receipt.Commit = $Reference.HeadSha
+      $Receipt.Status = 'AwaitingTitle'
+      Save-WinGetPublicationStateAtomically -Task $Task -Receipt $Receipt -PlanKey $PlanKey -PendingPlan $PendingPlan
+    } else {
+      $Receipt.Status = 'Prepared'
+      # Persist Prepared BEFORE calling Writer.Commit so a lost commit response is fully recoverable on the next unchanged poll!
+      Save-WinGetPublicationStateAtomically -Task $Task -Receipt $Receipt -PlanKey $PlanKey -PendingPlan $PendingPlan
 
-    $Receipt.Commit = $Publication.Writer.Commit($Pull.head.ref, $Reference.HeadSha, $InPlaceChanges)
-    $Receipt.Status = 'AwaitingTitle'
-    $InPlaceActionRec['Commit'] = $Receipt.Commit
-    $InPlaceActionRec['Status'] = 'AwaitingTitle'
-    $null = $InPlaceActionRec.Remove('AdditionsBase64')
-    $null = $InPlaceActionRec.Remove('Additions')
-    Save-WinGetPublicationStateAtomically -Task $Task -Receipt $Receipt -PlanKey $PlanKey -PendingPlan $PendingPlan
+      $Receipt.Commit = $Publication.Writer.Commit($Pull.head.ref, $Reference.HeadSha, $InPlaceChanges)
+      $Receipt.Status = 'AwaitingTitle'
+      $InPlaceActionRec['Commit'] = $Receipt.Commit
+      $InPlaceActionRec['Status'] = 'AwaitingTitle'
+      $null = $InPlaceActionRec.Remove('AdditionsBase64')
+      $null = $InPlaceActionRec.Remove('Additions')
+      Save-WinGetPublicationStateAtomically -Task $Task -Receipt $Receipt -PlanKey $PlanKey -PendingPlan $PendingPlan
+    }
 
     try { $null = $Publication.PullRequest.SetPullRequestTitle($Pull.number, $ExpectedTitle) }
     catch { throw "Manifest commit '$($Receipt.Commit)' reached PR #$($Pull.number), but its title could not be updated: $_. Retry the title through the selected pending-PR policy." }
@@ -1086,6 +1202,7 @@ function Invoke-WinGetManifestPublication {
   else { "dumplings/$Identifier-$Version-" + $Receipt.PlanHash.Substring(0, 16) }
 
   $PlanActions = [Collections.Generic.List[object]]::new()
+  $PrimaryBody = Get-WinGetPublicationPullRequestBody -Writer $Writer -Reference $Reference
   $PrimaryActionRec = [ordered]@{
     ActionIndex   = 0
     Kind          = 'BranchAction'
@@ -1094,7 +1211,8 @@ function Invoke-WinGetManifestPublication {
     RemoveVersion = $PrimaryAction.RemoveVersion
     Branch        = $PrimaryBranch
     BaseSha       = $SourceBase
-    Message       = "$Identifier version $Version"
+    Message       = $PrimaryTitle
+    Body          = $PrimaryBody
     AdditionsBase64 = if ($MatchedSelfPr) { $null } else { ConvertTo-PublicationAdditionsBase64 -Additions $Additions }
     Deletions     = $Receipt.Deletions
     ContentHash   = $ContentHash
@@ -1122,7 +1240,8 @@ function Invoke-WinGetManifestPublication {
         RemoveVersion = $RemVer
         Branch        = $RemBranch
         BaseSha       = $Base.Sha
-        Message       = "Remove $Identifier version $RemVer"
+        Message       = "Remove version: $Identifier version $RemVer"
+        Body          = (Get-WinGetPublicationPullRequestBody -Writer $Writer)
         Additions     = [ordered]@{}
         Deletions     = $RemFiles
         ContentHash   = ''
@@ -1143,6 +1262,12 @@ function Invoke-WinGetManifestPublication {
     SourceVersion       = $Task.CurrentState.Version
     TargetBinding       = $TargetBinding
     Actions             = @($PlanActions.ToArray())
+  }
+  if ($null -ne $Reference -and $null -ne $Reference.PullRequest) {
+    $PendingPlan['ReferencePullRequest'] = [ordered]@{
+      Number  = [int]$Reference.PullRequest.number
+      HeadSha = [string]$Reference.HeadSha
+    }
   }
 
   $Receipt.Branch = $PrimaryBranch
@@ -1610,10 +1735,34 @@ function Resume-DumplingsTaskPublicationPlan {
                 if ($SeenPrNums.Add([int]$P.number)) { $CombinedSelf.Add($P) }
               }
             }
-            if ($CombinedBlockers.Count -gt 0) {
-              throw "Pending publication recovery for '$Identifier/$RecVer' is blocked by open pull request(s): #$($CombinedBlockers.number -join ', #')."
+            $SavedRefPr = if ($Act['Shape'] -cne 'Remove' -and (Test-WinGetPubKey $Plan 'ReferencePullRequest')) { $Plan['ReferencePullRequest'] } else { $null }
+            $VerifiedRefNum = 0
+            if ($null -ne $SavedRefPr) {
+              $SavedRefNum = if ($SavedRefPr -is [Collections.IDictionary]) { [int](Get-WinGetPubField $SavedRefPr 'Number') } else { 0 }
+              $SavedRefSha = if ($SavedRefPr -is [Collections.IDictionary]) { [string](Get-WinGetPubField $SavedRefPr 'HeadSha') } else { '' }
+              if ($SavedRefNum -le 0 -or [string]::IsNullOrWhiteSpace($SavedRefSha)) {
+                throw "Saved reference pull request metadata for '$Identifier/$RecVer' is incomplete; retaining pending plan."
+              }
+              $LiveSavedRef = $Publication.PullRequest.GetPullRequest($SavedRefNum)
+              $RefValid = (
+                $null -ne $LiveSavedRef -and
+                [int]$LiveSavedRef.number -eq $SavedRefNum -and
+                $LiveSavedRef.state -ceq 'open' -and
+                $null -ne $LiveSavedRef.head -and [string]$LiveSavedRef.head.sha -ceq $SavedRefSha -and
+                $null -ne $LiveSavedRef.base -and [string]$LiveSavedRef.base.ref -ceq $BaseRef -and
+                $null -ne $LiveSavedRef.base.repo -and [string]$LiveSavedRef.base.repo.id -ceq [string]$Target.RepositoryId
+              )
+              if (-not $RefValid) {
+                throw "Saved reference pull request #$SavedRefNum is no longer open at expected head '$SavedRefSha' and base '$BaseRef' for '$Identifier/$RecVer'; retaining pending plan."
+              }
+              $VerifiedRefNum = $SavedRefNum
+            }
+            $EffectiveBlockers = @($CombinedBlockers | Where-Object { $VerifiedRefNum -le 0 -or [int]$_.number -ne $VerifiedRefNum })
+            if ($EffectiveBlockers.Count -gt 0) {
+              throw "Pending publication recovery for '$Identifier/$RecVer' is blocked by open pull request(s): #$($EffectiveBlockers.number -join ', #')."
             }
             $ConflictingSelfPrs = @($CombinedSelf | Where-Object {
+                ($VerifiedRefNum -le 0 -or [int]$_.number -ne $VerifiedRefNum) -and
                 @($_.Files | Where-Object {
                     $_.filename.StartsWith($ActPrefix, [StringComparison]::Ordinal) -or
                     ($_.previous_filename -and $_.previous_filename.StartsWith($ActPrefix, [StringComparison]::Ordinal)) -or

@@ -295,6 +295,32 @@ Describe 'Historical Ice publication routing' -Tag Unit, Offline {
     }
     Submit-DumplingsPublicationIceMetadata -Context $Task -Item $Item -Values $Item.Values | Should -Be 'Delivered'
     @($Pulls.Calls | Where-Object Operation -eq 'OpenPullRequest').Count | Should -Be 1
+    $Pulls.LastPlan.Title | Should -BeExactly 'Update: Example.Task version 2.7 (deferred metadata)'
+    $Pulls.LastPlan.Body | Should -BeLike '*<!-- dumplings:ice-metadata -->*'
+    $Commit = $Writer.Calls | Where-Object Operation -eq 'Commit' | Select-Object -Last 1
+    $Commit.Ref | Should -Be $Pulls.LastPlan.HeadBranch
+    $Commit.Sha | Should -Be $Writer.CommitSha
+    $Commit.Changes.Additions.psbase.Values | Should -Match 'ReleaseNotesUrl: https://example.com/release/2.7'
+  }
+
+  It 'reuses the existing follow-up PR for later fields when the originating receipt status is Unchanged' {
+    $Pulls = New-IceRoutingRepository 456
+    $Task.Services.publish = @(New-IceRoutingPublication $Writer $Pulls)
+    $Item.Target.PublicationBindings = @(Get-WinGetPublicationIceBinding -Publication $Task.Services.publish[0])
+    $Receipt = New-IceRoutingReceipt $Task.Services.publish[0]
+    $Receipt.Status = 'Unchanged'
+    $Receipt.Remove('PullRequestNumber')
+    $Receipt.Remove('Branch')
+    $Data.Publications.First = $Receipt
+    Submit-DumplingsPublicationIceMetadata -Context $Task -Item $Item -Values $Item.Values | Should -Be 'Delivered'
+
+    $Item.Values = [ordered]@{ ReleaseNotesUrl = 'https://example.com/release/2.7' }
+    $Pulls.Pr = @{
+      number = 200; state = 'open'; merged = $false; base = $Pulls.Pr.base
+      head = @{ ref = $Pulls.LastPlan.HeadBranch; sha = $Writer.CommitSha; repo = @{ id = $Writer.Identity.RepositoryId } }
+    }
+    Submit-DumplingsPublicationIceMetadata -Context $Task -Item $Item -Values $Item.Values | Should -Be 'Delivered'
+    @($Pulls.Calls | Where-Object Operation -eq 'OpenPullRequest').Count | Should -Be 1
     $Commit = $Writer.Calls | Where-Object Operation -eq 'Commit' | Select-Object -Last 1
     $Commit.Ref | Should -Be $Pulls.LastPlan.HeadBranch
     $Commit.Sha | Should -Be $Writer.CommitSha

@@ -193,7 +193,7 @@ function Invoke-PublicationIceTarget {
     $null = Get-WinGetGitHubPackagePath -PackageIdentifier $Id -PackageVersion $Version -ManifestType locale -Locale $Target.PackageLocale
   } catch [System.Management.Automation.ParameterBindingException] { return 'Conflict' }
   $Open = $null
-  if ($Receipt.Mode -ceq 'PullRequest' -and $Receipt.Status -cin $Script:IcePullRequestReceiptStatuses) {
+  if ($Receipt.Mode -ceq 'PullRequest' -and ($State.Followup -or $Receipt.Status -cin $Script:IcePullRequestReceiptStatuses)) {
     $Reference = $State.Followup ?? $Receipt
     if ([int]$Reference.PullRequestNumber -le 0 -or !$Reference.Branch) { return 'Conflict' }
     $Pull = $Pulls.GetPullRequest([int]$Reference.PullRequestNumber)
@@ -214,7 +214,7 @@ function Invoke-PublicationIceTarget {
   if ($Read.Status -cne 'Found') { return 'Conflict' }
   $Patch = Get-PublicationIcePatch -Target $Target -Documents $Read.Documents -Values $Values -Prefix $Prefix
   if ($Patch.Status -cne 'Changed') { return $Patch.Status }
-  $Title = "Fill release metadata for $Id version $Version"
+  $Title = "Update: $Id version $Version (deferred metadata)"
   $Changes = @{ Message = $Title; Additions = $Patch.Additions; Deletions = @(); BaseSha = $Sha }
   if ($Open) {
     $Current = $Pulls.GetPullRequest([int]$Open.number)
@@ -279,7 +279,7 @@ function Submit-PublicationIceFollowup {
   }
   $Identity = $Writer.GetIdentity()
   $Pull = $Pulls.OpenPullRequest(@{
-      Title = $Changes.Message; Body = 'Fill only missing release metadata for this version.'
+      Title = $Changes.Message; Body = "<!-- dumplings:ice-metadata -->`n`nFill missing release metadata for this exact version."
       HeadOwner = $Identity.Owner; HeadRepository = $Identity.Repository; HeadBranch = $Branch; HeadSha = $Head; BaseRef = $Receipt.BaseRef
     })
   if ([int]$Pull.number -le 0) { throw 'The metadata PR was not confirmed.' }
