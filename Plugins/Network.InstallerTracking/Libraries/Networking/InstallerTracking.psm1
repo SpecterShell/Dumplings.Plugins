@@ -461,7 +461,7 @@ function Get-PackageTaskInstallerUpdate {
           EffectiveFastMatch = $false; VerifiedReceipt = $null; Sha256 = ''
           LegacyLastIndex = $null; LegacySha256 = ''; LegacyUrl = ''; LegacyRowHasUrl = $false; LegacyBaseline = $null
           LegacyProbeMatched = $false; LegacyBootstrapState = ''; LegacyBootstrapReason = ''
-          DeferredValidatorValue = $null; VerifiedDigestValue = $false
+          DeferredValidatorValue = $null; VerifiedDigestValue = $false; ProbeLastModified = $null; PreviousNewestLastModified = $null
         })
     }
     foreach ($Pair in $NormalizedTaskVerifications.GetEnumerator()) {
@@ -737,9 +737,30 @@ function Get-PackageTaskInstallerUpdate {
         $ProbeLegacyValidator = Get-InstallerTrackingValidator $Request.Probe $Record.LegacyBaseline.ValidatorOptions
         $Record.LegacyProbeMatched = ($ProbeLegacyValidator.Kind -ceq $Record.LegacyBaseline.Validator) -and ($null -ne $ProbeLegacyValidator.Value) -and (Test-InstallerTrackingAcceptedValue -AcceptedValues $Record.LegacyBaseline.NormalizedValues -Candidate $ProbeLegacyValidator.Value)
       }
+      $Record.ProbeLastModified = if ($Settings.Validator -ceq 'LastModified' -and $Validator.Kind -ceq 'LastModified' -and $null -ne $Validator.Value) {
+        $Validator.Value
+      } else { $null }
       $RegressedDate = $false
-      if (($HasPrevious -or $Settings.SkipOlderLastModified) -and $null -ne $Previous -and $Validator.Kind -eq 'LastModified' -and $Previous.ValidatorKind -eq 'LastModified' -and @($Previous.AcceptedValues).Count) {
-        $Newest = @($Previous.AcceptedValues | Sort-Object -Descending)[0]
+      $PreviousNewestLastModified = $null
+      if ($null -ne $Previous) {
+        $PrevLmCandidates = [Collections.Generic.List[string]]::new()
+        if ($Previous.ValidatorKind -ceq 'LastModified' -and @($Previous.AcceptedValues).Count) {
+          foreach ($Val in @($Previous.AcceptedValues)) {
+            $NormVal = ConvertTo-InstallerTrackingValidator 'LastModified' $Val
+            if ($null -ne $NormVal) { $PrevLmCandidates.Add($NormVal) }
+          }
+        }
+        if ($Previous.Contains('LastAcceptedLastModified') -and -not [string]::IsNullOrWhiteSpace([string]$Previous['LastAcceptedLastModified'])) {
+          $NormLast = ConvertTo-InstallerTrackingValidator 'LastModified' $Previous['LastAcceptedLastModified']
+          if ($null -ne $NormLast) { $PrevLmCandidates.Add($NormLast) }
+        }
+        if ($PrevLmCandidates.Count -gt 0) {
+          $PreviousNewestLastModified = @($PrevLmCandidates | Sort-Object -Descending)[0]
+        }
+      }
+      $Record.PreviousNewestLastModified = $PreviousNewestLastModified
+      if (($HasPrevious -or $Settings.SkipOlderLastModified) -and $null -ne $Previous -and $Validator.Kind -ceq 'LastModified' -and $null -ne $PreviousNewestLastModified) {
+        $Newest = $PreviousNewestLastModified
         $RegressedDate = $Validator.Value -clt $Newest
         $ScopeMatches = ($Settings.SkipOlderLastModifiedScope -ceq 'AnyUrl') -or ($SourceIdentity -ceq $Previous.SourceIdentity)
         if ($RegressedDate -and $Settings.SkipOlderLastModified -and $ScopeMatches) {
@@ -753,7 +774,7 @@ function Get-PackageTaskInstallerUpdate {
           }
         }
         if ($RegressedDate) { $Messages.Add("Artifact '$($Record.Key)' returned an older Last-Modified value; verifying its bytes.") }
-      } elseif ($IsLegacyBootstrap -and $Settings.SkipOlderLastModified -and $Validator.Kind -eq 'LastModified' -and $null -ne $Record.LegacyLastIndex -and $null -ne $Record.LegacyBaseline -and $Record.LegacyBaseline.Validator -ceq 'LastModified' -and $Record.LegacyBaseline.NormalizedValues.Count -gt 0) {
+      } elseif ($IsLegacyBootstrap -and $Settings.SkipOlderLastModified -and $Validator.Kind -ceq 'LastModified' -and $null -ne $Record.LegacyLastIndex -and $null -ne $Record.LegacyBaseline -and $Record.LegacyBaseline.Validator -ceq 'LastModified' -and $Record.LegacyBaseline.NormalizedValues.Count -gt 0) {
         $LegacyNewest = @($Record.LegacyBaseline.NormalizedValues | Sort-Object -Descending)[0]
         $LegacySourceIdentity = if (-not [string]::IsNullOrWhiteSpace($Record.LegacyUrl)) { Get-InstallerTrackingDigest $Record.LegacyUrl } else { '' }
         $LegacyScopeMatches = ($Settings.SkipOlderLastModifiedScope -ceq 'AnyUrl') -or (-not [string]::IsNullOrWhiteSpace($LegacySourceIdentity) -and $SourceIdentity -ceq $LegacySourceIdentity)
@@ -931,7 +952,7 @@ function Get-PackageTaskInstallerUpdate {
         $Version = [string]$Previous.Version
         $RealVersion = [string]$Previous.RealVersion
         $State = [ordered]@{}
-        foreach ($Name in 'RequestIdentity', 'SourceIdentity', 'VersionReaderIdentity', 'ValidatorKind', 'ValidatorName', 'AcceptedValues', 'Sha256', 'Version', 'RealVersion', 'VerificationPolicyDigest', 'VerificationExpiresAtUtc') {
+        foreach ($Name in 'RequestIdentity', 'SourceIdentity', 'VersionReaderIdentity', 'ValidatorKind', 'ValidatorName', 'AcceptedValues', 'LastAcceptedLastModified', 'Sha256', 'Version', 'RealVersion', 'VerificationPolicyDigest', 'VerificationExpiresAtUtc') {
           if ($Previous.Contains($Name)) { $State[$Name] = Copy-Object $Previous[$Name] }
         }
       } else {
@@ -1051,6 +1072,38 @@ function Get-PackageTaskInstallerUpdate {
         }
         while ($Accepted.Count -gt 16) { $Accepted.RemoveAt(0) }
         $State = [ordered]@{ RequestIdentity = $Record.RequestIdentity; SourceIdentity = $SourceIdentity; VersionReaderIdentity = $ReaderIdentity; ValidatorKind = $Validator.Kind; ValidatorName = $Validator.Name; AcceptedValues = $Accepted.ToArray(); Sha256 = $Sha256; Version = $Version; RealVersion = $RealVersion }
+        if ($Settings.Validator -ceq 'LastModified') {
+          $ObservedLm = if ($Validator.Kind -ceq 'LastModified' -and $null -ne $Validator.Value) {
+            $Validator.Value
+          } elseif ($null -ne $Record.ProbeLastModified) {
+            $Record.ProbeLastModified
+          } else {
+            $null
+          }
+          $SameSourceUrl = if ($null -ne $Previous) {
+            $SourceIdentity -ceq $Previous.SourceIdentity
+          } elseif ($IsLegacyBootstrap -and $null -ne $Record.LegacyLastIndex -and -not [string]::IsNullOrWhiteSpace($Record.LegacyUrl)) {
+            (Get-InstallerTrackingDigest $Record.LegacyUrl) -ceq $SourceIdentity
+          } else {
+            $false
+          }
+          $CanCarryPriorLm = ($Settings.SkipOlderLastModifiedScope -ceq 'AnyUrl') -or $SameSourceUrl
+          $PriorLm = if (-not $CanCarryPriorLm) {
+            $null
+          } elseif ($null -ne $Record.PreviousNewestLastModified) {
+            $Record.PreviousNewestLastModified
+          } elseif ($IsLegacyBootstrap -and $null -ne $Record.LegacyLastIndex -and $null -ne $Record.LegacyBaseline -and $Record.LegacyBaseline.Validator -ceq 'LastModified' -and $Record.LegacyBaseline.NormalizedValues.Count -gt 0) {
+            @($Record.LegacyBaseline.NormalizedValues | Sort-Object -Descending)[0]
+          } else {
+            $null
+          }
+          $LmCandidates = [Collections.Generic.List[string]]::new()
+          if ($null -ne $ObservedLm) { $LmCandidates.Add($ObservedLm) }
+          if ($null -ne $PriorLm -and ($SameBytes -or $null -eq $ObservedLm)) { $LmCandidates.Add($PriorLm) }
+          if ($LmCandidates.Count -gt 0) {
+            $State['LastAcceptedLastModified'] = @($LmCandidates | Sort-Object -Descending)[0]
+          }
+        }
         if ($null -ne $VerReceipt -and $VerReceipt.Verified -and $VerReceipt.Mode -ceq 'Enforce') {
           $State['VerificationPolicyDigest'] = $VerReceipt.PolicyDigest
           if ($null -ne $VerReceipt.ExpiresAtUtc) {

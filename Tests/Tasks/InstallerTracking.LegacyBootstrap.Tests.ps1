@@ -1160,6 +1160,151 @@ Describe 'InstallerTracking legacy snapshot bootstrap (Wave 0B)' -Tag Unit, Offl
         Should -Invoke Invoke-HttpInstallerDownload -ModuleName InstallerTracking -Times 1 -Exactly
       } finally { $TaskUnmatched.ArtifactOwner.Dispose() }
     }
+
+    It 'preserves LastAcceptedLastModified for SkipOlderLastModified even when download omits Last-Modified (ValidatorKind = Hash)' {
+      $UrlNew = 'https://example.test/midas-9.8.5.zip'
+      $UrlOld = 'https://example.test/midas-9.7.5.zip'
+      $BytesNew = [byte[]](9, 8, 5)
+      $BytesOld = [byte[]](9, 7, 5)
+      $ShaNew = Get-BytesSha256 $BytesNew
+
+      $Global:BootstrapPayloads[$UrlNew] = $BytesNew
+      $Global:BootstrapPayloads[$UrlOld] = $BytesOld
+      $Global:BootstrapProbeHeaders[$UrlNew] = @{ 'Last-Modified' = @('Mon, 30 Nov 2026 11:48:04 GMT') }
+      $Global:BootstrapGetHeaders[$UrlNew] = '' # Download omits Last-Modified!
+      $Global:BootstrapProbeHeaders[$UrlOld] = @{ 'Last-Modified' = @('Wed, 28 Oct 2026 10:00:00 GMT') }
+      $Global:BootstrapGetHeaders[$UrlOld] = 'Last-Modified: Wed, 28 Oct 2026 10:00:00 GMT'
+
+      $LastState = [ordered]@{
+        Version      = '9.8.5'
+        Installer    = @([ordered]@{ InstallerUrl = $UrlNew; InstallerSha256 = $ShaNew })
+        Locale       = @()
+        LastModified = 'Mon, 30 Nov 2026 11:48:04 GMT'
+      }
+      $Task1 = New-BootstrapTask -Name 'Midas.HeaderlessGet.Poll1' -LastState $LastState -CurrentInstallers @([ordered]@{ InstallerUrl = $UrlNew })
+      try {
+        $U1 = Get-DumplingsTaskUpdate -Context $Task1 -AllowRollback -InstallerTracking @{
+          Validator                  = 'LastModified'
+          SkipOlderLastModified      = $true
+          SkipOlderLastModifiedScope = 'AnyUrl'
+          ReadVersion                = { '9.8.5' }
+          LegacyBaseline             = @(@{ Validator = 'LastModified'; Values = @($Task1.LastState['LastModified']) })
+        }
+        $U1.Outcome | Should -BeExactly 'EvidenceChanged'
+        $Key = $U1.Artifacts[0].Key
+        $U1.CandidateState.InstallerTracking.Artifacts[$Key].ValidatorKind | Should -BeExactly 'Hash'
+        $U1.CandidateState.InstallerTracking.Artifacts[$Key].AcceptedValues | Should -HaveCount 0
+        $U1.CandidateState.InstallerTracking.Artifacts[$Key].LastAcceptedLastModified | Should -BeExactly '2026-11-30T11:48:04.0000000+00:00'
+        $SavedState = Copy-Object $U1.CandidateState
+      } finally { $Task1.ArtifactOwner.Dispose() }
+
+      # Poll 2: Older timestamp at different URL MUST still be vetoed as OlderLastModified (0 downloads, ShouldSubmit = false)!
+      $Task2 = New-BootstrapTask -Name 'Midas.HeaderlessGet.Poll2' -LastState $SavedState -CurrentInstallers @([ordered]@{ InstallerUrl = $UrlOld })
+      try {
+        $U2 = Get-DumplingsTaskUpdate -Context $Task2 -AllowRollback -InstallerTracking @{
+          Validator                  = 'LastModified'
+          SkipOlderLastModified      = $true
+          SkipOlderLastModifiedScope = 'AnyUrl'
+          ReadVersion                = { '9.7.5' }
+        }
+        $U2.Outcome | Should -BeExactly 'OlderLastModified'
+        $U2.Accepted | Should -BeFalse
+        $U2.ShouldSubmit | Should -BeFalse
+        Should -Invoke Invoke-HttpInstallerDownload -ModuleName InstallerTracking -Times 1 -Exactly
+      } finally { $Task2.ArtifactOwner.Dispose() }
+    }
+
+    It 'carries LastAcceptedLastModified across a dateless changed-bytes release under AnyUrl, and isolates URL dates under SameUrl' {
+      # Sequence 1 (AnyUrl 3-poll): Nov 30 (9.8.5) -> dateless changed-bytes (9.9.0) -> Oct 28 at different URL (9.7.5) => OlderLastModified!
+      $Url985 = 'https://example.test/seq-9.8.5.zip'
+      $Url990 = 'https://example.test/seq-9.9.0.zip'
+      $Url975 = 'https://example.test/seq-9.7.5.zip'
+      $Bytes985 = [byte[]](10, 1, 1)
+      $Bytes990 = [byte[]](10, 2, 2)
+      $Bytes975 = [byte[]](10, 0, 0)
+      $Sha985 = Get-BytesSha256 $Bytes985
+      $Global:BootstrapPayloads[$Url985] = $Bytes985
+      $Global:BootstrapPayloads[$Url990] = $Bytes990
+      $Global:BootstrapPayloads[$Url975] = $Bytes975
+      $Global:BootstrapProbeHeaders[$Url985] = @{ 'Last-Modified' = @('Mon, 30 Nov 2026 11:48:04 GMT') }
+      $Global:BootstrapGetHeaders[$Url985] = 'Last-Modified: Mon, 30 Nov 2026 11:48:04 GMT'
+      $Global:BootstrapProbeHeaders[$Url990] = @{}
+      $Global:BootstrapGetHeaders[$Url990] = ''
+      $Global:BootstrapProbeHeaders[$Url975] = @{ 'Last-Modified' = @('Wed, 28 Oct 2026 10:00:00 GMT') }
+      $Global:BootstrapGetHeaders[$Url975] = 'Last-Modified: Wed, 28 Oct 2026 10:00:00 GMT'
+
+      $Last985 = [ordered]@{ Version = '9.8.5'; Installer = @([ordered]@{ InstallerUrl = $Url985; InstallerSha256 = $Sha985 }); Locale = @(); LastModified = 'Mon, 30 Nov 2026 11:48:04 GMT' }
+      $T1 = New-BootstrapTask -Name 'AnyUrl.3Poll.P1' -LastState $Last985 -CurrentInstallers @([ordered]@{ InstallerUrl = $Url985 })
+      try {
+        $U1 = Get-DumplingsTaskUpdate -Context $T1 -AllowRollback -InstallerTracking @{
+          Validator = 'LastModified'; SkipOlderLastModified = $true; SkipOlderLastModifiedScope = 'AnyUrl'; ReadVersion = { '9.8.5' }
+          LegacyBaseline = @(@{ Validator = 'LastModified'; Values = @($T1.LastState['LastModified']) })
+        }
+        $U1.Outcome | Should -BeExactly 'EvidenceChanged'
+        $State1 = Copy-Object $U1.CandidateState
+      } finally { $T1.ArtifactOwner.Dispose() }
+
+      $T2 = New-BootstrapTask -Name 'AnyUrl.3Poll.P2' -LastState $State1 -CurrentInstallers @([ordered]@{ InstallerUrl = $Url990 })
+      try {
+        $U2 = Get-DumplingsTaskUpdate -Context $T2 -AllowRollback -InstallerTracking @{
+          Validator = 'LastModified'; SkipOlderLastModified = $true; SkipOlderLastModifiedScope = 'AnyUrl'; ReadVersion = { '9.9.0' }
+        }
+        $U2.Outcome | Should -BeExactly 'Updated'
+        $Key2 = $U2.Artifacts[0].Key
+        $U2.CandidateState.InstallerTracking.Artifacts[$Key2].LastAcceptedLastModified | Should -BeExactly '2026-11-30T11:48:04.0000000+00:00'
+        $State2 = Copy-Object $U2.CandidateState
+      } finally { $T2.ArtifactOwner.Dispose() }
+
+      $T3 = New-BootstrapTask -Name 'AnyUrl.3Poll.P3' -LastState $State2 -CurrentInstallers @([ordered]@{ InstallerUrl = $Url975 })
+      try {
+        $U3 = Get-DumplingsTaskUpdate -Context $T3 -AllowRollback -InstallerTracking @{
+          Validator = 'LastModified'; SkipOlderLastModified = $true; SkipOlderLastModifiedScope = 'AnyUrl'; ReadVersion = { '9.7.5' }
+        }
+        $U3.Outcome | Should -BeExactly 'OlderLastModified'
+        $U3.Accepted | Should -BeFalse
+        $U3.ShouldSubmit | Should -BeFalse
+      } finally { $T3.ArtifactOwner.Dispose() }
+
+      # Sequence 2 (SameUrl 3-poll): URL A (Nov 30) -> URL B (Oct 1, identical bytes) -> URL B (Oct 28, new release) => Updated!
+      $UrlA = 'https://example.test/same-a.exe'
+      $UrlB = 'https://example.test/same-b.exe'
+      $BytesSame = [byte[]](20, 20, 20)
+      $BytesNext = [byte[]](21, 21, 21)
+      $ShaSame = Get-BytesSha256 $BytesSame
+      $Global:BootstrapPayloads[$UrlA] = $BytesSame
+      $Global:BootstrapPayloads[$UrlB] = $BytesSame
+      $Global:BootstrapProbeHeaders[$UrlA] = @{ 'Last-Modified' = @('Mon, 30 Nov 2026 11:48:04 GMT') }
+      $Global:BootstrapGetHeaders[$UrlA] = 'Last-Modified: Mon, 30 Nov 2026 11:48:04 GMT'
+      $Global:BootstrapProbeHeaders[$UrlB] = @{ 'Last-Modified' = @('Thu, 01 Oct 2026 10:00:00 GMT') }
+      $Global:BootstrapGetHeaders[$UrlB] = 'Last-Modified: Thu, 01 Oct 2026 10:00:00 GMT'
+
+      $LastA = [ordered]@{ Version = '1.0.0'; Installer = @([ordered]@{ InstallerUrl = $UrlA; InstallerSha256 = $ShaSame }); Locale = @() }
+      $SA1 = New-BootstrapTask -Name 'SameUrl.3Poll.P1' -LastState $LastA -CurrentInstallers @([ordered]@{ InstallerUrl = $UrlA })
+      try {
+        $SU1 = Get-DumplingsTaskUpdate -Context $SA1 -InstallerTracking @{ Validator = 'LastModified'; SkipOlderLastModified = $true; ReadVersion = { '1.0.0' } }
+        $SU1.Outcome | Should -BeExactly 'EvidenceChanged'
+        $SState1 = Copy-Object $SU1.CandidateState
+      } finally { $SA1.ArtifactOwner.Dispose() }
+
+      $SA2 = New-BootstrapTask -Name 'SameUrl.3Poll.P2' -LastState $SState1 -CurrentInstallers @([ordered]@{ InstallerUrl = $UrlB })
+      try {
+        $SU2 = Get-DumplingsTaskUpdate -Context $SA2 -InstallerTracking @{ Validator = 'LastModified'; SkipOlderLastModified = $true; ReadVersion = { '1.0.0' } }
+        $SU2.Outcome | Should -BeExactly 'Changed'
+        $SKey2 = $SU2.Artifacts[0].Key
+        $SU2.CandidateState.InstallerTracking.Artifacts[$SKey2].LastAcceptedLastModified | Should -BeExactly '2026-10-01T10:00:00.0000000+00:00'
+        $SState2 = Copy-Object $SU2.CandidateState
+      } finally { $SA2.ArtifactOwner.Dispose() }
+
+      $Global:BootstrapPayloads[$UrlB] = $BytesNext
+      $Global:BootstrapProbeHeaders[$UrlB] = @{ 'Last-Modified' = @('Wed, 28 Oct 2026 10:00:00 GMT') }
+      $Global:BootstrapGetHeaders[$UrlB] = 'Last-Modified: Wed, 28 Oct 2026 10:00:00 GMT'
+      $SA3 = New-BootstrapTask -Name 'SameUrl.3Poll.P3' -LastState $SState2 -CurrentInstallers @([ordered]@{ InstallerUrl = $UrlB })
+      try {
+        $SU3 = Get-DumplingsTaskUpdate -Context $SA3 -InstallerTracking @{ Validator = 'LastModified'; SkipOlderLastModified = $true; ReadVersion = { '1.1.0' } }
+        $SU3.Outcome | Should -BeExactly 'Updated'
+        $SU3.CandidateState.Version | Should -BeExactly '1.1.0'
+      } finally { $SA3.ArtifactOwner.Dispose() }
+    }
   }
 
   Context 'Feature C: Verified-digest Value tracking bootstrap' {
