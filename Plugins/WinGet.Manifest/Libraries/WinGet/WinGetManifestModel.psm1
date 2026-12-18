@@ -545,6 +545,49 @@ function Optimize-WinGetManifest {
   }
 }
 
+function Set-WinGetManifestInstallerOrder {
+  <#
+  .SYNOPSIS
+    Deterministically order effective installer entries on a logical manifest model.
+  .DESCRIPTION
+    Returns a detached logical model with Installers ordered by:
+      1. InstallerType (alphanumerically, ordinal case-insensitive)
+      2. Architecture (x86 -> x64 -> arm -> arm64 -> neutral)
+      3. Scope (user -> machine -> omitted)
+    Relative order is preserved for ties.
+  .PARAMETER Manifest
+    The logical WinGet manifest model whose Installers should be sorted.
+  .OUTPUTS
+    A detached Dumplings.WinGet.ManifestModel object.
+  #>
+  [OutputType([pscustomobject])]
+  param ([Parameter(Position = 0, ValueFromPipeline, Mandatory)]$Manifest)
+
+  process {
+    $ArchOrder = @{ x86 = 0; x64 = 1; arm = 2; arm64 = 3; neutral = 4 }
+    $ScopeOrder = @{ user = 0; machine = 1 }
+    $Indexed = [System.Collections.Generic.List[object]]::new()
+    $RawInstallers = @($Manifest.Installers)
+    for ($Index = 0; $Index -lt $RawInstallers.Count; $Index++) {
+      $Entry = Copy-Object -Value $RawInstallers[$Index]
+      $TypeKey = ([string]$Entry['InstallerType']).ToLowerInvariant()
+      $ArchText = ([string]$Entry['Architecture']).ToLowerInvariant()
+      $ScopeText = ([string]$Entry['Scope']).ToLowerInvariant()
+      $ArchRank = if ($ArchOrder.ContainsKey($ArchText)) { $ArchOrder[$ArchText] } else { 99 }
+      $ScopeRank = if ([string]::IsNullOrEmpty($ScopeText)) { 2 } elseif ($ScopeOrder.ContainsKey($ScopeText)) { $ScopeOrder[$ScopeText] } else { 99 }
+      $Indexed.Add([pscustomobject]@{
+          TypeKey   = $TypeKey
+          ArchRank  = $ArchRank
+          ScopeRank = $ScopeRank
+          Index     = $Index
+          Entry     = $Entry
+        })
+    }
+    $SortedInstallers = @($Indexed | Sort-Object -Property TypeKey, ArchRank, ScopeRank, Index | ForEach-Object { $_.Entry })
+    return New-WinGetManifestModel -PackageIdentifier ([string]$Manifest.PackageIdentifier) -PackageVersion ([string]$Manifest.PackageVersion) -Channel ([string]$Manifest.Channel) -Moniker ([string]$Manifest.Moniker) -ManifestVersion ([string]$Manifest.ManifestVersion) -InstallerDefaults (Copy-Object -Value $Manifest.InstallerDefaults) -Installers ([System.Collections.IDictionary[]]$SortedInstallers) -DefaultLocalization $Manifest.DefaultLocalization -Localizations ([System.Collections.IDictionary[]]@($Manifest.Localizations)) -SourceFormat ([string]$Manifest.SourceFormat)
+  }
+}
+
 function ConvertFrom-WinGetMergedManifest {
   <#
   .SYNOPSIS
@@ -639,4 +682,4 @@ function ConvertTo-WinGetMergedManifest {
   }
 }
 
-Export-ModuleMember -Function Merge-WinGetManifestDictionary, Get-WinGetManifestEffectiveInstallerType, Get-WinGetInstallerPropertyCatalog, Get-WinGetAuthoredEffectiveInstallers, Get-WinGetManifestCompactedInstallerData, New-WinGetManifestModel, Optimize-WinGetManifest, ConvertFrom-WinGetMergedManifest, ConvertTo-WinGetMergedManifest
+Export-ModuleMember -Function Merge-WinGetManifestDictionary, Get-WinGetManifestEffectiveInstallerType, Get-WinGetInstallerPropertyCatalog, Get-WinGetAuthoredEffectiveInstallers, Get-WinGetManifestCompactedInstallerData, New-WinGetManifestModel, Optimize-WinGetManifest, Set-WinGetManifestInstallerOrder, ConvertFrom-WinGetMergedManifest, ConvertTo-WinGetMergedManifest

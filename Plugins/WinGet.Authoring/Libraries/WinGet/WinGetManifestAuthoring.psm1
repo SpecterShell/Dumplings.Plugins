@@ -1516,6 +1516,8 @@ function Save-WinGetManifest {
     Leaf package-version directory to replace.
   .PARAMETER ErrorOnWarning
     Treat validation warnings as blocking failures.
+  .PARAMETER PreserveInstallerOrder
+    Keep the caller's Installers order instead of sorting by InstallerType, Architecture, and Scope.
   .PARAMETER PassThru
     Return the manifest, path, and validation evidence.
   #>
@@ -1525,11 +1527,15 @@ function Save-WinGetManifest {
     [Parameter(Mandatory, ValueFromPipeline)]$Manifest,
     [Parameter(Mandatory)][string]$Path,
     [switch]$ErrorOnWarning,
+    [switch]$PreserveInstallerOrder,
     [switch]$PassThru
   )
 
   process {
     $OptimizedManifest = Optimize-WinGetManifest -Manifest (Copy-WinGetAuthoringManifestModel -Manifest $Manifest)
+    if (-not $PreserveInstallerOrder) {
+      $OptimizedManifest = Set-WinGetManifestInstallerOrder -Manifest $OptimizedManifest
+    }
     $InMemoryValidation = Get-WinGetManifestValidationResult -Manifest $OptimizedManifest
     foreach ($Warning in $InMemoryValidation.Warnings) { Write-Warning "[$($Warning.Id)] $($Warning.Message)" }
     if ($InMemoryValidation.HasErrors -or ($ErrorOnWarning -and $InMemoryValidation.HasWarnings)) {

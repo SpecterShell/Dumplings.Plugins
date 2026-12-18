@@ -557,4 +557,120 @@ Describe 'Save-WinGetManifest and CLI' -Tag Unit {
     $Validated = & $CliPath validate -Path $Path -PassThru
     $Validated.IsValid | Should -BeTrue
   }
+
+  It 'deterministically sorts Installers by InstallerType, Architecture (x86->x64->arm->arm64), and Scope (user->machine) and lifts shared NestedInstallerFiles and InstallerSwitches leaves' {
+    $Path = Join-Path $TestDrive 'sorted-and-lifted'
+    $Installers = @(
+      [ordered]@{
+        Architecture         = 'arm64'
+        InstallerType        = 'zip'
+        NestedInstallerType  = 'portable'
+        NestedInstallerFiles = @([ordered]@{ RelativeFilePath = 'tool.exe' })
+        InstallerUrl         = 'https://example.test/tool-arm64.zip'
+        InstallerSha256      = 'A' * 64
+      }
+      [ordered]@{
+        Architecture      = 'x64'
+        InstallerType     = 'inno'
+        Scope             = 'machine'
+        InstallerSwitches = [ordered]@{ Custom = '/ALLUSERS'; Upgrade = '--updated' }
+        InstallerUrl      = 'https://example.test/setup-x64.exe'
+        InstallerSha256   = 'B' * 64
+      }
+      [ordered]@{
+        Architecture      = 'x86'
+        InstallerType     = 'inno'
+        Scope             = 'user'
+        InstallerSwitches = [ordered]@{ Custom = '/CURRENTUSER'; Upgrade = '--updated' }
+        InstallerUrl      = 'https://example.test/setup-x86.exe'
+        InstallerSha256   = 'C' * 64
+      }
+      [ordered]@{
+        Architecture      = 'x64'
+        InstallerType     = 'inno'
+        Scope             = 'user'
+        InstallerSwitches = [ordered]@{ Custom = '/CURRENTUSER'; Upgrade = '--updated' }
+        InstallerUrl      = 'https://example.test/setup-x64.exe'
+        InstallerSha256   = 'B' * 64
+      }
+    )
+    $Manifest = New-WinGetManifest -PackageIdentifier 'Contoso.SortLiftTest' -PackageVersion '1.0.0' `
+      -DefaultLocalization ([ordered]@{
+          PackageLocale    = 'en-US'
+          Publisher        = 'Contoso'
+          PackageName      = 'SortLiftTest'
+          License          = 'MIT'
+          ShortDescription = 'Tests deterministic sorting and root lifting.'
+        }) -Installer ([System.Collections.IDictionary[]]$Installers)
+
+    $Saved = Save-WinGetManifest -Manifest $Manifest -Path $Path -PassThru
+    $Saved.Written | Should -BeTrue
+    $Order = @($Saved.Manifest.Installers | ForEach-Object { "$($_.InstallerType)|$($_.Architecture)|$($_.Scope)" })
+    $Order | Should -Be @('inno|x86|user', 'inno|x64|user', 'inno|x64|machine', 'zip|arm64|')
+
+    # Verify PreserveInstallerOrder keeps original sequence
+    $PreservedPath = Join-Path $TestDrive 'preserved-order'
+    $Preserved = Save-WinGetManifest -Manifest $Manifest -Path $PreservedPath -PreserveInstallerOrder -PassThru
+    @($Preserved.Manifest.Installers | ForEach-Object { "$($_.InstallerType)|$($_.Architecture)|$($_.Scope)" }) |
+      Should -Be @('zip|arm64|', 'inno|x64|machine', 'inno|x86|user', 'inno|x64|user')
+
+    # Verify root-lifting of shared NestedInstallerFiles and shared InstallerSwitches leaf on homogeneous sets
+    $ZipPath = Join-Path $TestDrive 'zip-lifted'
+    $ZipManifest = New-WinGetManifest -PackageIdentifier 'Contoso.ZipLift' -PackageVersion '1.0.0' `
+      -DefaultLocalization ([ordered]@{
+          PackageLocale    = 'en-US'
+          Publisher        = 'Contoso'
+          PackageName      = 'ZipLift'
+          License          = 'MIT'
+          ShortDescription = 'Tests zip root lifting.'
+        }) -Installer @([ordered]@{
+          Architecture         = 'x64'
+          InstallerType        = 'zip'
+          NestedInstallerType  = 'portable'
+          NestedInstallerFiles = @([ordered]@{ RelativeFilePath = 'tool.exe' })
+          Commands             = @('tool')
+          InstallerUrl         = 'https://example.test/tool-x64.zip'
+          InstallerSha256      = 'D' * 64
+        })
+    $null = Save-WinGetManifest -Manifest $ZipManifest -Path $ZipPath
+    $ZipYaml = ConvertFrom-Yaml -Yaml ([IO.File]::ReadAllText((Join-Path $ZipPath 'Contoso.ZipLift.installer.yaml'))) -Ordered
+    $ZipYaml.Contains('NestedInstallerFiles') | Should -BeTrue
+    $ZipYaml.Installers[0].Contains('NestedInstallerFiles') | Should -BeFalse
+
+    $SwitchPath = Join-Path $TestDrive 'switch-lifted'
+    $SwitchManifest = New-WinGetManifest -PackageIdentifier 'Contoso.SwitchLift' -PackageVersion '1.0.0' `
+      -DefaultLocalization ([ordered]@{
+          PackageLocale    = 'en-US'
+          Publisher        = 'Contoso'
+          PackageName      = 'SwitchLift'
+          License          = 'MIT'
+          ShortDescription = 'Tests switch leaf lifting.'
+        }) -Installer @(
+        [ordered]@{
+          Architecture      = 'x64'
+          InstallerType     = 'inno'
+          Scope             = 'machine'
+          InstallerSwitches = [ordered]@{ Custom = '/ALLUSERS'; Upgrade = '--updated' }
+          InstallerUrl      = 'https://example.test/setup.exe'
+          InstallerSha256   = 'E' * 64
+        }
+        [ordered]@{
+          Architecture      = 'x64'
+          InstallerType     = 'inno'
+          Scope             = 'user'
+          InstallerSwitches = [ordered]@{ Custom = '/CURRENTUSER'; Upgrade = '--updated' }
+          InstallerUrl      = 'https://example.test/setup.exe'
+          InstallerSha256   = 'E' * 64
+        }
+      )
+    $null = Save-WinGetManifest -Manifest $SwitchManifest -Path $SwitchPath
+    $SwitchYaml = ConvertFrom-Yaml -Yaml ([IO.File]::ReadAllText((Join-Path $SwitchPath 'Contoso.SwitchLift.installer.yaml'))) -Ordered
+    $SwitchYaml.InstallerSwitches.Upgrade | Should -Be '--updated'
+    $SwitchYaml.Installers[0].Scope | Should -Be 'user'
+    $SwitchYaml.Installers[0].InstallerSwitches.Custom | Should -Be '/CURRENTUSER'
+    $SwitchYaml.Installers[0].InstallerSwitches.Contains('Upgrade') | Should -BeFalse
+    $SwitchYaml.Installers[1].Scope | Should -Be 'machine'
+    $SwitchYaml.Installers[1].InstallerSwitches.Custom | Should -Be '/ALLUSERS'
+    $SwitchYaml.Installers[1].InstallerSwitches.Contains('Upgrade') | Should -BeFalse
+  }
 }
