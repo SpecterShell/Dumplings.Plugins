@@ -12,6 +12,7 @@ $Script:BranchActionSettledStatusSet = [Collections.Generic.HashSet[string]]::ne
 $Script:BranchActionUnsettledStatusSet = [Collections.Generic.HashSet[string]]::new([string[]]@('Prepared', 'AwaitingPullRequest'), [StringComparer]::Ordinal)
 $Script:InPlaceActionUnsettledStatusSet = [Collections.Generic.HashSet[string]]::new([string[]]@('Prepared', 'AwaitingTitle'), [StringComparer]::Ordinal)
 $Script:BranchActionShapeSet = [Collections.Generic.HashSet[string]]::new([string[]]@('Add', 'Update', 'AddAndRemove', 'Remove'), [StringComparer]::Ordinal)
+$Script:InPlaceLiveHeadRetryDelaysMs = @(1000, 2000, 3000, 4000)
 
 function Test-WinGetPublicationSettledStatus {
   param ([AllowNull()]$Status)
@@ -444,6 +445,192 @@ function Invoke-WinGetPullRequestTitleUpdate {
   }
 }
 
+function Test-WinGetHttpNotFoundError {
+  param ([AllowNull()]$ErrorRecord)
+
+  if ($null -eq $ErrorRecord) { return $false }
+  $RootException = if ($ErrorRecord -is [Management.Automation.ErrorRecord]) {
+    $ErrorRecord.Exception
+  } elseif ($ErrorRecord -is [Exception]) {
+    $ErrorRecord
+  } else {
+    $null
+  }
+  $StatusCode = 0
+  for ($Cause = $RootException; $Cause; $Cause = $Cause.InnerException) {
+    $Resp = ($Cause.PSObject.Properties['Response'])?.Value
+    $Sc = if ($Resp) { ($Resp.PSObject.Properties['StatusCode'])?.Value }
+    $Sc = $Sc ?? ($Cause.PSObject.Properties['StatusCode'])?.Value
+    if ($null -ne $Sc) {
+      $StatusCode = [int]$Sc
+      break
+    }
+  }
+  if ($StatusCode -gt 0) { return ($StatusCode -eq 404) }
+  $ErrMsg = if ($null -ne $RootException) { [string]$RootException.Message } else { [string]$ErrorRecord }
+  return ($ErrMsg -match '(?i)(?:git )?ref(?:erence)? not found|404 Not Found|StatusCode:\s*404|\bHTTP 404\b')
+}
+
+function Test-WinGetRawManifestDocumentEqual {
+  param (
+    [AllowNull()]$Left,
+    [AllowNull()]$Right
+  )
+
+  if ($null -eq $Left -or $null -eq $Right) { return $false }
+  if (-not [string]::Equals([string](Get-WinGetPubField $Left 'Version'), [string](Get-WinGetPubField $Right 'Version'), [StringComparison]::Ordinal)) {
+    return $false
+  }
+  if (-not [string]::Equals([string](Get-WinGetPubField $Left 'Installer'), [string](Get-WinGetPubField $Right 'Installer'), [StringComparison]::Ordinal)) {
+    return $false
+  }
+  $LeftLocale = Get-WinGetPubField $Left 'Locale'
+  $RightLocale = Get-WinGetPubField $Right 'Locale'
+  $LeftMap = if ($LeftLocale -is [Collections.IDictionary]) { [Collections.IDictionary]$LeftLocale } else { @{} }
+  $RightMap = if ($RightLocale -is [Collections.IDictionary]) { [Collections.IDictionary]$RightLocale } else { @{} }
+  if ($LeftMap.Count -ne $RightMap.Count) { return $false }
+  $RightOrdinal = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+  foreach ($Entry in $RightMap.GetEnumerator()) {
+    $RightOrdinal[[string]$Entry.Key] = [string]$Entry.Value
+  }
+  if ($RightOrdinal.Count -ne $LeftMap.Count) { return $false }
+  foreach ($Entry in $LeftMap.GetEnumerator()) {
+    $Key = [string]$Entry.Key
+    if (-not $RightOrdinal.ContainsKey($Key)) { return $false }
+    if (-not [string]::Equals([string]$Entry.Value, $RightOrdinal[$Key], [StringComparison]::Ordinal)) {
+      return $false
+    }
+  }
+  return $true
+}
+
+function Assert-WinGetForkBaseRebaseSafe {
+  param (
+    [Parameter(Mandatory)]$Publication,
+    [Parameter(Mandatory)][Collections.IDictionary]$Writer,
+    [Parameter(Mandatory)][string]$BaseRef,
+    [Parameter(Mandatory)][string]$OldBaseSha,
+    [Parameter(Mandatory)][string]$ForkHeadSha,
+    [Parameter(Mandatory)][Collections.IDictionary]$ActionRecord,
+    [Parameter(Mandatory)][Collections.IDictionary]$Receipt,
+    [AllowEmptyCollection()][string[]]$Deletions = @()
+  )
+
+  $ActShape = [string]$ActionRecord['Shape']
+  $PkgId = [string]$Receipt.PackageIdentifier
+  $PkgVer = [string]$Receipt.PackageVersion
+
+  if (-not $Publication.Writer.PSObject.Methods['ReadVersionFiles']) {
+    throw "Cannot rebase unpublished $ActShape branch action for '$PkgId/$PkgVer' onto fork base '$ForkHeadSha' because writer does not support ReadVersionFiles verification."
+  }
+
+  if ($ActShape -cin 'Add', 'AddAndRemove') {
+    $LiveTargetFiles = [string[]]@($Publication.Writer.ReadVersionFiles($PkgId, $PkgVer, $ForkHeadSha))
+    if ($LiveTargetFiles.Count -gt 0) {
+      throw "Cannot rebase unpublished $ActShape branch action for '$PkgId/$PkgVer' onto fork base '$ForkHeadSha' because target version already exists on the fork base."
+    }
+  }
+
+  if ($ActShape -ceq 'Update') {
+    if (-not $Publication.Writer.PSObject.Methods['ReadManifestsAt']) {
+      throw "Cannot rebase unpublished Update branch action for '$PkgId/$PkgVer' onto fork base '$ForkHeadSha' because writer does not support ReadManifestsAt verification."
+    }
+    $OldRead = $Publication.Writer.ReadManifestsAt($PkgId, $PkgVer, $OldBaseSha)
+    $NewRead = $Publication.Writer.ReadManifestsAt($PkgId, $PkgVer, $ForkHeadSha)
+    $OldFound = ($null -ne $OldRead -and [string]::Equals([string](Get-WinGetPubField $OldRead 'Status'), 'Found', [StringComparison]::Ordinal))
+    $NewFound = ($null -ne $NewRead -and [string]::Equals([string](Get-WinGetPubField $NewRead 'Status'), 'Found', [StringComparison]::Ordinal))
+    if (-not $OldFound -or -not $NewFound -or
+      -not (Test-WinGetRawManifestDocumentEqual -Left (Get-WinGetPubField $OldRead 'Documents') -Right (Get-WinGetPubField $NewRead 'Documents'))) {
+      throw "Cannot rebase unpublished Update branch action for '$PkgId/$PkgVer' onto fork base '$ForkHeadSha' because published manifests changed since '$OldBaseSha'."
+    }
+    return
+  }
+
+  if ($Deletions.Count -eq 0) { return }
+  $DelSet = [Collections.Generic.HashSet[string]]::new($Deletions, [StringComparer]::Ordinal)
+
+  if ($ActShape -ceq 'Remove') {
+    $RemVer = [string]$ActionRecord['RemoveVersion']
+    $LiveRemFiles = [string[]]@($Publication.Writer.ReadVersionFiles($PkgId, $RemVer, $ForkHeadSha))
+    $LiveRemSet = [Collections.Generic.HashSet[string]]::new($LiveRemFiles, [StringComparer]::Ordinal)
+    if ($LiveRemFiles.Count -eq 0 -or -not $DelSet.SetEquals($LiveRemSet)) {
+      throw "Cannot rebase unpublished Remove branch action for '$PkgId/$RemVer' onto fork base '$ForkHeadSha' because fork deletion set does not match saved deletions."
+    }
+    return
+  }
+
+  $WriterRootNorm = ([string](Get-WinGetPubField $Writer 'ManifestPath')).Replace('\', '/').Trim('/')
+  $DeletionGroups = [Collections.Specialized.OrderedDictionary]::new([StringComparer]::Ordinal)
+  foreach ($DelPath in $Deletions) {
+    $RelPath = $DelPath.Replace('\', '/').TrimStart('/')
+    if (-not [string]::IsNullOrWhiteSpace($WriterRootNorm)) {
+      if (-not $RelPath.StartsWith("$WriterRootNorm/", [StringComparison]::Ordinal)) {
+        throw "Cannot rebase unpublished $ActShape branch action for '$PkgId/$PkgVer' onto fork base '$ForkHeadSha' because deletion path '$DelPath' is outside manifest root '$WriterRootNorm'."
+      }
+      $RelPath = $RelPath.Substring($WriterRootNorm.Length + 1)
+    }
+    $Segs = $RelPath.Split('/')
+    $DerivedId = $null
+    $DerivedVer = $null
+    if ($Segs.Count -ge 5) {
+      $CandId = ($Segs[1..($Segs.Count - 3)] -join '.')
+      $CandVer = $Segs[$Segs.Count - 2]
+      $CandFile = $Segs[$Segs.Count - 1]
+      try {
+        $ExpectedDir = Get-WinGetGitHubPackagePath -PackageIdentifier $CandId -PackageVersion $CandVer -RootPath $WriterRootNorm
+        $ExpectedFileRe = '\A' + [regex]::Escape($CandId) + '(?:\.installer|\.locale\.[A-Za-z0-9-]+)?\.yaml\z'
+        if ($DelPath -ceq "$ExpectedDir/$CandFile" -and $CandFile -cmatch $ExpectedFileRe) {
+          $DerivedId = $CandId
+          $DerivedVer = $CandVer
+        }
+      } catch { $DerivedId = $null }
+    }
+    if ([string]::IsNullOrWhiteSpace($DerivedId) -or [string]::IsNullOrWhiteSpace($DerivedVer)) {
+      throw "Cannot rebase unpublished $ActShape branch action for '$PkgId/$PkgVer' onto fork base '$ForkHeadSha' because deletion path '$DelPath' cannot be verified."
+    }
+    $GroupKey = "$DerivedId/$DerivedVer"
+    if (-not $DeletionGroups.Contains($GroupKey)) {
+      $DeletionGroups[$GroupKey] = [ordered]@{
+        PackageIdentifier = $DerivedId
+        PackageVersion    = $DerivedVer
+        Paths             = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+      }
+    }
+    $null = $DeletionGroups[$GroupKey].Paths.Add($DelPath)
+  }
+
+  $UpstreamHeadSha = $null
+  $PrSvc = Get-WinGetPubField $Publication 'PullRequest'
+  foreach ($Group in $DeletionGroups.Values) {
+    $LiveDelFiles = [string[]]@($Publication.Writer.ReadVersionFiles($Group.PackageIdentifier, $Group.PackageVersion, $ForkHeadSha))
+    if ($LiveDelFiles.Count -gt 0) {
+      $LiveDelSet = [Collections.Generic.HashSet[string]]::new($LiveDelFiles, [StringComparer]::Ordinal)
+      if (-not $Group.Paths.SetEquals($LiveDelSet)) {
+        throw "Cannot rebase unpublished $ActShape branch action for '$PkgId/$PkgVer' onto fork base '$ForkHeadSha' because removal target '$($Group.PackageIdentifier)/$($Group.PackageVersion)' no longer matches saved deletions."
+      }
+    }
+    if ($null -eq $PrSvc -or -not $PrSvc.PSObject.Methods['GetHead'] -or -not $PrSvc.PSObject.Methods['ReadVersionFiles']) {
+      throw "Cannot rebase unpublished $ActShape branch action for '$PkgId/$PkgVer' onto fork base '$ForkHeadSha' because removal target '$($Group.PackageIdentifier)/$($Group.PackageVersion)' cannot be verified upstream."
+    }
+    if ([string]::IsNullOrWhiteSpace($UpstreamHeadSha)) {
+      $UpstreamHeadSha = [string](Get-WinGetPubField ($PrSvc.GetHead($BaseRef)) 'Sha')
+    }
+    $UpstreamDelFiles = [string[]]@($PrSvc.ReadVersionFiles($Group.PackageIdentifier, $Group.PackageVersion, $UpstreamHeadSha))
+    if ($LiveDelFiles.Count -eq 0) {
+      if ($UpstreamDelFiles.Count -gt 0) {
+        throw "Cannot rebase unpublished $ActShape branch action for '$PkgId/$PkgVer' onto fork base '$ForkHeadSha' because removal target '$($Group.PackageIdentifier)/$($Group.PackageVersion)' still exists upstream."
+      }
+      continue
+    }
+    if ($UpstreamDelFiles.Count -gt 0) {
+      $UpstreamDelSet = [Collections.Generic.HashSet[string]]::new($UpstreamDelFiles, [StringComparer]::Ordinal)
+      if (-not $Group.Paths.SetEquals($UpstreamDelSet)) {
+        throw "Cannot rebase unpublished $ActShape branch action for '$PkgId/$PkgVer' onto fork base '$ForkHeadSha' because upstream removal target '$($Group.PackageIdentifier)/$($Group.PackageVersion)' no longer matches saved deletions."
+      }
+    }
+  }
+}
+
 function Assert-WinGetInPlacePostUpdateLiveHead {
   param (
     [Parameter(Mandatory)]$Publication,
@@ -456,7 +643,9 @@ function Assert-WinGetInPlacePostUpdateLiveHead {
     [Parameter(Mandatory)][string]$ExpectedBaseRef,
     [Parameter(Mandatory)][string]$ExpectedTitle,
     [Parameter(Mandatory)][string]$Identifier,
-    [Parameter(Mandatory)][string]$Version
+    [Parameter(Mandatory)][string]$Version,
+    [AllowNull()][string]$PreviousHeadSha = $null,
+    [int[]]$RetryDelaysMs = $Script:InPlaceLiveHeadRetryDelaysMs
   )
   $ShaPattern = '\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z'
   if ($ExpectedHeadSha -cnotmatch $ShaPattern) {
@@ -484,37 +673,69 @@ function Assert-WinGetInPlacePostUpdateLiveHead {
       -not [string]::IsNullOrWhiteSpace($BRef) -and $HRId -gt 0 -and $BRId -gt 0 -and
       -not [string]::IsNullOrWhiteSpace($St) -and -not [string]::IsNullOrWhiteSpace($Ti))
   }
+  $ReadPullObservation = {
+    param($Candidate)
+    if (-not (& $TestCompletePull $Candidate)) {
+      throw "Live PR #$PrNumber response did not include complete coordinates, state, and title."
+    }
+    $LivePrNum = ConvertTo-WinGetPositivePullRequestNumber -Value (Get-WinGetPubField $Candidate 'number')
+    if ($LivePrNum -le 0 -or $LivePrNum -ne $PrNumber) {
+      throw "Live PR response number #$LivePrNum does not match expected PR #$PrNumber before settlement."
+    }
+    $ChkHead = Get-WinGetPubField $Candidate 'head'
+    $ChkBase = Get-WinGetPubField $Candidate 'base'
+    $ChkHeadRepo = Get-WinGetPubField $ChkHead 'repo'
+    $ChkBaseRepo = Get-WinGetPubField $ChkBase 'repo'
+    $ObsHeadSha = [string](Get-WinGetPubField $ChkHead 'sha')
+    $ObsHeadRef = [string](Get-WinGetPubField $ChkHead 'ref')
+    $ObsBaseRef = [string](Get-WinGetPubField $ChkBase 'ref')
+    $ObsHeadRepoId = [long]((Get-WinGetPubField $ChkHeadRepo 'id') ?? 0L)
+    $ObsBaseRepoId = [long]((Get-WinGetPubField $ChkBaseRepo 'id') ?? 0L)
+    $CoordsOk = (
+      [string]::Equals($ObsHeadRef, $ExpectedBranch, [StringComparison]::Ordinal) -and
+      $ObsHeadRepoId -eq $ExpectedHeadRepoId -and
+      $ObsBaseRepoId -eq $ExpectedBaseRepoId -and
+      [string]::Equals($ObsBaseRef, $ExpectedBaseRef, [StringComparison]::Ordinal)
+    )
+    return [ordered]@{
+      HeadSha          = $ObsHeadSha
+      HeadRef          = $ObsHeadRef
+      CoordinatesMatch = $CoordsOk
+    }
+  }
+  $PrService = Get-WinGetPubField $Publication 'PullRequest'
+  $HasGetPullRequest = ($null -ne $PrService -and $PrService.PSObject.Methods['GetPullRequest'])
   $CheckPull = $UpdatedPull
   if (-not (& $TestCompletePull $CheckPull)) {
-    $PrService = Get-WinGetPubField $Publication 'PullRequest'
-    if ($null -ne $PrService -and $PrService.PSObject.Methods['GetPullRequest']) {
+    if ($HasGetPullRequest) {
       $CheckPull = $PrService.GetPullRequest($PrNumber)
     } else {
       throw "Could not verify complete live PR #$PrNumber state after in-place update."
     }
   }
-  if (-not (& $TestCompletePull $CheckPull)) {
-    throw "Live PR #$PrNumber response did not include complete coordinates, state, and title."
+  $Obs = & $ReadPullObservation $CheckPull
+  $CanRetryStaleHead = (
+    $HasGetPullRequest -and
+    $Obs.CoordinatesMatch -and
+    -not [string]::Equals($Obs.HeadSha, $ExpectedHeadSha, [StringComparison]::Ordinal) -and
+    -not [string]::IsNullOrWhiteSpace($PreviousHeadSha) -and
+    -not [string]::Equals($PreviousHeadSha, $ExpectedHeadSha, [StringComparison]::Ordinal) -and
+    [string]::Equals($Obs.HeadSha, $PreviousHeadSha, [StringComparison]::Ordinal)
+  )
+  if ($CanRetryStaleHead) {
+    foreach ($DelayMs in @($RetryDelaysMs)) {
+      if ($DelayMs -gt 0) { [Threading.Thread]::Sleep($DelayMs) }
+      $CheckPull = $PrService.GetPullRequest($PrNumber)
+      $Obs = & $ReadPullObservation $CheckPull
+      if (-not $Obs.CoordinatesMatch -or
+        [string]::Equals($Obs.HeadSha, $ExpectedHeadSha, [StringComparison]::Ordinal) -or
+        -not [string]::Equals($Obs.HeadSha, $PreviousHeadSha, [StringComparison]::Ordinal)) {
+        break
+      }
+    }
   }
-  $LivePrNum = ConvertTo-WinGetPositivePullRequestNumber -Value (Get-WinGetPubField $CheckPull 'number')
-  if ($LivePrNum -le 0 -or $LivePrNum -ne $PrNumber) {
-    throw "Live PR response number #$LivePrNum does not match expected PR #$PrNumber before settlement."
-  }
-  $ChkHead = Get-WinGetPubField $CheckPull 'head'
-  $ChkBase = Get-WinGetPubField $CheckPull 'base'
-  $ChkHeadRepo = Get-WinGetPubField $ChkHead 'repo'
-  $ChkBaseRepo = Get-WinGetPubField $ChkBase 'repo'
-  $LiveHeadSha = [string](Get-WinGetPubField $ChkHead 'sha')
-  $LiveHeadRef = [string](Get-WinGetPubField $ChkHead 'ref')
-  $LiveBaseRef = [string](Get-WinGetPubField $ChkBase 'ref')
-  $LiveHeadRepoId = [long]((Get-WinGetPubField $ChkHeadRepo 'id') ?? 0L)
-  $LiveBaseRepoId = [long]((Get-WinGetPubField $ChkBaseRepo 'id') ?? 0L)
-  if (-not [string]::Equals($LiveHeadSha, $ExpectedHeadSha, [StringComparison]::Ordinal) -or
-    -not [string]::Equals($LiveHeadRef, $ExpectedBranch, [StringComparison]::Ordinal) -or
-    $LiveHeadRepoId -ne $ExpectedHeadRepoId -or
-    $LiveBaseRepoId -ne $ExpectedBaseRepoId -or
-    -not [string]::Equals($LiveBaseRef, $ExpectedBaseRef, [StringComparison]::Ordinal)) {
-    throw "Live PR #$PrNumber head or coordinates changed before settlement (expected '$ExpectedHeadSha' on '$ExpectedBranch', observed '$LiveHeadSha' on '$LiveHeadRef')."
+  if (-not $Obs.CoordinatesMatch -or -not [string]::Equals($Obs.HeadSha, $ExpectedHeadSha, [StringComparison]::Ordinal)) {
+    throw "Live PR #$PrNumber head or coordinates changed before settlement (expected '$ExpectedHeadSha' on '$ExpectedBranch', observed '$($Obs.HeadSha)' on '$($Obs.HeadRef)')."
   }
   $LiveState = [string](Get-WinGetPubField $CheckPull 'state')
   $IsOpen = [string]::Equals($LiveState, 'open', [StringComparison]::Ordinal)
@@ -526,7 +747,7 @@ function Assert-WinGetInPlacePostUpdateLiveHead {
   if (-not (Test-WinGetPullRequestTitleSatisfied -LiveTitle $LiveTitle -ExpectedTitle $ExpectedTitle -Identifier $Identifier -Version $Version)) {
     throw "Live PR #$PrNumber title does not satisfy expected title before settlement."
   }
-  return [ordered]@{ LiveHeadSha = $LiveHeadSha; IsMerged = $IsMerged }
+  return [ordered]@{ LiveHeadSha = $Obs.HeadSha; IsMerged = $IsMerged }
 }
 
 function Test-WinGetPullRequestOverlapsPaths {
@@ -1477,13 +1698,14 @@ function Invoke-WinGetBranchPlanAction {
   }
 
   if (-not $Recovered -and $Publication.Config.Mode -ceq 'PullRequest') {
+    $FastForwardStatus = $null
     if ($Writer.RepositoryId -cne $Target.RepositoryId) {
       if ([string]::IsNullOrWhiteSpace($Publication.Config['ForkBaseRef'])) { throw 'Fork publication requires ForkBaseRef.' }
       $WriterFastForward = $Publication.Writer.PSObject.Methods['FastForward']
       if ($null -ne $WriterFastForward -and @($WriterFastForward.OverloadDefinitions | Where-Object { ($_ -split ',').Count -ge 4 }).Count -gt 0) {
-        $null = $Publication.Writer.FastForward($Publication.Config.ForkBaseRef, $Target, $BaseSha, $BaseRef)
+        $FastForwardStatus = [string]($Publication.Writer.FastForward($Publication.Config.ForkBaseRef, $Target, $BaseSha, $BaseRef))
       } else {
-        $null = $Publication.Writer.FastForward($Publication.Config.ForkBaseRef, $Target, $BaseSha)
+        $FastForwardStatus = [string]($Publication.Writer.FastForward($Publication.Config.ForkBaseRef, $Target, $BaseSha))
       }
     }
     try {
@@ -1495,6 +1717,7 @@ function Invoke-WinGetBranchPlanAction {
     } catch {
       $BranchError = $_
       $BranchHandled = $false
+      $BranchConfirmedAbsent = $false
       if ($Publication.Writer.PSObject.Methods['GetPlanCommit']) {
         try {
           $Head = $Publication.Writer.GetPlanCommit($Branch, $Changes)
@@ -1508,7 +1731,47 @@ function Invoke-WinGetBranchPlanAction {
           if ($ExistingHead -and [string]::Equals([string]$ExistingHead.Sha, $BaseSha, [StringComparison]::Ordinal)) {
             $BranchHandled = $true
           }
-        } catch { $null = $_ }
+        } catch {
+          if (Test-WinGetHttpNotFoundError -ErrorRecord $_) {
+            $BranchConfirmedAbsent = $true
+          }
+        }
+      }
+      if (-not $BranchHandled -and $BranchConfirmedAbsent -and
+        (Test-WinGetHttpNotFoundError -ErrorRecord $BranchError) -and
+        $Writer.RepositoryId -cne $Target.RepositoryId -and
+        $FastForwardStatus -cin 'Synced', 'Updated', 'Unchanged' -and
+        -not [string]::IsNullOrWhiteSpace([string]$Publication.Config['ForkBaseRef']) -and
+        [string]::Equals([string]$ActionRecord['Status'], 'Prepared', [StringComparison]::Ordinal) -and
+        [string]::IsNullOrWhiteSpace([string]$ActionRecord['Commit'])) {
+        $ForkBaseRef = [string]$Publication.Config['ForkBaseRef']
+        $ForkHead = $Publication.Writer.GetHead($ForkBaseRef)
+        $ForkHeadSha = if ($null -ne $ForkHead) { [string](Get-WinGetPubField $ForkHead 'Sha') } else { '' }
+        $ForkBaseAuthorized = ($FastForwardStatus -cin 'Synced', 'Updated')
+        if (-not $ForkBaseAuthorized -and $FastForwardStatus -ceq 'Unchanged') {
+          $PrSvcCheck = Get-WinGetPubField $Publication 'PullRequest'
+          if ($null -ne $PrSvcCheck -and $PrSvcCheck.PSObject.Methods['GetHead']) {
+            $UpstreamHeadSha = [string](Get-WinGetPubField ($PrSvcCheck.GetHead($BaseRef)) 'Sha')
+            $ForkBaseAuthorized = (-not [string]::IsNullOrWhiteSpace($UpstreamHeadSha) -and [string]::Equals($ForkHeadSha, $UpstreamHeadSha, [StringComparison]::Ordinal))
+          }
+        }
+        if ($ForkBaseAuthorized -and $ForkHeadSha -cmatch '\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z' -and
+          -not [string]::Equals($ForkHeadSha, $BaseSha, [StringComparison]::Ordinal)) {
+          Assert-WinGetForkBaseRebaseSafe `
+            -Publication $Publication -Writer $Writer -BaseRef $BaseRef -OldBaseSha $BaseSha -ForkHeadSha $ForkHeadSha `
+            -ActionRecord $ActionRecord -Receipt $Receipt -Deletions $Deletions
+          $OldBaseSha = $BaseSha
+          $BaseSha = $ForkHeadSha
+          $Changes['BaseSha'] = $ForkHeadSha
+          $ActionRecord['BaseSha'] = $ForkHeadSha
+          $Receipt.BaseCommit = $ForkHeadSha
+          if (-not [string]::IsNullOrWhiteSpace($PlanKey) -and $null -ne $PendingPlan) {
+            Save-WinGetPublicationStateAtomically -Task $Task -Receipt $(if ($PersistReceipt) { $Receipt }) -PlanKey $PlanKey -PendingPlan $PendingPlan
+          }
+          $null = & $Logger "GitHub rejected creating branch '$Branch' at base '$OldBaseSha' with HTTP 404; rebasing unpublished branch action onto fork '$ForkBaseRef' head '$ForkHeadSha'." 'Warning'
+          $Publication.Writer.CreateBranch($Branch, $ForkHeadSha)
+          $BranchHandled = $true
+        }
       }
       if (-not $BranchHandled) { throw $BranchError }
     }
@@ -2299,7 +2562,8 @@ function Invoke-WinGetManifestPublication {
         -Publication $Publication -UpdatedPull $UpdatedPull -PrNumber ([int]$Pull.number) `
         -ExpectedHeadSha ([string]$Receipt.Commit) -ExpectedBranch ([string]$Pull.head.ref) `
         -ExpectedHeadRepoId ([long]$Writer.RepositoryId) -ExpectedBaseRepoId ([long]$Target.RepositoryId) -ExpectedBaseRef $BaseRef `
-        -ExpectedTitle $ExpectedTitle -Identifier $Identifier -Version $Version
+        -ExpectedTitle $ExpectedTitle -Identifier $Identifier -Version $Version `
+        -PreviousHeadSha $(if (-not $NeedsInPlaceTitleReconcile) { [string]$Reference.HeadSha })
       $Receipt.Status = if ($LiveVerification.IsMerged) { 'AlreadyPublished' } else { 'UpdatedPullRequest' }
       $VerifiedHeadForPrune = if ($LiveVerification.IsMerged) { $null } else { [string]$LiveVerification.LiveHeadSha }
       Save-WinGetPublicationStateAtomically -Task $Task -Receipt $Receipt -PlanKey $PlanKey -RemovePendingPlan -VerifiedLiveHeadSha $VerifiedHeadForPrune
@@ -2865,7 +3129,8 @@ function Resume-DumplingsTaskPublicationPlan {
             -Publication $Publication -UpdatedPull $PostUpdatePull -PrNumber $PrNum `
             -ExpectedHeadSha $CommitSha -ExpectedBranch $Branch `
             -ExpectedHeadRepoId ([long]$Writer.RepositoryId) -ExpectedBaseRepoId ([long]$Target.RepositoryId) -ExpectedBaseRef $BaseRef `
-            -ExpectedTitle $ExpectedTitle -Identifier $Identifier -Version ([string]$Plan['PackageVersion'])
+            -ExpectedTitle $ExpectedTitle -Identifier $Identifier -Version ([string]$Plan['PackageVersion']) `
+            -PreviousHeadSha $(if ($CommittedDuringResume) { [string]$Act['OriginalHeadSha'] })
           $FinalInPlaceStatus = if ($LiveVerification.IsMerged) { 'AlreadyPublished' } else { 'UpdatedPullRequest' }
           $Act['Status'] = $FinalInPlaceStatus
           $null = $Act.Remove('AdditionsBase64')
@@ -3011,15 +3276,7 @@ function Resume-DumplingsTaskPublicationPlan {
                 $BranchHead = $Publication.Writer.GetHead([string]$Act['Branch'])
               } catch {
                 $LookupErr = $_
-                $StatusCode = 0
-                for ($Cause = $LookupErr.Exception; $Cause; $Cause = $Cause.InnerException) {
-                  $Resp = ($Cause.PSObject.Properties['Response'])?.Value
-                  $Sc = if ($Resp) { ($Resp.PSObject.Properties['StatusCode'])?.Value }
-                  $Sc = $Sc ?? ($Cause.PSObject.Properties['StatusCode'])?.Value
-                  if ($null -ne $Sc) { $StatusCode = [int]$Sc; break }
-                }
-                $ErrMsg = [string]$LookupErr.Exception.Message
-                if ($StatusCode -eq 404 -or $ErrMsg -match '(?i)(?:git )?ref(?:erence)? not found|404 Not Found|StatusCode:\s*404|\bHTTP 404\b') {
+                if (Test-WinGetHttpNotFoundError -ErrorRecord $LookupErr) {
                   $BranchConfirmedAbsent = $true
                 } else {
                   throw $LookupErr

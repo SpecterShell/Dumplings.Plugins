@@ -548,6 +548,14 @@ class WinGetGitHubRepositoryClient : IDisposable {
     try { return (& $Operation) } finally { [Threading.Monitor]::Exit($Entry) }
   }
 
+  hidden static [string] ResolveMergeUpstreamResult([object]$Response) {
+    $MergeType = [string]([WinGetGitHubRepositoryClient]::GetErrorField($Response, 'merge_type') ?? '')
+    if ([string]::Equals($MergeType, 'fast-forward', [StringComparison]::OrdinalIgnoreCase)) { return 'Synced' }
+    if ([string]::Equals($MergeType, 'merge', [StringComparison]::OrdinalIgnoreCase)) { return 'Merged' }
+    if ([string]::Equals($MergeType, 'none', [StringComparison]::OrdinalIgnoreCase)) { return 'Unchanged' }
+    return 'Unknown'
+  }
+
   hidden [string] ExecuteMergeUpstream([hashtable]$Entry, [object]$Parent, [long]$ParentId) {
     if ($Entry.MergeError) { throw $Entry.MergeError }
     if ($Entry.MergeResult) { return $Entry.MergeResult }
@@ -574,7 +582,7 @@ class WinGetGitHubRepositoryClient : IDisposable {
       }
       $Entry.ParentRepositoryId = $ParentId
       $Entry.ParentBranch = $VerifiedParentBranch
-      $Entry.MergeResult = 'Synced'
+      $Entry.MergeResult = [WinGetGitHubRepositoryClient]::ResolveMergeUpstreamResult($Resp)
       $Entry.MergeError = $null
     } catch {
       $Ex = $_.Exception
@@ -626,11 +634,12 @@ class WinGetGitHubRepositoryClient : IDisposable {
         }
       }
       if (-not [string]::IsNullOrWhiteSpace($VerifiedParentBranch) -and [string]::Equals($VerifiedParentBranch, $UpstreamBranch, [StringComparison]::Ordinal)) {
+        $ResolvedMergeResult = [WinGetGitHubRepositoryClient]::ResolveMergeUpstreamResult($Resp)
         $Entry.ParentRepositoryId = $ParentId
         $Entry.ParentBranch = $VerifiedParentBranch
-        $Entry.MergeResult = 'Synced'
+        $Entry.MergeResult = $ResolvedMergeResult
         $Entry.MergeError = $null
-        return 'Synced'
+        return $ResolvedMergeResult
       }
       return $null
     } catch {
@@ -662,13 +671,13 @@ class WinGetGitHubRepositoryClient : IDisposable {
     $Entry = $this.GetForkSyncEntry($Identity.RepositoryId, $Reference)
     $TargetKey = "$($Upstream['RepositoryId']):$UpstreamBranch"
     $Operation = {
-      if ([string]::Equals([string]$Entry.MergeResult, 'Synced', [StringComparison]::Ordinal) -and $Entry.ParentRepositoryId -eq [long]$Upstream['RepositoryId'] -and
+      if ([string]$Entry.MergeResult -cin 'Synced', 'Merged', 'Unchanged' -and $Entry.ParentRepositoryId -eq [long]$Upstream['RepositoryId'] -and
         -not [string]::IsNullOrWhiteSpace($Entry.ParentBranch) -and [string]::Equals($Entry.ParentBranch, $UpstreamBranch, [StringComparison]::Ordinal)) {
-        return 'Synced'
+        return [string]$Entry.MergeResult
       }
       if ($this.SyncUpstream -and [string]::Equals($Reference, $this.Ref, [StringComparison]::Ordinal) -and $null -eq $Entry.MergeResult -and $null -eq $Entry.MergeError -and -not $Entry.FastForwardMergeAttempted) {
         $Merged = $this.TryFastForwardMergeUpstream($Entry, $Upstream, $UpstreamBranch)
-        if ($Merged -ceq 'Synced') { return 'Synced' }
+        if ($Merged -cin 'Synced', 'Merged', 'Unchanged') { return $Merged }
       }
       if (-not $Entry.FastForwards.ContainsKey($TargetKey)) {
         $Entry.FastForwards[$TargetKey] = @{ Result = $null; Error = $null; CooldownUntilUtc = $null }

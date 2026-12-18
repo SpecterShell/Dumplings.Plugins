@@ -1998,4 +1998,508 @@ Describe 'WinGet.Publication PR author title credentials (GitHubPullRequestAutho
       $Script:SavedData.Contains('Publications') | Should -BeFalse
     }
   }
+
+  It 'rebases unpublished Prepared fork BranchAction onto ForkBaseRef head on HTTP 404 and enforces rebase safety guards' {
+    $Global:DumplingsPreference = @{ EnableWrite = $true; EnableSubmit = $true; Dry = $false }
+    $Global:DumplingsSecret = [ordered]@{}
+    $OldBaseSha = '1' * 40
+    $ForkHeadSha = '2' * 40
+    $NewCommitSha = '3' * 40
+    $AddManifests = [ordered]@{
+      'manifests/a/Acme/Rebase/2.0/Acme.Rebase.yaml' = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("PackageIdentifier: Acme.Rebase`nPackageVersion: 2.0`n"))
+    }
+    $DelPaths = @('manifests/a/Acme/Rebase/1.9/Acme.Rebase.yaml', 'manifests/a/Acme/Rebase/1.9/Acme.Rebase.installer.yaml')
+
+    # Helper to construct a fork resume harness for BranchAction 404 rebase scenarios
+    $NewRebaseScenario = {
+      param(
+        [string]$Shape = 'Add',
+        [string[]]$Deletions = @(),
+        [string]$RemoveVersion = '',
+        [string]$ForkHeadToReturn = $ForkHeadSha,
+        [string]$FastForwardResult = 'Synced',
+        [bool]$IncludeReadVersionFiles = $true,
+        [string]$BranchCreateError = 'GitHub API request POST https://api.github.com/repos/SpecterShell/winget-pkgs/git/refs failed: HTTP 404 Not Found | Not Found | documentation: https://docs.github.com/rest/git/refs#create-a-reference',
+        [scriptblock]$OnWriterGetHead = $null,
+        [scriptblock]$OnWriterReadVersionFiles = { param($Id, $Ver, $Rev) @() },
+        [scriptblock]$OnWriterReadManifestsAt = $null,
+        [scriptblock]$OnUpstreamReadVersionFiles = { param($Id, $Ver, $Rev) @() }
+      )
+      $H = New-AuthorTokenHarness -Author 'spectopo'
+      $H.Publication.Config.ForkBaseRef = 'master'
+      $H.Publication | Add-Member NoteProperty Descriptor @{ Kind = 'GitHub'; Owner = 'SpecterShell'; Repository = 'winget-pkgs'; Ref = 'master'; ManifestPath = 'manifests' } -Force
+      $Binding = Get-WinGetPublicationBinding -Publication $H.Publication
+      $State = [ordered]@{
+        CreateBranchCalls = [Collections.Generic.List[object]]::new()
+        CommitCalls       = [Collections.Generic.List[object]]::new()
+        Events            = [Collections.Generic.List[string]]::new()
+        Logs              = [Collections.Generic.List[string]]::new()
+        BranchErr         = $BranchCreateError
+        ForkHead          = $ForkHeadToReturn
+        FastForwardRes    = $FastForwardResult
+        NewCommit         = $NewCommitSha
+        OnGetHead         = $OnWriterGetHead
+        OnWriterRead      = $OnWriterReadVersionFiles
+        OnWriterManifests = $OnWriterReadManifestsAt
+        OnUpRead          = $OnUpstreamReadVersionFiles
+      }
+      $H.Publication.Writer | Add-Member ScriptMethod FastForward { param($Ref, $Target, $Sha, $BaseRef) return $State.FastForwardRes }.GetNewClosure() -Force
+      $H.Publication.Writer | Add-Member ScriptMethod CreateBranchFromTarget {
+        param($Branch, $Sha, $Target, $BaseRef)
+        throw [InvalidOperationException]::new($State.BranchErr)
+      }.GetNewClosure() -Force
+      $H.Publication.Writer | Add-Member ScriptMethod CreateBranch {
+        param($Branch, $Sha)
+        $State.Events.Add("create-branch:$Sha")
+        $State.CreateBranchCalls.Add([ordered]@{ Branch = $Branch; Sha = $Sha })
+      }.GetNewClosure() -Force
+      $H.Publication.Writer | Add-Member ScriptMethod GetPlanCommit {
+        param($Branch, $Changes)
+        throw [InvalidOperationException]::new('HTTP 404 Not Found')
+      } -Force
+      $H.Publication.Writer | Add-Member ScriptMethod GetHead {
+        param($Ref)
+        if ($null -ne $State.OnGetHead) { return (& $State.OnGetHead $Ref) }
+        if ($Ref -ceq 'master') { return @{ Sha = $State.ForkHead; TreeSha = ('e' * 40) } }
+        throw [InvalidOperationException]::new("GitHub API request GET https://api.github.com/repos/SpecterShell/winget-pkgs/git/ref/heads/$Ref failed: HTTP 404 Not Found | Not Found")
+      }.GetNewClosure() -Force
+      if ($IncludeReadVersionFiles) {
+        $H.Publication.Writer | Add-Member ScriptMethod ReadVersionFiles {
+          param($Id, $Ver, $Rev)
+          return (& $State.OnWriterRead $Id $Ver $Rev)
+        }.GetNewClosure() -Force
+      } else {
+        $null = $H.Publication.Writer.PSObject.Members.Remove('ReadVersionFiles')
+      }
+      if ($null -ne $OnWriterReadManifestsAt) {
+        $H.Publication.Writer | Add-Member ScriptMethod ReadManifestsAt {
+          param($Id, $Ver, $Rev)
+          return (& $State.OnWriterManifests $Id $Ver $Rev)
+        }.GetNewClosure() -Force
+      }
+      $H.Publication.Writer | Add-Member ScriptMethod Commit {
+        param($Branch, $ExpectedSha, $Changes)
+        $State.Events.Add("commit:$ExpectedSha")
+        $State.CommitCalls.Add([ordered]@{ Branch = $Branch; ExpectedSha = $ExpectedSha; BaseSha = $Changes['BaseSha'] })
+        return $State.NewCommit
+      }.GetNewClosure() -Force
+      $H.Publication.PullRequest | Add-Member ScriptMethod FindPullRequests { param($Owner, $Branch, $Base) @() } -Force
+      $H.Publication.PullRequest | Add-Member ScriptMethod FindPackagePullRequests { param($Id, $Ver, $Limit, $Strict) @() } -Force
+      $H.Publication.PullRequest | Add-Member ScriptMethod IsPlanApplied { param($BaseRef, $Changes) $false } -Force
+      $H.Publication.PullRequest | Add-Member ScriptMethod GetHead { param($Ref) @{ Sha = ('9' * 40); TreeSha = ('8' * 40) } } -Force
+      $H.Publication.PullRequest | Add-Member ScriptMethod ReadVersionFiles {
+        param($Id, $Ver, $Rev)
+        return (& $State.OnUpRead $Id $Ver $Rev)
+      }.GetNewClosure() -Force
+      $H.Publication.PullRequest | Add-Member ScriptMethod OpenPullRequest {
+        param($Req)
+        return [pscustomobject]@{ number = 777; html_url = 'https://github.com/microsoft/winget-pkgs/pull/777'; state = 'open'; merged = $false }
+      } -Force
+      $PlanKey = 'rebase-plan-1111'
+      $SavedData = [ordered]@{
+        PendingPublicationPlans = [ordered]@{
+          $PlanKey = [ordered]@{
+            PlanKey = $PlanKey; SnapshotId = 3; ReferenceIdentifier = 'Acme.Rebase'; PackageIdentifier = 'Acme.Rebase'; PackageVersion = '2.0'; SourceVersion = '2.0'; TargetBinding = $Binding
+            Actions = @([ordered]@{
+                ActionIndex = 0; Kind = 'BranchAction'; Shape = $Shape; TargetVersion = '2.0'; RemoveVersion = $RemoveVersion
+                Branch = 'dumplings/Acme.Rebase-2.0-1111111111111111'; BaseSha = $OldBaseSha; Message = 'New version: Acme.Rebase version 2.0'
+                AdditionsBase64 = $AddManifests; Deletions = $Deletions; ContentHash = ('a' * 64); PlanHash = ('b' * 64)
+                Status = 'Prepared'; Commit = $null; BodyBase64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('Automated PR body'))
+              })
+          }
+        }
+      }
+      $H.Task | Add-Member NoteProperty Services @{ publish = @($H.Publication) } -Force
+      $H.Task | Add-Member NoteProperty PublicationResults ([Collections.Generic.List[object]]::new()) -Force
+      return [ordered]@{ Harness = $H; State = $State; Data = $SavedData; PlanKey = $PlanKey }
+    }
+
+    # 1. Prepared Add plan hits HTTP 404 on stale BaseSha -> persists refreshed BaseSha STRICTLY BEFORE CreateBranch and settles cleanly
+    $S1 = & $NewRebaseScenario
+    $Script:SavedData = $S1.Data
+    $Script:ActiveState = $S1.State
+    Mock -ModuleName WinGet.Publication Get-DumplingsTaskData { $Script:SavedData }
+    Mock -ModuleName WinGet.Publication Save-DumplingsTaskData {
+      if ($Script:SavedData.Contains('PendingPublicationPlans') -and $Script:SavedData.PendingPublicationPlans.Contains('rebase-plan-1111')) {
+        $Script:ActiveState.Events.Add("save:$($Script:SavedData.PendingPublicationPlans['rebase-plan-1111'].Actions[0]['BaseSha'])")
+      }
+    }
+    Mock -ModuleName WinGet.Publication New-DumplingsTaskLogger {
+      param($Context)
+      $ListRef = $Script:ActiveState.Logs
+      return { param($Msg, $Level) $ListRef.Add([string]$Msg) }.GetNewClosure()
+    }
+    Resume-DumplingsTaskPublicationPlan -Context $S1.Harness.Task
+    $S1.State.CreateBranchCalls.Count | Should -Be 1
+    $S1.State.CreateBranchCalls[0].Sha | Should -BeExactly $ForkHeadSha
+    $SaveIdx = $S1.State.Events.IndexOf("save:$ForkHeadSha")
+    $CreateIdx = $S1.State.Events.IndexOf("create-branch:$ForkHeadSha")
+    $SaveIdx | Should -BeGreaterOrEqual 0 -Because 'refreshed BaseSha must be persisted'
+    $CreateIdx | Should -BeGreaterThan $SaveIdx -Because 'refreshed BaseSha must be persisted BEFORE remote CreateBranch is called'
+    $S1.State.CommitCalls.Count | Should -Be 1
+    $S1.State.CommitCalls[0].ExpectedSha | Should -BeExactly $ForkHeadSha
+    $S1.Harness.Task.PublicationResults.Count | Should -Be 1
+    $S1.Harness.Task.PublicationResults[0].Status | Should -BeExactly 'Submitted'
+    $S1.Harness.Task.PublicationResults[0].BaseCommit | Should -BeExactly $ForkHeadSha
+    $Script:SavedData.Contains('PendingPublicationPlans') | Should -BeFalse
+
+    # 2a. Prepared AddAndRemove with matching deletions on fork and upstream -> rebases cleanly
+    $S2a = & $NewRebaseScenario -Shape 'AddAndRemove' -Deletions $DelPaths -RemoveVersion '1.9' -OnWriterReadVersionFiles {
+      param($Id, $Ver, $Rev)
+      if ($Ver -ceq '1.9') { return @('manifests/a/Acme/Rebase/1.9/Acme.Rebase.yaml', 'manifests/a/Acme/Rebase/1.9/Acme.Rebase.installer.yaml') }
+      return @()
+    } -OnUpstreamReadVersionFiles {
+      param($Id, $Ver, $Rev)
+      if ($Ver -ceq '1.9') { return @('manifests/a/Acme/Rebase/1.9/Acme.Rebase.yaml', 'manifests/a/Acme/Rebase/1.9/Acme.Rebase.installer.yaml') }
+      return @()
+    }
+    $Script:SavedData = $S2a.Data
+    $Script:ActiveState = $S2a.State
+    Resume-DumplingsTaskPublicationPlan -Context $S2a.Harness.Task
+    $S2a.State.CreateBranchCalls.Count | Should -Be 1
+    $S2a.Harness.Task.PublicationResults.Count | Should -Be 1
+
+    # 2a2. Prepared AddAndRemove where fork matches saved deletions, but upstream gained an extra locale -> refuses to rebase
+    $S2a2 = & $NewRebaseScenario -Shape 'AddAndRemove' -Deletions $DelPaths -RemoveVersion '1.9' -OnWriterReadVersionFiles {
+      param($Id, $Ver, $Rev)
+      if ($Ver -ceq '1.9') { return @('manifests/a/Acme/Rebase/1.9/Acme.Rebase.yaml', 'manifests/a/Acme/Rebase/1.9/Acme.Rebase.installer.yaml') }
+      return @()
+    } -OnUpstreamReadVersionFiles {
+      param($Id, $Ver, $Rev)
+      if ($Ver -ceq '1.9') { return @('manifests/a/Acme/Rebase/1.9/Acme.Rebase.yaml', 'manifests/a/Acme/Rebase/1.9/Acme.Rebase.installer.yaml', 'manifests/a/Acme/Rebase/1.9/Acme.Rebase.locale.fr-FR.yaml') }
+      return @()
+    }
+    $Script:SavedData = $S2a2.Data
+    $Script:ActiveState = $S2a2.State
+    Resume-DumplingsTaskPublicationPlan -Context $S2a2.Harness.Task
+    $S2a2.State.CreateBranchCalls.Count | Should -Be 0
+    ($S2a2.State.Logs -join "`n") | Should -Match 'upstream removal target .* no longer matches saved deletions'
+
+    # 2b. Prepared AddAndRemove where removal target gained an extra file on fork base -> refuses to rebase
+    $S2b = & $NewRebaseScenario -Shape 'AddAndRemove' -Deletions $DelPaths -RemoveVersion '1.9' -OnWriterReadVersionFiles {
+      param($Id, $Ver, $Rev)
+      if ($Ver -ceq '1.9') { return @('manifests/a/Acme/Rebase/1.9/Acme.Rebase.yaml', 'manifests/a/Acme/Rebase/1.9/Acme.Rebase.installer.yaml', 'manifests/a/Acme/Rebase/1.9/Acme.Rebase.locale.fr-FR.yaml') }
+      return @()
+    }
+    $Script:SavedData = $S2b.Data
+    $Script:ActiveState = $S2b.State
+    Resume-DumplingsTaskPublicationPlan -Context $S2b.Harness.Task
+    $S2b.State.CreateBranchCalls.Count | Should -Be 0
+    $S2b.State.CommitCalls.Count | Should -Be 0
+    $Script:SavedData.PendingPublicationPlans.Contains($S2b.PlanKey) | Should -BeTrue
+    ($S2b.State.Logs -join "`n") | Should -Match 'no longer matches saved deletions'
+
+    # 2c. Prepared AddAndRemove where removal target is absent on older fork base but still exists upstream -> refuses to rebase
+    $S2c = & $NewRebaseScenario -Shape 'AddAndRemove' -Deletions $DelPaths -RemoveVersion '1.9' -OnWriterReadVersionFiles {
+      param($Id, $Ver, $Rev)
+      return @()
+    } -OnUpstreamReadVersionFiles {
+      param($Id, $Ver, $Rev)
+      if ($Ver -ceq '1.9') { return @('manifests/a/Acme/Rebase/1.9/Acme.Rebase.yaml', 'manifests/a/Acme/Rebase/1.9/Acme.Rebase.installer.yaml') }
+      return @()
+    }
+    $Script:SavedData = $S2c.Data
+    $Script:ActiveState = $S2c.State
+    Resume-DumplingsTaskPublicationPlan -Context $S2c.Harness.Task
+    $S2c.State.CreateBranchCalls.Count | Should -Be 0
+    ($S2c.State.Logs -join "`n") | Should -Match 'still exists upstream'
+
+    # 2d. Prepared AddAndRemove where removal target is absent on both fork and upstream -> rebases cleanly
+    $S2d = & $NewRebaseScenario -Shape 'AddAndRemove' -Deletions $DelPaths -RemoveVersion '1.9' -OnWriterReadVersionFiles {
+      param($Id, $Ver, $Rev)
+      return @()
+    } -OnUpstreamReadVersionFiles {
+      param($Id, $Ver, $Rev)
+      return @()
+    }
+    $Script:SavedData = $S2d.Data
+    $Script:ActiveState = $S2d.State
+    Resume-DumplingsTaskPublicationPlan -Context $S2d.Harness.Task
+    $S2d.State.CreateBranchCalls.Count | Should -Be 1
+    $S2d.Harness.Task.PublicationResults.Count | Should -Be 1
+
+    # 3a. Target version already exists on fork base (even with identical filename) -> refuses to rebase Add
+    $S3a = & $NewRebaseScenario -OnWriterReadVersionFiles {
+      param($Id, $Ver, $Rev)
+      if ($Ver -ceq '2.0') { return @('manifests/a/Acme/Rebase/2.0/Acme.Rebase.yaml') }
+      return @()
+    }
+    $Script:SavedData = $S3a.Data
+    $Script:ActiveState = $S3a.State
+    Resume-DumplingsTaskPublicationPlan -Context $S3a.Harness.Task
+    $S3a.State.CreateBranchCalls.Count | Should -Be 0
+    ($S3a.State.Logs -join "`n") | Should -Match 'already exists on the fork base'
+
+    # 3b. Update where manifests are byte-identical between OldBaseSha and ForkHeadSha -> rebases cleanly
+    $S3uOk = & $NewRebaseScenario -Shape 'Update' -OnWriterReadManifestsAt {
+      param($Id, $Ver, $Rev)
+      return @{ Status = 'Found'; Documents = @{ Version = "PackageVersion: 2.0`n"; Installer = "InstallerUrl: https://example.com/a.exe`n"; Locale = @{ 'en-US' = "PackageName: Acme`n" } } }
+    }
+    $Script:SavedData = $S3uOk.Data
+    $Script:ActiveState = $S3uOk.State
+    Resume-DumplingsTaskPublicationPlan -Context $S3uOk.Harness.Task
+    $S3uOk.State.CreateBranchCalls.Count | Should -Be 1
+    $S3uOk.Harness.Task.PublicationResults.Count | Should -Be 1
+
+    # 3c. Update where manifests changed between OldBaseSha and ForkHeadSha -> refuses to rebase
+    $S3uDiff = & $NewRebaseScenario -Shape 'Update' -OnWriterReadManifestsAt {
+      param($Id, $Ver, $Rev)
+      $Url = if ($Rev -ceq $OldBaseSha) { 'https://example.com/old.exe' } else { 'https://example.com/corrected.exe' }
+      return @{ Status = 'Found'; Documents = @{ Version = "PackageVersion: 2.0`n"; Installer = "InstallerUrl: $Url`n"; Locale = [ordered]@{ 'en-US' = "PackageName: Acme`n" } } }
+    }
+    $Script:SavedData = $S3uDiff.Data
+    $Script:ActiveState = $S3uDiff.State
+    Resume-DumplingsTaskPublicationPlan -Context $S3uDiff.Harness.Task
+    $S3uDiff.State.CreateBranchCalls.Count | Should -Be 0
+    ($S3uDiff.State.Logs -join "`n") | Should -Match 'published manifests changed since'
+
+    # 3c2. Update where locale key casing changed (en-US vs en-us) in ordered dictionary -> refuses to rebase
+    $S3uCase = & $NewRebaseScenario -Shape 'Update' -OnWriterReadManifestsAt {
+      param($Id, $Ver, $Rev)
+      $LocKey = if ($Rev -ceq $OldBaseSha) { 'en-US' } else { 'en-us' }
+      $LocMap = [ordered]@{}
+      $LocMap[$LocKey] = "PackageName: Acme`n"
+      return @{ Status = 'Found'; Documents = @{ Version = "PackageVersion: 2.0`n"; Installer = "InstallerUrl: https://example.com/a.exe`n"; Locale = $LocMap } }
+    }
+    $Script:SavedData = $S3uCase.Data
+    $Script:ActiveState = $S3uCase.State
+    Resume-DumplingsTaskPublicationPlan -Context $S3uCase.Harness.Task
+    $S3uCase.State.CreateBranchCalls.Count | Should -Be 0
+    ($S3uCase.State.Logs -join "`n") | Should -Match 'published manifests changed since'
+
+    # 3c3. Explicit non-404 HTTP status (403) containing 'ref not found' text must not be misclassified as 404
+    $Ex403 = [Net.Http.HttpRequestException]::new('ref not found', $null, [Net.HttpStatusCode]::Forbidden)
+    (InModuleScope WinGet.Publication -Parameters @{ E = $Ex403 } { param($E) Test-WinGetHttpNotFoundError -ErrorRecord $E }) | Should -BeFalse
+
+    # 3d. FastForward returned Skipped or Merged (unsynchronized / divergent fork) -> refuses to rebase
+    foreach ($NonFfStatus in @('Skipped', 'Merged')) {
+      $S3Skip = & $NewRebaseScenario -FastForwardResult $NonFfStatus
+      $Script:SavedData = $S3Skip.Data
+      $Script:ActiveState = $S3Skip.State
+      Resume-DumplingsTaskPublicationPlan -Context $S3Skip.Harness.Task
+      $S3Skip.State.CreateBranchCalls.Count | Should -Be 0 -Because "FastForward status '$NonFfStatus' must not authorize fork-base rebase"
+    }
+
+    # 3d2. FastForward returned Unchanged (merge_type='none'): refuses when fork head != upstream head, allows when equal
+    $S3UnchDiff = & $NewRebaseScenario -FastForwardResult 'Unchanged' -ForkHeadToReturn $ForkHeadSha
+    $Script:SavedData = $S3UnchDiff.Data
+    $Script:ActiveState = $S3UnchDiff.State
+    Resume-DumplingsTaskPublicationPlan -Context $S3UnchDiff.Harness.Task
+    $S3UnchDiff.State.CreateBranchCalls.Count | Should -Be 0 -Because 'Unchanged merge-upstream with fork head != upstream head is inconclusive'
+
+    $S3UnchEq = & $NewRebaseScenario -FastForwardResult 'Unchanged' -ForkHeadToReturn ('9' * 40)
+    $Script:SavedData = $S3UnchEq.Data
+    $Script:ActiveState = $S3UnchEq.State
+    Resume-DumplingsTaskPublicationPlan -Context $S3UnchEq.Harness.Task
+    $S3UnchEq.State.CreateBranchCalls.Count | Should -Be 1
+    $S3UnchEq.State.CreateBranchCalls[0].Sha | Should -BeExactly ('9' * 40)
+
+    # 3e. Writer lacks ReadVersionFiles capability -> fails closed and refuses to rebase
+    $S3NoCap = & $NewRebaseScenario -IncludeReadVersionFiles $false
+    $Script:SavedData = $S3NoCap.Data
+    $Script:ActiveState = $S3NoCap.State
+    Resume-DumplingsTaskPublicationPlan -Context $S3NoCap.Harness.Task
+    $S3NoCap.State.CreateBranchCalls.Count | Should -Be 0
+    ($S3NoCap.State.Logs -join "`n") | Should -Match 'does not support ReadVersionFiles verification'
+
+    # 3f. ForkHeadSha equals BaseSha (genuine fork 404, not stale base) -> does NOT retry CreateBranch
+    $S3b = & $NewRebaseScenario -ForkHeadToReturn $OldBaseSha
+    $Script:SavedData = $S3b.Data
+    $Script:ActiveState = $S3b.State
+    Resume-DumplingsTaskPublicationPlan -Context $S3b.Harness.Task
+    $S3b.State.CreateBranchCalls.Count | Should -Be 0
+    ($S3b.State.Logs -join "`n") | Should -Match 'HTTP 404 Not Found'
+
+    # 3g. Existing topic branch at unexpected commit (branch NOT absent) -> does NOT rebase
+    $S3c = & $NewRebaseScenario -OnWriterGetHead {
+      param($Ref)
+      if ($Ref -ceq 'master') { return @{ Sha = $ForkHeadSha; TreeSha = ('e' * 40) } }
+      return @{ Sha = ('7' * 40); TreeSha = ('6' * 40) }
+    }
+    $Script:SavedData = $S3c.Data
+    $Script:ActiveState = $S3c.State
+    Resume-DumplingsTaskPublicationPlan -Context $S3c.Harness.Task
+    $S3c.State.CreateBranchCalls.Count | Should -Be 0
+
+    # 3h. Non-404 error (HTTP 500) -> does NOT rebase
+    $S3d = & $NewRebaseScenario -BranchCreateError 'GitHub API request POST https://api.github.com/repos/SpecterShell/winget-pkgs/git/refs failed: HTTP 500 Internal Server Error'
+    $Script:SavedData = $S3d.Data
+    $Script:ActiveState = $S3d.State
+    Resume-DumplingsTaskPublicationPlan -Context $S3d.Harness.Task
+    $S3d.State.CreateBranchCalls.Count | Should -Be 0
+  }
+
+  It 'polls live PR head when GitHub returns stale pre-commit SHA after InPlaceUpdate commit and fails fast on divergence' {
+    $PrevSha = 'a' * 40
+    $NewSha = 'b' * 40
+    $ThirdSha = 'f' * 40
+    $PrevPull = New-AuthorTokenPullRequest -Author 'spectopo' -Number 42 -Title 'New package: Acme.Lag version 1.1' -HeadSha $PrevSha
+    $NewPull = New-AuthorTokenPullRequest -Author 'spectopo' -Number 42 -Title 'New package: Acme.Lag version 1.1' -HeadSha $NewSha
+    $ThirdPull = New-AuthorTokenPullRequest -Author 'spectopo' -Number 42 -Title 'New package: Acme.Lag version 1.1' -HeadSha $ThirdSha
+
+    # 1. Stale PreviousHeadSha on PATCH response + first poll, converges to ExpectedHeadSha on second poll -> succeeds
+    $Poll1 = [ordered]@{ Count = 0 }
+    $H1 = New-AuthorTokenHarness -Author 'spectopo'
+    $H1.Publication.PullRequest | Add-Member ScriptMethod GetPullRequest {
+      param($Num)
+      $Poll1.Count++
+      if ($Poll1.Count -lt 2) { return $PrevPull }
+      return $NewPull
+    }.GetNewClosure() -Force
+    $Res1 = InModuleScope WinGet.Publication -Parameters @{ Pub = $H1.Publication; Upd = $PrevPull; Prev = $PrevSha; Exp = $NewSha } {
+      param($Pub, $Upd, $Prev, $Exp)
+      Assert-WinGetInPlacePostUpdateLiveHead `
+        -Publication $Pub -UpdatedPull $Upd -PrNumber 42 `
+        -ExpectedHeadSha $Exp -ExpectedBranch 'example-1.5' `
+        -ExpectedHeadRepoId 200 -ExpectedBaseRepoId 100 -ExpectedBaseRef 'master' `
+        -ExpectedTitle 'New package: Acme.Lag version 1.1' -Identifier 'Acme.Lag' -Version '1.1' `
+        -PreviousHeadSha $Prev -RetryDelaysMs @(0, 0, 0)
+    }
+    $Poll1.Count | Should -Be 2
+    $Res1.LiveHeadSha | Should -BeExactly $NewSha
+    $Res1.IsMerged | Should -BeFalse
+
+    # 2. Stale PreviousHeadSha never converges across all retries -> fails closed with head or coordinates changed
+    $Poll2 = [ordered]@{ Count = 0 }
+    $H2 = New-AuthorTokenHarness -Author 'spectopo'
+    $H2.Publication.PullRequest | Add-Member ScriptMethod GetPullRequest {
+      param($Num)
+      $Poll2.Count++
+      return $PrevPull
+    }.GetNewClosure() -Force
+    {
+      InModuleScope WinGet.Publication -Parameters @{ Pub = $H2.Publication; Upd = $PrevPull; Prev = $PrevSha; Exp = $NewSha } {
+        param($Pub, $Upd, $Prev, $Exp)
+        Assert-WinGetInPlacePostUpdateLiveHead `
+          -Publication $Pub -UpdatedPull $Upd -PrNumber 42 `
+          -ExpectedHeadSha $Exp -ExpectedBranch 'example-1.5' `
+          -ExpectedHeadRepoId 200 -ExpectedBaseRepoId 100 -ExpectedBaseRef 'master' `
+          -ExpectedTitle 'New package: Acme.Lag version 1.1' -Identifier 'Acme.Lag' -Version '1.1' `
+          -PreviousHeadSha $Prev -RetryDelaysMs @(0, 0, 0)
+      }
+    } | Should -Throw '*head or coordinates changed before settlement*'
+    $Poll2.Count | Should -Be 3
+
+    # 3. Head moves to an unexpected third SHA on first poll -> breaks immediately without wasting remaining retries
+    $Poll3 = [ordered]@{ Count = 0 }
+    $H3 = New-AuthorTokenHarness -Author 'spectopo'
+    $H3.Publication.PullRequest | Add-Member ScriptMethod GetPullRequest {
+      param($Num)
+      $Poll3.Count++
+      return $ThirdPull
+    }.GetNewClosure() -Force
+    {
+      InModuleScope WinGet.Publication -Parameters @{ Pub = $H3.Publication; Upd = $PrevPull; Prev = $PrevSha; Exp = $NewSha } {
+        param($Pub, $Upd, $Prev, $Exp)
+        Assert-WinGetInPlacePostUpdateLiveHead `
+          -Publication $Pub -UpdatedPull $Upd -PrNumber 42 `
+          -ExpectedHeadSha $Exp -ExpectedBranch 'example-1.5' `
+          -ExpectedHeadRepoId 200 -ExpectedBaseRepoId 100 -ExpectedBaseRef 'master' `
+          -ExpectedTitle 'New package: Acme.Lag version 1.1' -Identifier 'Acme.Lag' -Version '1.1' `
+          -PreviousHeadSha $Prev -RetryDelaysMs @(0, 0, 0)
+      }
+    } | Should -Throw '*head or coordinates changed before settlement*'
+    $Poll3.Count | Should -Be 1
+
+    # 4. Initial response already shows unexpected third SHA -> zero retries, immediate fail-closed throw
+    $Poll4 = [ordered]@{ Count = 0 }
+    $H4 = New-AuthorTokenHarness -Author 'spectopo'
+    $H4.Publication.PullRequest | Add-Member ScriptMethod GetPullRequest {
+      param($Num)
+      $Poll4.Count++
+      return $NewPull
+    }.GetNewClosure() -Force
+    {
+      InModuleScope WinGet.Publication -Parameters @{ Pub = $H4.Publication; Upd = $ThirdPull; Prev = $PrevSha; Exp = $NewSha } {
+        param($Pub, $Upd, $Prev, $Exp)
+        Assert-WinGetInPlacePostUpdateLiveHead `
+          -Publication $Pub -UpdatedPull $Upd -PrNumber 42 `
+          -ExpectedHeadSha $Exp -ExpectedBranch 'example-1.5' `
+          -ExpectedHeadRepoId 200 -ExpectedBaseRepoId 100 -ExpectedBaseRef 'master' `
+          -ExpectedTitle 'New package: Acme.Lag version 1.1' -Identifier 'Acme.Lag' -Version '1.1' `
+          -PreviousHeadSha $Prev -RetryDelaysMs @(0, 0, 0)
+      }
+    } | Should -Throw '*head or coordinates changed before settlement*'
+    $Poll4.Count | Should -Be 0
+
+    # 5. End-to-end Path 1 (fresh Invoke-WinGetManifestPublication) and Path 2 (Resume-DumplingsTaskPublicationPlan) pass PreviousHeadSha and settle after stale PATCH response
+    $Global:DumplingsPreference = @{ EnableWrite = $true; EnableSubmit = $true; Dry = $false }
+    $Global:DumplingsSecret = [ordered]@{}
+    $SavedRetryDelays = InModuleScope WinGet.Publication { $Script:InPlaceLiveHeadRetryDelaysMs }
+    InModuleScope WinGet.Publication { $Script:InPlaceLiveHeadRetryDelaysMs = @(0, 0, 0) }
+    try {
+      # 5a. Fresh Path 1: SetPullRequestTitle returns stale pre-commit SHA ('b'*40), GetPullRequest converges to committed SHA ('c'*40) on poll 2
+      $FreshStaleTitle = 'New package: Example.Package version 2.0'
+      $FreshStalePull = New-AuthorTokenPullRequest -Author 'spectopo' -Number 42 -Title $FreshStaleTitle -HeadSha ('b' * 40)
+      $FreshSyncedPull = New-AuthorTokenPullRequest -Author 'spectopo' -Number 42 -Title $FreshStaleTitle -HeadSha ('c' * 40)
+      $FreshPoll = [ordered]@{ PostPatchPolls = 0; Patched = $false }
+      $HFresh = New-AuthorTokenHarness -Author 'spectopo' -OnSetTitleDefault {
+        param($N, $T)
+        $FreshPoll.Patched = $true
+        return $FreshStalePull
+      }.GetNewClosure()
+      $HFresh.Repo.Pull.head.sha = ('b' * 40)
+      $HFresh.Reference.HeadSha = ('b' * 40)
+      $HFresh.Publication.PullRequest | Add-Member ScriptMethod GetPullRequest {
+        param($Num)
+        if (-not $FreshPoll.Patched) { return $this.Pull }
+        $FreshPoll.PostPatchPolls++
+        if ($FreshPoll.PostPatchPolls -lt 2) { return $FreshStalePull }
+        return $FreshSyncedPull
+      }.GetNewClosure() -Force
+      $Script:SavedData = [ordered]@{}
+      Mock -ModuleName WinGet.Publication Get-DumplingsTaskData { $Script:SavedData }
+      Mock -ModuleName WinGet.Publication Save-DumplingsTaskData { }
+      $Script:ActiveRef = $HFresh.Reference
+      Mock -ModuleName WinGet.Publication Find-WinGetPublicationReference { $Script:ActiveRef }
+      $FreshRec = Invoke-WinGetManifestPublication -Publication $HFresh.Publication -Task $HFresh.Task
+      $FreshRec.Status | Should -BeExactly 'UpdatedPullRequest'
+      $FreshRec.Commit | Should -BeExactly ('c' * 40)
+      $FreshPoll.PostPatchPolls | Should -Be 2
+
+      # 5b. Resume Path 2: Prepared InPlaceUpdate commits during resume, PATCH returns stale OriginalHeadSha ('b'*40), GetPullRequest converges to committed SHA ('c'*40) on poll 2
+      $ResStaleTitle = 'New package: Acme.ResLag version 1.1'
+      $ResStalePull = New-AuthorTokenPullRequest -Author 'spectopo' -Number 42 -Title $ResStaleTitle -HeadSha ('b' * 40)
+      $ResSyncedPull = New-AuthorTokenPullRequest -Author 'spectopo' -Number 42 -Title $ResStaleTitle -HeadSha ('c' * 40)
+      $ResPoll = [ordered]@{ PostPatchPolls = 0; Patched = $false }
+      $HRes = New-AuthorTokenHarness -Author 'spectopo' -OnSetTitleDefault {
+        param($N, $T)
+        $ResPoll.Patched = $true
+        return $ResStalePull
+      }.GetNewClosure()
+      $HRes.Repo.Pull.head.sha = ('b' * 40)
+      $HRes.Repo.Pull.title = 'New package: Acme.ResLag version 1.0'
+      $HRes.Publication.PullRequest | Add-Member ScriptMethod GetPullRequest {
+        param($Num)
+        if (-not $ResPoll.Patched) { return $this.Pull }
+        $ResPoll.PostPatchPolls++
+        if ($ResPoll.PostPatchPolls -lt 2) { return $ResStalePull }
+        return $ResSyncedPull
+      }.GetNewClosure() -Force
+      $HRes.Publication | Add-Member NoteProperty Descriptor @{ Kind = 'GitHub'; Owner = 'SpecterShell'; Repository = 'winget-pkgs'; Ref = 'master'; ManifestPath = 'manifests' } -Force
+      $BindingRes = Get-WinGetPublicationBinding -Publication $HRes.Publication
+      $AddRes = [ordered]@{ 'manifests/a/Acme/ResLag/1.1/Acme.ResLag.yaml' = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("PackageIdentifier: Acme.ResLag`n")) }
+      $Script:SavedData = [ordered]@{
+        PendingPublicationPlans = [ordered]@{
+          'res-lag-1111' = [ordered]@{
+            PlanKey = 'res-lag-1111'; SnapshotId = 3; PackageIdentifier = 'Acme.ResLag'; PackageVersion = '1.1'; SourceVersion = '1.1'; TargetBinding = $BindingRes
+            Actions = @([ordered]@{ ActionIndex = 0; Kind = 'InPlaceUpdate'; Shape = 'Add'; TargetVersion = '1.1'; PullRequestNumber = 42; Branch = 'example-1.5'; OriginalHeadSha = ('b' * 40); BaseSha = ('b' * 40); ExpectedTitle = $ResStaleTitle; Deletions = @(); AdditionsBase64 = $AddRes; PlanHash = ('1' * 64); ContentHash = ('2' * 64); Status = 'Prepared'; Commit = $null; ReferencePolicy = 'PendingPackage' })
+          }
+        }
+      }
+      $HRes.Task | Add-Member NoteProperty Services @{ publish = @($HRes.Publication) } -Force
+      $HRes.Task | Add-Member NoteProperty PublicationResults ([Collections.Generic.List[object]]::new()) -Force
+      Resume-DumplingsTaskPublicationPlan -Context $HRes.Task
+      $HRes.Task.PublicationResults.Count | Should -Be 1
+      $HRes.Task.PublicationResults[0].Status | Should -BeExactly 'UpdatedPullRequest'
+      $HRes.Task.PublicationResults[0].Commit | Should -BeExactly ('c' * 40)
+      $ResPoll.PostPatchPolls | Should -Be 2
+      $Script:SavedData.Contains('PendingPublicationPlans') | Should -BeFalse
+    } finally {
+      InModuleScope WinGet.Publication -Parameters @{ Saved = $SavedRetryDelays } {
+        param($Saved)
+        $Script:InPlaceLiveHeadRetryDelaysMs = $Saved
+      }
+    }
+  }
 }

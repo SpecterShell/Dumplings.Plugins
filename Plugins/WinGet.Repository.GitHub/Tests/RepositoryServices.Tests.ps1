@@ -1191,4 +1191,52 @@ Describe 'Phase 5 repository SyncUpstream, Local staleness, and ReadChain trace'
       $Jobs | Remove-Job -Force
     }
   }
+
+  It 'distinguishes merge-upstream merge_type values (fast-forward -> Synced, merge -> Merged, none -> Unchanged, unknown -> SyncFork fallback)' {
+    Mock -ModuleName Network.GitHub Initialize-GitHubApiRequest { throw 'Real GitHub transport is disabled in repository tests.' }
+    foreach ($Case in @(
+        @{ MergeType = 'fast-forward'; Expected = 'Synced'; ExpectedPatches = 0 }
+        @{ MergeType = 'merge'; Expected = 'Merged'; ExpectedPatches = 0 }
+        @{ MergeType = 'none'; Expected = 'Unchanged'; ExpectedPatches = 0 }
+        @{ MergeType = 'unexpected'; Expected = 'Updated'; ExpectedPatches = 1 }
+      )) {
+      $Script:MergeTypeVal = $Case.MergeType
+      $Script:MergeCallsCount = 0
+      $Script:PatchCallsCount = 0
+      Mock Invoke-GitHubApi {
+        param($Uri, $Method, $Token, $Body, $MaximumRetryCount)
+        if ($Method -eq 'Get' -and $Uri -eq 'https://api.github.com/repos/fork/pkgs') {
+          return [pscustomobject]@{ id = 101; full_name = 'fork/pkgs'; fork = $true; parent = [pscustomobject]@{ id = 202; full_name = 'microsoft/winget-pkgs'; default_branch = 'master'; owner = [pscustomobject]@{ login = 'microsoft' } } }
+        }
+        if ($Method -eq 'Get' -and $Uri -eq 'https://api.github.com/repos/fork/pkgs/git/ref/heads/master') {
+          return [pscustomobject]@{ ref = 'refs/heads/master'; object = [pscustomobject]@{ type = 'commit'; sha = ('2' * 40) } }
+        }
+        if ($Method -eq 'Post' -and $Uri -eq 'https://api.github.com/repos/fork/pkgs/merge-upstream') {
+          $Script:MergeCallsCount++
+          return [pscustomobject]@{ base_branch = 'microsoft:master'; merge_type = $Script:MergeTypeVal }
+        }
+        if ($Method -eq 'Patch' -and $Uri -eq 'https://api.github.com/repos/fork/pkgs/git/refs/heads/master') {
+          $Script:PatchCallsCount++
+          return [pscustomobject]@{ object = [pscustomobject]@{ sha = $Body.sha } }
+        }
+        throw "Unexpected API call: $Method $Uri"
+      }
+      $Cred = [pscustomobject]@{}
+      $Cred | Add-Member ScriptMethod GetToken { ConvertTo-SecureString 'tok' -AsPlainText -Force }
+      $Attempts = [Collections.Concurrent.ConcurrentDictionary[string, object]]::new([StringComparer]::Ordinal)
+      $Client = InModuleScope WinGet.Repository.GitHub -Parameters @{ C = $Cred; A = $Attempts } {
+        param($C, $A)
+        [WinGetGitHubRepositoryClient]::new(@{ Owner = 'fork'; Repository = 'pkgs'; Ref = 'master'; ManifestPath = 'manifests'; SyncUpstream = $true }, $C, $A)
+      }
+      try {
+        $Upstream = @{ Kind = 'GitHub'; RepositoryId = 202; Owner = 'microsoft'; Repository = 'winget-pkgs'; Ref = 'master'; ManifestPath = 'manifests' }
+        $Client.FastForward('master', $Upstream, ('4' * 40), 'master') | Should -BeExactly $Case.Expected
+        $Client.FastForward('master', $Upstream, ('4' * 40), 'master') | Should -BeExactly $Case.Expected
+        $Script:MergeCallsCount | Should -Be 1
+        $Script:PatchCallsCount | Should -Be $Case.ExpectedPatches
+      } finally {
+        $Client.Dispose()
+      }
+    }
+  }
 }
