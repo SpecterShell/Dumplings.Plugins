@@ -86,16 +86,15 @@ function Protect-DumplingsStatusText {
     }
   }
 
-  # Well-known token and header shapes with token-family-specific boundaries
+  # Well-known token, URL credential, and key-value patterns (preserving already-redacted placeholders)
+  $Sanitized = [regex]::Replace($Sanitized, '(?i)\b(Authorization\s*[:=]\s*(?:Bearer|Basic|Token)\s+)(?!<redacted>|\[REDACTED\])(?:"[^"]*"|''[^'']*''|[^\s,;''"&)}\]]+)', '$1<redacted>')
+  $Sanitized = [regex]::Replace($Sanitized, '(?i)(https?://)([^/\s@]+)@', '$1<redacted>@')
+  $Sanitized = [regex]::Replace($Sanitized, '(?i)([?&](?:access_token|refresh_token|id_token|token|sig|signature|key|apikey|api_key|secret|auth|auth_token|password|client_secret|private_token|session|session_id|sas|sv|se|sp|sr|x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|x-goog-credential|x-goog-security-token)=)(?!<redacted>|\[REDACTED\])[^&#\s"'')\]}]+', '$1<redacted>')
+  $Sanitized = [regex]::Replace($Sanitized, '(?i)\b((?:password|passwd|pwd|secret|client_secret|token|access_token|refresh_token|id_token|auth_token|private_token|api_key|apikey|authorization)\s*[:=]\s*)(?!<redacted>|\[REDACTED\]|(?:Bearer|Basic|Token)\s+(?:<redacted>|\[REDACTED\]))(?:"[^"]*"|''[^'']*''|[^\s,;''"&)}\]]+)', '$1<redacted>')
   $Sanitized = [regex]::Replace($Sanitized, '(?<![A-Za-z0-9])bot\d+:[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])', 'bot<redacted>')
   $Sanitized = [regex]::Replace($Sanitized, '(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,})(?![A-Za-z0-9_])', '<redacted>')
   $Sanitized = [regex]::Replace($Sanitized, '(?<![A-Za-z0-9])syt_[A-Za-z0-9_=-]{16,}(?![A-Za-z0-9_=-])', '<redacted>')
-  $Sanitized = [regex]::Replace($Sanitized, '(?i)\b(Authorization\s*:\s*(?:Bearer|Basic|Token)\s+)\S+', '$1<redacted>')
-  $Sanitized = [regex]::Replace($Sanitized, '(?i)\b((?:Bearer|Token)\s+)[A-Za-z0-9._~+/=-]{8,}', '$1<redacted>')
-  # Credentials embedded in URL userinfo (https://user:pass@host, https://:pass@host, https://token:@host, https://token@host)
-  $Sanitized = [regex]::Replace($Sanitized, '(?i)(https?://)([^/\s@]+)@', '$1<redacted>@')
-  # Sensitive query parameters in signed/authenticated URLs
-  $Sanitized = [regex]::Replace($Sanitized, '(?i)([?&](?:access_token|token|sig|signature|key|apikey|api_key|secret|auth|auth_token|password|client_secret|private_token|session|session_id|sas|sv|se|sp|sr|x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|x-goog-credential|x-goog-security-token)=)[^&#\s"'')\]}]+', '$1<redacted>')
+  $Sanitized = [regex]::Replace($Sanitized, '(?i)\b((?:Bearer|Basic|Token)\s+)(?![:=]|<redacted>|\[REDACTED\])(?:"[^"]*"|''[^'']*''|[^\s,;''"&)}\]]+)', '$1<redacted>')
 
   if ($MaximumLength -gt 0 -and $Sanitized.Length -gt $MaximumLength) {
     $Sanitized = $Sanitized.Substring(0, $MaximumLength) + '...[truncated]'
@@ -272,7 +271,7 @@ details.error summary { color: #cf222e; opacity: 1; }
     var visible = 0;
     for (var i = 0; i < currentRows.length; i++) {
       var row = currentRows[i];
-      var match = (!state || row.getAttribute('data-state') === state) && (!text || row.getAttribute('data-search').indexOf(text) !== -1);
+      var match = (!state || (state === '__PendingPublication' ? (row.getAttribute('data-pending-pub') === '1') : row.getAttribute('data-state') === state)) && (!text || row.getAttribute('data-search').indexOf(text) !== -1);
       row.style.display = match ? '' : 'none';
       if (match) { visible++; }
     }
@@ -370,6 +369,16 @@ details.error summary { color: #cf222e; opacity: 1; }
       option.value = state;
       stateSelect.appendChild(option);
     });
+    if ((sum.pendingPublication || 0) > 0) {
+      var ppLabel = sum.pendingPublication + ' pending pub';
+      if ((sum.pendingPublicationPlans || 0) > sum.pendingPublication) {
+        ppLabel += ' (' + sum.pendingPublicationPlans + ' plans)';
+      }
+      summary.appendChild(el('li', 'badge state-Blocked', ppLabel));
+      var ppOpt = el('option', null, 'Pending Publication (' + sum.pendingPublication + ')');
+      ppOpt.value = '__PendingPublication';
+      stateSelect.appendChild(ppOpt);
+    }
     stateSelect.value = previousState;
     if (stateSelect.value !== previousState) { stateSelect.value = ''; }
   }
@@ -385,7 +394,8 @@ details.error summary { color: #cf222e; opacity: 1; }
     tasks.forEach(function (task) {
       var row = document.createElement('tr');
       row.setAttribute('data-state', task.state || '');
-      row.setAttribute('data-search', ((task.name || '') + ' ' + (task.identifier || '') + ' ' + (task.version || '') + ' ' + (task.errorCategory || '')).toLowerCase());
+      row.setAttribute('data-pending-pub', (task.pendingPublicationCount || 0) > 0 ? '1' : '0');
+      row.setAttribute('data-search', ((task.name || '') + ' ' + (task.identifier || '') + ' ' + (task.version || '') + ' ' + (task.errorCategory || '') + ((task.pendingPublicationCount || 0) > 0 ? ' pending-publication' : '')).toLowerCase());
 
       var nameCell = el('td', 'name');
       if (linkBase) {
@@ -414,6 +424,10 @@ details.error summary { color: #cf222e; opacity: 1; }
       });
       if (task.errorCategory) {
         flagsCell.appendChild(el('span', 'flag', 'cat:' + task.errorCategory));
+      }
+      if ((task.pendingPublicationCount || 0) > 0) {
+        flagsCell.appendChild(document.createTextNode(' '));
+        flagsCell.appendChild(el('span', 'flag', 'pending-pub:' + task.pendingPublicationCount));
       }
       row.appendChild(flagsCell);
 
@@ -577,18 +591,20 @@ function ConvertTo-SanitizedSummaryMetadata {
     [int]$FallbackTotal
   )
   $Out = [ordered]@{
-    total             = $FallbackTotal
-    succeeded         = 0
-    failed            = 0
-    skipped           = 0
-    blocked           = 0
-    running           = 0
-    pending           = 0
-    updated           = 0
-    failureCategories = [ordered]@{}
+    total                   = $FallbackTotal
+    succeeded               = 0
+    failed                  = 0
+    skipped                 = 0
+    blocked                 = 0
+    running                 = 0
+    pending                 = 0
+    updated                 = 0
+    pendingPublication      = 0
+    pendingPublicationPlans = 0
+    failureCategories       = [ordered]@{}
   }
   if ($RawSummary -isnot [Collections.IDictionary]) { return $Out }
-  foreach ($Field in 'total', 'succeeded', 'failed', 'skipped', 'blocked', 'running', 'pending', 'updated') {
+  foreach ($Field in 'total', 'succeeded', 'failed', 'skipped', 'blocked', 'running', 'pending', 'updated', 'pendingPublication', 'pendingPublicationPlans') {
     if ($RawSummary.Contains($Field) -and $null -ne $RawSummary[$Field]) {
       try {
         $Val = [int]$RawSummary[$Field]
@@ -759,22 +775,79 @@ function Get-StatusNormalizedSnapshot {
     } else {
       $CleanVersion
     }
+    $PendingPubCount = 0
+    if ($TaskObj.Contains('pendingPublicationCount') -and $null -ne $TaskObj['pendingPublicationCount']) {
+      try {
+        $ParsedPpc = [int]$TaskObj['pendingPublicationCount']
+        if ($ParsedPpc -gt 0) { $PendingPubCount = $ParsedPpc }
+      } catch { $PendingPubCount = 0 }
+    }
+    $PendingPubList = [Collections.Generic.List[object]]::new()
+    if ($TaskObj.Contains('pendingPublications') -and $null -ne $TaskObj['pendingPublications']) {
+      $AllowedKinds = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+      foreach ($K in 'InPlaceUpdate', 'BranchAction', 'Commit', 'Remove', 'Unknown') { $AllowedKinds[$K] = $K }
+      $AllowedStatuses = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+      foreach ($S in 'Prepared', 'AwaitingTitle', 'AwaitingPullRequest', 'UpdatedPullRequest', 'Submitted', 'AlreadyPublished', 'Committed', 'Unchanged', 'ExistingPullRequest', 'Failed', 'Unknown') {
+        $AllowedStatuses[$S] = $S
+      }
+      foreach ($PItem in @($TaskObj['pendingPublications'] | Select-Object -First 16)) {
+        if ($PItem -isnot [Collections.IDictionary]) { continue }
+        $RawPk = if ($PItem.Contains('planKey')) { [string]$PItem['planKey'] } else { $null }
+        $CleanPk = if (-not [string]::IsNullOrWhiteSpace($RawPk) -and $RawPk -cmatch '\A[0-9a-fA-F]{6,64}\z') {
+          $RawPk.Substring(0, [Math]::Min(12, $RawPk.Length)).ToLowerInvariant()
+        } else { $null }
+        $SnapVal = $null
+        if ($PItem.Contains('snapshotId') -and $null -ne $PItem['snapshotId']) {
+          [long]$ParsedSnap = 0L
+          if ([long]::TryParse([string]$PItem['snapshotId'], [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$ParsedSnap) -and $ParsedSnap -gt 0) {
+            $SnapVal = $ParsedSnap
+          }
+        }
+        $PrVal = $null
+        if ($PItem.Contains('pullRequestNumber') -and $null -ne $PItem['pullRequestNumber']) {
+          [int]$ParsedPr = 0
+          if ([int]::TryParse([string]$PItem['pullRequestNumber'], [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$ParsedPr) -and $ParsedPr -gt 0) {
+            $PrVal = $ParsedPr
+          }
+        }
+        $RawKind = if ($PItem.Contains('kind')) { [string]$PItem['kind'] } else { '' }
+        [string]$CleanKind = $null
+        if (-not $AllowedKinds.TryGetValue($RawKind, [ref]$CleanKind)) { $CleanKind = 'Unknown' }
+        $RawSt = if ($PItem.Contains('status')) { [string]$PItem['status'] } else { '' }
+        [string]$CleanSt = $null
+        if (-not $AllowedStatuses.TryGetValue($RawSt, [ref]$CleanSt)) { $CleanSt = 'Unknown' }
+        $PendingPubList.Add([ordered]@{
+            planKey           = $CleanPk
+            packageIdentifier = ConvertTo-SanitizedStatusScalar -Value ($PItem.Contains('packageIdentifier') ? $PItem['packageIdentifier'] : $null) -MaximumLength 256
+            version           = ConvertTo-SanitizedStatusScalar -Value ($PItem.Contains('version') ? $PItem['version'] : $null) -MaximumLength 256
+            snapshotId        = $SnapVal
+            kind              = $CleanKind
+            status            = $CleanSt
+            pullRequestNumber = $PrVal
+          })
+      }
+    }
+    if ($PendingPubList.Count -gt $PendingPubCount) { $PendingPubCount = $PendingPubList.Count }
+    [object[]]$PendingPubArr = $PendingPubList.ToArray()
+
     $Tasks.Add([ordered]@{
-        name             = $TaskName
-        state            = (ConvertTo-SanitizedStatusScalar -Value $TaskObj['state'] -MaximumLength 64) ?? ''
-        identifier       = ConvertTo-SanitizedStatusScalar -Value $TaskObj['identifier'] -MaximumLength 256
-        version          = $CleanVersion
-        realVersion      = $CleanRealVersion
-        packageVersion   = $CleanPackageVersion
-        statuses         = $Statuses
-        logs             = $SanitizedLogs
-        error            = $SanitizedError
-        errorCategory    = ConvertTo-SanitizedStatusScalar -Value $TaskObj['errorCategory'] -MaximumLength 64
-        worker           = ConvertTo-SanitizedStatusScalar -Value $TaskObj['worker'] -MaximumLength 128
-        durationSeconds  = $DurationVal
-        updated          = $UpdatedVal
-        submitted        = $SubmittedVal
-        submissionStatus = ConvertTo-SanitizedStatusScalar -Value $TaskObj['submissionStatus'] -MaximumLength 128
+        name                    = $TaskName
+        state                   = (ConvertTo-SanitizedStatusScalar -Value $TaskObj['state'] -MaximumLength 64) ?? ''
+        identifier              = ConvertTo-SanitizedStatusScalar -Value $TaskObj['identifier'] -MaximumLength 256
+        version                 = $CleanVersion
+        realVersion             = $CleanRealVersion
+        packageVersion          = $CleanPackageVersion
+        statuses                = $Statuses
+        logs                    = $SanitizedLogs
+        error                   = $SanitizedError
+        errorCategory           = ConvertTo-SanitizedStatusScalar -Value $TaskObj['errorCategory'] -MaximumLength 64
+        worker                  = ConvertTo-SanitizedStatusScalar -Value $TaskObj['worker'] -MaximumLength 128
+        durationSeconds         = $DurationVal
+        updated                 = $UpdatedVal
+        submitted               = $SubmittedVal
+        submissionStatus        = ConvertTo-SanitizedStatusScalar -Value $TaskObj['submissionStatus'] -MaximumLength 128
+        pendingPublicationCount = $PendingPubCount
+        pendingPublications     = $PendingPubArr
       })
   }
 
@@ -832,8 +905,10 @@ function ConvertTo-CompactedStatusSnapshot {
   foreach ($Task in @($Payload['tasks'])) {
     if ($Task -isnot [Collections.IDictionary]) { continue }
     $TaskUpdated = $Task.Contains('updated') -and ($Task['updated'] -is [bool]) -and $Task['updated']
+    $TaskPendingPubCount = if ($Task.Contains('pendingPublicationCount') -and $null -ne $Task['pendingPublicationCount']) { [int]$Task['pendingPublicationCount'] } else { 0 }
     $IsCleanSucceeded = ([string]$Task['state'] -ceq 'Succeeded') -and
       (-not $TaskUpdated) -and
+      ($TaskPendingPubCount -eq 0) -and
       (@($Task['statuses']).Count -eq 0) -and
       [string]::IsNullOrWhiteSpace([string]$Task['error'])
     if ($IsCleanSucceeded) {

@@ -18,11 +18,27 @@ BeforeAll {
     $Service | Add-Member ScriptMethod ReadPullRequestManifests { param($Number, $Id, $Version) if ($this.FailCompare) { throw 'content API unavailable' }; @{ Status = 'Found'; Documents = @{ Version = 'new'; Installer = 'installer'; Locale = @{ 'en-US' = 'locale' } }; Provenance = @{ HeadSha = ('b' * 40) } } }
     $Service | Add-Member ScriptMethod ReadVersionFiles { param($Id, $Version, $Sha) if ($this.FailRemoval) { throw 'removal API unavailable' }; @("manifests/e/Example/Package/$Version/Example.Package.yaml", "manifests/e/Example/Package/$Version/Example.Package.installer.yaml", "manifests/e/Example/Package/$Version/Example.Package.locale.en-US.yaml") }
     $Service | Add-Member ScriptMethod CreateBranch { param($Branch, $Sha) $this.Calls.Add(@{ Kind = 'branch'; Branch = $Branch }) }
-    $Service | Add-Member ScriptMethod Commit { param($Branch, $Sha, $Changes) $this.Calls.Add(@{ Kind = 'commit'; Branch = $Branch; Expected = $Sha; Changes = $Changes }); $this.Plans[$Branch] = Copy-Object $Changes; if ($this.Unchanged) { return $Sha }; 'c' * 40 }
+    $Service | Add-Member ScriptMethod Commit {
+      param($Branch, $Sha, $Changes)
+      $this.Calls.Add(@{ Kind = 'commit'; Branch = $Branch; Expected = $Sha; Changes = $Changes })
+      $this.Plans[$Branch] = Copy-Object $Changes
+      if ($this.Unchanged) { return $Sha }
+      $NewSha = 'c' * 40
+      foreach ($P in @($this.Pulls)) {
+        if ($null -ne $P -and $P.head -and $P.head.ref -ceq $Branch) { $P.head.sha = $NewSha }
+      }
+      return $NewSha
+    }
     $Service | Add-Member ScriptMethod GetPlanCommit { param($Branch, $Changes) $this.Calls.Add(@{ Kind = 'recover' }); if (!(Test-ObjectValueEqual $this.Plans[$Branch] $Changes)) { throw 'different full delta' }; 'c' * 40 }
     $Service | Add-Member ScriptMethod OpenPullRequest { param($Plan) $this.Calls.Add(@{ Kind = 'pr' }); if ($this.FailPr) { throw 'lost PR response' }; @{ number = 99; html_url = 'https://github.com/upstream/packages/pull/99'; merged = $false } }
     $Service | Add-Member ScriptMethod ClosePullRequest { param($Number) $this.Calls.Add(@{ Kind = 'close'; Number = $Number }) }
-    $Service | Add-Member ScriptMethod SetPullRequestTitle { param($Number, $Title) $this.Calls.Add(@{ Kind = 'title'; Number = $Number }) }
+    $Service | Add-Member ScriptMethod SetPullRequestTitle {
+      param($Number, $Title)
+      $this.Calls.Add(@{ Kind = 'title'; Number = $Number })
+      foreach ($P in @($this.Pulls)) {
+        if ($null -ne $P -and $P.number -eq $Number) { $P['title'] = $Title }
+      }
+    }
     return $Service
   }
   function New-PolicyPullRequest {

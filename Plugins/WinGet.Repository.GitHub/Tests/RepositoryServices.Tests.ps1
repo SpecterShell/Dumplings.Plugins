@@ -83,7 +83,8 @@ ManifestVersion: 1.12.0
     $Script:Server = @{
       RemoteDocuments = New-BackendManifest '2.0'; LocalDocuments = New-BackendManifest '2.0' 'Local draft'
       Truncated = $false; MissingPackage = $false; LongerOnly = $false; MissingManifestRoot = $false
-      BadRef = $false; BadPackageTree = $false; PatchStatus = 0; PatchError = ''; Posts = 0
+      BadRef = $false; BadPackageTree = $false; PatchStatus = 0; PatchError = ''; PatchGitHubError = $null; PatchException = $null; Posts = 0
+      MergeUpstreamResponse = $null; MergeUpstreamException = $null
       BranchExists = $false; UnexpectedChange = $false; RefMoved = $false
       RefPostStatus = 0; RefPostError = ''; RefReadError = $false
       WriterMetadata = @{
@@ -120,8 +121,18 @@ ManifestVersion: 1.12.0
         if ($S.RefReadError) { throw (New-BackendHttpException 422 'Object does not exist') }
         return @{ ref = "refs/heads/$(([uri]$Uri).AbsolutePath.Split('/')[-1])"; object = @{ sha = $Head; type = 'commit' } }
       }
+      if ($Method -eq 'Post' -and $Uri -ceq "$Prefix/merge-upstream") {
+        if ($null -ne $S.MergeUpstreamException) { throw $S.MergeUpstreamException }
+        if ($null -ne $S.MergeUpstreamResponse) { return $S.MergeUpstreamResponse }
+        return @{ base_branch = 'upstream-owner:main'; merge_type = 'fast-forward' }
+      }
       if ($Method -eq 'Patch' -and $Uri -like "$Prefix/git/refs/heads/*") {
-        if ($S.PatchStatus) { throw (New-BackendHttpException $S.PatchStatus $S.PatchError) }
+        if ($null -ne $S.PatchException) { throw $S.PatchException }
+        if ($S.PatchStatus -or $null -ne $S.PatchGitHubError) {
+          $Ex = if ($S.PatchStatus) { New-BackendHttpException $S.PatchStatus $S.PatchError } else { [InvalidOperationException]::new([string]$S.PatchError) }
+          if ($null -ne $S.PatchGitHubError) { $Ex.Data['GitHubError'] = $S.PatchGitHubError }
+          throw $Ex
+        }
         return @{ object = @{ sha = $Body.sha } }
       }
       if ($Uri -ceq "$Prefix/git/refs" -and $Method -eq 'Post') {
@@ -595,12 +606,135 @@ ManifestVersion: 1.12.0
     }
   }
 
-  It 'does not suppress a generic synchronization 404 or attempt the update again' {
+  It 'skips a generic 404 fork synchronization refusal once across clients without poisoning publication' {
     $Script:Server.PatchStatus = 404
     $Script:Server.PatchError = 'Not Found'
-    { $Script:Writer.FastForward('main', $Script:Upstream, ('1' * 40)) } | Should -Throw '*Not Found*'
-    { $Script:Writer.FastForward('main', $Script:Upstream, ('1' * 40)) } | Should -Throw '*Not Found*'
+    $Script:Writer.FastForward('main', $Script:Upstream, ('1' * 40)) | Should -Be 'Skipped'
+    $Script:Writer.FastForward('main', $Script:Upstream, ('3' * 40)) | Should -Be 'Skipped'
     Should -Invoke Invoke-GitHubApi -Times 1 -Exactly -ParameterFilter { $Method -eq 'Patch' }
+  }
+
+  It 'skips a non-rate-limit 403 or recognized sync-specific 422 refusal once without throwing' {
+    $Script:Server.PatchStatus = 403
+    $Script:Server.PatchError = 'Resource not accessible by integration'
+    $Script:Writer.FastForward('main', $Script:Upstream, ('1' * 40)) | Should -Be 'Skipped'
+    $Script:Writer.FastForward('main', $Script:Upstream, ('3' * 40)) | Should -Be 'Skipped'
+    Should -Invoke Invoke-GitHubApi -Times 1 -Exactly -ParameterFilter { $Method -eq 'Patch' }
+  }
+
+  It 'skips a recognized non-fast-forward 422 refusal once without throwing' {
+    $Script:Server.PatchStatus = 422
+    $Script:Server.PatchError = 'Update is not a fast forward'
+    $Script:Writer.FastForward('main', $Script:Upstream, ('1' * 40)) | Should -Be 'Skipped'
+    $Script:Writer.FastForward('main', $Script:Upstream, ('3' * 40)) | Should -Be 'Skipped'
+    Should -Invoke Invoke-GitHubApi -Times 1 -Exactly -ParameterFilter { $Method -eq 'Patch' }
+  }
+
+  It 'propagates 401, 429, rate-limited 403, real cancellation (including requested-token TaskCanceledException), and ambiguous 422 (including branch named workflow) without permanently poisoning later attempts' {
+    $CanceledCts = [Threading.CancellationTokenSource]::new()
+    $CanceledCts.Cancel()
+    $RequestedCancelEx = [Threading.Tasks.TaskCanceledException]::new('Caller canceled request', $null, $CanceledCts.Token)
+    $GenericDictMeta = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+    $GenericDictMeta['StatusCode'] = 403
+    $GenericDictMeta['IsRateLimited'] = $true
+    $GenericDictMeta['IsSecondaryRateLimit'] = $true
+    $HttpMod = Get-Module Http | Select-Object -First 1
+    if ($null -eq $HttpMod) {
+      $HttpMod = Import-Module (Join-Path $PSScriptRoot '../../../Network.Http/Libraries/Networking/Http.psm1') -PassThru -ErrorAction Stop
+    }
+    & $HttpMod { Import-NetworkHttpAssembly }
+    $CooldownEx = [Dumplings.Networking.NetworkRateLimitException]::new(
+      'Network rate-limit cooldown (300s remaining on bucket ''github:api'') exceeds configured wait limit.',
+      $null, $null, 300, $null, $null, 'github:api', $false, $true, 'CooldownExceededWaitCap'
+    )
+    $Cases = @(
+      @{ Label = 'http-401'; Branch = 'main'; Status = 401; Message = 'Bad credentials'; Meta = $null; Ex = $null; ExpectedType = [Net.Http.HttpRequestException]; ExpectedExact = 'Bad credentials' }
+      @{ Label = 'http-429'; Branch = 'main'; Status = 429; Message = 'Too Many Requests'; Meta = @{ StatusCode = 429; IsRateLimited = $true }; Ex = $null; ExpectedType = [Net.Http.HttpRequestException]; ExpectedExact = 'Too Many Requests' }
+      @{ Label = 'rate-limited-403-generic-dict-meta'; Branch = 'main'; Status = 403; Message = 'Forbidden'; Meta = $GenericDictMeta; Ex = $null; ExpectedType = [Net.Http.HttpRequestException]; ExpectedExact = 'Forbidden' }
+      @{ Label = 'native-network-cooldown'; Branch = 'main'; Status = 0; Message = 'Network rate-limit cooldown'; Meta = $null; Ex = $CooldownEx; ExpectedType = [Dumplings.Networking.NetworkRateLimitException]; ExpectedExact = 'Network rate-limit cooldown (300s remaining on bucket ''github:api'') exceeds configured wait limit.' }
+      @{ Label = 'ambiguous-422'; Branch = 'main'; Status = 422; Message = 'Validation Failed'; Meta = @{ StatusCode = 422; Message = 'Validation Failed' }; Ex = $null; ExpectedType = [Net.Http.HttpRequestException]; ExpectedExact = 'Validation Failed' }
+      @{ Label = 'ambiguous-422-workflow-branch'; Branch = 'workflow'; Status = 422; Message = 'GitHub API request PATCH https://api.github.com/repos/catalog-owner/catalog/git/refs/heads/workflow failed: HTTP 422 Unprocessable Entity | Validation Failed'; Meta = $null; Ex = $null; ExpectedType = [Net.Http.HttpRequestException]; ExpectedExact = 'GitHub API request PATCH https://api.github.com/repos/catalog-owner/catalog/git/refs/heads/workflow failed: HTTP 422 Unprocessable Entity | Validation Failed' }
+      @{ Label = 'real-cancellation'; Branch = 'main'; Status = 0; Message = 'Operation canceled'; Meta = $null; Ex = [OperationCanceledException]::new('Operation canceled'); ExpectedType = [OperationCanceledException]; ExpectedExact = 'Operation canceled' }
+      @{ Label = 'requested-token-task-canceled'; Branch = 'main'; Status = 0; Message = 'Caller canceled request'; Meta = $null; Ex = $RequestedCancelEx; ExpectedType = [Threading.Tasks.TaskCanceledException]; ExpectedExact = 'Caller canceled request' }
+    )
+    try {
+      foreach ($Case in $Cases) {
+        $Script:Server.PatchStatus = $Case.Status
+        $Script:Server.PatchError = $Case.Message
+        $Script:Server.PatchGitHubError = $Case.Meta
+        $Script:Server.PatchException = $Case.Ex
+        $Caught = $null
+        try {
+          $null = $Script:Writer.FastForward($Case.Branch, $Script:Upstream, ('1' * 40))
+        } catch { $Caught = $_ }
+        $Caught | Should -Not -BeNullOrEmpty -Because $Case.Label
+        $Caught.Exception.Message | Should -BeExactly $Case.ExpectedExact -Because $Case.Label
+        if ($null -ne $Case.ExpectedType) {
+          $Caught.Exception | Should -BeOfType $Case.ExpectedType -Because $Case.Label
+        }
+      }
+      # A subsequent healthy attempt must succeed (previous transient/auth/rate-limit/cancel errors must not poison the cache)
+      $Script:Server.PatchStatus = 0
+      $Script:Server.PatchError = $null
+      $Script:Server.PatchGitHubError = $null
+      $Script:Server.PatchException = $null
+      $Script:Writer.FastForward('main', $Script:Upstream, ('1' * 40)) | Should -Be 'Updated'
+    } finally {
+      $CanceledCts.Dispose()
+    }
+  }
+
+  It 'cools down transient 503, structured GitHubError 503, and real HttpClient.Timeout shape (canceled-token TaskCanceledException wrapping TimeoutException) without blocking pinned branch creation' {
+    # 1. Raw HTTP 503 cools down and avoids second call
+    $Script:Server.PatchStatus = 503
+    $Script:Server.PatchError = 'Service Unavailable'
+    $Script:Writer.FastForward('main', $Script:Upstream, ('1' * 40)) | Should -Be 'Skipped'
+    $Script:Writer.FastForward('main', $Script:Upstream, ('3' * 40)) | Should -Be 'Skipped'
+    Should -Invoke Invoke-GitHubApi -Times 1 -Exactly -ParameterFilter { $Method -eq 'Patch' }
+
+    # 2. Structured GitHubError StatusCode=503 (without Response) cools down cleanly on a different branch
+    $Script:Server.PatchStatus = 0
+    $Script:Server.PatchError = 'GitHub upstream unavailable'
+    $Script:Server.PatchGitHubError = @{ StatusCode = 503; Message = 'Service Unavailable' }
+    $Script:Writer.FastForward('release-a', $Script:Upstream, ('1' * 40)) | Should -Be 'Skipped'
+
+    # 3. Real .NET HttpClient.Timeout shape: outer TaskCanceledException with IsCancellationRequested=True wrapping TimeoutException!
+    $TimeoutCts = [Threading.CancellationTokenSource]::new()
+    $TimeoutCts.Cancel()
+    try {
+      $InnerTimeout = [TimeoutException]::new('The HTTP request timed out.', [Threading.Tasks.TaskCanceledException]::new('Inner cancel', $null, $TimeoutCts.Token))
+      $RealHttpTimeout = [Threading.Tasks.TaskCanceledException]::new('The request was canceled due to the configured HttpClient.Timeout of 100 seconds elapsing.', $InnerTimeout, $TimeoutCts.Token)
+      $Script:Server.PatchGitHubError = $null
+      $Script:Server.PatchException = $RealHttpTimeout
+      $Script:Writer.FastForward('release-b', $Script:Upstream, ('1' * 40)) | Should -Be 'Skipped'
+    } finally {
+      $TimeoutCts.Dispose()
+    }
+  }
+
+  It 'uses writer-first merge-upstream only when parent default_branch matches UpstreamBranch and verifies returned base_branch before caching Synced' {
+    $SyncPlan = $Script:BackendPlan
+    $SyncPlan.Instances['remote'].Config['SyncUpstream'] = $true
+    $SyncRun = . (Join-Path $Core 'Libraries/Import-DumplingsPluginLoadPlan.ps1') -Plan $SyncPlan -PassThru
+    try {
+      $SyncWriter = $SyncRun.Runtime.Registry.Resolve('winget.repository.write', 'remote')
+
+      # 1. Parent default_branch differs from UpstreamBranch ('release/1#1') -> skips merge-upstream and uses pinned non-forced PATCH!
+      $Script:Server.WriterMetadata.parent = @{ id = 19; full_name = 'upstream-owner/catalog'; default_branch = 'main' }
+      $UpstreamAlt = @{ Kind = 'GitHub'; Owner = 'upstream-owner'; Repository = 'catalog'; RepositoryId = 19; Ref = 'release/1#1'; ManifestPath = 'fonts' }
+      $SyncWriter.FastForward('main', $UpstreamAlt, ('1' * 40), 'release/1#1') | Should -Be 'Updated'
+      Should -Invoke Invoke-GitHubApi -Times 0 -Exactly -ParameterFilter { $Method -eq 'Post' -and $Uri -like '*/merge-upstream' }
+      Should -Invoke Invoke-GitHubApi -Times 1 -Exactly -ParameterFilter { $Method -eq 'Patch' -and $Body.force -eq $false }
+
+      # 2. Parent default_branch matches UpstreamBranch ('main'), merge-upstream returns wrong base_branch -> does NOT cache Synced, falls back to PATCH!
+      $Script:Server.MergeUpstreamResponse = @{ base_branch = 'upstream-owner:wrong-branch' }
+      $SyncWriter.FastForward('main', $Script:Upstream, ('1' * 40), 'main') | Should -Be 'Updated'
+      Should -Invoke Invoke-GitHubApi -Times 1 -Exactly -ParameterFilter { $Method -eq 'Post' -and $Uri -like '*/merge-upstream' }
+      Should -Invoke Invoke-GitHubApi -Times 2 -Exactly -ParameterFilter { $Method -eq 'Patch' -and $Body.force -eq $false }
+    } finally {
+      $SyncPlan.Instances['remote'].Config.Remove('SyncUpstream')
+      $SyncRun.Runtime.Dispose()
+    }
   }
 
   It 'makes one non-forced synchronization request across two concurrent worker runspaces' {
@@ -830,6 +964,57 @@ Describe 'Phase 5 repository SyncUpstream, Local staleness, and ReadChain trace'
       } finally {
         $Client.Dispose()
       }
+    }
+  }
+
+  It 'does not repeat POST /merge-upstream on a subsequent read after writer-first merge-upstream times out and falls back to ref sync' {
+    $Cred = [pscustomobject]@{}
+    $Cred | Add-Member ScriptMethod GetToken { ConvertTo-SecureString 'synthetic-token' -AsPlainText -Force }
+    $Attempts = [Collections.Concurrent.ConcurrentDictionary[string, object]]::new([StringComparer]::Ordinal)
+    $Client = & (Get-Module WinGet.Repository.GitHub) { param($c, $a) [WinGetGitHubRepositoryClient]::new(@{ Owner = 'fork'; Repository = 'pkgs'; Ref = 'master'; ManifestPath = 'manifests'; SyncUpstream = $true }, $c, $a) } $Cred $Attempts
+    $Writer = & (Get-Module WinGet.Repository.GitHub) { param($cl) [WinGetGitHubRepositoryWriter]::new($cl) } $Client
+    $Reader = & (Get-Module WinGet.Repository.GitHub) { param($cl) [WinGetGitHubRepositoryReader]::new($cl) } $Client
+    $Script:MergePosts = 0
+    $Script:RefPatches = 0
+    try {
+      Mock -ModuleName Network.GitHub Initialize-GitHubApiRequest { throw 'Real GitHub transport is disabled in repository tests.' }
+      Mock Invoke-GitHubApi {
+        param($Uri, $Method)
+        if ($Method -eq 'Get' -and $Uri -eq 'https://api.github.com/repos/fork/pkgs') {
+          return [pscustomobject]@{ id = 101; full_name = 'fork/pkgs'; fork = $true; parent = [pscustomobject]@{ id = 202; full_name = 'microsoft/winget-pkgs'; default_branch = 'master'; owner = [pscustomobject]@{ login = 'microsoft' } } }
+        }
+        if ($Method -eq 'Post' -and $Uri -eq 'https://api.github.com/repos/fork/pkgs/merge-upstream') {
+          $Script:MergePosts++
+          $InnerTimeout = [TimeoutException]::new('HTTP request timed out')
+          throw [Threading.Tasks.TaskCanceledException]::new('The request was canceled due to the configured HttpClient.Timeout.', $InnerTimeout)
+        }
+        if ($Method -eq 'Patch' -and $Uri -eq 'https://api.github.com/repos/fork/pkgs/git/refs/heads/master') {
+          $Script:RefPatches++
+          return [pscustomobject]@{ ref = 'refs/heads/master'; object = [pscustomobject]@{ sha = ('4' * 40) } }
+        }
+        if ($Method -eq 'Get' -and $Uri -eq 'https://api.github.com/repos/fork/pkgs/git/ref/heads/master') {
+          return [pscustomobject]@{ ref = 'refs/heads/master'; object = [pscustomobject]@{ type = 'commit'; sha = ('4' * 40) } }
+        }
+        if ($Method -eq 'Get' -and $Uri -like 'https://api.github.com/repos/fork/pkgs/commits/*') {
+          return [pscustomobject]@{ sha = ('4' * 40); commit = [pscustomobject]@{ tree = [pscustomobject]@{ sha = ('3' * 40) } } }
+        }
+        if ($Method -eq 'Get' -and $Uri -eq "https://api.github.com/repos/fork/pkgs/git/trees/$('3' * 40)") {
+          return [pscustomobject]@{ truncated = $false; tree = @([pscustomobject]@{ path = 'manifests'; type = 'tree'; sha = ('5' * 40); mode = '040000' }) }
+        }
+        if ($Method -eq 'Get' -and $Uri -like 'https://api.github.com/repos/fork/pkgs/git/trees/*') {
+          return [pscustomobject]@{ truncated = $false; tree = @() }
+        }
+        throw "Unexpected: $Method $Uri"
+      }
+
+      $Upstream = @{ Kind = 'GitHub'; RepositoryId = 202; Owner = 'microsoft'; Repository = 'winget-pkgs'; Ref = 'master'; ManifestPath = 'manifests' }
+      $Writer.FastForward('master', $Upstream, ('4' * 40), 'master') | Should -BeExactly 'Updated'
+      $Res = $Reader.GetVersions('Acme.App', @{ AllowUpstreamSync = $true })
+      $Res.Status | Should -BeExactly 'PackageNotFound'
+      $Script:MergePosts | Should -Be 1 -Because 'reader-first sync must not repeat POST /merge-upstream after writer-first already attempted it'
+      $Script:RefPatches | Should -Be 1
+    } finally {
+      $Client.Dispose()
     }
   }
 

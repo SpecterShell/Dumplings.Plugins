@@ -1,4 +1,4 @@
-﻿#Requires -Version 7.6
+#Requires -Version 7.6
 . (Join-Path $PSScriptRoot '..\Support\TestBootstrap.ps1')
 
 $Script:TaskBaseModulePath = Join-Path $Script:DumplingsModuleRoot 'Plugins\Task.Base\Task.Base.psm1'
@@ -880,5 +880,283 @@ Describe 'Status history merging, compaction, streaks, and sanitization' -Tag Un
     $FutureCurFile = Join-Path $FutureWork 'future-cur.json'
     [IO.File]::WriteAllText($FutureCurFile, ($FutureRun | ConvertTo-Json -Depth 8 -Compress))
     { Merge-DumplingsStatusHistory -CurrentStatusFile $FutureCurFile -HistoryDirectory (Join-Path $FutureWork 'hist') -OutputDirectory $FutureOut -NowUtc $FixedNow } | Should -Throw '*implausible future timestamp*'
+  }
+
+  It 'surfaces pending publications from SavedTaskData, bounds/sanitizes details under MaxRecordBytes, preserves counts across RPC/exit, and retains tasks during compaction' {
+    $Storage = [hashtable]::Synchronized(@{})
+    $OutDir = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+
+    # 1. Task with 17 pending plans in SavedTaskData (must cap details at 16, report exact count 17, prefer SavedTaskData over TaskData, strip non-allowlisted fields, redact secrets)
+    $SavedPlans = [ordered]@{}
+    foreach ($Idx in 1..17) {
+      $Key = ('a' * 10) + $Idx.ToString('x2') + ('0' * 52)
+      $SavedPlans[$Key] = [ordered]@{
+        PlanKey           = $Key
+        SnapshotId        = $Idx
+        PackageIdentifier = if ($Idx -eq 1) { 'Acme.App ghp_1234567890abcdef123456' } else { 'Acme.App' }
+        PackageVersion    = "1.0.$Idx"
+        Actions           = @(
+          [ordered]@{
+            Kind              = if ($Idx -eq 2) { 'WeirdUnknownKind' } else { 'InPlaceUpdate' }
+            Status            = if ($Idx -eq 2) { 'WeirdUnknownStatus' } else { 'Prepared' }
+            PullRequestNumber = 50000 + $Idx
+            AdditionsBase64   = @{ 'secret.yaml' = 'SHOULD_NEVER_APPEAR_IN_STATUS' }
+          }
+        )
+      }
+    }
+    $TaskPending = [pscustomobject]@{
+      Name                = 'Acme.Pending'
+      Config              = [ordered]@{ Type = 'PackageTask'; WinGetIdentifier = 'Acme.App' }
+      CurrentState        = [ordered]@{ Version = '1.0.17' }
+      Status              = [Collections.Generic.List[string]]::new()
+      Logs                = [Collections.Generic.List[string]]::new()
+      SavedTaskData       = [ordered]@{ PendingPublicationPlans = $SavedPlans }
+      TaskData            = [ordered]@{ PendingPublicationPlans = [ordered]@{} }
+      InvocationSucceeded = $true
+      InvocationSkipped   = $false
+    }
+    Register-DumplingsTaskStatus -Storage $Storage -TaskName 'Acme.Pending' -Task $TaskPending -WorkerName 'DumplingsWok1'
+
+    # 2. Clean succeeded task with 0 pending plans
+    $TaskClean = [pscustomobject]@{
+      Name                = 'Acme.Clean'
+      Config              = [ordered]@{ Type = 'PackageTask'; WinGetIdentifier = 'Acme.Clean' }
+      CurrentState        = [ordered]@{ Version = '2.0.0' }
+      Status              = [Collections.Generic.List[string]]::new()
+      Logs                = [Collections.Generic.List[string]]::new()
+      SavedTaskData       = [ordered]@{}
+      InvocationSucceeded = $true
+      InvocationSkipped   = $false
+    }
+    Register-DumplingsTaskStatus -Storage $Storage -TaskName 'Acme.Clean' -Task $TaskClean -WorkerName 'DumplingsWok1'
+
+    # 3. Tight 1024-byte MaxRecordBytes budget: must drop PendingPublications details while preserving PendingPublicationCount and Error
+    $Tight = ConvertTo-NormalizedTaskStatusRecord -Record ([ordered]@{
+        Identifier              = 'Acme.Tight'
+        Error                   = ('E' * 400)
+        PendingPublicationCount = 5
+        PendingPublications     = @(foreach ($j in 1..5) {
+            [ordered]@{
+              planKey = ('b' * 12); packageIdentifier = 'Acme.Tight'; version = "1.0.$j"
+              snapshotId = $j; kind = 'InPlaceUpdate'; status = 'Prepared'; pullRequestNumber = 100 + $j
+            }
+          })
+      }) -MaxRecordBytes 1024
+    $Tight.PendingPublicationCount | Should -Be 5
+    $Tight.PendingPublications.Count | Should -BeLessThan 5
+    $Tight.Error | Should -Not -BeNullOrEmpty
+
+    # 4. RPC + worker exit enrichment must preserve pending publication evidence
+    Set-DumplingsTaskStatusFromRpc -Storage $Storage -TaskName 'Acme.RpcPending' -Record ([ordered]@{
+        Identifier              = 'Acme.RpcPending'
+        PendingPublicationCount = 2
+        PendingPublications     = @([ordered]@{ planKey = 'abcdef123456'; packageIdentifier = 'Acme.RpcPending'; version = '3.0'; snapshotId = 4; kind = 'InPlaceUpdate'; status = 'AwaitingTitle'; pullRequestNumber = 999 })
+      })
+    Register-DumplingsWorkerExitStatus -Storage $Storage -TaskName 'Acme.RpcPending' -WorkerName 'DumplingsProc0' -Outcome 'TimedOut'
+
+    $States = [ordered]@{ 'Acme.Pending' = 'Succeeded'; 'Acme.Clean' = 'Succeeded'; 'Acme.RpcPending' = 'Failed' }
+    $ReportPath = Export-DumplingsTaskStatusReport -TaskStates $States -Storage $Storage -OutputPath $OutDir -StopReason 'Completed'
+    $RawJson = Get-Content -LiteralPath (Join-Path $ReportPath 'status.json') -Raw
+    $RawJson | Should -Not -Match 'SHOULD_NEVER_APPEAR_IN_STATUS|ghp_1234567890abcdef123456'
+    $Json = $RawJson | ConvertFrom-Json -DateKind String
+
+    $Json.summary.pendingPublication | Should -Be 2
+    $Json.summary.pendingPublicationPlans | Should -Be 19
+    $PendEntry = $Json.tasks | Where-Object name -EQ 'Acme.Pending'
+    $PendEntry.pendingPublicationCount | Should -Be 17
+    $PendEntry.pendingPublications.Count | Should -Be 16
+    $PendEntry.pendingPublications[0].packageIdentifier | Should -Match '<redacted>'
+    $PendEntry.pendingPublications[1].kind | Should -BeExactly 'Unknown'
+    $PendEntry.pendingPublications[1].status | Should -BeExactly 'Unknown'
+    $RpcEntry = $Json.tasks | Where-Object name -EQ 'Acme.RpcPending'
+    $RpcEntry.pendingPublicationCount | Should -Be 2
+    $RpcEntry.errorCategory | Should -BeExactly 'timeout'
+
+    # 5. Compaction must NEVER drop a Succeeded task that has pendingPublicationCount > 0!
+    $HistWork = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+    $HistRuns = Join-Path $HistWork 'hist/runs'
+    $PagesOut = Join-Path $HistWork 'out'
+    $null = New-Item -Path $HistRuns -ItemType Directory -Force
+    $OldRunPath = Join-Path $HistRuns '2026-12-15T10-00-00Z_run-700-a1.json'
+    Copy-Item -LiteralPath (Join-Path $ReportPath 'status.json') -Destination $OldRunPath
+    $OldObj = Get-Content -LiteralPath $OldRunPath -Raw | ConvertFrom-Json -AsHashtable
+    $OldObj['runKey'] = '2026-12-15T10-00-00Z_run-700-a1'
+    $OldObj['generatedAt'] = '2026-12-15T10:00:00Z'
+    [IO.File]::WriteAllText($OldRunPath, ($OldObj | ConvertTo-Json -Depth 10 -Compress))
+
+    $NewCurPath = Join-Path $HistWork 'cur.json'
+    $NewCur = [ordered]@{
+      schemaVersion = 2; sanitized = $true; runKey = '2026-12-15T12-00-00Z_run-701-a1'
+      generatedAt = '2026-12-15T12:00:00Z'; stopReason = 'Completed'
+      summary = @{ total = 1; succeeded = 1; failed = 0; pendingPublication = 0; pendingPublicationPlans = 0 }
+      tasks = @(@{ name = 'Acme.Clean'; state = 'Succeeded'; statuses = @(); logs = @(); pendingPublicationCount = 0; pendingPublications = @() })
+    }
+    [IO.File]::WriteAllText($NewCurPath, ($NewCur | ConvertTo-Json -Depth 10 -Compress))
+
+    $null = Merge-DumplingsStatusHistory -CurrentStatusFile $NewCurPath -HistoryDirectory (Join-Path $HistWork 'hist') -OutputDirectory $PagesOut -MaxFullRuns 1 -MaxCompactRuns 5 -NowUtc ([datetimeoffset]::Parse('2026-12-15T13:00:00Z'))
+    $Comp = Get-Content -LiteralPath (Join-Path $PagesOut 'history/runs/2026-12-15T10-00-00Z_run-700-a1.json') -Raw | ConvertFrom-Json -DateKind String
+    $Comp.compacted | Should -BeTrue
+    $Comp.summary.pendingPublication | Should -Be 2
+    $Comp.summary.pendingPublicationPlans | Should -Be 19
+    @($Comp.tasks.name) | Should -Contain 'Acme.Pending'
+    @($Comp.cleanSucceededTasks) | Should -Contain 'Acme.Clean'
+    @($Comp.cleanSucceededTasks) | Should -Not -Contain 'Acme.Pending'
+    $DashHtml = Get-Content -LiteralPath (Join-Path $PagesOut 'index.html') -Raw
+    $DashHtml | Should -Match '__PendingPublication'
+    $DashHtml | Should -Match 'data-pending-pub'
+    $DashHtml | Should -Match 'pending-pub:'
+  }
+
+  It 'serializes pendingPublications as a JSON array for 0, 1, 2, and 17 plans and enforces ordinal allowlists and byte budgets against adversarial zero-width input' {
+    $Storage = [hashtable]::Synchronized(@{})
+    $OutDir = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+
+    foreach ($Spec in @(
+        @{ Name = 'Zero.Pkg'; Count = 0; ExpectedLen = 0 }
+        @{ Name = 'One.Pkg'; Count = 1; ExpectedLen = 1 }
+        @{ Name = 'Two.Pkg'; Count = 2; ExpectedLen = 2 }
+        @{ Name = 'Seventeen.Pkg'; Count = 17; ExpectedLen = 16 }
+      )) {
+      $Plans = [ordered]@{}
+      for ($i = 1; $i -le $Spec.Count; $i++) {
+        $K = ('c' * 10) + $i.ToString('x2') + ('0' * 52)
+        $Plans[$K] = [ordered]@{
+          PlanKey = $K; SnapshotId = $i; PackageIdentifier = $Spec.Name; PackageVersion = "1.0.$i"
+          Actions = @([ordered]@{ Kind = 'InPlaceUpdate'; Status = 'Prepared'; PullRequestNumber = 1000 + $i })
+        }
+      }
+      $T = [pscustomobject]@{
+        Name = $Spec.Name; Config = [ordered]@{ Type = 'PackageTask'; WinGetIdentifier = $Spec.Name }
+        CurrentState = [ordered]@{ Version = '1.0.0' }; Status = [Collections.Generic.List[string]]::new()
+        Logs = [Collections.Generic.List[string]]::new(); SavedTaskData = [ordered]@{ PendingPublicationPlans = $Plans }
+        InvocationSucceeded = $true; InvocationSkipped = $false
+      }
+      Register-DumplingsTaskStatus -Storage $Storage -TaskName $Spec.Name -Task $T -WorkerName 'DumplingsWok1'
+    }
+
+    $States = [ordered]@{ 'Zero.Pkg' = 'Succeeded'; 'One.Pkg' = 'Succeeded'; 'Two.Pkg' = 'Succeeded'; 'Seventeen.Pkg' = 'Succeeded' }
+    $ReportPath = Export-DumplingsTaskStatusReport -TaskStates $States -Storage $Storage -OutputPath $OutDir -StopReason 'Completed'
+    $RawJson = Get-Content -LiteralPath (Join-Path $ReportPath 'status.json') -Raw
+    $Doc = [Text.Json.JsonDocument]::Parse($RawJson)
+    try {
+      $ByName = @{}
+      foreach ($Elem in $Doc.RootElement.GetProperty('tasks').EnumerateArray()) {
+        $ByName[$Elem.GetProperty('name').GetString()] = $Elem
+      }
+      foreach ($Spec in @(
+          @{ Name = 'Zero.Pkg'; Count = 0; ExpectedLen = 0 }
+          @{ Name = 'One.Pkg'; Count = 1; ExpectedLen = 1 }
+          @{ Name = 'Two.Pkg'; Count = 2; ExpectedLen = 2 }
+          @{ Name = 'Seventeen.Pkg'; Count = 17; ExpectedLen = 16 }
+        )) {
+        $PpProp = $ByName[$Spec.Name].GetProperty('pendingPublications')
+        $PpProp.ValueKind | Should -Be ([Text.Json.JsonValueKind]::Array) -Because "$($Spec.Name) ($($Spec.Count) plans)"
+        $PpProp.GetArrayLength() | Should -Be $Spec.ExpectedLen -Because "$($Spec.Name) ($($Spec.Count) plans)"
+        $ByName[$Spec.Name].GetProperty('pendingPublicationCount').GetInt32() | Should -Be $Spec.Count
+      }
+    } finally {
+      $Doc.Dispose()
+    }
+
+    # History normalization must preserve exact JSON array shapes for 0, 1, 2, and 16 (from 17) as well
+    $HistWork2 = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+    $HistOut2 = Join-Path $HistWork2 'out'
+    $null = Merge-DumplingsStatusHistory -CurrentStatusFile (Join-Path $ReportPath 'status.json') -HistoryDirectory (Join-Path $HistWork2 'hist') -OutputDirectory $HistOut2 -NowUtc ([DateTimeOffset]::UtcNow.AddMinutes(5))
+    $HistJsonRaw = Get-Content -LiteralPath (Join-Path $HistOut2 'status.json') -Raw
+    $HistDoc = [Text.Json.JsonDocument]::Parse($HistJsonRaw)
+    try {
+      $HistByName = @{}
+      foreach ($Elem in $HistDoc.RootElement.GetProperty('tasks').EnumerateArray()) {
+        $HistByName[$Elem.GetProperty('name').GetString()] = $Elem
+      }
+      foreach ($Spec in @(
+          @{ Name = 'Zero.Pkg'; Count = 0; ExpectedLen = 0 }
+          @{ Name = 'One.Pkg'; Count = 1; ExpectedLen = 1 }
+          @{ Name = 'Two.Pkg'; Count = 2; ExpectedLen = 2 }
+          @{ Name = 'Seventeen.Pkg'; Count = 17; ExpectedLen = 16 }
+        )) {
+        $PpProp = $HistByName[$Spec.Name].GetProperty('pendingPublications')
+        $PpProp.ValueKind | Should -Be ([Text.Json.JsonValueKind]::Array) -Because "history $($Spec.Name)"
+        $PpProp.GetArrayLength() | Should -Be $Spec.ExpectedLen -Because "history $($Spec.Name)"
+        $HistByName[$Spec.Name].GetProperty('pendingPublicationCount').GetInt32() | Should -Be $Spec.Count
+      }
+    } finally {
+      $HistDoc.Dispose()
+    }
+
+    # Adversarial zero-width characters (U+200B) must NOT bypass ordinal allowlists or the 1024-byte cap!
+    $Zwsp = "`u{200B}" * 5000
+    $Crafted = ConvertTo-NormalizedTaskStatusRecord -Record ([ordered]@{
+        Identifier              = 'Acme.Zwsp'
+        ErrorCategory           = "network$Zwsp"
+        PendingPublicationCount = 1
+        PendingPublications     = @([ordered]@{
+            planKey = ('d' * 12); packageIdentifier = 'Acme.Zwsp'; version = '1.0'
+            snapshotId = 1; kind = "InPlaceUpdate$Zwsp"; status = "Prepared$Zwsp"; pullRequestNumber = 55
+          })
+      }) -MaxRecordBytes 1024
+    $Crafted.ErrorCategory | Should -BeNullOrEmpty
+    if ($Crafted.PendingPublications.Count -gt 0) {
+      $Crafted.PendingPublications[0].kind | Should -BeExactly 'Unknown'
+      $Crafted.PendingPublications[0].status | Should -BeExactly 'Unknown'
+    }
+    $Bytes = [Text.Encoding]::UTF8.GetByteCount((ConvertTo-Json -InputObject $Crafted -Depth 6 -Compress))
+    $Bytes | Should -BeLessOrEqual 1024
+
+    # Generic Dictionary[string,object] SavedTaskData, outstanding RemoveVersion reporting, ordinal settled check, and standalone password= redaction
+    $DictSaved = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+    $DictPlans = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+    $RemPlan = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+    $RemPlan['PackageIdentifier'] = 'Acme.Multi'
+    $RemPlan['PackageVersion'] = '1.5'
+    $RemPlan['SnapshotId'] = 4
+    $Act0 = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+    $Act0['Kind'] = 'BranchAction'; $Act0['Shape'] = 'Add'; $Act0['Status'] = 'Submitted'
+    $Act1 = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+    $Act1['Kind'] = 'BranchAction'; $Act1['Shape'] = 'Remove'; $Act1['RemoveVersion'] = '1.2'; $Act1['Status'] = 'Prepared'
+    $RemPlan['Actions'] = @($Act0, $Act1)
+    $DictPlans['abcdef123456'] = $RemPlan
+    $DictSaved['PendingPublicationPlans'] = $DictPlans
+    $DictTask = [pscustomobject]@{
+      Name = 'Acme.Multi'; Config = [ordered]@{ Type = 'PackageTask'; WinGetIdentifier = 'Acme.Multi' }
+      CurrentState = [ordered]@{ Version = '1.5' }; Status = [Collections.Generic.List[string]]::new()
+      Logs = [Collections.Generic.List[string]]::new([string[]]@(
+        'Debug log password="Example Six" client_secret="Example Five" api_key=example4 token = "TokSpaceSix" authorization=Basic BasicAuthVal9988 https://example.test/?token=[REDACTED]&x=2'
+      ))
+      SavedTaskData = $DictSaved
+      PublicationResults = @([ordered]@{ PackageIdentifier = 'Acme.Multi'; PackageVersion = '1.5'; Status = @('Submitted') })
+      InvocationSucceeded = $false; InvocationSkipped = $false
+    }
+    # Second generic-dict plan where action 0 has singleton array status @('Submitted'): must NOT be treated as settled!
+    $ArrPlan = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+    $ArrPlan['PackageIdentifier'] = 'Acme.ArrStatus'
+    $ArrPlan['PackageVersion'] = '1.5'
+    $ArrPlan['SnapshotId'] = 5
+    $ArrAct0 = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+    $ArrAct0['Kind'] = 'BranchAction'; $ArrAct0['Shape'] = 'Add'; $ArrAct0['Status'] = @('Submitted')
+    $ArrAct1 = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+    $ArrAct1['Kind'] = 'BranchAction'; $ArrAct1['Shape'] = 'Remove'; $ArrAct1['RemoveVersion'] = '1.2'; $ArrAct1['Status'] = 'Prepared'
+    $ArrPlan['Actions'] = @($ArrAct0, $ArrAct1)
+    $DictPlans['fedcba654321'] = $ArrPlan
+
+    $DictStorage = [hashtable]::Synchronized(@{})
+    Register-DumplingsTaskStatus -Storage $DictStorage -TaskName 'Acme.Multi' -Task $DictTask -InvocationError 'Failed with password="Example Six" client_secret="Example Five" api_key=example4 token = "TokSpaceSix" authorization=Basic BasicAuthVal9988 Authorization: Bearer MyBearerTok99 https://example.test/?token=[REDACTED]&x=2' -WorkerName 'DumplingsWok1'
+    $DictOut = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+    $DictReport = Export-DumplingsTaskStatusReport -TaskStates ([ordered]@{ 'Acme.Multi' = 'Failed' }) -Storage $DictStorage -OutputPath $DictOut -StopReason 'Completed'
+    $DictJsonRaw = Get-Content -LiteralPath (Join-Path $DictReport 'status.json') -Raw
+    $DictJsonRaw | Should -Not -Match 'Example Five|Example Six|example4|TokSpaceSix|BasicAuthVal9988|MyBearerTok99'
+    $DictJsonRaw | Should -Not -Match '<redacted>\]' -Because 'signed URL query redaction must preserve [REDACTED] without corrupting it to <redacted>]'
+    $DictJsonRaw | Should -Match 'token=\[REDACTED\]&x=2'
+    $DictJson = $DictJsonRaw | ConvertFrom-Json -DateKind String
+    $DictEntry = $DictJson.tasks[0]
+    $DictEntry.submitted | Should -BeNullOrEmpty -Because 'array-valued receipt Status=@("Submitted") must not be treated as a scalar Submitted receipt'
+    $DictEntry.pendingPublicationCount | Should -Be 2
+    $ByPlan = @{}
+    foreach ($P in $DictEntry.pendingPublications) { $ByPlan[$P.planKey] = $P }
+    $ByPlan['abcdef123456'].version | Should -BeExactly '1.2'
+    $ByPlan['abcdef123456'].status | Should -BeExactly 'Prepared'
+    $ByPlan['fedcba654321'].version | Should -BeExactly '1.5'
+    $ByPlan['fedcba654321'].status | Should -BeExactly 'Unknown'
   }
 }

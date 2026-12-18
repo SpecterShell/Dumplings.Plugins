@@ -494,7 +494,7 @@ try {
               Message   = 'New version: Contoso.DictResume version 2.0.0'
               Title     = 'New version: Contoso.DictResume version 2.0.0'
               Body      = 'Resume test'
-              Additions = [ordered]@{}
+              Additions = [ordered]@{ 'manifests/c/Contoso/DictResume/2.0.0/Contoso.DictResume.yaml' = "PackageIdentifier: Contoso.DictResume`nPackageVersion: 2.0.0`n" }
               Deletions = @()
             })
         }
@@ -584,7 +584,7 @@ try {
             Message   = 'New version: Contoso.PathOnlyWarm version 2.1.0'
             Title     = 'New version: Contoso.PathOnlyWarm version 2.1.0'
             Body      = 'Warm generic TaskData resume test'
-            Additions = [ordered]@{}
+            Additions = [ordered]@{ 'manifests/c/Contoso/PathOnlyWarm/2.1.0/Contoso.PathOnlyWarm.yaml' = "PackageIdentifier: Contoso.PathOnlyWarm`nPackageVersion: 2.1.0`n" }
             Deletions = @()
           })
       }

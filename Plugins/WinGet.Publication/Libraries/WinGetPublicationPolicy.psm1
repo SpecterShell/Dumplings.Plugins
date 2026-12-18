@@ -529,13 +529,30 @@ function Get-WinGetPublicationOpenPullRequests {
         $Pull = $Publication.PullRequest.GetPullRequest($Hint.number)
         if ($Pull.state -cne 'open' -or $Pull.base.ref -cne $Publication.Config.BaseRef) { continue }
         $Files = @($Publication.PullRequest.GetPullRequestFiles($Pull.number))
-        if (!@($Files | Where-Object { $_.filename -cmatch $Pattern -or ($_.previous_filename -and $_.previous_filename -cmatch $Pattern) }).Count) { continue }
+        $GetFileProp = {
+          param($Item, [string]$PropName)
+          if ($null -eq $Item) { return $null }
+          if ($Item -is [Collections.IDictionary]) {
+            if (([Collections.IDictionary]$Item).Contains($PropName)) { return ([Collections.IDictionary]$Item)[$PropName] }
+            return $null
+          }
+          $P = $Item.PSObject.Properties[$PropName]
+          if ($null -ne $P) { return $P.Value }
+          return $null
+        }
+        if (!@($Files | Where-Object {
+              $Fn = [string](& $GetFileProp $_ 'filename')
+              $Pn = [string](& $GetFileProp $_ 'previous_filename')
+              $Fn -cmatch $Pattern -or (-not [string]::IsNullOrWhiteSpace($Pn) -and $Pn -cmatch $Pattern)
+            }).Count) { continue }
         if ($Pull -is [Collections.IDictionary]) { $Pull['Files'] = $Files }
         else { $Pull | Add-Member NoteProperty Files $Files -Force }
         $AllItems.Add($Pull)
         if ($null -eq $VersionPrefix -or @($Files | Where-Object {
-              $_.filename.StartsWith($VersionPrefix, [StringComparison]::Ordinal) -or
-              ($_.previous_filename -and $_.previous_filename.StartsWith($VersionPrefix, [StringComparison]::Ordinal))
+              $Fn = [string](& $GetFileProp $_ 'filename')
+              $Pn = [string](& $GetFileProp $_ 'previous_filename')
+              $Fn.StartsWith($VersionPrefix, [StringComparison]::Ordinal) -or
+              (-not [string]::IsNullOrWhiteSpace($Pn) -and $Pn.StartsWith($VersionPrefix, [StringComparison]::Ordinal))
             }).Count -gt 0) {
           $BlockingCandidates.Add($Pull)
         }

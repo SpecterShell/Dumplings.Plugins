@@ -184,4 +184,4 @@ function Find-WinGetPublicationReference {
   return $Best
 }
 
-Export-ModuleMember -Function Find-WinGetPublicationReference
+Export-ModuleMember -Function Find-WinGetPublicationReference, Get-PublicationReferenceDelta

@@ -98,9 +98,13 @@ function Get-DumplingsTaskErrorCategory {
     [AllowNull()][string]$ExplicitCategory
   )
 
-  if (-not [string]::IsNullOrWhiteSpace($ExplicitCategory) -and
-    $ExplicitCategory -cin 'rate-limit', 'timeout', 'network', 'validation', 'source', 'task') {
-    return $ExplicitCategory
+  $AllowedCategories = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+  foreach ($Cat in 'rate-limit', 'timeout', 'network', 'validation', 'source', 'task') { $AllowedCategories[$Cat] = $Cat }
+  if (-not [string]::IsNullOrWhiteSpace($ExplicitCategory)) {
+    [string]$CanonicalCat = $null
+    if ($AllowedCategories.TryGetValue($ExplicitCategory, [ref]$CanonicalCat)) {
+      return $CanonicalCat
+    }
   }
   if ([string]::IsNullOrWhiteSpace($ErrorText)) { return $null }
   if ($ErrorText -match '(?i)secondary rate limit|rate[- ]limit|cooldown\b.*\bexceeded|exceeded configured wait limit|Too Many Requests|Retry-After|\b(?:HTTP\s+|status code[^0-9]*)429\b') {
@@ -128,11 +132,31 @@ function Get-ReceiptField {
   )
   if ($null -eq $Receipt) { return $null }
   if ($Receipt -is [Collections.IDictionary]) {
-    if ($Receipt.Contains($Name)) { return $Receipt[$Name] }
+    if (([Collections.IDictionary]$Receipt).Contains($Name)) { return , ([Collections.IDictionary]$Receipt)[$Name] }
     return $null
   }
   $Prop = $Receipt.PSObject.Properties[$Name]
-  return $null -ne $Prop ? $Prop.Value : $null
+  if ($null -ne $Prop) { return , $Prop.Value }
+  return $null
+}
+
+function Test-StatusDictKey {
+  param (
+    [AllowNull()][object]$Dict,
+    [Parameter(Mandatory)][string]$Key
+  )
+  if ($Dict -isnot [Collections.IDictionary]) { return $false }
+  return ([Collections.IDictionary]$Dict).Contains($Key)
+}
+
+function Get-StatusDictValue {
+  param (
+    [AllowNull()][object]$Dict,
+    [Parameter(Mandatory)][string]$Key
+  )
+  if ($Dict -isnot [Collections.IDictionary]) { return $null }
+  if (([Collections.IDictionary]$Dict).Contains($Key)) { return , ([Collections.IDictionary]$Dict)[$Key] }
+  return $null
 }
 
 function Resolve-TaskSubmissionEvidence {
@@ -150,12 +174,12 @@ function Resolve-TaskSubmissionEvidence {
     return @{ Submitted = $null; SubmissionStatus = $null }
   }
 
-  $SubmittedStatuses = @('Submitted', 'UpdatedPullRequest', 'Committed')
-  $NotSubmittedStatuses = @(
-    'DryRun', 'Planned', 'Prepared', 'Unchanged', 'AlreadyPublished', 'NoChanges',
-    'BlockedByPullRequest', 'ExistingPullRequest', 'ClaimedByAnotherTask',
-    'AwaitingTitle', 'AwaitingPullRequest', 'Skipped', 'Failed', 'Missing'
-  )
+  $SubmittedStatusSet = [Collections.Generic.HashSet[string]]::new([string[]]@('Submitted', 'UpdatedPullRequest', 'Committed'), [StringComparer]::Ordinal)
+  $NotSubmittedStatusSet = [Collections.Generic.HashSet[string]]::new([string[]]@(
+      'DryRun', 'Planned', 'Prepared', 'Unchanged', 'AlreadyPublished', 'NoChanges',
+      'BlockedByPullRequest', 'ExistingPullRequest', 'ClaimedByAnotherTask',
+      'AwaitingTitle', 'AwaitingPullRequest', 'Skipped', 'Failed', 'Missing'
+    ), [StringComparer]::Ordinal)
 
   # Collect declared bound publication target IDs from $Task.Services['publish']
   # (the real ReadOnlyDictionary/IDictionary exposed by Task.Base and TaskEffects)
@@ -232,8 +256,9 @@ function Resolve-TaskSubmissionEvidence {
       $ReceiptTaskId = [string](Get-ReceiptField -Receipt $Receipt -Name 'TaskPackageIdentifier')
       $ReceiptVer = [string](Get-ReceiptField -Receipt $Receipt -Name 'PackageVersion')
       $ReceiptSourceVer = [string](Get-ReceiptField -Receipt $Receipt -Name 'SourceVersion')
-      $ReceiptStatus = [string](Get-ReceiptField -Receipt $Receipt -Name 'Status')
-      if ([string]::IsNullOrWhiteSpace($ReceiptStatus)) { continue }
+      $RawReceiptStatus = Get-ReceiptField -Receipt $Receipt -Name 'Status'
+      if ($RawReceiptStatus -isnot [string] -or [string]::IsNullOrWhiteSpace($RawReceiptStatus)) { continue }
+      $ReceiptStatus = $RawReceiptStatus
       # Require explicit package identifier and version identity before confirming submission.
       if ([string]::IsNullOrWhiteSpace($ReceiptId)) { continue }
       $EffectiveReceiptVer = if (-not [string]::IsNullOrWhiteSpace($ReceiptVer)) { $ReceiptVer } else { $ReceiptSourceVer }
@@ -273,13 +298,13 @@ function Resolve-TaskSubmissionEvidence {
       $FinalStatuses = [string[]]@($ByOutcomeKey.Values)
       if ($FinalStatuses.Count -eq 1) {
         $Single = $FinalStatuses[0]
-        $IsSubmitted = if ($Single -cin $SubmittedStatuses) { $true }
-        elseif ($Single -cin $NotSubmittedStatuses) { $false }
+        $IsSubmitted = if ($SubmittedStatusSet.Contains($Single)) { $true }
+        elseif ($NotSubmittedStatusSet.Contains($Single)) { $false }
         else { $null }
         return @{ Submitted = $IsSubmitted; SubmissionStatus = $Single }
       }
-      $SubmittedCount = @($FinalStatuses | Where-Object { $_ -cin $SubmittedStatuses }).Count
-      $KnownNotSubmittedCount = @($FinalStatuses | Where-Object { $_ -cin $NotSubmittedStatuses }).Count
+      $SubmittedCount = @($FinalStatuses | Where-Object { $SubmittedStatusSet.Contains($_) }).Count
+      $KnownNotSubmittedCount = @($FinalStatuses | Where-Object { $NotSubmittedStatusSet.Contains($_) }).Count
       $Distinct = [string[]]@($FinalStatuses | Select-Object -Unique)
       if ($SubmittedCount -eq $FinalStatuses.Count) {
         return @{ Submitted = $true; SubmissionStatus = ($Distinct.Count -eq 1 ? $Distinct[0] : 'Submitted') }
@@ -298,6 +323,177 @@ function Resolve-TaskSubmissionEvidence {
   }
 
   return @{ Submitted = $null; SubmissionStatus = $null }
+}
+
+function ConvertTo-SanitizedPendingPublications {
+  param (
+    [AllowNull()][object]$RawPlans,
+    [int]$MaxPlans = 16
+  )
+
+  $AllowedKinds = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+  foreach ($K in 'InPlaceUpdate', 'BranchAction', 'Commit', 'Remove', 'Unknown') { $AllowedKinds[$K] = $K }
+  $AllowedStatuses = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+  foreach ($S in 'Prepared', 'AwaitingTitle', 'AwaitingPullRequest', 'UpdatedPullRequest', 'Submitted', 'AlreadyPublished', 'Committed', 'Unchanged', 'ExistingPullRequest', 'Failed', 'Unknown') {
+    $AllowedStatuses[$S] = $S
+  }
+  $Out = [Collections.Generic.List[object]]::new()
+  if ($null -eq $RawPlans) { return [object[]]@() }
+  foreach ($Item in @($RawPlans)) {
+    if ($Out.Count -ge $MaxPlans) { break }
+    if ($Item -isnot [Collections.IDictionary]) { continue }
+    $RawPlanKey = if (Test-StatusDictKey $Item 'planKey') { [string](Get-StatusDictValue $Item 'planKey') } elseif (Test-StatusDictKey $Item 'PlanKey') { [string](Get-StatusDictValue $Item 'PlanKey') } else { $null }
+    $CleanPlanKey = if (-not [string]::IsNullOrWhiteSpace($RawPlanKey) -and $RawPlanKey -cmatch '\A[0-9a-fA-F]{6,64}\z') {
+      $RawPlanKey.Substring(0, [Math]::Min(12, $RawPlanKey.Length)).ToLowerInvariant()
+    } else { $null }
+
+    $RawPkgId = if (Test-StatusDictKey $Item 'packageIdentifier') { Get-StatusDictValue $Item 'packageIdentifier' } elseif (Test-StatusDictKey $Item 'PackageIdentifier') { Get-StatusDictValue $Item 'PackageIdentifier' } else { $null }
+    $CleanPkgId = if ($null -ne $RawPkgId -and -not [string]::IsNullOrWhiteSpace([string]$RawPkgId)) {
+      Protect-DumplingsStatusText -Text ([string]$RawPkgId) -MaximumLength 256
+    } else { $null }
+
+    $RawVer = if (Test-StatusDictKey $Item 'version') { Get-StatusDictValue $Item 'version' } elseif (Test-StatusDictKey $Item 'Version') { Get-StatusDictValue $Item 'Version' } else { $null }
+    $CleanVer = if ($null -ne $RawVer -and -not [string]::IsNullOrWhiteSpace([string]$RawVer)) {
+      Protect-DumplingsStatusText -Text ([string]$RawVer) -MaximumLength 256
+    } else { $null }
+
+    $RawSnap = if (Test-StatusDictKey $Item 'snapshotId') { Get-StatusDictValue $Item 'snapshotId' } elseif (Test-StatusDictKey $Item 'SnapshotId') { Get-StatusDictValue $Item 'SnapshotId' } else { $null }
+    $SnapVal = $null
+    if ($null -ne $RawSnap) {
+      [long]$ParsedSnap = 0L
+      if ([long]::TryParse([string]$RawSnap, [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$ParsedSnap) -and $ParsedSnap -gt 0) {
+        $SnapVal = $ParsedSnap
+      }
+    }
+
+    $RawKindObj = if (Test-StatusDictKey $Item 'kind') { Get-StatusDictValue $Item 'kind' } elseif (Test-StatusDictKey $Item 'Kind') { Get-StatusDictValue $Item 'Kind' } else { $null }
+    $RawKind = if ($RawKindObj -is [string]) { $RawKindObj } else { '' }
+    [string]$CleanKind = $null
+    if (-not $AllowedKinds.TryGetValue($RawKind, [ref]$CleanKind)) { $CleanKind = 'Unknown' }
+
+    $RawStatusObj = if (Test-StatusDictKey $Item 'status') { Get-StatusDictValue $Item 'status' } elseif (Test-StatusDictKey $Item 'Status') { Get-StatusDictValue $Item 'Status' } else { $null }
+    $RawStatus = if ($RawStatusObj -is [string]) { $RawStatusObj } else { '' }
+    [string]$CleanStatus = $null
+    if (-not $AllowedStatuses.TryGetValue($RawStatus, [ref]$CleanStatus)) { $CleanStatus = 'Unknown' }
+
+    $RawPr = if (Test-StatusDictKey $Item 'pullRequestNumber') { Get-StatusDictValue $Item 'pullRequestNumber' } elseif (Test-StatusDictKey $Item 'PullRequestNumber') { Get-StatusDictValue $Item 'PullRequestNumber' } else { $null }
+    $PrVal = $null
+    if ($null -ne $RawPr) {
+      [int]$ParsedPr = 0
+      if ([int]::TryParse([string]$RawPr, [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$ParsedPr) -and $ParsedPr -gt 0) {
+        $PrVal = $ParsedPr
+      }
+    }
+
+    $Out.Add([ordered]@{
+        planKey           = $CleanPlanKey
+        packageIdentifier = $CleanPkgId
+        version           = $CleanVer
+        snapshotId        = $SnapVal
+        kind              = $CleanKind
+        status            = $CleanStatus
+        pullRequestNumber = $PrVal
+      })
+  }
+  return $Out.ToArray()
+}
+
+function Resolve-TaskPendingPublications {
+  <#
+  .SYNOPSIS
+    Extract bounded, allowlisted pending-publication summaries from persisted task data.
+    Prefers SavedTaskData over mutable TaskData (never merges the two).
+  #>
+  param (
+    [object]$Task,
+    [int]$MaxPlans = 16
+  )
+
+  if ($null -eq $Task) {
+    return @{ Count = 0; Plans = @() }
+  }
+  # Prefer persisted SavedTaskData so failed writes cannot produce misleading counts;
+  # fall back to TaskData only when no saved snapshot is attached.
+  $SavedData = Get-TaskPropertyValue -Task $Task -Name 'SavedTaskData'
+  $Data = if ($SavedData -is [Collections.IDictionary]) {
+    $SavedData
+  } else {
+    $LiveData = Get-TaskPropertyValue -Task $Task -Name 'TaskData'
+    if ($LiveData -is [Collections.IDictionary]) { $LiveData } else { $null }
+  }
+  $PlansMap = Get-StatusDictValue $Data 'PendingPublicationPlans'
+  if ($null -eq $PlansMap -or $PlansMap -isnot [Collections.IDictionary]) {
+    return @{ Count = 0; Plans = @() }
+  }
+  if ($PlansMap.Count -eq 0) {
+    return @{ Count = 0; Plans = @() }
+  }
+
+  $SettledSet = [Collections.Generic.HashSet[string]]::new([string[]]@(
+      'UpdatedPullRequest', 'Submitted', 'AlreadyPublished', 'Committed', 'Unchanged', 'ExistingPullRequest'
+    ), [StringComparer]::Ordinal)
+  $TotalCount = 0
+  $RawList = [Collections.Generic.List[object]]::new()
+  foreach ($Entry in ([Collections.IDictionary]$PlansMap).GetEnumerator()) {
+    $PlanObj = $Entry.Value
+    if ($PlanObj -isnot [Collections.IDictionary]) { continue }
+    $TotalCount++
+    if ($RawList.Count -ge $MaxPlans) { continue }
+
+    $PrimaryAct = $null
+    $PlanActions = Get-StatusDictValue $PlanObj 'Actions'
+    if ($null -ne $PlanActions) {
+      foreach ($Act in @($PlanActions)) {
+        if ($Act -isnot [Collections.IDictionary]) { continue }
+        if ($null -eq $PrimaryAct) { $PrimaryAct = $Act }
+        $ActStatusRaw = Get-StatusDictValue $Act 'Status'
+        $IsSettledAct = ($ActStatusRaw -is [string]) -and $SettledSet.Contains($ActStatusRaw)
+        if (-not $IsSettledAct) {
+          $PrimaryAct = $Act
+          break
+        }
+      }
+    }
+
+    $PrimaryKindRaw = Get-StatusDictValue $PrimaryAct 'Kind'
+    $PrimaryShapeRaw = Get-StatusDictValue $PrimaryAct 'Shape'
+    $PrimaryStatusRaw = Get-StatusDictValue $PrimaryAct 'Status'
+    $ActKind = if ($PrimaryKindRaw -is [string] -and -not [string]::IsNullOrWhiteSpace($PrimaryKindRaw)) {
+      $PrimaryKindRaw
+    } elseif ($PrimaryShapeRaw -is [string] -and [string]::Equals($PrimaryShapeRaw, 'Remove', [StringComparison]::Ordinal)) {
+      'Remove'
+    } else {
+      'Unknown'
+    }
+    $ActStatusVal = if ($PrimaryStatusRaw -is [string] -and -not [string]::IsNullOrWhiteSpace($PrimaryStatusRaw)) {
+      $PrimaryStatusRaw
+    } else {
+      'Unknown'
+    }
+    $PrNum = Get-StatusDictValue $PrimaryAct 'PullRequestNumber'
+    $RemoveVerRaw = Get-StatusDictValue $PrimaryAct 'RemoveVersion'
+    $PlanVerRaw = Get-StatusDictValue $PlanObj 'PackageVersion'
+    $PlanSrcVerRaw = Get-StatusDictValue $PlanObj 'SourceVersion'
+    $VerVal = if ($PrimaryShapeRaw -is [string] -and [string]::Equals($PrimaryShapeRaw, 'Remove', [StringComparison]::Ordinal) -and $RemoveVerRaw -is [string] -and -not [string]::IsNullOrWhiteSpace($RemoveVerRaw)) {
+      $RemoveVerRaw
+    } elseif ($PlanVerRaw -is [string] -and -not [string]::IsNullOrWhiteSpace($PlanVerRaw)) {
+      $PlanVerRaw
+    } elseif ($PlanSrcVerRaw -is [string] -and -not [string]::IsNullOrWhiteSpace($PlanSrcVerRaw)) {
+      $PlanSrcVerRaw
+    } else { $null }
+
+    $RawList.Add([ordered]@{
+        planKey           = [string]$Entry.Key
+        packageIdentifier = Get-StatusDictValue $PlanObj 'PackageIdentifier'
+        version           = $VerVal
+        snapshotId        = Get-StatusDictValue $PlanObj 'SnapshotId'
+        kind              = $ActKind
+        status            = $ActStatusVal
+        pullRequestNumber = $PrNum
+      })
+  }
+  $Sanitized = @(ConvertTo-SanitizedPendingPublications -RawPlans $RawList.ToArray() -MaxPlans $MaxPlans)
+  return @{ Count = $TotalCount; Plans = $Sanitized }
 }
 
 function ConvertTo-NormalizedTaskStatusRecord {
@@ -365,19 +561,38 @@ function ConvertTo-NormalizedTaskStatusRecord {
 
   $SubmittedVal = if ($Record.Contains('Submitted') -and ($Record['Submitted'] -is [bool])) { [bool]$Record['Submitted'] } else { $null }
 
+  $PendingPubList = [Collections.Generic.List[object]]::new()
+  if ($Record.Contains('PendingPublications') -and $null -ne $Record['PendingPublications']) {
+    foreach ($PItem in @(ConvertTo-SanitizedPendingPublications -RawPlans $Record['PendingPublications'] -MaxPlans 16)) {
+      $PendingPubList.Add($PItem)
+    }
+  }
+  $PendingPubCount = 0
+  if ($Record.Contains('PendingPublicationCount') -and $null -ne $Record['PendingPublicationCount']) {
+    try {
+      $ParsedPending = [int]$Record['PendingPublicationCount']
+      if ($ParsedPending -gt 0) { $PendingPubCount = $ParsedPending }
+    } catch { $PendingPubCount = 0 }
+  }
+  if ($PendingPubList.Count -gt $PendingPubCount) {
+    $PendingPubCount = $PendingPubList.Count
+  }
+
   $Normalized = [ordered]@{
-    Identifier       = & $CleanScalar ($Record['Identifier']) 256
-    Version          = & $CleanScalar ($Record['Version']) 256
-    RealVersion      = & $CleanScalar ($Record['RealVersion']) 256
-    PackageVersion   = & $CleanScalar ($Record['PackageVersion']) 256
-    Statuses         = [string[]]$StatusList.ToArray()
-    Logs             = [string[]]$LogsList.ToArray()
-    Error            = $CleanError
-    ErrorCategory    = $CleanCategory
-    Worker           = & $CleanScalar ($Record['Worker']) 128
-    DurationSeconds  = $DurationVal
-    Submitted        = $SubmittedVal
-    SubmissionStatus = & $CleanScalar ($Record['SubmissionStatus']) 128
+    Identifier              = & $CleanScalar ($Record['Identifier']) 256
+    Version                 = & $CleanScalar ($Record['Version']) 256
+    RealVersion             = & $CleanScalar ($Record['RealVersion']) 256
+    PackageVersion          = & $CleanScalar ($Record['PackageVersion']) 256
+    Statuses                = [string[]]$StatusList.ToArray()
+    Logs                    = [string[]]$LogsList.ToArray()
+    Error                   = $CleanError
+    ErrorCategory           = $CleanCategory
+    Worker                  = & $CleanScalar ($Record['Worker']) 128
+    DurationSeconds         = $DurationVal
+    Submitted               = $SubmittedVal
+    SubmissionStatus        = & $CleanScalar ($Record['SubmissionStatus']) 128
+    PendingPublicationCount = $PendingPubCount
+    PendingPublications     = [object[]]$PendingPubList.ToArray()
   }
 
   $MeasureRecordBytes = {
@@ -389,6 +604,12 @@ function ConvertTo-NormalizedTaskStatusRecord {
   while ((& $MeasureRecordBytes) -gt $MaxRecordBytes -and $LogsList.Count -gt 0) {
     $LogsList.RemoveAt(0)
     $Normalized['Logs'] = [string[]]$LogsList.ToArray()
+  }
+
+  # 1b. Drop pending-publication detail rows before truncating error diagnostics, while preserving PendingPublicationCount.
+  while ((& $MeasureRecordBytes) -gt $MaxRecordBytes -and $PendingPubList.Count -gt 0) {
+    $PendingPubList.RemoveAt($PendingPubList.Count - 1)
+    $Normalized['PendingPublications'] = [object[]]$PendingPubList.ToArray()
   }
 
   # 2. Binary-search Error prefix length so escaped JSON control chars and multi-byte UTF-8 still fit.
@@ -423,7 +644,7 @@ function ConvertTo-NormalizedTaskStatusRecord {
 
   # 4. Shrink remaining scalar string fields if needed so the configured byte cap always holds.
   if ((& $MeasureRecordBytes) -gt $MaxRecordBytes) {
-    foreach ($FieldName in 'SubmissionStatus', 'Worker', 'RealVersion', 'PackageVersion', 'Version', 'Identifier') {
+    foreach ($FieldName in 'SubmissionStatus', 'ErrorCategory', 'Worker', 'RealVersion', 'PackageVersion', 'Version', 'Identifier') {
       if ((& $MeasureRecordBytes) -le $MaxRecordBytes) { break }
       $Val = [string]$Normalized[$FieldName]
       if ([string]::IsNullOrEmpty($Val)) { continue }
@@ -442,6 +663,14 @@ function ConvertTo-NormalizedTaskStatusRecord {
         }
       }
       $Normalized[$FieldName] = $Best
+    }
+  }
+
+  # 5. Final unconditional byte-cap postcondition: clear optional scalar fields if still above budget.
+  if ((& $MeasureRecordBytes) -gt $MaxRecordBytes) {
+    foreach ($FieldName in 'Error', 'SubmissionStatus', 'ErrorCategory', 'Worker', 'RealVersion', 'PackageVersion', 'Version', 'Identifier') {
+      $Normalized[$FieldName] = $null
+      if ((& $MeasureRecordBytes) -le $MaxRecordBytes) { break }
     }
   }
 
@@ -480,18 +709,20 @@ function Register-DumplingsTaskStatus {
   )
 
   $RawRecord = [ordered]@{
-    Identifier       = $null
-    Version          = $null
-    RealVersion      = $null
-    PackageVersion   = $null
-    Statuses         = [string[]]@()
-    Logs             = [string[]]@()
-    Error            = $null
-    ErrorCategory    = $null
-    Worker           = $WorkerName
-    DurationSeconds  = $DurationSeconds
-    Submitted        = $null
-    SubmissionStatus = $null
+    Identifier              = $null
+    Version                 = $null
+    RealVersion             = $null
+    PackageVersion          = $null
+    Statuses                = [string[]]@()
+    Logs                    = [string[]]@()
+    Error                   = $null
+    ErrorCategory           = $null
+    Worker                  = $WorkerName
+    DurationSeconds         = $DurationSeconds
+    Submitted               = $null
+    SubmissionStatus        = $null
+    PendingPublicationCount = 0
+    PendingPublications     = @()
   }
 
   if ($null -ne $Task) {
@@ -529,6 +760,10 @@ function Register-DumplingsTaskStatus {
     $Evidence = Resolve-TaskSubmissionEvidence -Task $Task -Identifier $RawRecord.Identifier -PackageVersion $RawRecord.PackageVersion
     $RawRecord.Submitted = $Evidence.Submitted
     $RawRecord.SubmissionStatus = $Evidence.SubmissionStatus
+
+    $PendingPubEvidence = Resolve-TaskPendingPublications -Task $Task
+    $RawRecord.PendingPublicationCount = [int]$PendingPubEvidence.Count
+    $RawRecord.PendingPublications = @($PendingPubEvidence.Plans)
   }
 
   if ($null -ne $InvocationError -and -not [string]::IsNullOrWhiteSpace([string]$InvocationError)) {
@@ -769,15 +1004,17 @@ function Export-DumplingsTaskStatusReport {
   }
 
   $Summary = [ordered]@{
-    total             = 0
-    succeeded         = 0
-    failed            = 0
-    skipped           = 0
-    blocked           = 0
-    running           = 0
-    pending           = 0
-    updated           = 0
-    failureCategories = [ordered]@{}
+    total                   = 0
+    succeeded               = 0
+    failed                  = 0
+    skipped                 = 0
+    blocked                 = 0
+    running                 = 0
+    pending                 = 0
+    updated                 = 0
+    pendingPublication      = 0
+    pendingPublicationPlans = 0
+    failureCategories       = [ordered]@{}
   }
 
   $Tasks = [System.Collections.Generic.List[System.Collections.IDictionary]]::new()
@@ -833,26 +1070,42 @@ function Export-DumplingsTaskStatusReport {
       $null
     }
 
+    $PendingPubCountVal = if ($null -ne $Record -and $Record.Contains('PendingPublicationCount') -and $null -ne $Record['PendingPublicationCount']) {
+      [int]$Record['PendingPublicationCount']
+    } else {
+      0
+    }
+    [object[]]$PendingPubsVal = @()
+    if ($null -ne $Record -and $Record.Contains('PendingPublications') -and $null -ne $Record['PendingPublications']) {
+      $PendingPubsVal = [object[]]@($Record['PendingPublications'])
+    }
+
     $Tasks.Add([ordered]@{
-        name             = $TaskName
-        state            = $State
-        identifier       = $null -ne $Record ? $Record['Identifier'] : $null
-        version          = $null -ne $Record ? $Record['Version'] : $null
-        realVersion      = ($null -ne $Record -and $Record.Contains('RealVersion')) ? $Record['RealVersion'] : $null
-        packageVersion   = ($null -ne $Record -and $Record.Contains('PackageVersion')) ? $Record['PackageVersion'] : ($null -ne $Record ? $Record['Version'] : $null)
-        statuses         = $Statuses
-        logs             = $Logs
-        error            = $ErrorText
-        errorCategory    = $ErrorCategory
-        worker           = $WorkerVal
-        durationSeconds  = $DurationVal
-        updated          = $IsUpdated
-        submitted        = ($null -ne $Record -and $Record.Contains('Submitted')) ? $Record['Submitted'] : $null
-        submissionStatus = ($null -ne $Record -and $Record.Contains('SubmissionStatus')) ? $Record['SubmissionStatus'] : $null
+        name                    = $TaskName
+        state                   = $State
+        identifier              = $null -ne $Record ? $Record['Identifier'] : $null
+        version                 = $null -ne $Record ? $Record['Version'] : $null
+        realVersion             = ($null -ne $Record -and $Record.Contains('RealVersion')) ? $Record['RealVersion'] : $null
+        packageVersion          = ($null -ne $Record -and $Record.Contains('PackageVersion')) ? $Record['PackageVersion'] : ($null -ne $Record ? $Record['Version'] : $null)
+        statuses                = $Statuses
+        logs                    = $Logs
+        error                   = $ErrorText
+        errorCategory           = $ErrorCategory
+        worker                  = $WorkerVal
+        durationSeconds         = $DurationVal
+        updated                 = $IsUpdated
+        submitted               = ($null -ne $Record -and $Record.Contains('Submitted')) ? $Record['Submitted'] : $null
+        submissionStatus        = ($null -ne $Record -and $Record.Contains('SubmissionStatus')) ? $Record['SubmissionStatus'] : $null
+        pendingPublicationCount = $PendingPubCountVal
+        pendingPublications     = $PendingPubsVal
       })
 
     $Summary.total++
     if ($IsUpdated) { $Summary.updated++ }
+    if ($PendingPubCountVal -gt 0) {
+      $Summary.pendingPublication++
+      $Summary.pendingPublicationPlans += $PendingPubCountVal
+    }
     $SummaryKey = $State.ToLowerInvariant()
     if ($Summary.Contains($SummaryKey)) { $Summary[$SummaryKey]++ }
     if ($ErrorCategory) {
