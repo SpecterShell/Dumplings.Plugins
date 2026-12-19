@@ -8,6 +8,7 @@ class WinGetGitHubRepositoryClient : IDisposable {
   hidden [string]$Ref
   hidden [string]$ManifestPath
   hidden [bool]$SyncUpstream = $false
+  hidden [bool]$ForceSyncUpstream = $false
   hidden [string]$Endpoint
   hidden [long]$RepositoryId
   hidden [bool]$MetadataLoaded = $false
@@ -19,7 +20,7 @@ class WinGetGitHubRepositoryClient : IDisposable {
 
   WinGetGitHubRepositoryClient([Collections.IDictionary]$Config, [object]$TokenProvider, [Collections.Concurrent.ConcurrentDictionary[string, object]]$SyncAttempts) {
     foreach ($Key in $Config.get_Keys()) {
-      if ($Key -cnotin 'Owner', 'Repository', 'Ref', 'ManifestPath', 'SyncUpstream') { throw "Unknown GitHub repository setting '$Key'." }
+      if ($Key -cnotin 'Owner', 'Repository', 'Ref', 'ManifestPath', 'SyncUpstream', 'ForceSyncUpstream') { throw "Unknown GitHub repository setting '$Key'." }
     }
     $ConfiguredOwner = $Config['Owner']
     $ConfiguredRepository = $Config['Repository']
@@ -33,6 +34,14 @@ class WinGetGitHubRepositoryClient : IDisposable {
       $ConfiguredSync = $Config['SyncUpstream']
       if ($ConfiguredSync -isnot [bool]) { throw 'GitHub repository SyncUpstream must be a Boolean.' }
       $this.SyncUpstream = $ConfiguredSync
+    }
+    if ($Config.Contains('ForceSyncUpstream')) {
+      $ConfiguredForceSync = $Config['ForceSyncUpstream']
+      if ($ConfiguredForceSync -isnot [bool]) { throw 'GitHub repository ForceSyncUpstream must be a Boolean.' }
+      $this.ForceSyncUpstream = $ConfiguredForceSync
+    }
+    if ($this.ForceSyncUpstream -and -not $this.SyncUpstream) {
+      throw 'GitHub repository ForceSyncUpstream requires SyncUpstream: true.'
     }
     if ($this.SyncUpstream) {
       if ([string]::IsNullOrWhiteSpace($this.Ref) -or $this.Ref -imatch '\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z' -or $this.Ref -ilike 'refs/*') {
@@ -529,9 +538,244 @@ class WinGetGitHubRepositoryClient : IDisposable {
     $Key = "fork-sync:${RepoId}:${Branch}"
     return $this.SyncAttempts.GetOrAdd($Key, [hashtable]@{
         MergeResult = $null; MergeError = $null; ParentRepositoryId = 0L; ParentBranch = $null
+        UpstreamHeadVerified = $false
         FastForwardMergeAttempted = $false
         FastForwards = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
       })
+  }
+
+  hidden [hashtable] GetOrCreateForkSyncAttempt([hashtable]$Entry, [string]$TargetKey) {
+    if (-not $Entry.FastForwards.ContainsKey($TargetKey)) {
+      $Entry.FastForwards[$TargetKey] = @{ Result = $null; Error = $null; CooldownUntilUtc = $null }
+    }
+    return $Entry.FastForwards[$TargetKey]
+  }
+
+  hidden [string] GetValidatedParentFullName([object]$Parent) {
+    $ParentFullName = [string]([WinGetGitHubRepositoryClient]::GetErrorField($Parent, 'full_name') ?? '')
+    if ($ParentFullName -cnotmatch '\A([A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)/([A-Za-z0-9_.-]+)\z') { return '' }
+    if ($Matches[2] -in '.', '..') { return '' }
+    return $ParentFullName
+  }
+
+  hidden [string] ResolveVerifiedParentBranch([object]$Response, [object]$Parent) {
+    $RawBaseBranch = [string]([WinGetGitHubRepositoryClient]::GetErrorField($Response, 'base_branch') ?? '')
+    $ColonIndex = $RawBaseBranch.IndexOf(':')
+    if ($ColonIndex -le 0 -or $ColonIndex -ge ($RawBaseBranch.Length - 1)) { return $null }
+    $RespOwner = $RawBaseBranch.Substring(0, $ColonIndex)
+    $RespBranch = $RawBaseBranch.Substring($ColonIndex + 1)
+    if ([string]::IsNullOrWhiteSpace($RespBranch)) { return $null }
+    $ParentOwnerObj = [WinGetGitHubRepositoryClient]::GetErrorField($Parent, 'owner')
+    $ParentOwnerLogin = [string]([WinGetGitHubRepositoryClient]::GetErrorField($ParentOwnerObj, 'login') ?? '')
+    $ParentFullName = [string]([WinGetGitHubRepositoryClient]::GetErrorField($Parent, 'full_name') ?? '')
+    $OwnerMatches = ($ParentOwnerLogin -and [string]::Equals($RespOwner, $ParentOwnerLogin, [StringComparison]::OrdinalIgnoreCase)) -or
+      ($ParentFullName -and $ParentFullName.StartsWith("$RespOwner/", [StringComparison]::OrdinalIgnoreCase))
+    if ($OwnerMatches) { return $RespBranch }
+    return $null
+  }
+
+  hidden [bool] CanForceResetTrackedBranch([string]$Reference, [object]$Parent, [long]$ParentId, [Collections.IDictionary]$Upstream, [string]$UpstreamBranch) {
+    if (-not $this.SyncUpstream -or -not $this.ForceSyncUpstream) { return $false }
+    if (-not $this.MetadataLoaded -or -not $this.IsFork -or $ParentId -le 0 -or $ParentId -eq $this.RepositoryId) { return $false }
+    if (-not [string]::Equals($Reference, $this.Ref, [StringComparison]::Ordinal)) { return $false }
+    if (-not [string]::Equals($UpstreamBranch, $this.Ref, [StringComparison]::Ordinal)) { return $false }
+    $ParentFullName = $this.GetValidatedParentFullName($Parent)
+    if ([string]::IsNullOrWhiteSpace($ParentFullName)) { return $false }
+    $ParentDefaultBranch = [string]([WinGetGitHubRepositoryClient]::GetErrorField($Parent, 'default_branch') ?? '')
+    if ([string]::IsNullOrWhiteSpace($ParentDefaultBranch) -or -not [string]::Equals($ParentDefaultBranch, $this.Ref, [StringComparison]::Ordinal)) { return $false }
+    if ($null -ne $Upstream) {
+      $ExpectedParentName = "$($Upstream['Owner'])/$($Upstream['Repository'])"
+      if ($ParentId -ne [long]$Upstream['RepositoryId'] -or
+        -not [string]::Equals($ParentFullName, $ExpectedParentName, [StringComparison]::OrdinalIgnoreCase)) {
+        return $false
+      }
+    }
+    return $true
+  }
+
+  hidden [string] GetUpstreamBranchHead([string]$ParentFullName, [string]$UpstreamBranch) {
+    $this.AssertRef($UpstreamBranch)
+    $Encoded = (($UpstreamBranch -split '/') | ForEach-Object { [Uri]::EscapeDataString($_) }) -join '/'
+    $RefResp = $this.Request("https://api.github.com/repos/${ParentFullName}/git/ref/heads/$Encoded", 'Get', $null, -1)
+    $RefName = [string]([WinGetGitHubRepositoryClient]::GetErrorField($RefResp, 'ref') ?? '')
+    $Obj = [WinGetGitHubRepositoryClient]::GetErrorField($RefResp, 'object')
+    $ObjType = [string]([WinGetGitHubRepositoryClient]::GetErrorField($Obj, 'type') ?? '')
+    $Sha = [string]([WinGetGitHubRepositoryClient]::GetErrorField($Obj, 'sha') ?? '')
+    if (-not [string]::Equals($RefName, "refs/heads/$UpstreamBranch", [StringComparison]::Ordinal) -or
+      -not [string]::Equals($ObjType, 'commit', [StringComparison]::Ordinal)) {
+      throw 'GitHub did not return the requested upstream branch head.'
+    }
+    $this.AssertSha($Sha)
+    return $Sha
+  }
+
+  hidden [void] RecordForceResetOutcome([hashtable]$Entry, [hashtable]$Attempt, [bool]$IsWriterPath, [bool]$IsTransient) {
+    if (-not $IsWriterPath) {
+      $Entry.MergeResult = 'Skipped'
+      $Entry.MergeError = $null
+    }
+    $Attempt.Error = $null
+    if ($IsTransient) {
+      $Attempt.Result = $null
+      $Attempt['CooldownUntilUtc'] = [DateTimeOffset]::UtcNow.AddSeconds(60)
+    } else {
+      $Attempt.Result = 'Skipped'
+      $Attempt['CooldownUntilUtc'] = $null
+    }
+  }
+
+  hidden [string] TryForceResetTrackedBranchToUpstream([hashtable]$Entry, [hashtable]$Attempt, [object]$Parent, [long]$ParentId, [string]$UpstreamBranch, [string]$ResolvedUpstreamSha, [bool]$IsWriterPath) {
+    $TargetAttempt = if ($null -ne $Attempt) { $Attempt } else { $this.GetOrCreateForkSyncAttempt($Entry, "${ParentId}:$UpstreamBranch") }
+    $ParentFullName = $this.GetValidatedParentFullName($Parent)
+    $UpstreamSha = $ResolvedUpstreamSha
+    if ([string]::IsNullOrWhiteSpace($UpstreamSha)) {
+      try {
+        $UpstreamSha = $this.GetUpstreamBranchHead($ParentFullName, $UpstreamBranch)
+      } catch {
+        $Ex = $_.Exception
+        $Status = [WinGetGitHubRepositoryClient]::GetHttpStatus($Ex)
+        if ([WinGetGitHubRepositoryClient]::IsRateLimitOrCancellation($Ex) -or $Status -eq 401) {
+          if (-not $IsWriterPath) { $Entry.MergeError = $Ex }
+          throw
+        }
+        if ([WinGetGitHubRepositoryClient]::IsForceResetBenignRefusal($Ex)) {
+          $this.RecordForceResetOutcome($Entry, $TargetAttempt, $IsWriterPath, $false)
+          Write-Warning "Could not resolve upstream head '${ParentFullName}:$UpstreamBranch' to reset fork branch '$($this.Owner)/$($this.Repository):$($this.Ref)' (HTTP $Status); skipping fork reset for this run."
+          return 'Skipped'
+        }
+        if ([WinGetGitHubRepositoryClient]::IsAmbiguousRequest($Ex)) {
+          $this.RecordForceResetOutcome($Entry, $TargetAttempt, $IsWriterPath, $true)
+          Write-Warning "Transient error resolving upstream head '${ParentFullName}:$UpstreamBranch' for fork reset of '$($this.Owner)/$($this.Repository):$($this.Ref)'; cooling down for 60s."
+          return 'Skipped'
+        }
+        if (-not $IsWriterPath) { $Entry.MergeError = $Ex }
+        throw
+      }
+    }
+
+    $EncodedForkBranch = (($this.Ref -split '/') | ForEach-Object { [Uri]::EscapeDataString($_) }) -join '/'
+    $PatchResp = $null
+    $PatchAmbiguous = $false
+    try {
+      $PatchResp = $this.Request("$($this.Endpoint)/git/refs/heads/$EncodedForkBranch", 'Patch', @{ sha = $UpstreamSha; force = $true }, 0)
+    } catch {
+      $Ex = $_.Exception
+      $Status = [WinGetGitHubRepositoryClient]::GetHttpStatus($Ex)
+      if ([WinGetGitHubRepositoryClient]::IsRateLimitOrCancellation($Ex) -or $Status -eq 401) {
+        if (-not $IsWriterPath) { $Entry.MergeError = $Ex }
+        throw
+      }
+      if ([WinGetGitHubRepositoryClient]::IsForceResetBenignRefusal($Ex)) {
+        $this.RecordForceResetOutcome($Entry, $TargetAttempt, $IsWriterPath, $false)
+        Write-Warning "GitHub refused force-reset of fork branch '$($this.Owner)/$($this.Repository):$($this.Ref)' to '${ParentFullName}:$UpstreamBranch' ($UpstreamSha) (HTTP $Status); skipping fork reset for this run."
+        return 'Skipped'
+      }
+      if ([WinGetGitHubRepositoryClient]::IsAmbiguousRequest($Ex)) {
+        $PatchAmbiguous = $true
+      } else {
+        if (-not $IsWriterPath) { $Entry.MergeError = $Ex }
+        throw
+      }
+    }
+
+    if (-not $PatchAmbiguous) {
+      $PatchObj = [WinGetGitHubRepositoryClient]::GetErrorField($PatchResp, 'object')
+      $PatchSha = [string]([WinGetGitHubRepositoryClient]::GetErrorField($PatchObj, 'sha') ?? '')
+      if (-not [string]::IsNullOrWhiteSpace($PatchSha) -and -not [string]::Equals($PatchSha, $UpstreamSha, [StringComparison]::Ordinal)) {
+        $this.RecordForceResetOutcome($Entry, $TargetAttempt, $IsWriterPath, $false)
+        Write-Warning "Force-reset PATCH response for '$($this.Owner)/$($this.Repository):$($this.Ref)' returned '$PatchSha' instead of expected '$UpstreamSha'; skipping fork reset for this run."
+        return 'Skipped'
+      }
+    }
+
+    $LiveForkHead = $null
+    try {
+      $LiveForkHead = $this.GetHead($this.Ref)
+    } catch {
+      $Ex = $_.Exception
+      $Status = [WinGetGitHubRepositoryClient]::GetHttpStatus($Ex)
+      if ([WinGetGitHubRepositoryClient]::IsRateLimitOrCancellation($Ex) -or $Status -eq 401) {
+        if (-not $IsWriterPath) { $Entry.MergeError = $Ex }
+        throw
+      }
+      if ([WinGetGitHubRepositoryClient]::IsAmbiguousRequest($Ex)) {
+        $this.RecordForceResetOutcome($Entry, $TargetAttempt, $IsWriterPath, $true)
+        Write-Warning "Transient error verifying fork branch '$($this.Owner)/$($this.Repository):$($this.Ref)' after force-reset; cooling down for 60s."
+        return 'Skipped'
+      }
+      if ([WinGetGitHubRepositoryClient]::IsForceResetBenignRefusal($Ex)) {
+        $this.RecordForceResetOutcome($Entry, $TargetAttempt, $IsWriterPath, $PatchAmbiguous)
+        Write-Warning "Could not verify fork branch '$($this.Owner)/$($this.Repository):$($this.Ref)' after force-reset (HTTP $Status); skipping fork reset for this run."
+        return 'Skipped'
+      }
+      if (-not $IsWriterPath) { $Entry.MergeError = $Ex }
+      throw
+    }
+
+    $LiveSha = [string]$LiveForkHead.Sha
+    if ([string]::Equals($LiveSha, $UpstreamSha, [StringComparison]::Ordinal)) {
+      $Entry.ParentRepositoryId = $ParentId
+      $Entry.ParentBranch = $UpstreamBranch
+      $Entry.MergeResult = 'Reset'
+      $Entry.MergeError = $null
+      $Entry.UpstreamHeadVerified = $true
+      $TargetAttempt.Result = 'Reset'
+      $TargetAttempt.Error = $null
+      $TargetAttempt['CooldownUntilUtc'] = $null
+      Write-Warning "Force-reset fork branch '$($this.Owner)/$($this.Repository):$($this.Ref)' to upstream '${ParentFullName}:$UpstreamBranch' ($UpstreamSha)."
+      return 'Reset'
+    }
+
+    if ($PatchAmbiguous) {
+      $this.RecordForceResetOutcome($Entry, $TargetAttempt, $IsWriterPath, $true)
+      Write-Warning "Transient error during force-reset of '$($this.Owner)/$($this.Repository):$($this.Ref)' and read-back observed '$LiveSha' instead of '$UpstreamSha'; cooling down for 60s."
+      return 'Skipped'
+    }
+
+    $this.RecordForceResetOutcome($Entry, $TargetAttempt, $IsWriterPath, $false)
+    Write-Warning "Verification after force-reset of '$($this.Owner)/$($this.Repository):$($this.Ref)' expected '$UpstreamSha' but observed '$LiveSha'; skipping fork reset for this run."
+    return 'Skipped'
+  }
+
+  hidden [string] EnsureTrackedBranchMatchesUpstream([hashtable]$Entry, [hashtable]$Attempt, [object]$Parent, [long]$ParentId, [string]$UpstreamBranch, [hashtable]$KnownForkHead, [bool]$IsWriterPath) {
+    $TargetAttempt = if ($null -ne $Attempt) { $Attempt } else { $this.GetOrCreateForkSyncAttempt($Entry, "${ParentId}:$UpstreamBranch") }
+    $ParentFullName = $this.GetValidatedParentFullName($Parent)
+    $ForkHead = $KnownForkHead
+    $UpstreamSha = $null
+    try {
+      if ($null -eq $ForkHead) { $ForkHead = $this.GetHead($this.Ref) }
+      $UpstreamSha = $this.GetUpstreamBranchHead($ParentFullName, $UpstreamBranch)
+    } catch {
+      $Ex = $_.Exception
+      $Status = [WinGetGitHubRepositoryClient]::GetHttpStatus($Ex)
+      if ([WinGetGitHubRepositoryClient]::IsRateLimitOrCancellation($Ex) -or $Status -eq 401) {
+        if (-not $IsWriterPath) { $Entry.MergeError = $Ex }
+        throw
+      }
+      if ([WinGetGitHubRepositoryClient]::IsForceResetBenignRefusal($Ex)) {
+        $this.RecordForceResetOutcome($Entry, $TargetAttempt, $IsWriterPath, $false)
+        Write-Warning "Could not verify fork branch '$($this.Owner)/$($this.Repository):$($this.Ref)' against upstream '${ParentFullName}:$UpstreamBranch' (HTTP $Status); skipping fork reset for this run."
+        return 'Skipped'
+      }
+      if ([WinGetGitHubRepositoryClient]::IsAmbiguousRequest($Ex)) {
+        $this.RecordForceResetOutcome($Entry, $TargetAttempt, $IsWriterPath, $true)
+        Write-Warning "Transient error verifying fork branch '$($this.Owner)/$($this.Repository):$($this.Ref)' against upstream '${ParentFullName}:$UpstreamBranch'; cooling down for 60s."
+        return 'Skipped'
+      }
+      if (-not $IsWriterPath) { $Entry.MergeError = $Ex }
+      throw
+    }
+
+    if ([string]::Equals([string]$ForkHead.Sha, $UpstreamSha, [StringComparison]::Ordinal)) {
+      $Entry.ParentRepositoryId = $ParentId
+      $Entry.ParentBranch = $UpstreamBranch
+      $Entry.MergeResult = 'Unchanged'
+      $Entry.MergeError = $null
+      $Entry.UpstreamHeadVerified = $true
+      return 'Unchanged'
+    }
+
+    return $this.TryForceResetTrackedBranchToUpstream($Entry, $TargetAttempt, $Parent, $ParentId, $UpstreamBranch, $UpstreamSha, $IsWriterPath)
   }
 
   hidden [string] SyncUpstreamOnce() {
@@ -558,43 +802,90 @@ class WinGetGitHubRepositoryClient : IDisposable {
 
   hidden [string] ExecuteMergeUpstream([hashtable]$Entry, [object]$Parent, [long]$ParentId) {
     if ($Entry.MergeError) { throw $Entry.MergeError }
-    if ($Entry.MergeResult) { return $Entry.MergeResult }
+    if ($Entry.MergeResult) {
+      if ($this.ForceSyncUpstream -and $Entry.ParentRepositoryId -eq $ParentId -and
+        [string]::Equals([string]$Entry.ParentBranch, $this.Ref, [StringComparison]::Ordinal) -and
+        $this.CanForceResetTrackedBranch($this.Ref, $Parent, $ParentId, $null, $this.Ref)) {
+        $CachedAttempt = $this.GetOrCreateForkSyncAttempt($Entry, "${ParentId}:$($this.Ref)")
+        if ([string]::Equals([string]$Entry.MergeResult, 'Merged', [StringComparison]::Ordinal) -or
+          ([string]::Equals([string]$Entry.MergeResult, 'Unchanged', [StringComparison]::Ordinal) -and -not $Entry.UpstreamHeadVerified)) {
+          if ($CachedAttempt.Result) { return [string]$CachedAttempt.Result }
+          $CachedCooldown = if ($CachedAttempt.ContainsKey('CooldownUntilUtc')) { $CachedAttempt['CooldownUntilUtc'] } else { $null }
+          if ($CachedCooldown -is [DateTimeOffset] -and [DateTimeOffset]::UtcNow -lt $CachedCooldown) { return 'Skipped' }
+          if ([string]::Equals([string]$Entry.MergeResult, 'Merged', [StringComparison]::Ordinal)) {
+            return $this.TryForceResetTrackedBranchToUpstream($Entry, $CachedAttempt, $Parent, $ParentId, $this.Ref, $null, $false)
+          }
+          return $this.EnsureTrackedBranchMatchesUpstream($Entry, $CachedAttempt, $Parent, $ParentId, $this.Ref, $null, $false)
+        }
+      }
+      return $Entry.MergeResult
+    }
     if ($Entry.FastForwardMergeAttempted) { return 'Skipped' }
     # Reserve before I/O so a failed or interrupted merge cannot be repeated.
     $Entry.MergeError = [InvalidOperationException]::new('The one-time upstream fork synchronization did not complete.')
+
+    # Preliminary fork-head check runs outside POST /merge-upstream error handling so a GET error never triggers force-reset.
+    $ForkHead = $null
     try {
-      $null = $this.GetHead($this.Ref)
-      $Resp = $this.Request("$($this.Endpoint)/merge-upstream", 'Post', @{ branch = $this.Ref }, 0)
-      $VerifiedParentBranch = $null
-      $RawBaseBranch = [string]([WinGetGitHubRepositoryClient]::GetErrorField($Resp, 'base_branch') ?? '')
-      $ColonIndex = $RawBaseBranch.IndexOf(':')
-      if ($ColonIndex -gt 0 -and $ColonIndex -lt ($RawBaseBranch.Length - 1)) {
-        $RespOwner = $RawBaseBranch.Substring(0, $ColonIndex)
-        $RespBranch = $RawBaseBranch.Substring($ColonIndex + 1)
-        $ParentOwnerObj = [WinGetGitHubRepositoryClient]::GetErrorField($Parent, 'owner')
-        $ParentOwnerLogin = [string]([WinGetGitHubRepositoryClient]::GetErrorField($ParentOwnerObj, 'login') ?? '')
-        $ParentFullName = [string]([WinGetGitHubRepositoryClient]::GetErrorField($Parent, 'full_name') ?? '')
-        $OwnerMatches = ($ParentOwnerLogin -and $RespOwner -ieq $ParentOwnerLogin) -or
-          ($ParentFullName -and $ParentFullName.StartsWith("$RespOwner/", [StringComparison]::OrdinalIgnoreCase))
-        if ($OwnerMatches -and -not [string]::IsNullOrWhiteSpace($RespBranch)) {
-          $VerifiedParentBranch = $RespBranch
-        }
-      }
-      $Entry.ParentRepositoryId = $ParentId
-      $Entry.ParentBranch = $VerifiedParentBranch
-      $Entry.MergeResult = [WinGetGitHubRepositoryClient]::ResolveMergeUpstreamResult($Resp)
-      $Entry.MergeError = $null
+      $ForkHead = $this.GetHead($this.Ref)
     } catch {
-      $Ex = $_.Exception
-      $Entry.MergeError = $Ex
-      if ([WinGetGitHubRepositoryClient]::IsMergeUpstreamBenignRefusal($Ex)) {
+      $Entry.MergeError = $_.Exception
+      throw
+    }
+
+    $Resp = $null
+    $MergeException = $null
+    try {
+      $Resp = $this.Request("$($this.Endpoint)/merge-upstream", 'Post', @{ branch = $this.Ref }, 0)
+    } catch {
+      $MergeException = $_.Exception
+    }
+
+    if ($null -ne $MergeException) {
+      if ($this.ForceSyncUpstream -and
+        [WinGetGitHubRepositoryClient]::IsMergeUpstreamForceResettable($MergeException) -and
+        $this.CanForceResetTrackedBranch($this.Ref, $Parent, $ParentId, $null, $this.Ref)) {
+        $Attempt = $this.GetOrCreateForkSyncAttempt($Entry, "${ParentId}:$($this.Ref)")
+        return $this.TryForceResetTrackedBranchToUpstream($Entry, $Attempt, $Parent, $ParentId, $this.Ref, $null, $false)
+      }
+      $Entry.MergeError = $MergeException
+      if ([WinGetGitHubRepositoryClient]::IsMergeUpstreamBenignRefusal($MergeException)) {
         $Entry.MergeResult = 'Skipped'
         $Entry.MergeError = $null
         Write-Warning "GitHub could not merge upstream into '$($this.Owner)/$($this.Repository):$($this.Ref)'; continuing with current fork state for this run."
-      } else {
-        throw
+        return $Entry.MergeResult
+      }
+      throw $MergeException
+    }
+
+    $VerifiedParentBranch = $this.ResolveVerifiedParentBranch($Resp, $Parent)
+    $Resolved = [WinGetGitHubRepositoryClient]::ResolveMergeUpstreamResult($Resp)
+    if ($this.ForceSyncUpstream) {
+      $Attempt = $this.GetOrCreateForkSyncAttempt($Entry, "${ParentId}:$($this.Ref)")
+      if (-not [string]::Equals([string]$VerifiedParentBranch, $this.Ref, [StringComparison]::Ordinal)) {
+        $Entry.ParentRepositoryId = $ParentId
+        $Entry.ParentBranch = $VerifiedParentBranch
+        $Entry.MergeResult = 'Skipped'
+        $Entry.MergeError = $null
+        $Attempt.Result = 'Skipped'
+        $Attempt['CooldownUntilUtc'] = $null
+        Write-Warning "GitHub merge-upstream for '$($this.Owner)/$($this.Repository):$($this.Ref)' returned unexpected base_branch; skipping fork reset for this run."
+        return 'Skipped'
+      }
+      if ($this.CanForceResetTrackedBranch($this.Ref, $Parent, $ParentId, $null, $this.Ref)) {
+        if ([string]::Equals($Resolved, 'Merged', [StringComparison]::Ordinal)) {
+          return $this.TryForceResetTrackedBranchToUpstream($Entry, $Attempt, $Parent, $ParentId, $this.Ref, $null, $false)
+        }
+        if ([string]::Equals($Resolved, 'Unchanged', [StringComparison]::Ordinal)) {
+          return $this.EnsureTrackedBranchMatchesUpstream($Entry, $Attempt, $Parent, $ParentId, $this.Ref, $ForkHead, $false)
+        }
       }
     }
+
+    $Entry.ParentRepositoryId = $ParentId
+    $Entry.ParentBranch = $VerifiedParentBranch
+    $Entry.MergeResult = $Resolved
+    $Entry.MergeError = $null
     return $Entry.MergeResult
   }
 
@@ -603,7 +894,7 @@ class WinGetGitHubRepositoryClient : IDisposable {
     return $this.FastForward($Reference, $Upstream, $BaseCommit, $UpstreamBranch)
   }
 
-  hidden [string] TryFastForwardMergeUpstream([hashtable]$Entry, [Collections.IDictionary]$Upstream, [string]$UpstreamBranch) {
+  hidden [string] TryFastForwardMergeUpstream([hashtable]$Entry, [hashtable]$Attempt, [Collections.IDictionary]$Upstream, [string]$UpstreamBranch) {
     if (!$this.MetadataLoaded) { $null = $this.ReadRepositoryMetadata() }
     $Parent = $this.ForkParent
     $ParentId = [long]([WinGetGitHubRepositoryClient]::GetErrorField($Parent, 'id') ?? 0L)
@@ -617,46 +908,61 @@ class WinGetGitHubRepositoryClient : IDisposable {
       return $null
     }
     $Entry.FastForwardMergeAttempted = $true
+
+    $Resp = $null
+    $MergeException = $null
     try {
       $Resp = $this.Request("$($this.Endpoint)/merge-upstream", 'Post', @{ branch = $this.Ref }, 0)
-      $VerifiedParentBranch = $null
-      $RawBaseBranch = [string]([WinGetGitHubRepositoryClient]::GetErrorField($Resp, 'base_branch') ?? '')
-      $ColonIndex = $RawBaseBranch.IndexOf(':')
-      if ($ColonIndex -gt 0 -and $ColonIndex -lt ($RawBaseBranch.Length - 1)) {
-        $RespOwner = $RawBaseBranch.Substring(0, $ColonIndex)
-        $RespBranch = $RawBaseBranch.Substring($ColonIndex + 1)
-        $ParentOwnerObj = [WinGetGitHubRepositoryClient]::GetErrorField($Parent, 'owner')
-        $ParentOwnerLogin = [string]([WinGetGitHubRepositoryClient]::GetErrorField($ParentOwnerObj, 'login') ?? '')
-        $OwnerMatches = ($ParentOwnerLogin -and [string]::Equals($RespOwner, $ParentOwnerLogin, [StringComparison]::OrdinalIgnoreCase)) -or
-          ($ParentFullName -and $ParentFullName.StartsWith("$RespOwner/", [StringComparison]::OrdinalIgnoreCase))
-        if ($OwnerMatches -and -not [string]::IsNullOrWhiteSpace($RespBranch)) {
-          $VerifiedParentBranch = $RespBranch
-        }
-      }
-      if (-not [string]::IsNullOrWhiteSpace($VerifiedParentBranch) -and [string]::Equals($VerifiedParentBranch, $UpstreamBranch, [StringComparison]::Ordinal)) {
-        $ResolvedMergeResult = [WinGetGitHubRepositoryClient]::ResolveMergeUpstreamResult($Resp)
-        $Entry.ParentRepositoryId = $ParentId
-        $Entry.ParentBranch = $VerifiedParentBranch
-        $Entry.MergeResult = $ResolvedMergeResult
-        $Entry.MergeError = $null
-        return $ResolvedMergeResult
-      }
-      return $null
     } catch {
-      $Ex = $_.Exception
+      $MergeException = $_.Exception
+    }
+
+    if ($null -ne $MergeException) {
       # Never poison $Entry.MergeError from optional writer fast-forward maintenance; keep read-path error state separate.
-      $Status = [WinGetGitHubRepositoryClient]::GetHttpStatus($Ex)
-      if ([WinGetGitHubRepositoryClient]::IsRateLimitOrCancellation($Ex) -or $Status -eq 401) { throw }
-      if ([WinGetGitHubRepositoryClient]::IsMergeUpstreamBenignRefusal($Ex) -or [WinGetGitHubRepositoryClient]::IsSyncForkBenignRefusal($Ex)) {
+      $Status = [WinGetGitHubRepositoryClient]::GetHttpStatus($MergeException)
+      if ([WinGetGitHubRepositoryClient]::IsRateLimitOrCancellation($MergeException) -or $Status -eq 401) { throw $MergeException }
+      if ($this.ForceSyncUpstream -and
+        [WinGetGitHubRepositoryClient]::IsMergeUpstreamForceResettable($MergeException) -and
+        $this.CanForceResetTrackedBranch($this.Ref, $Parent, $ParentId, $Upstream, $UpstreamBranch)) {
+        return $this.TryForceResetTrackedBranchToUpstream($Entry, $Attempt, $Parent, $ParentId, $UpstreamBranch, $null, $true)
+      }
+      if ([WinGetGitHubRepositoryClient]::IsMergeUpstreamBenignRefusal($MergeException) -or [WinGetGitHubRepositoryClient]::IsSyncForkBenignRefusal($MergeException)) {
         Write-Warning "GitHub declined optional merge-upstream for '$($this.Owner)/$($this.Repository):$($this.Ref)' (HTTP $Status); falling back to fork ref sync."
         return $null
       }
-      if ([WinGetGitHubRepositoryClient]::IsAmbiguousRequest($Ex)) {
+      if ([WinGetGitHubRepositoryClient]::IsAmbiguousRequest($MergeException)) {
         Write-Warning "Transient error during optional merge-upstream for '$($this.Owner)/$($this.Repository):$($this.Ref)'; continuing without failing publication."
         return $null
       }
-      throw
+      throw $MergeException
     }
+
+    $VerifiedParentBranch = $this.ResolveVerifiedParentBranch($Resp, $Parent)
+    if (-not [string]::IsNullOrWhiteSpace($VerifiedParentBranch) -and [string]::Equals($VerifiedParentBranch, $UpstreamBranch, [StringComparison]::Ordinal)) {
+      $ResolvedMergeResult = [WinGetGitHubRepositoryClient]::ResolveMergeUpstreamResult($Resp)
+      if ($this.ForceSyncUpstream -and $this.CanForceResetTrackedBranch($this.Ref, $Parent, $ParentId, $Upstream, $UpstreamBranch)) {
+        if ([string]::Equals($ResolvedMergeResult, 'Merged', [StringComparison]::Ordinal)) {
+          return $this.TryForceResetTrackedBranchToUpstream($Entry, $Attempt, $Parent, $ParentId, $UpstreamBranch, $null, $true)
+        }
+        if ([string]::Equals($ResolvedMergeResult, 'Unchanged', [StringComparison]::Ordinal)) {
+          return $this.EnsureTrackedBranchMatchesUpstream($Entry, $Attempt, $Parent, $ParentId, $UpstreamBranch, $null, $true)
+        }
+      }
+      $Entry.ParentRepositoryId = $ParentId
+      $Entry.ParentBranch = $VerifiedParentBranch
+      $Entry.MergeResult = $ResolvedMergeResult
+      $Entry.MergeError = $null
+      return $ResolvedMergeResult
+    }
+
+    if ($this.ForceSyncUpstream) {
+      $Attempt.Result = 'Skipped'
+      $Attempt.Error = $null
+      $Attempt['CooldownUntilUtc'] = $null
+      Write-Warning "GitHub merge-upstream for '$($this.Owner)/$($this.Repository):$($this.Ref)' returned unexpected base_branch; skipping fork synchronization for this run."
+      return 'Skipped'
+    }
+    return $null
   }
 
   [string] FastForward([string]$Reference, [Collections.IDictionary]$Upstream, [string]$BaseCommit, [string]$UpstreamBranch) {
@@ -668,60 +974,109 @@ class WinGetGitHubRepositoryClient : IDisposable {
     }
     $this.AssertRef($UpstreamBranch)
     if ($Upstream['ManifestPath'] -cne $this.ManifestPath) { throw 'The fork and upstream must use the same manifest root.' }
+    # Force-enabled clients must only synchronize the configured tracked branch against the same-named upstream branch.
+    if ($this.ForceSyncUpstream -and (
+        -not [string]::Equals($Reference, $this.Ref, [StringComparison]::Ordinal) -or
+        -not [string]::Equals($UpstreamBranch, $this.Ref, [StringComparison]::Ordinal))) {
+      return 'Skipped'
+    }
     $Entry = $this.GetForkSyncEntry($Identity.RepositoryId, $Reference)
     $TargetKey = "$($Upstream['RepositoryId']):$UpstreamBranch"
     $Operation = {
-      if ([string]$Entry.MergeResult -cin 'Synced', 'Merged', 'Unchanged' -and $Entry.ParentRepositoryId -eq [long]$Upstream['RepositoryId'] -and
-        -not [string]::IsNullOrWhiteSpace($Entry.ParentBranch) -and [string]::Equals($Entry.ParentBranch, $UpstreamBranch, [StringComparison]::Ordinal)) {
+      $Attempt = $this.GetOrCreateForkSyncAttempt($Entry, $TargetKey)
+      $ParentMatches = ($Entry.ParentRepositoryId -eq [long]$Upstream['RepositoryId'] -and
+        -not [string]::IsNullOrWhiteSpace([string]$Entry.ParentBranch) -and
+        [string]::Equals([string]$Entry.ParentBranch, $UpstreamBranch, [StringComparison]::Ordinal))
+
+      # If a prior merge-upstream response recorded an unexpected parent branch, never fall through to forced sync.
+      if ($this.ForceSyncUpstream -and $null -ne $Entry.MergeResult -and $Entry.ParentRepositoryId -gt 0 -and -not $ParentMatches) {
+        return 'Skipped'
+      }
+
+      # Evaluate forced-upgrade for cached Merged or unverified Unchanged BEFORE returning cached results,
+      # while respecting any prior forced-upgrade refusal or active cooldown on $Attempt.
+      if ($this.ForceSyncUpstream -and $ParentMatches) {
+        $CachedMerge = [string]$Entry.MergeResult
+        if ([string]::Equals($CachedMerge, 'Merged', [StringComparison]::Ordinal) -or
+          ([string]::Equals($CachedMerge, 'Unchanged', [StringComparison]::Ordinal) -and -not $Entry.UpstreamHeadVerified)) {
+          if ($Attempt.Result) { return [string]$Attempt.Result }
+          $UpgradeCooldown = if ($Attempt.ContainsKey('CooldownUntilUtc')) { $Attempt['CooldownUntilUtc'] } else { $null }
+          if ($UpgradeCooldown -is [DateTimeOffset] -and [DateTimeOffset]::UtcNow -lt $UpgradeCooldown) { return 'Skipped' }
+          if (!$this.MetadataLoaded) { $null = $this.ReadRepositoryMetadata() }
+          $Parent = $this.ForkParent
+          $ParentId = [long]([WinGetGitHubRepositoryClient]::GetErrorField($Parent, 'id') ?? 0L)
+          if ($this.CanForceResetTrackedBranch($Reference, $Parent, $ParentId, $Upstream, $UpstreamBranch)) {
+            if ([string]::Equals($CachedMerge, 'Merged', [StringComparison]::Ordinal)) {
+              return $this.TryForceResetTrackedBranchToUpstream($Entry, $Attempt, $Parent, $ParentId, $UpstreamBranch, $null, $true)
+            }
+            return $this.EnsureTrackedBranchMatchesUpstream($Entry, $Attempt, $Parent, $ParentId, $UpstreamBranch, $null, $true)
+          }
+        }
+      }
+
+      if ($ParentMatches -and ([string]$Entry.MergeResult -cin 'Synced', 'Reset', 'Unchanged' -or
+          (-not $this.ForceSyncUpstream -and [string]::Equals([string]$Entry.MergeResult, 'Merged', [StringComparison]::Ordinal)))) {
         return [string]$Entry.MergeResult
       }
+      if ($Attempt.Result) { return [string]$Attempt.Result }
+      $Cooldown = if ($Attempt.ContainsKey('CooldownUntilUtc')) { $Attempt['CooldownUntilUtc'] } else { $null }
+      if ($Cooldown -is [DateTimeOffset] -and [DateTimeOffset]::UtcNow -lt $Cooldown) {
+        return 'Skipped'
+      }
       if ($this.SyncUpstream -and [string]::Equals($Reference, $this.Ref, [StringComparison]::Ordinal) -and $null -eq $Entry.MergeResult -and $null -eq $Entry.MergeError -and -not $Entry.FastForwardMergeAttempted) {
-        $Merged = $this.TryFastForwardMergeUpstream($Entry, $Upstream, $UpstreamBranch)
-        if ($Merged -cin 'Synced', 'Merged', 'Unchanged') { return $Merged }
+        $Merged = $this.TryFastForwardMergeUpstream($Entry, $Attempt, $Upstream, $UpstreamBranch)
+        if ($Merged -cin 'Synced', 'Reset', 'Merged', 'Unchanged', 'Skipped') { return $Merged }
       }
-      if (-not $Entry.FastForwards.ContainsKey($TargetKey)) {
-        $Entry.FastForwards[$TargetKey] = @{ Result = $null; Error = $null; CooldownUntilUtc = $null }
-      }
-      return $this.SyncFork($Entry.FastForwards[$TargetKey], $Reference, $BaseCommit)
+      return $this.SyncFork($Entry, $Attempt, $Reference, $Upstream, $BaseCommit, $UpstreamBranch)
     }
     if (Get-Command Use-Monitor -ErrorAction Ignore) { return (Use-Monitor -InputObject $Entry -ScriptBlock $Operation) }
     [Threading.Monitor]::Enter($Entry)
     try { return (& $Operation) } finally { [Threading.Monitor]::Exit($Entry) }
   }
 
-  hidden [string] SyncFork([hashtable]$Attempt, [string]$Reference, [string]$BaseCommit) {
+  hidden [string] SyncFork([hashtable]$Entry, [hashtable]$Attempt, [string]$Reference, [Collections.IDictionary]$Upstream, [string]$BaseCommit, [string]$UpstreamBranch) {
     if ($Attempt.Result) { return $Attempt.Result }
     $Cooldown = if ($Attempt.ContainsKey('CooldownUntilUtc')) { $Attempt['CooldownUntilUtc'] } else { $null }
     if ($Cooldown -is [DateTimeOffset] -and [DateTimeOffset]::UtcNow -lt $Cooldown) {
       return 'Skipped'
     }
     $Encoded = (($Reference -split '/') | ForEach-Object { [Uri]::EscapeDataString($_) }) -join '/'
+    $PatchException = $null
     try {
       $null = $this.Request("$($this.Endpoint)/git/refs/heads/$Encoded", 'Patch', @{ sha = $BaseCommit; force = $false }, 0)
       $Attempt.Result = 'Updated'
       $Attempt.Error = $null
       $Attempt['CooldownUntilUtc'] = $null
+      return $Attempt.Result
     } catch {
-      $Ex = $_.Exception
-      $Attempt.Error = $null
-      $Status = [WinGetGitHubRepositoryClient]::GetHttpStatus($Ex)
-      if ([WinGetGitHubRepositoryClient]::IsRateLimitOrCancellation($Ex) -or $Status -eq 401) {
-        throw
-      }
-      if ([WinGetGitHubRepositoryClient]::IsSyncForkBenignRefusal($Ex)) {
-        $Attempt.Result = 'Skipped'
-        $Attempt['CooldownUntilUtc'] = $null
-        Write-Warning "GitHub refused optional fork synchronization for '$($this.Owner)/$($this.Repository):$Reference' (HTTP $Status); skipping default-branch sync for this run and continuing with pinned branch creation."
-        return $Attempt.Result
-      }
-      if ([WinGetGitHubRepositoryClient]::IsAmbiguousRequest($Ex)) {
-        $Attempt['CooldownUntilUtc'] = [DateTimeOffset]::UtcNow.AddSeconds(60)
-        Write-Warning "Transient error during optional fork synchronization for '$($this.Owner)/$($this.Repository):$Reference'; cooling down for 60s and continuing with pinned branch creation."
-        return 'Skipped'
-      }
-      throw
+      $PatchException = $_.Exception
     }
-    return $Attempt.Result
+
+    $Attempt.Error = $null
+    $Status = [WinGetGitHubRepositoryClient]::GetHttpStatus($PatchException)
+    if ([WinGetGitHubRepositoryClient]::IsRateLimitOrCancellation($PatchException) -or $Status -eq 401) {
+      throw $PatchException
+    }
+    if ($this.ForceSyncUpstream -and [WinGetGitHubRepositoryClient]::IsNonFastForwardSyncError($PatchException)) {
+      if (!$this.MetadataLoaded) { $null = $this.ReadRepositoryMetadata() }
+      $Parent = $this.ForkParent
+      $ParentId = [long]([WinGetGitHubRepositoryClient]::GetErrorField($Parent, 'id') ?? 0L)
+      if ($this.CanForceResetTrackedBranch($Reference, $Parent, $ParentId, $Upstream, $UpstreamBranch)) {
+        return $this.TryForceResetTrackedBranchToUpstream($Entry, $Attempt, $Parent, $ParentId, $UpstreamBranch, $null, $true)
+      }
+    }
+    if ([WinGetGitHubRepositoryClient]::IsSyncForkBenignRefusal($PatchException)) {
+      $Attempt.Result = 'Skipped'
+      $Attempt['CooldownUntilUtc'] = $null
+      Write-Warning "GitHub refused optional fork synchronization for '$($this.Owner)/$($this.Repository):$Reference' (HTTP $Status); skipping default-branch sync for this run and continuing with pinned branch creation."
+      return $Attempt.Result
+    }
+    if ([WinGetGitHubRepositoryClient]::IsAmbiguousRequest($PatchException)) {
+      $Attempt['CooldownUntilUtc'] = [DateTimeOffset]::UtcNow.AddSeconds(60)
+      Write-Warning "Transient error during optional fork synchronization for '$($this.Owner)/$($this.Repository):$Reference'; cooling down for 60s and continuing with pinned branch creation."
+      return 'Skipped'
+    }
+    throw $PatchException
   }
 
   [object[]] FindPullRequests([string]$HeadOwner, [string]$HeadBranch, [string]$BaseRef) {
@@ -1172,6 +1527,37 @@ class WinGetGitHubRepositoryClient : IDisposable {
       if ($Text -match '(?i)merge conflict|cannot be synced|could not be synced|not a fork|cannot fast-forward|already up to date|no such branch') {
         return $true
       }
+    }
+    return $false
+  }
+
+  hidden static [bool] IsMergeUpstreamForceResettable([Exception]$Exception) {
+    if ([WinGetGitHubRepositoryClient]::IsRateLimitOrCancellation($Exception)) { return $false }
+    $Status = [WinGetGitHubRepositoryClient]::GetHttpStatus($Exception)
+    if ($Status -eq 409) { return $true }
+    if ($Status -eq 422) {
+      $Text = [WinGetGitHubRepositoryClient]::GetErrorClassificationText($Exception)
+      if ($Text -match '(?i)not a fork|no such branch|already up to date') { return $false }
+      if ($Text -match '(?i)merge conflict|cannot be synced|could not be synced|cannot fast[- ]forward') {
+        return $true
+      }
+    }
+    return $false
+  }
+
+  hidden static [bool] IsNonFastForwardSyncError([Exception]$Exception) {
+    if ([WinGetGitHubRepositoryClient]::IsRateLimitOrCancellation($Exception)) { return $false }
+    if ([WinGetGitHubRepositoryClient]::GetHttpStatus($Exception) -ne 422) { return $false }
+    $Text = [WinGetGitHubRepositoryClient]::GetErrorClassificationText($Exception)
+    return ($Text -match '(?i)not a fast[- ]forward|cannot fast[- ]forward')
+  }
+
+  hidden static [bool] IsForceResetBenignRefusal([Exception]$Exception) {
+    if ([WinGetGitHubRepositoryClient]::IsSyncForkBenignRefusal($Exception)) { return $true }
+    if ([WinGetGitHubRepositoryClient]::IsRateLimitOrCancellation($Exception)) { return $false }
+    if ([WinGetGitHubRepositoryClient]::GetHttpStatus($Exception) -eq 422) {
+      $Text = [WinGetGitHubRepositoryClient]::GetErrorClassificationText($Exception)
+      if ($Text -match '(?i)(?:git )?object does not exist') { return $true }
     }
     return $false
   }

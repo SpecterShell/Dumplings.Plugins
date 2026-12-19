@@ -2294,6 +2294,20 @@ Describe 'WinGet.Publication PR author title credentials (GitHubPullRequestAutho
     $S3UnchEq.State.CreateBranchCalls.Count | Should -Be 1
     $S3UnchEq.State.CreateBranchCalls[0].Sha | Should -BeExactly ('9' * 40)
 
+    # 3d3. FastForward returned Reset: refuses when fork head != upstream head (unrelated commit landed after Reset), allows when equal
+    $S3ResetDiff = & $NewRebaseScenario -FastForwardResult 'Reset' -ForkHeadToReturn $ForkHeadSha
+    $Script:SavedData = $S3ResetDiff.Data
+    $Script:ActiveState = $S3ResetDiff.State
+    Resume-DumplingsTaskPublicationPlan -Context $S3ResetDiff.Harness.Task
+    $S3ResetDiff.State.CreateBranchCalls.Count | Should -Be 0 -Because 'Cached Reset with live fork head != upstream head must not authorize rebase'
+
+    $S3ResetEq = & $NewRebaseScenario -FastForwardResult 'Reset' -ForkHeadToReturn ('9' * 40)
+    $Script:SavedData = $S3ResetEq.Data
+    $Script:ActiveState = $S3ResetEq.State
+    Resume-DumplingsTaskPublicationPlan -Context $S3ResetEq.Harness.Task
+    $S3ResetEq.State.CreateBranchCalls.Count | Should -Be 1
+    $S3ResetEq.State.CreateBranchCalls[0].Sha | Should -BeExactly ('9' * 40)
+
     # 3e. Writer lacks ReadVersionFiles capability -> fails closed and refuses to rebase
     $S3NoCap = & $NewRebaseScenario -IncludeReadVersionFiles $false
     $Script:SavedData = $S3NoCap.Data

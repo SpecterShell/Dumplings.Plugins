@@ -1740,7 +1740,7 @@ function Invoke-WinGetBranchPlanAction {
       if (-not $BranchHandled -and $BranchConfirmedAbsent -and
         (Test-WinGetHttpNotFoundError -ErrorRecord $BranchError) -and
         $Writer.RepositoryId -cne $Target.RepositoryId -and
-        $FastForwardStatus -cin 'Synced', 'Updated', 'Unchanged' -and
+        $FastForwardStatus -cin 'Synced', 'Updated', 'Unchanged', 'Reset' -and
         -not [string]::IsNullOrWhiteSpace([string]$Publication.Config['ForkBaseRef']) -and
         [string]::Equals([string]$ActionRecord['Status'], 'Prepared', [StringComparison]::Ordinal) -and
         [string]::IsNullOrWhiteSpace([string]$ActionRecord['Commit'])) {
@@ -1748,7 +1748,7 @@ function Invoke-WinGetBranchPlanAction {
         $ForkHead = $Publication.Writer.GetHead($ForkBaseRef)
         $ForkHeadSha = if ($null -ne $ForkHead) { [string](Get-WinGetPubField $ForkHead 'Sha') } else { '' }
         $ForkBaseAuthorized = ($FastForwardStatus -cin 'Synced', 'Updated')
-        if (-not $ForkBaseAuthorized -and $FastForwardStatus -ceq 'Unchanged') {
+        if (-not $ForkBaseAuthorized -and $FastForwardStatus -cin 'Unchanged', 'Reset') {
           $PrSvcCheck = Get-WinGetPubField $Publication 'PullRequest'
           if ($null -ne $PrSvcCheck -and $PrSvcCheck.PSObject.Methods['GetHead']) {
             $UpstreamHeadSha = [string](Get-WinGetPubField ($PrSvcCheck.GetHead($BaseRef)) 'Sha')
