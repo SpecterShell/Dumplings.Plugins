@@ -848,6 +848,78 @@ function Reset-DumplingsTaskMessage {
   }
 }
 
+function Format-DumplingsPublicationLogMessage {
+  [CmdletBinding()]
+  [OutputType([string])]
+  param (
+    [Parameter(Mandatory)][AllowEmptyString()][string]$PublicationId,
+    [AllowNull()]$Result,
+    [switch]$IncludeTargetLabel
+  )
+
+  $TargetPrefix = if ($IncludeTargetLabel -and -not [string]::IsNullOrWhiteSpace($PublicationId)) {
+    "[$($PublicationId.Trim())] "
+  } else {
+    ''
+  }
+  $RawStatus = Get-TaskEffectField $Result 'Status'
+  $Status = if ($null -ne $RawStatus) { ([string]$RawStatus).Trim() } else { '' }
+  if ($Status -ceq 'Planned') {
+    return "${TargetPrefix}Planned (dry run)"
+  }
+  $RawTitle = Get-TaskEffectField $Result 'PullRequestTitle'
+  $Title = if ($null -ne $RawTitle) { [regex]::Replace(([string]$RawTitle), '\s+', ' ').Trim() } else { '' }
+  $RawUrl = Get-TaskEffectField $Result 'PullRequestUrl'
+  $Url = if ($null -ne $RawUrl) { ([string]$RawUrl).Trim() } else { '' }
+  $RawBranch = Get-TaskEffectField $Result 'Branch'
+  $Branch = if ($null -ne $RawBranch) { ([string]$RawBranch).Trim() } else { '' }
+  $RawBlocking = Get-TaskEffectField $Result 'BlockingPullRequests'
+  $Blockers = [Collections.Generic.List[string]]::new()
+  if ($null -ne $RawBlocking) {
+    foreach ($Entry in @($RawBlocking)) {
+      if ($null -eq $Entry) { continue }
+      $Text = ([string]$Entry).Trim()
+      if ([string]::IsNullOrWhiteSpace($Text)) { continue }
+      $Blockers.Add($(if ($Text.StartsWith('#', [StringComparison]::Ordinal)) { $Text } else { "#$Text" }))
+    }
+  }
+
+  $Summary = if ([string]::IsNullOrWhiteSpace($Status)) {
+    'Unknown publication status'
+  } else {
+    switch -CaseSensitive ($Status) {
+      'Submitted' { 'Pull request submitted'; break }
+      'UpdatedPullRequest' { 'Pull request updated'; break }
+      'ExistingPullRequest' { 'Matching pull request already open'; break }
+      'AlreadyPublished' { 'Already published'; break }
+      'Committed' {
+        if (-not [string]::IsNullOrWhiteSpace($Branch)) { "Changes committed to '$Branch'" } else { 'Changes committed' }
+        break
+      }
+      'Unchanged' { 'No changes to publish'; break }
+      'BlockedByPullRequest' {
+        if ($Blockers.Count -eq 1) {
+          "Blocked by open pull request $($Blockers[0])"
+        } elseif ($Blockers.Count -gt 1) {
+          "Blocked by open pull requests $($Blockers -join ', ')"
+        } else {
+          'Blocked by an open pull request'
+        }
+        break
+      }
+      'ClaimedByAnotherTask' { 'Skipped (claimed by another task)'; break }
+      'Prepared' { 'Prepared (pending publication)'; break }
+      'AwaitingPullRequest' { 'Branch committed; waiting to open pull request'; break }
+      'AwaitingTitle' { 'Waiting to update pull request title'; break }
+      default { $Status; break }
+    }
+  }
+
+  $TitlePart = if (-not [string]::IsNullOrWhiteSpace($Title)) { ": `"$Title`"" } else { '' }
+  $Link = if (-not [string]::IsNullOrWhiteSpace($Url)) { " - $Url" } else { '' }
+  return "${TargetPrefix}${Summary}${TitlePart}${Link}"
+}
+
 function Submit-DumplingsTaskManifest {
   <#
   .SYNOPSIS
@@ -883,23 +955,25 @@ function Submit-DumplingsTaskManifest {
   if (-not $PubProvider -or -not (Test-TaskEffectKey $PubProvider 'InvokePublication') -or -not (Test-TaskEffectKey $PubProvider 'SaveReceipt')) {
     throw 'No publication delivery provider is registered for bound task publications.'
   }
-  $SelectedPubs = if ($HasExplicitOverridePubs) {
-    @($OverridePublications | Where-Object { $null -ne $_ })
-  } elseif (Test-TaskEffectKey $PubProvider 'SelectPublications') {
-    @(& $PubProvider['SelectPublications'] @($Bindings['publish']) $EffectiveConfig)
-  } else {
-    @($Bindings['publish'])
-  }
+  $SelectedPubs = @(if ($HasExplicitOverridePubs) {
+      @($OverridePublications | Where-Object { $null -ne $_ })
+    } elseif (Test-TaskEffectKey $PubProvider 'SelectPublications') {
+      @(& $PubProvider['SelectPublications'] @($Bindings['publish']) $EffectiveConfig)
+    } else {
+      @($Bindings['publish'])
+    })
+  $IncludeTargetLabel = (@($SelectedPubs).Count -gt 1)
   # An explicit empty selection disables publication. Each target gets an independent view.
   $Task = Get-TaskEffectView $Context $PSBoundParameters
   $Failures = [Collections.Generic.List[Exception]]::new()
   foreach ($Publication in $SelectedPubs) {
+    $PublicationId = [string](Get-TaskEffectField $Publication 'Id')
     try {
       $ConfigSkipAnalysis = if (Test-TaskEffectKey $EffectiveConfig 'SkipInstallerAnalysis') { [bool]$EffectiveConfig['SkipInstallerAnalysis'] } else { $false }
       $SkipAnalysis = [bool]$Global:DumplingsPreference['SkipInstallerAnalysis'] -or $ConfigSkipAnalysis
       $OutputRoot = Get-Variable DumplingsOutput -Scope Global -ValueOnly -ErrorAction Ignore
       $OutputRoot ??= Join-Path $PWD 'Outputs'
-      $OutputPath = Join-Path (Join-Path (Join-Path $OutputRoot 'WinGet') $Task.Name) $Publication.Id
+      $OutputPath = Join-Path (Join-Path (Join-Path $OutputRoot 'WinGet') $Task.Name) $PublicationId
       $Result = & $PubProvider['InvokePublication'] $Publication $Task ([bool]$Global:DumplingsPreference['Dry']) $OutputPath ([bool]$SkipAnalysis) (New-DumplingsTaskLogger -Context $Task) ([bool]$IsRecovery)
       if ($Result -is [Collections.IDictionary]) {
         $BaseTaskId = Get-PackageTaskIdentifier -Config $Context.Config
@@ -913,8 +987,8 @@ function Submit-DumplingsTaskManifest {
       $Results = Get-TaskEffectField $Task PublicationResults
       if ($null -ne $Results) { $Results.Add($Result) }
       & $PubProvider['SaveReceipt'] $Task $Result
-      $Link = if ($Result['PullRequestUrl']) { " - $($Result.PullRequestUrl)" } else { '' }
-      Write-DumplingsTaskLog -Context $Task -Message "Publication '$($Publication.Id)': $($Result.Status)$Link" -Level Info
+      $PubLogMessage = Format-DumplingsPublicationLogMessage -PublicationId $PublicationId -Result $Result -IncludeTargetLabel:$IncludeTargetLabel
+      Write-DumplingsTaskLog -Context $Task -Message $PubLogMessage -Level Info
     } catch {
       $Failures.Add($_.Exception)
       $Results = Get-TaskEffectField $Task PublicationResults
@@ -923,7 +997,7 @@ function Submit-DumplingsTaskManifest {
         $FailedVer = [string]($Task.CurrentState['RealVersion'] ?? $Task.CurrentState['Version'])
         $BaseTaskId = Get-PackageTaskIdentifier -Config $Context.Config
         $Results.Add([ordered]@{
-            TargetId              = [string]$Publication.Id
+            TargetId              = $PublicationId
             PackageIdentifier     = $FailedPkgId
             PackageVersion        = $FailedVer
             SourceVersion         = [string]$Task.CurrentState['Version']
@@ -933,7 +1007,12 @@ function Submit-DumplingsTaskManifest {
             Error                 = [string]$_.Exception.Message
           })
       }
-      Write-DumplingsTaskWarning -Context $Task -Message "Publication '$($Publication.Id)' failed" -ErrorRecord $_
+      $FailurePrefix = if ($IncludeTargetLabel -and -not [string]::IsNullOrWhiteSpace($PublicationId)) {
+        "[$($PublicationId.Trim())] Publication failed"
+      } else {
+        'Publication failed'
+      }
+      Write-DumplingsTaskWarning -Context $Task -Message $FailurePrefix -ErrorRecord $_
     }
   }
   if ($Failures.Count) { throw [AggregateException]::new('One or more manifest publications failed; successful target receipts were retained.', $Failures) }
@@ -1092,8 +1171,9 @@ function Invoke-DumplingsTaskUncaughtErrorNotification {
       ($ErrorRecord.Exception.Message -like 'One or more manifest publications failed*')
     if ($IsPublicationAggregate) {
       $HasPublicationWarning = $false
+      $PubFailurePattern = "^`u{26A0}`u{FE0F} (?:\[[^\]]+\] )?Publication(?: '[^']+')? failed(?:: |\z)"
       foreach ($Entry in @($Logs)) {
-        if ([string]$Entry -like "*Publication '*' failed*") {
+        if ([string]$Entry -cmatch $PubFailurePattern) {
           $HasPublicationWarning = $true
           break
         }

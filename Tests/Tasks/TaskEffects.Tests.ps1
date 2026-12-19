@@ -1,4 +1,4 @@
-﻿# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: Apache-2.0
 #Requires -Version 7.6
 
 Describe 'Explicit task effects without class methods' -Tag Unit, Offline {
@@ -227,7 +227,7 @@ Describe 'Explicit task effects without class methods' -Tag Unit, Offline {
     Test-ObjectValueEqual $Candidate $CandidateBefore | Should -BeTrue
     $Task.InstallerSignatureRecords.Count | Should -Be 0
     Test-Path $File | Should -BeTrue
-    $Task.Logs -join ' ' | Should -Match "Publication 'test-pub': Planned"
+    $Task.Logs | Should -Contain 'Planned (dry run)'
     Should -Invoke Send-QueuedTelegramMessage -ModuleName TaskEffects -Times 0 -Exactly
   }
 
@@ -350,23 +350,44 @@ Describe 'Explicit task effects without class methods' -Tag Unit, Offline {
       $Sent[2].QueueKey | Should -BeExactly 'TaskError:SimpleCrash-654321'
       $Sent[2].Message | Should -Not -Match '654321'
 
-      # 4. Publication AggregateException refreshes followed message without duplicate generic line when warning already logged.
-      $PubTask = [pscustomobject]@{
-        Name = 'PubTask'; Config = @{ WinGetIdentifier = 'Example.Pub' }
-        CurrentState = $Candidate; LastState = [ordered]@{ Version = '1.0'; Installer = @(); Locale = @() }
-        Status = [Collections.Generic.List[string]]::new(); Logs = [Collections.Generic.List[string]]::new()
-        MessageEnabled = $true; MessageSessionGeneration = 0L; LastQueuedSessionKey = $null; LastQueuedMessage = $null; LastQueuedTicket = $null
-      }
-      $PubTask.Logs.Add("⚠️ Publication 'github' failed: HTTP 403")
+      # 4. Publication AggregateException refreshes followed message without duplicate generic line when warning already logged (single-target, multi-target, and legacy formats),
+      #    but does NOT suppress generic Task failed line when 'Publication failed' only appears in an informational log!
       $AggErr = [Management.Automation.ErrorRecord]::new(
         [AggregateException]::new('One or more manifest publications failed; successful target receipts were retained.', @([InvalidOperationException]::new('HTTP 403'))),
         'PubAgg',
         [Management.Automation.ErrorCategory]::InvalidOperation,
         $null
       )
-      Invoke-DumplingsTaskUncaughtErrorNotification -Task $PubTask -TaskName 'PubTask' -InvocationError $AggErr -Policy 'FollowedOnly'
-      $Sent.Count | Should -Be 4
-      @($PubTask.Logs).Count | Should -Be 1
+      $ExpectedSent = 3
+      foreach ($WarnLine in @(
+          "`u{26A0}`u{FE0F} Publication failed: HTTP 403",
+          "`u{26A0}`u{FE0F} [github] Publication failed: HTTP 403",
+          "`u{26A0}`u{FE0F} Publication 'github' failed: HTTP 403"
+        )) {
+        $PubTask = [pscustomobject]@{
+          Name = 'PubTask'; Config = @{ WinGetIdentifier = 'Example.Pub' }
+          CurrentState = $Candidate; LastState = [ordered]@{ Version = '1.0'; Installer = @(); Locale = @() }
+          Status = [Collections.Generic.List[string]]::new(); Logs = [Collections.Generic.List[string]]::new()
+          MessageEnabled = $true; MessageSessionGeneration = 0L; LastQueuedSessionKey = $null; LastQueuedMessage = $null; LastQueuedTicket = $null
+        }
+        $PubTask.Logs.Add($WarnLine)
+        Invoke-DumplingsTaskUncaughtErrorNotification -Task $PubTask -TaskName 'PubTask' -InvocationError $AggErr -Policy 'FollowedOnly'
+        $ExpectedSent++
+        $Sent.Count | Should -Be $ExpectedSent
+        @($PubTask.Logs).Count | Should -Be 1 -Because "matching warning '$WarnLine' must suppress duplicate Task failed line"
+      }
+      $InfoOnlyPubTask = [pscustomobject]@{
+        Name = 'PubTaskInfo'; Config = @{ WinGetIdentifier = 'Example.Pub' }
+        CurrentState = $Candidate; LastState = [ordered]@{ Version = '1.0'; Installer = @(); Locale = @() }
+        Status = [Collections.Generic.List[string]]::new(); Logs = [Collections.Generic.List[string]]::new()
+        MessageEnabled = $true; MessageSessionGeneration = 0L; LastQueuedSessionKey = $null; LastQueuedMessage = $null; LastQueuedTicket = $null
+      }
+      $InfoOnlyPubTask.Logs.Add('Pull request submitted: "Fix Publication failed handling" - https://github.com/microsoft/winget-pkgs/pull/1')
+      Invoke-DumplingsTaskUncaughtErrorNotification -Task $InfoOnlyPubTask -TaskName 'PubTaskInfo' -InvocationError $AggErr -Policy 'FollowedOnly'
+      $ExpectedSent++
+      $Sent.Count | Should -Be $ExpectedSent
+      @($InfoOnlyPubTask.Logs).Count | Should -Be 2 -Because 'informational text mentioning Publication failed must not suppress generic Task failed error line'
+      $InfoOnlyPubTask.Logs[1] | Should -Match 'Task failed'
     } finally {
       if ($HadPrevSecret) { $Global:DumplingsSecret = $PrevSecretValue }
       else { Remove-Variable -Name DumplingsSecret -Scope Global -ErrorAction Ignore }

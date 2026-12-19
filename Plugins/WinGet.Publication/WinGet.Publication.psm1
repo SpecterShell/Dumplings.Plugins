@@ -772,7 +772,7 @@ function Assert-WinGetInPlacePostUpdateLiveHead {
   if ($IsOpen -and -not (Test-WinGetPullRequestTitleSatisfied -LiveTitle $LiveTitle -ExpectedTitle $ExpectedTitle -Identifier $Identifier -Version $Version)) {
     throw "Live PR #$PrNumber title does not satisfy expected title before settlement."
   }
-  return [ordered]@{ LiveHeadSha = $AuthoritativeHeadSha; IsMerged = $IsMerged }
+  return [ordered]@{ LiveHeadSha = $AuthoritativeHeadSha; IsMerged = $IsMerged; LiveTitle = $LiveTitle }
 }
 
 function Test-WinGetPullRequestOverlapsPaths {
@@ -1622,7 +1622,7 @@ function ConvertTo-CompactPublicationReceiptIdentity {
 function ConvertTo-CompactSettledPublicationReceipt {
   param ([Parameter(Mandatory)][Collections.IDictionary]$Receipt)
   $Compact = [ordered]@{}
-  $SkipFields = @('Content', 'OutputPath', 'RemovalReceipts', 'Baseline', 'Deletions', 'RemovalReason')
+  $SkipFields = @('Content', 'OutputPath', 'RemovalReceipts', 'Baseline', 'Deletions', 'RemovalReason', 'PullRequestTitle')
   $OptionalNonEmpty = @('PullRequestUrl', 'Branch', 'BaseCommit', 'Commit', 'ActionShape', 'TaskPackageIdentifier')
   foreach ($Name in $Receipt.Keys) {
     if ($Name -cin $SkipFields) { continue }
@@ -1653,7 +1653,7 @@ function Set-WinGetPublicationReceiptInData {
     ConvertTo-CompactSettledPublicationReceipt -Receipt $Receipt
   } else {
     $Full = [ordered]@{}
-    foreach ($Name in $Receipt.Keys) { if ($Name -cnotin 'Content', 'OutputPath', 'RemovalReceipts') { $Full[$Name] = Copy-Object $Receipt[$Name] } }
+    foreach ($Name in $Receipt.Keys) { if ($Name -cnotin 'Content', 'OutputPath', 'RemovalReceipts', 'PullRequestTitle') { $Full[$Name] = Copy-Object $Receipt[$Name] } }
     foreach ($Name in 'Writer', 'Destination') { $Full[$Name] = ConvertTo-PublicationReceiptIdentity $Receipt[$Name] }
     if ((Test-WinGetPubKey $Full 'Baseline') -and $Full['Baseline'] -is [Collections.IDictionary] -and (Test-WinGetPubKey $Full['Baseline'] 'Identity') -and $Full['Baseline']['Identity']) { $Full['Baseline']['Identity'] = ConvertTo-PublicationReceiptIdentity $Full['Baseline']['Identity'] }
     $Full
@@ -2969,6 +2969,8 @@ function Invoke-WinGetManifestPublication {
     $Receipt.Status = 'ExistingPullRequest'
     $Receipt.PullRequestNumber = $MatchedSelfPrNum
     $Receipt.PullRequestUrl = $MatchedSelfPr.html_url
+    $MatchedSelfTitle = [string](Get-WinGetPubField $MatchedSelfPr 'title')
+    if (-not [string]::IsNullOrWhiteSpace($MatchedSelfTitle)) { $Receipt.PullRequestTitle = $MatchedSelfTitle.Trim() }
     $Receipt.Branch = $MatchedSelfPr.head.ref
     $Receipt.Commit = $MatchedCommit
     $Receipt.BaseCommit = $MatchedSelfPr.base.sha
@@ -3131,6 +3133,8 @@ function Invoke-WinGetManifestPublication {
         -ExpectedTitle $ExpectedTitle -Identifier $Identifier -Version $Version `
         -PreviousHeadSha $(if (-not $NeedsInPlaceTitleReconcile) { [string]$Reference.HeadSha })
       $Receipt.Status = if ($LiveVerification.IsMerged) { 'AlreadyPublished' } else { 'UpdatedPullRequest' }
+      $SettledInPlaceTitle = if (-not [string]::IsNullOrWhiteSpace([string]$LiveVerification.LiveTitle)) { ([string]$LiveVerification.LiveTitle).Trim() } elseif (-not [string]::IsNullOrWhiteSpace($ExpectedTitle)) { $ExpectedTitle.Trim() } else { '' }
+      if (-not [string]::IsNullOrWhiteSpace($SettledInPlaceTitle)) { $Receipt.PullRequestTitle = $SettledInPlaceTitle }
       $VerifiedHeadForPrune = if ($LiveVerification.IsMerged) { $null } else { [string]$LiveVerification.LiveHeadSha }
       Save-WinGetPublicationStateAtomically -Task $Task -Receipt $Receipt -PlanKey $PlanKey -RemovePendingPlan -VerifiedLiveHeadSha $VerifiedHeadForPrune
       return $Receipt
@@ -3242,6 +3246,8 @@ function Invoke-WinGetManifestPublication {
   if ($MatchedSelfPr) {
     $Receipt.PullRequestNumber = $MatchedSelfPrNum
     $Receipt.PullRequestUrl = $MatchedSelfPr.html_url
+    $MatchedSelfTitle = [string](Get-WinGetPubField $MatchedSelfPr 'title')
+    if (-not [string]::IsNullOrWhiteSpace($MatchedSelfTitle)) { $Receipt.PullRequestTitle = $MatchedSelfTitle.Trim() }
     $Receipt.Commit = $MatchedSelfPr.head.sha
   }
   # Persist Prepared plan with full Additions BEFORE the first remote mutation!
@@ -3740,6 +3746,8 @@ function Resume-DumplingsTaskPublicationPlan {
                 PullRequestNumber = $PrNum; PullRequestUrl = [string]$Pull.html_url; Status = $SettledTitleStatus
                 SourceVersion = [string]$Plan['SourceVersion']; SnapshotId = $Plan['SnapshotId']
               }
+              $ReconciledTitle = if (-not [string]::IsNullOrWhiteSpace($LiveTitle)) { $LiveTitle.Trim() } elseif (-not [string]::IsNullOrWhiteSpace($ExpectedTitle)) { $ExpectedTitle.Trim() } else { '' }
+              if (-not [string]::IsNullOrWhiteSpace($ReconciledTitle)) { $ReconciledReceipt['PullRequestTitle'] = $ReconciledTitle }
               $PlanDone = @($Plan['Actions'] | Where-Object { -not (Test-WinGetPublicationSettledStatus -Status $_['Status']) }).Count -eq 0
               $VerifiedHeadForPrune = if ([string]::Equals($SettledTitleStatus, 'UpdatedPullRequest', [StringComparison]::Ordinal)) { $AuthoritativeInPlaceHead } else { $null }
               Save-WinGetPublicationStateAtomically -Task $Owner -Receipt $ReconciledReceipt -PlanKey $PlanKey -PendingPlan $(if (-not $PlanDone) { $Plan }) -RemovePendingPlan:$PlanDone -VerifiedLiveHeadSha $VerifiedHeadForPrune
@@ -3872,6 +3880,8 @@ function Resume-DumplingsTaskPublicationPlan {
             PullRequestNumber = $PrNum; PullRequestUrl = [string]$Pull.html_url; Status = $FinalInPlaceStatus
             SourceVersion = [string]$Plan['SourceVersion']; SnapshotId = $Plan['SnapshotId']
           }
+          $ResTitle = if (-not [string]::IsNullOrWhiteSpace([string]$LiveVerification.LiveTitle)) { ([string]$LiveVerification.LiveTitle).Trim() } elseif (-not [string]::IsNullOrWhiteSpace($ExpectedTitle)) { $ExpectedTitle.Trim() } else { '' }
+          if (-not [string]::IsNullOrWhiteSpace($ResTitle)) { $ResReceipt['PullRequestTitle'] = $ResTitle }
           $PlanDone = @($Plan['Actions'] | Where-Object { -not (Test-WinGetPublicationSettledStatus -Status $_['Status']) }).Count -eq 0
           $VerifiedHeadForPrune = if ($LiveVerification.IsMerged) { $null } else { [string]$LiveVerification.LiveHeadSha }
           Save-WinGetPublicationStateAtomically -Task $Owner -Receipt $ResReceipt -PlanKey $PlanKey -PendingPlan $(if (-not $PlanDone) { $Plan }) -RemovePendingPlan:$PlanDone -VerifiedLiveHeadSha $VerifiedHeadForPrune
@@ -3964,6 +3974,9 @@ function Resume-DumplingsTaskPublicationPlan {
               PullRequestNumber = $OwnPrNum; PullRequestUrl = [string]$ExistingOwnPr.html_url
               Status = $OwnStatus; SourceVersion = [string]$Plan['SourceVersion']; SnapshotId = $Plan['SnapshotId']
             }
+            $OwnLiveTitle = [string](Get-WinGetPubField $ExistingOwnPr 'title')
+            $OwnTitle = if (-not [string]::IsNullOrWhiteSpace($OwnLiveTitle)) { $OwnLiveTitle.Trim() } elseif (-not [string]::IsNullOrWhiteSpace([string]$Act['Message'])) { ([string]$Act['Message']).Trim() } else { '' }
+            if (-not [string]::IsNullOrWhiteSpace($OwnTitle)) { $OwnReceipt['PullRequestTitle'] = $OwnTitle }
             $PlanDone = @($Plan['Actions'] | Where-Object { -not (Test-WinGetPublicationSettledStatus -Status $_['Status']) }).Count -eq 0
             Save-WinGetPublicationStateAtomically -Task $Owner -Receipt $OwnReceipt -PlanKey $PlanKey -PendingPlan $(if (-not $PlanDone) { $Plan }) -RemovePendingPlan:$PlanDone
             $OwnerResults = Get-WinGetPubField $Owner 'PublicationResults'
@@ -4028,6 +4041,9 @@ function Resume-DumplingsTaskPublicationPlan {
                 PullRequestNumber = $MergedPrNum; PullRequestUrl = [string]$MergedPr.html_url
                 Status = 'AlreadyPublished'; SourceVersion = [string]$Plan['SourceVersion']; SnapshotId = $Plan['SnapshotId']
               }
+              $MergedLiveTitle = [string](Get-WinGetPubField $MergedPr 'title')
+              $MergedTitle = if (-not [string]::IsNullOrWhiteSpace($MergedLiveTitle)) { $MergedLiveTitle.Trim() } elseif (-not [string]::IsNullOrWhiteSpace([string]$Act['Message'])) { ([string]$Act['Message']).Trim() } else { '' }
+              if (-not [string]::IsNullOrWhiteSpace($MergedTitle)) { $MergedReceipt['PullRequestTitle'] = $MergedTitle }
               $PlanDone = @($Plan['Actions'] | Where-Object { -not (Test-WinGetPublicationSettledStatus -Status $_['Status']) }).Count -eq 0
               Save-WinGetPublicationStateAtomically -Task $Owner -Receipt $MergedReceipt -PlanKey $PlanKey -PendingPlan $(if (-not $PlanDone) { $Plan }) -RemovePendingPlan:$PlanDone
               $OwnerResults = Get-WinGetPubField $Owner 'PublicationResults'
@@ -4415,6 +4431,9 @@ function Complete-WinGetPublicationPullRequest {
   }
   $Receipt.PullRequestNumber = $OpenedPrNum
   $Receipt.PullRequestUrl = $PullRequest.html_url
+  $OpenedLiveTitle = [string](Get-WinGetPubField $PullRequest 'title')
+  $OpenedTitle = if (-not [string]::IsNullOrWhiteSpace($OpenedLiveTitle)) { $OpenedLiveTitle.Trim() } elseif (-not [string]::IsNullOrWhiteSpace($Title)) { $Title.Trim() } else { '' }
+  if (-not [string]::IsNullOrWhiteSpace($OpenedTitle)) { $Receipt.PullRequestTitle = $OpenedTitle }
   $Receipt.Status = if (Test-WinGetPullRequestAffirmativeMerged -Pull $PullRequest) { 'AlreadyPublished' } else { 'Submitted' }
   return $Receipt
 }

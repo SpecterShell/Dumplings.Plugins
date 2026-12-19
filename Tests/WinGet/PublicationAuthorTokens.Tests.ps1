@@ -3551,4 +3551,143 @@ Describe 'WinGet.Publication PR author title credentials (GitHubPullRequestAutho
     $Script:SavedData.PendingPublicationPlans.Contains('branch-frozen-self') | Should -BeTrue
     ($Script:ResFrozenLogs -join "`n") | Should -Match 'lags behind live writer branch.*cannot verify conflicts'
   }
+
+  It 'populates in-memory PullRequestTitle with live-title precedence across PR paths while stripping PullRequestTitle from persisted Data.yaml receipts' {
+    $H = New-AuthorTokenHarness -Author 'spectopo'
+    $H.Publication | Add-Member NoteProperty Descriptor @{ Kind = 'GitHub'; Owner = 'SpecterShell'; Repository = 'winget-pkgs'; Ref = 'master'; ManifestPath = 'manifests' } -Force
+    $Binding = Get-WinGetPublicationBinding -Publication $H.Publication
+
+    # 1. Complete-WinGetPublicationPullRequest: GitHub title wins over requested title; blank GitHub title falls back to requested title.
+    $OpenGhTitle = [pscustomobject]@{ number = 701; html_url = 'https://github.com/upstream/winget-pkgs/pull/701'; title = 'New version: Example.App version 2.0.0 (live)'; state = 'open'; merged = $false }
+    $OpenBlankTitle = [pscustomobject]@{ number = 702; html_url = 'https://github.com/upstream/winget-pkgs/pull/702'; title = '   '; state = 'open'; merged = $false }
+    $Script:OpenResp = $OpenGhTitle
+    $H.Publication.PullRequest | Add-Member ScriptMethod OpenPullRequest { param($Plan) $Script:OpenResp } -Force
+    $BaseRec1 = [ordered]@{
+      TargetId = 'winget-publication'; Mode = 'PullRequest'; BaseRef = 'master'; SnapshotId = 1L
+      PackageIdentifier = 'Example.App'; PackageVersion = '2.0.0'; SourceVersion = '2.0.0'
+      Branch = 'br-2.0.0'; Commit = ('a' * 40); ContentHash = ('1' * 64); PlanHash = ('2' * 64)
+      Writer = $Binding.Writer; Destination = $Binding.Destination; Status = 'AwaitingPullRequest'
+    }
+    $Sub1 = InModuleScope WinGet.Publication -Parameters @{ Pub = $H.Publication; Rec = (Copy-Object $BaseRec1) } {
+      param($Pub, $Rec)
+      Complete-WinGetPublicationPullRequest -Publication $Pub -Receipt $Rec -Title 'Requested Title' -Body 'Body'
+    }
+    $Sub1.Status | Should -BeExactly 'Submitted'
+    $Sub1.PullRequestTitle | Should -BeExactly 'New version: Example.App version 2.0.0 (live)'
+
+    $Script:OpenResp = $OpenBlankTitle
+    $Sub2 = InModuleScope WinGet.Publication -Parameters @{ Pub = $H.Publication; Rec = (Copy-Object $BaseRec1) } {
+      param($Pub, $Rec)
+      Complete-WinGetPublicationPullRequest -Publication $Pub -Receipt $Rec -Title 'New version: Example.App version 2.0.0' -Body 'Body'
+    }
+    $Sub2.Status | Should -BeExactly 'Submitted'
+    $Sub2.PullRequestTitle | Should -BeExactly 'New version: Example.App version 2.0.0'
+
+    # 2. Persistence exclusion: both settled and unfinished receipts strip PullRequestTitle in Data.yaml while preserving it in memory!
+    $PersistData = [ordered]@{}
+    $SettledInMem = Copy-Object $Sub1
+    $UnfinishedInMem = Copy-Object $BaseRec1
+    $UnfinishedInMem['SnapshotId'] = 2L
+    $UnfinishedInMem['PullRequestTitle'] = 'Transient Unfinished Title'
+    InModuleScope WinGet.Publication -Parameters @{ Data = $PersistData; Settled = $SettledInMem; Unfinished = $UnfinishedInMem } {
+      param($Data, $Settled, $Unfinished)
+      Set-WinGetPublicationReceiptInData -Data $Data -Receipt $Settled
+      Set-WinGetPublicationReceiptInData -Data $Data -Receipt $Unfinished
+    }
+    $SettledInMem.PullRequestTitle | Should -BeExactly 'New version: Example.App version 2.0.0 (live)'
+    $UnfinishedInMem.PullRequestTitle | Should -BeExactly 'Transient Unfinished Title'
+    $PersistData['Publications'].Count | Should -Be 2
+    foreach ($SavedRec in @($PersistData['Publications'].Values)) {
+      $SavedRec.Contains('PullRequestTitle') | Should -BeFalse -Because 'PullRequestTitle must never be persisted into Data.yaml'
+    }
+
+    # 3. In-place verification: verified live prefixed title wins over legacy unprefixed expected title!
+    $LivePrefixedPr = New-AuthorTokenPullRequest -Author 'spectopo' -Title 'New package: Example.Package version 2.0' -Version '2.0' -Number 42 -HeadSha ('c' * 40)
+    $HInPlace = New-AuthorTokenHarness -Author 'spectopo'
+    $HInPlace.Publication.Writer | Add-Member ScriptMethod GetHead { param($Ref) @{ Sha = ('c' * 40); TreeSha = ('3' * 40) } } -Force
+    $HInPlace.Publication.PullRequest | Add-Member ScriptMethod GetPullRequest { param($Num) $LivePrefixedPr }.GetNewClosure() -Force
+    $LiveVer = InModuleScope WinGet.Publication -Parameters @{ Pub = $HInPlace.Publication; Pull = $LivePrefixedPr } {
+      param($Pub, $Pull)
+      Assert-WinGetInPlacePostUpdateLiveHead `
+        -Publication $Pub -UpdatedPull $Pull -PrNumber 42 `
+        -ExpectedHeadSha ('c' * 40) -ExpectedBranch 'example-1.5' `
+        -ExpectedHeadRepoId 200 -ExpectedBaseRepoId 100 -ExpectedBaseRef 'master' `
+        -ExpectedTitle 'Example.Package version 2.0' -Identifier 'Example.Package' -Version '2.0'
+    }
+    $LiveVer.LiveTitle | Should -BeExactly 'New package: Example.Package version 2.0'
+
+    # 4. ExistingPullRequest without usable title omits PullRequestTitle!
+    $HEqNoTitle = New-AuthorTokenHarness -Author 'spectopo'
+    $HEqNoTitle.Repo.Pull.head.sha = ('5' * 40)
+    $HEqNoTitle.Repo.Pull.title = '   '
+    $HEqNoTitle.Publication | Add-Member NoteProperty Descriptor @{ Kind = 'GitHub'; Owner = 'SpecterShell'; Repository = 'winget-pkgs'; Ref = 'master'; ManifestPath = 'manifests' } -Force
+    $HEqNoTitle.Publication.Config.PendingPackage = @{ Enabled = $true; Action = 'NewPullRequest'; TrustedAuthors = @('spectopo'); SearchLimit = 30 }
+    $HEqNoTitle.Publication.Writer | Add-Member ScriptMethod GetHead { param($Ref) @{ Sha = ('5' * 40); TreeSha = ('3' * 40) } } -Force
+    $HEqNoTitle.Task.CurrentState = [ordered]@{
+      Version   = '1.5'
+      Installer = @([ordered]@{ Architecture = 'x64'; InstallerUrl = 'https://example.test/app-1.5.exe'; InstallerSha256 = ('B' * 64) })
+    }
+    $NoTitleDocs = @{
+      Version   = "PackageIdentifier: Example.Package`nPackageVersion: 1.5`nDefaultLocale: en-US`nManifestType: version`nManifestVersion: 1.12.0`n"
+      Installer = "PackageIdentifier: Example.Package`nPackageVersion: 1.5`nInstallerType: nullsoft`nInstallers:`n- Architecture: x64`n  InstallerUrl: https://example.test/app-1.5.exe`n  InstallerSha256: " + ('B' * 64) + "`nManifestType: installer`nManifestVersion: 1.12.0`n"
+      Locale    = @{ 'en-US' = "PackageIdentifier: Example.Package`nPackageVersion: 1.5`nPackageLocale: en-US`nPublisher: Example`nPackageName: Package`nLicense: MIT`nShortDescription: Example`nManifestType: defaultLocale`nManifestVersion: 1.12.0`n" }
+    }
+    $Script:NoTitleRef = [pscustomobject]@{
+      SourceKind = 'WriterBranch'; PackageVersion = '1.5'; PullRequest = $HEqNoTitle.Repo.Pull
+      HeadSha = ('5' * 40); BaseCommitSha = ('2' * 40); RemovedPaths = [string[]]@()
+      Content = @{ Version = "PackageIdentifier: Example.Package`nPackageVersion: '2.0'`n"; Installer = ''; Locale = @{} }
+      Manifest = (ConvertFrom-WinGetManifestYaml -Content $NoTitleDocs)
+    }
+    Mock Find-WinGetPublicationReference -ModuleName WinGet.Publication { $Script:NoTitleRef }
+    $EqNoTitleRes = Invoke-WinGetManifestPublication -Publication $HEqNoTitle.Publication -Task $HEqNoTitle.Task -SkipInstallerAnalysis
+    $EqNoTitleRes.Status | Should -BeExactly 'ExistingPullRequest'
+    $EqNoTitleRes.Contains('PullRequestTitle') | Should -BeFalse
+
+    # 5. Resumed merged BranchAction carries merged PR live title on AlreadyPublished receipt and strips it from Data.yaml!
+    $HMerged = New-AuthorTokenHarness -Author 'spectopo'
+    $HMerged.Publication | Add-Member NoteProperty Descriptor @{ Kind = 'GitHub'; Owner = 'SpecterShell'; Repository = 'winget-pkgs'; Ref = 'master'; ManifestPath = 'manifests' } -Force
+    $MergedBinding = Get-WinGetPublicationBinding -Publication $HMerged.Publication
+    $MergedPrWithTitle = [pscustomobject]@{
+      number = 510900; html_url = 'https://github.com/microsoft/winget-pkgs/pull/510900'
+      title = 'New version: Argente.Utilities version 3.1.1.8 (merged title)'; state = 'closed'; merged = $true; merged_at = '2026-12-19T06:00:00Z'
+      head = [pscustomobject]@{ ref = 'dumplings/merged-title'; sha = ('4' * 40); repo = [pscustomobject]@{ id = 200 } }
+      base = [pscustomobject]@{ ref = 'master'; repo = [pscustomobject]@{ id = 100 } }
+    }
+    $HMerged.Publication.Writer | Add-Member ScriptMethod GetPlanCommit { param($Ref, $Ch) throw 'branch advanced' } -Force
+    $HMerged.Publication.PullRequest | Add-Member ScriptMethod FindPullRequests { param($O, $B, $Base) @($MergedPrWithTitle) }.GetNewClosure() -Force
+    $HMerged.Publication.PullRequest | Add-Member ScriptMethod GetHead { param($Ref) @{ Sha = ('a' * 40); TreeSha = ('b' * 40) } } -Force
+    $HMerged.Publication.PullRequest | Add-Member ScriptMethod ReadVersionFiles {
+      param($Pkg, $Ver, $Rev)
+      @(
+        'manifests/a/Argente/Utilities/3.1.1.8/Argente.Utilities.yaml'
+        'manifests/a/Argente/Utilities/3.1.1.8/Argente.Utilities.installer.yaml'
+        'manifests/a/Argente/Utilities/3.1.1.8/Argente.Utilities.locale.en-US.yaml'
+      )
+    } -Force
+    $Script:SavedData = [ordered]@{
+      PendingPublicationPlans = [ordered]@{
+        'merged-title-plan' = [ordered]@{
+          PlanKey = 'merged-title-plan'; SnapshotId = 2; ReferenceIdentifier = 'Argente.Utilities'; PackageIdentifier = 'Argente.Utilities'
+          PackageVersion = '3.1.1.8'; SourceVersion = '3.1.1.8'; TargetBinding = $MergedBinding
+          Actions = @([ordered]@{
+              ActionIndex = 0; Kind = 'BranchAction'; Shape = 'Add'; TargetVersion = '3.1.1.8'; RemoveVersion = ''
+              Branch = 'dumplings/merged-title'; BaseSha = ('f' * 40); Message = 'Old Planned Message'
+              AdditionsBase64 = [ordered]@{ 'manifests/a/Argente/Utilities/3.1.1.8/Argente.Utilities.yaml' = 'dGVzdA==' }
+              Deletions = @(); ContentHash = ('1' * 64); PlanHash = ('5' * 64); Status = 'AwaitingPullRequest'; Commit = ('8' * 40)
+            })
+        }
+      }
+    }
+    Mock -ModuleName WinGet.Publication Get-DumplingsTaskData { $Script:SavedData }
+    Mock -ModuleName WinGet.Publication Save-DumplingsTaskData { }
+    $HMerged.Task | Add-Member NoteProperty Services @{ publish = @($HMerged.Publication) } -Force
+    $HMerged.Task | Add-Member NoteProperty PublicationResults ([Collections.Generic.List[object]]::new()) -Force
+    Resume-DumplingsTaskPublicationPlan -Context $HMerged.Task
+    $HMerged.Task.PublicationResults.Count | Should -Be 1
+    $HMerged.Task.PublicationResults[0].Status | Should -BeExactly 'AlreadyPublished'
+    $HMerged.Task.PublicationResults[0].PullRequestTitle | Should -BeExactly 'New version: Argente.Utilities version 3.1.1.8 (merged title)'
+    foreach ($SavedRec in @($Script:SavedData['Publications'].Values)) {
+      $SavedRec.Contains('PullRequestTitle') | Should -BeFalse
+    }
+  }
 }
