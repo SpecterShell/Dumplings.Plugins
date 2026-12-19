@@ -19,6 +19,18 @@ if ($DumplingsDefaultParameterValues) { $PSDefaultParameterValues = $DumplingsDe
 # Forwarded help resolves the target in the caller, not in this module.
 Import-Module Microsoft.PowerShell.Utility -Global -Cmdlet Invoke-RestMethod -ErrorAction Stop
 
+function Test-GitHubApprovedApiOrigin {
+  param ([AllowNull()][uri]$RequestUri)
+
+  if ($null -eq $RequestUri -or -not $RequestUri.IsAbsoluteUri) { return $false }
+  $AllowedHost = [string]::Equals($RequestUri.DnsSafeHost, 'api.github.com', [StringComparison]::OrdinalIgnoreCase) -or
+    [string]::Equals($RequestUri.DnsSafeHost, 'uploads.github.com', [StringComparison]::OrdinalIgnoreCase)
+  return ($RequestUri.Scheme -ceq 'https' -and
+    $RequestUri.Port -eq 443 -and
+    [string]::IsNullOrEmpty($RequestUri.UserInfo) -and
+    $AllowedHost)
+}
+
 function Initialize-GitHubApiRequest {
   <#
   .SYNOPSIS
@@ -44,20 +56,12 @@ function Initialize-GitHubApiRequest {
   # A bearer token must only be attached to the exact GitHub API origins. Host
   # suffix checks are avoided because names such as
   # api.github.com.example.org are controlled by an unrelated site. Preserving
-  # authorization across redirects is likewise opt-in because the destination
-  # cannot be validated before Invoke-RestMethod follows the response.
+  # authorization across redirects or unvalidated pagination links is likewise
+  # opt-in because PowerShell's native redirect/link follower cannot validate
+  # arbitrary destination origins before forwarding credentials.
   $RequestUri = $BoundParameters['Uri'] -as [uri]
   if (-not $AllowNonGitHubUri) {
-    $AllowedHost = $RequestUri -and (
-      [string]::Equals($RequestUri.DnsSafeHost, 'api.github.com', [StringComparison]::OrdinalIgnoreCase) -or
-      [string]::Equals($RequestUri.DnsSafeHost, 'uploads.github.com', [StringComparison]::OrdinalIgnoreCase)
-    )
-    $AllowedOrigin = $RequestUri -and $RequestUri.IsAbsoluteUri -and
-    $RequestUri.Scheme -eq [uri]::UriSchemeHttps -and
-    $RequestUri.Port -eq 443 -and
-    [string]::IsNullOrEmpty($RequestUri.UserInfo) -and
-    $AllowedHost
-    if (-not $AllowedOrigin) {
+    if (-not (Test-GitHubApprovedApiOrigin -RequestUri $RequestUri)) {
       $Origin = if ($RequestUri -and $RequestUri.IsAbsoluteUri) {
         "$($RequestUri.Scheme)://$($RequestUri.DnsSafeHost):$($RequestUri.Port)"
       } else {
@@ -67,6 +71,9 @@ function Initialize-GitHubApiRequest {
     }
     if ($BoundParameters['PreserveAuthorizationOnRedirect']) {
       throw 'Refusing to preserve GitHub authorization across redirects because the destination origin cannot be validated. Use -AllowNonGitHubUri only when every redirect target is trusted.'
+    }
+    if ($BoundParameters['FollowRelLink']) {
+      throw 'Refusing to follow unvalidated pagination links with GitHub credentials because native -FollowRelLink bypasses per-hop origin validation. Use -AllowNonGitHubUri only when every pagination target is trusted.'
     }
   }
 
@@ -126,6 +133,252 @@ function Initialize-GitHubApiRequest {
 
 $Script:GitHubTransportCommandOverride = $null
 $Script:GitHubLimiterOverride = $null
+$Script:GitHubSameOriginRedirectValidatorOverride = $null
+
+function Test-GitHubSameOriginRedirectTarget {
+  param (
+    [Parameter(Mandatory)][uri]$CurrentUri,
+    [Parameter(Mandatory)][uri]$TargetUri
+  )
+
+  if ($null -ne $Script:GitHubSameOriginRedirectValidatorOverride) {
+    return [bool](& $Script:GitHubSameOriginRedirectValidatorOverride $CurrentUri $TargetUri)
+  }
+  return ((Test-GitHubApprovedApiOrigin -RequestUri $TargetUri) -and
+    [string]::Equals($TargetUri.DnsSafeHost, $CurrentUri.DnsSafeHost, [StringComparison]::OrdinalIgnoreCase))
+}
+
+function Test-GitHubUnauthenticatedRateLimit {
+  param (
+    [AllowNull()][Nullable[int]]$StatusCode,
+    [AllowNull()][string]$Message,
+    [AllowNull()][string]$RateLimitRemaining,
+    [AllowNull()][Nullable[int]]$RateLimitLimit,
+    [AllowNull()][string]$EffectiveResource
+  )
+
+  if ($null -eq $StatusCode -or ([int]$StatusCode -notin @(403, 429))) { return $false }
+  if (-not [string]::IsNullOrWhiteSpace($Message) -and
+    $Message -imatch 'API rate limit exceeded for\s+[0-9a-f.:]+.*Authenticated requests get a higher rate limit') {
+    return $true
+  }
+  if ($null -ne $RateLimitLimit -and [int]$RateLimitLimit -eq 60 -and
+    [string]::Equals([string]$EffectiveResource, 'core', [StringComparison]::OrdinalIgnoreCase) -and
+    ($RateLimitRemaining -ceq '0' -or (-not [string]::IsNullOrWhiteSpace($Message) -and $Message -imatch 'API rate limit exceeded'))) {
+    return $true
+  }
+  return $false
+}
+
+function Copy-GitHubRequestHeader {
+  param ([AllowNull()]$Headers)
+
+  $Clone = [hashtable]::new([StringComparer]::OrdinalIgnoreCase)
+  if ($Headers -is [System.Collections.IDictionary]) {
+    foreach ($Entry in $Headers.GetEnumerator()) {
+      $Clone[[string]$Entry.Key] = $Entry.Value
+    }
+  }
+  return $Clone
+}
+
+function Invoke-GitHubTransportWithSafeRedirect {
+  param (
+    [Parameter(Mandatory)]$WrappedCommand,
+    [Parameter(Mandatory)][hashtable]$RequestParams,
+    [bool]$SupportsCaptureVars,
+    [bool]$AllowNonGitHubUri,
+    [AllowNull()][Nullable[int]]$CallerMaxRedirection,
+    [Parameter(Mandatory)][hashtable]$AttemptState
+  )
+
+  $AttemptState['SentAuthenticated'] = $true
+  $AttemptState['FinalUri'] = [uri]$RequestParams['Uri']
+  $AttemptState['ResponseHeaders'] = $null
+  $AttemptState['StatusCode'] = $null
+  $AttemptState['Session'] = $null
+
+  $CommandSupportsMaxRedir = ($WrappedCommand -is [Management.Automation.CommandInfo]) -and
+    $WrappedCommand.Parameters.ContainsKey('MaximumRedirection')
+  $UseSafeRedirectLoop = $CommandSupportsMaxRedir -and ((-not $AllowNonGitHubUri) -or ($null -ne $Script:GitHubSameOriginRedirectValidatorOverride))
+
+  if (-not $UseSafeRedirectLoop) {
+    $__GitHubRespHeaders = $null
+    $__GitHubStatusCode = $null
+    $__GitHubSession = $null
+    try {
+      $RawItems = @(& $WrappedCommand @RequestParams)
+      if ($SupportsCaptureVars) {
+        $AttemptState['ResponseHeaders'] = $__GitHubRespHeaders
+        $AttemptState['StatusCode'] = $__GitHubStatusCode
+        $AttemptState['Session'] = $__GitHubSession
+      }
+      return $RawItems
+    } finally {
+      if ($SupportsCaptureVars) {
+        if ($null -ne $__GitHubRespHeaders) { $AttemptState['ResponseHeaders'] = $__GitHubRespHeaders }
+        if ($null -ne $__GitHubStatusCode) { $AttemptState['StatusCode'] = $__GitHubStatusCode }
+        if ($null -ne $__GitHubSession) { $AttemptState['Session'] = $__GitHubSession }
+      }
+    }
+  }
+
+  $MaxHops = if ($null -ne $CallerMaxRedirection) { [int]$CallerMaxRedirection } else { 5 }
+  $HopParams = @{}
+  foreach ($Entry in $RequestParams.GetEnumerator()) {
+    $HopParams[$Entry.Key] = $Entry.Value
+  }
+  if ($HopParams.ContainsKey('Headers')) {
+    $HopParams['Headers'] = Copy-GitHubRequestHeader -Headers $HopParams['Headers']
+  }
+
+  $TargetOutFile = if ($HopParams.ContainsKey('OutFile') -and -not [string]::IsNullOrWhiteSpace([string]$HopParams['OutFile'])) { [string]$HopParams['OutFile'] } else { $null }
+  $HasResume = [bool]($HopParams.ContainsKey('Resume') -and $HopParams['Resume'])
+  $HasSkipHttpError = [bool]($HopParams.ContainsKey('SkipHttpErrorCheck') -and $HopParams['SkipHttpErrorCheck'])
+  if ($TargetOutFile -and $HasResume -and $HasSkipHttpError) {
+    throw 'Combining -OutFile, -Resume, and -SkipHttpErrorCheck with safe redirect handling is not supported.'
+  }
+  $ResolvedOut = $null
+  $UseTempOutFile = $false
+  $StageFile = $null
+  if (-not [string]::IsNullOrWhiteSpace($TargetOutFile)) {
+    $ResolvedOut = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($TargetOutFile)
+    if (-not $HasResume -and -not (Test-Path -LiteralPath $ResolvedOut -PathType Container)) {
+      $UseTempOutFile = $true
+      $OutDir = [IO.Path]::GetDirectoryName($ResolvedOut)
+      if ([string]::IsNullOrWhiteSpace($OutDir)) { $OutDir = $PWD.ProviderPath }
+      $StageFile = Join-Path $OutDir ".dumplings-gh-hop-$([guid]::NewGuid().ToString('N')).tmp"
+    }
+  }
+
+  try {
+    for ($Hop = 0; $Hop -le $MaxHops; $Hop++) {
+      $CurrentUri = [uri]$HopParams['Uri']
+      $AttemptState['FinalUri'] = $CurrentUri
+      $HopParams['MaximumRedirection'] = 0
+      $HopParams['ErrorAction'] = 'Stop'
+      if ($UseTempOutFile) {
+        $HopParams['OutFile'] = $StageFile
+      }
+
+      $__GitHubRespHeaders = $null
+      $__GitHubStatusCode = $null
+      $__GitHubSession = $null
+      try {
+        $RawItems = @(& $WrappedCommand @HopParams)
+        if ($SupportsCaptureVars) {
+          $AttemptState['ResponseHeaders'] = $__GitHubRespHeaders
+          $AttemptState['StatusCode'] = $__GitHubStatusCode
+          $AttemptState['Session'] = $__GitHubSession
+        }
+        if ($UseTempOutFile -and (Test-Path -LiteralPath $StageFile -PathType Leaf)) {
+          Move-Item -LiteralPath $StageFile -Destination $ResolvedOut -Force
+        }
+        return $RawItems
+      } catch {
+        if ($UseTempOutFile -and (Test-Path -LiteralPath $StageFile -PathType Leaf)) {
+          Remove-Item -LiteralPath $StageFile -Force -ErrorAction Ignore
+        }
+        if ($SupportsCaptureVars) {
+          $AttemptState['ResponseHeaders'] = $__GitHubRespHeaders
+          $AttemptState['StatusCode'] = $__GitHubStatusCode
+          $AttemptState['Session'] = $__GitHubSession
+        }
+
+        $RedirectStatus = $null
+        $LocationRaw = $null
+        if ($_.Exception -is [Microsoft.PowerShell.Commands.HttpResponseException] -and $null -ne $_.Exception.Response) {
+          $Code = [int]$_.Exception.Response.StatusCode
+          if ($Code -in @(301, 302, 303, 307, 308) -and $null -ne $_.Exception.Response.Headers.Location) {
+            $RedirectStatus = $Code
+            $LocationRaw = $_.Exception.Response.Headers.Location.OriginalString
+          }
+        } elseif ($_.FullyQualifiedErrorId -like 'MaximumRedirectExceeded*' -and $null -ne $__GitHubStatusCode) {
+          $Code = [int]$__GitHubStatusCode
+          if ($Code -in @(301, 302, 303, 307, 308)) {
+            $LocHdr = Get-GitHubHeaderFirstValue -Headers $__GitHubRespHeaders -Name 'Location'
+            if (-not [string]::IsNullOrWhiteSpace($LocHdr)) {
+              $RedirectStatus = $Code
+              $LocationRaw = $LocHdr
+            }
+          }
+        }
+
+        if ($null -eq $RedirectStatus -or [string]::IsNullOrWhiteSpace($LocationRaw) -or $Hop -ge $MaxHops) {
+          throw
+        }
+
+        $NextUri = [uri]::new($CurrentUri, $LocationRaw)
+        $CurrentMethod = if ($HopParams.ContainsKey('CustomMethod') -and -not [string]::IsNullOrWhiteSpace([string]$HopParams['CustomMethod'])) {
+          [string]$HopParams['CustomMethod']
+        } elseif ($HopParams.ContainsKey('Method') -and -not [string]::IsNullOrWhiteSpace([string]$HopParams['Method'])) {
+          [string]$HopParams['Method']
+        } else {
+          'Get'
+        }
+        $PreserveMethod = [bool]($HopParams.ContainsKey('PreserveHttpMethodOnRedirect') -and $HopParams['PreserveHttpMethodOnRedirect'])
+        $StripBody = $false
+        if ($RedirectStatus -eq 303) {
+          if (-not [string]::Equals($CurrentMethod, 'Head', [StringComparison]::OrdinalIgnoreCase)) {
+            $CurrentMethod = 'Get'
+            $StripBody = $true
+          }
+        } elseif ($RedirectStatus -in @(301, 302) -and -not $PreserveMethod) {
+          if ([string]::Equals($CurrentMethod, 'Post', [StringComparison]::OrdinalIgnoreCase)) {
+            $CurrentMethod = 'Get'
+            $StripBody = $true
+          }
+        }
+
+        $StayAuthenticated = [bool]$AttemptState['SentAuthenticated'] -and
+          (Test-GitHubSameOriginRedirectTarget -CurrentUri $CurrentUri -TargetUri $NextUri)
+
+        if ($StripBody) {
+          $HopParams['Method'] = [Microsoft.PowerShell.Commands.WebRequestMethod]::Get
+          foreach ($BodyKey in @('CustomMethod', 'Body', 'Form', 'InFile', 'ContentType', 'TransferEncoding')) {
+            $null = $HopParams.Remove($BodyKey)
+          }
+        }
+
+        if ($StayAuthenticated) {
+          $HopParams['Uri'] = $NextUri
+          continue
+        }
+
+        if (-not $NextUri.IsAbsoluteUri -or -not [string]::IsNullOrEmpty($NextUri.UserInfo)) {
+          throw "Refusing to follow GitHub redirect to unsupported target URI '$NextUri'."
+        }
+        $AllowInsecure = [bool]($HopParams.ContainsKey('AllowInsecureRedirect') -and $HopParams['AllowInsecureRedirect'])
+        if ($NextUri.Scheme -cne 'https' -and -not ($AllowInsecure -and $NextUri.Scheme -ceq 'http')) {
+          throw "Refusing to follow insecure cross-origin redirect from GitHub API to '$($NextUri.Scheme)://$($NextUri.DnsSafeHost)'."
+        }
+
+        $HasBodyPayload = ($HopParams.ContainsKey('Body') -and $null -ne $HopParams['Body']) -or
+          ($HopParams.ContainsKey('Form') -and $null -ne $HopParams['Form']) -or
+          ($HopParams.ContainsKey('InFile') -and -not [string]::IsNullOrWhiteSpace([string]$HopParams['InFile']))
+        if (($CurrentMethod -notin @('Get', 'Head')) -or $HasBodyPayload) {
+          throw "Refusing to follow cross-origin HTTP $RedirectStatus redirect for $CurrentMethod request with payload or non-GET/HEAD method."
+        }
+
+        # Permanently strip credentials, session, and auth headers for the remainder of this redirect chain.
+        $AttemptState['SentAuthenticated'] = $false
+        foreach ($SensitiveKey in @('Authentication', 'Token', 'WebSession', 'Credential', 'UseDefaultCredentials', 'Certificate', 'CertificateThumbprint', 'PreserveAuthorizationOnRedirect', 'FollowRelLink', 'MaximumFollowRelLink')) {
+          $null = $HopParams.Remove($SensitiveKey)
+        }
+        $CleanHeaders = Copy-GitHubRequestHeader -Headers $HopParams['Headers']
+        foreach ($SensitiveHeader in @('Authorization', 'Proxy-Authorization', 'Cookie')) {
+          $null = $CleanHeaders.Remove($SensitiveHeader)
+        }
+        $HopParams['Headers'] = $CleanHeaders
+        $HopParams['Uri'] = $NextUri
+      }
+    }
+  } finally {
+    if ($UseTempOutFile -and $StageFile -and (Test-Path -LiteralPath $StageFile -PathType Leaf)) {
+      Remove-Item -LiteralPath $StageFile -Force -ErrorAction Ignore
+    }
+  }
+}
 
 function Get-GitHubTokenFingerprint {
   param ([Parameter(Mandatory)][securestring]$Token)
@@ -361,10 +614,14 @@ function Resolve-GitHubHeaderRateLimitSeconds {
 function Resolve-GitHubCooldownMetadata {
   param (
     [AllowNull()][Collections.IDictionary]$ErrorMeta,
-    [AllowNull()][Collections.IDictionary]$BucketPlan
+    [AllowNull()][Collections.IDictionary]$BucketPlan,
+    [bool]$SentAuthenticated = $true
   )
 
-  if ($null -eq $ErrorMeta -or -not [bool]$ErrorMeta['IsRateLimited'] -or $null -eq $BucketPlan) {
+  if (-not $SentAuthenticated -or $null -eq $ErrorMeta -or -not [bool]$ErrorMeta['IsRateLimited'] -or $null -eq $BucketPlan) {
+    return @{ BucketIds = @(); CooldownSeconds = $null }
+  }
+  if ([bool]$ErrorMeta['IsUnauthenticatedRateLimit']) {
     return @{ BucketIds = @(); CooldownSeconds = $null }
   }
 
@@ -502,16 +759,25 @@ function ConvertTo-GitHubApiException {
 
   $StatusCode = if ($Response -and $null -ne $Response.StatusCode) { [int]$Response.StatusCode } else { $null }
   $RequestId = $null
+  $RateLimitLimit = $null
   $RateLimitRemaining = $null
   $RateLimitReset = $null
   $RateLimitResource = $null
   $RetryAfter = $null
   if ($Response -and $Response.Headers) {
     try { $RequestId = ($Response.Headers.GetValues('x-github-request-id') | Select-Object -First 1) } catch {}
+    try { $RateLimitLimit = ($Response.Headers.GetValues('x-ratelimit-limit') | Select-Object -First 1) } catch {}
     try { $RateLimitRemaining = ($Response.Headers.GetValues('x-ratelimit-remaining') | Select-Object -First 1) } catch {}
     try { $RateLimitReset = ($Response.Headers.GetValues('x-ratelimit-reset') | Select-Object -First 1) } catch {}
     try { $RateLimitResource = ($Response.Headers.GetValues('x-ratelimit-resource') | Select-Object -First 1) } catch {}
     try { $RetryAfter = ($Response.Headers.GetValues('retry-after') | Select-Object -First 1) } catch {}
+  }
+  $ParsedRateLimitLimit = $null
+  if (-not [string]::IsNullOrWhiteSpace([string]$RateLimitLimit)) {
+    $ParsedLimitInt = 0
+    if ([int]::TryParse(([string]$RateLimitLimit).Trim(), [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$ParsedLimitInt) -and $ParsedLimitInt -gt 0) {
+      $ParsedRateLimitLimit = $ParsedLimitInt
+    }
   }
 
   $ResetUtc = $null
@@ -542,21 +808,31 @@ function ConvertTo-GitHubApiException {
   $Timing = Resolve-GitHubHeaderRateLimitSeconds -RetryAfter ([string]$RetryAfter) -RateLimitRemaining ([string]$RateLimitRemaining) -RateLimitReset ([string]$RateLimitReset) -IsSecondaryRateLimit:$false -NowUtc $NowUtc
   $ParsedRetryAfter = $Timing.ParsedRetryAfter
 
-  $IsSecondaryRateLimit = ($StatusCode -in @(403, 429)) -and (
+  $DefaultResource = if ($Uri.AbsolutePath.TrimEnd('/') -ceq '/graphql') { 'graphql' } elseif ($Uri.AbsolutePath -cmatch '^/search/code(?:/|$)') { 'code_search' } elseif ($Uri.AbsolutePath -cmatch '^/search(?:/|$)') { 'search' } else { 'core' }
+  $EffectiveResource = if (-not [string]::IsNullOrWhiteSpace([string]$RateLimitResource)) { [string]$RateLimitResource } else { $DefaultResource }
+
+  # Evaluate explicit anonymous IP rate limits BEFORE generic 403 + Retry-After secondary inference
+  # so an unauthenticated response can never poison the authenticated credential's global or resource bucket.
+  $IsUnauthenticatedRateLimit = Test-GitHubUnauthenticatedRateLimit `
+    -StatusCode $StatusCode `
+    -Message $Message `
+    -RateLimitRemaining ([string]$RateLimitRemaining) `
+    -RateLimitLimit $ParsedRateLimitLimit `
+    -EffectiveResource $EffectiveResource
+
+  $IsSecondaryRateLimit = (-not $IsUnauthenticatedRateLimit) -and ($StatusCode -in @(403, 429)) -and (
     ($Message -imatch 'secondary rate limit|abuse detection') -or
     ($DocumentationUrl -imatch 'secondary-rate-limits') -or
     ($StatusCode -eq 403 -and $null -ne $ParsedRetryAfter)
   )
   $IsPrimaryRateLimit = ($StatusCode -in @(403, 429)) -and (-not $IsSecondaryRateLimit) -and (
+    $IsUnauthenticatedRateLimit -or
     ($RateLimitRemaining -ceq '0') -or
     ($StatusCode -eq 429) -or
     ($Message -imatch 'API rate limit exceeded')
   )
   $IsRateLimited = $IsSecondaryRateLimit -or $IsPrimaryRateLimit
   $IsPermissionDenied = ($StatusCode -in @(401, 403)) -and (-not $IsRateLimited)
-
-  $DefaultResource = if ($Uri.AbsolutePath.TrimEnd('/') -ceq '/graphql') { 'graphql' } elseif ($Uri.AbsolutePath -cmatch '^/search/code(?:/|$)') { 'code_search' } elseif ($Uri.AbsolutePath -cmatch '^/search(?:/|$)') { 'search' } else { 'core' }
-  $EffectiveResource = if (-not [string]::IsNullOrWhiteSpace([string]$RateLimitResource)) { [string]$RateLimitResource } else { $DefaultResource }
 
   $CooldownSeconds = $null
   if ($IsRateLimited) {
@@ -583,16 +859,18 @@ function ConvertTo-GitHubApiException {
   }
 
   $Exception.Data['GitHubError'] = @{
-    StatusCode           = $StatusCode
-    IsRateLimited        = $IsRateLimited
-    IsSecondaryRateLimit = $IsSecondaryRateLimit
-    IsPrimaryRateLimit   = $IsPrimaryRateLimit
-    IsPermissionDenied   = $IsPermissionDenied
-    CooldownSeconds      = $CooldownSeconds
-    RetryAfterSeconds    = $ParsedRetryAfter
-    ResetUtc             = $ResetUtc
-    Resource             = $EffectiveResource
-    RequestId            = $RequestId
+    StatusCode                 = $StatusCode
+    IsRateLimited              = $IsRateLimited
+    IsSecondaryRateLimit       = $IsSecondaryRateLimit
+    IsPrimaryRateLimit         = $IsPrimaryRateLimit
+    IsUnauthenticatedRateLimit = $IsUnauthenticatedRateLimit
+    IsPermissionDenied         = $IsPermissionDenied
+    RateLimitLimit             = $ParsedRateLimitLimit
+    CooldownSeconds            = $CooldownSeconds
+    RetryAfterSeconds          = $ParsedRetryAfter
+    ResetUtc                   = $ResetUtc
+    Resource                   = $EffectiveResource
+    RequestId                  = $RequestId
   }
   return $Exception
 }
@@ -746,17 +1024,26 @@ function Resolve-GitHubSuppressedHttpCooldown {
     [AllowNull()]$ResponseHeaders,
     [AllowNull()]$ResponseItems,
     [Parameter(Mandatory)][uri]$Uri,
-    [AllowNull()][Collections.IDictionary]$BucketPlan
+    [AllowNull()][Collections.IDictionary]$BucketPlan,
+    [bool]$SentAuthenticated = $true
   )
 
-  if ($null -eq $BucketPlan -or $null -eq $StatusCode) { return @{ BucketIds = @(); CooldownSeconds = $null } }
+  if (-not $SentAuthenticated -or $null -eq $BucketPlan -or $null -eq $StatusCode) { return @{ BucketIds = @(); CooldownSeconds = $null } }
   $Code = [int]$StatusCode
   if ($Code -notin @(403, 429)) { return @{ BucketIds = @(); CooldownSeconds = $null } }
 
   $RetryAfterHdr = Get-GitHubHeaderFirstValue -Headers $ResponseHeaders -Name 'retry-after'
+  $LimitHdr = Get-GitHubHeaderFirstValue -Headers $ResponseHeaders -Name 'x-ratelimit-limit'
   $RemainingHdr = Get-GitHubHeaderFirstValue -Headers $ResponseHeaders -Name 'x-ratelimit-remaining'
   $ResetHdr = Get-GitHubHeaderFirstValue -Headers $ResponseHeaders -Name 'x-ratelimit-reset'
   $ResourceHdr = Get-GitHubHeaderFirstValue -Headers $ResponseHeaders -Name 'x-ratelimit-resource'
+  $ParsedLimit = $null
+  if (-not [string]::IsNullOrWhiteSpace($LimitHdr)) {
+    $LimInt = 0
+    if ([int]::TryParse($LimitHdr.Trim(), [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$LimInt) -and $LimInt -gt 0) {
+      $ParsedLimit = $LimInt
+    }
+  }
   $Msg = ''
   $DocUrl = ''
   foreach ($Item in @($ResponseItems)) {
@@ -766,6 +1053,16 @@ function Resolve-GitHubSuppressedHttpCooldown {
     if ($Msg -or $DocUrl) { break }
   }
 
+  $DefaultRes = if ($Uri.AbsolutePath.TrimEnd('/') -ceq '/graphql') { 'graphql' } elseif ($Uri.AbsolutePath -cmatch '^/search/code(?:/|$)') { 'code_search' } elseif ($Uri.AbsolutePath -cmatch '^/search(?:/|$)') { 'search' } else { 'core' }
+  $EffectiveRes = if (-not [string]::IsNullOrWhiteSpace($ResourceHdr)) { $ResourceHdr } else { $DefaultRes }
+  $IsUnauthLimit = Test-GitHubUnauthenticatedRateLimit `
+    -StatusCode $Code `
+    -Message $Msg `
+    -RateLimitRemaining $RemainingHdr `
+    -RateLimitLimit $ParsedLimit `
+    -EffectiveResource $EffectiveRes
+  if ($IsUnauthLimit) { return @{ BucketIds = @(); CooldownSeconds = $null } }
+
   $Timing = Resolve-GitHubHeaderRateLimitSeconds -RetryAfter $RetryAfterHdr -RateLimitRemaining $RemainingHdr -RateLimitReset $ResetHdr -IsSecondaryRateLimit:$false
   $IsSecondary = ($Msg -imatch 'secondary rate limit|abuse detection') -or
     ($DocUrl -imatch 'secondary-rate-limits') -or
@@ -774,14 +1071,14 @@ function Resolve-GitHubSuppressedHttpCooldown {
   if (-not ($IsSecondary -or $IsPrimary)) { return @{ BucketIds = @(); CooldownSeconds = $null } }
 
   $FinalTiming = Resolve-GitHubHeaderRateLimitSeconds -RetryAfter $RetryAfterHdr -RateLimitRemaining $RemainingHdr -RateLimitReset $ResetHdr -IsSecondaryRateLimit:$IsSecondary
-  $DefaultRes = if ($Uri.AbsolutePath.TrimEnd('/') -ceq '/graphql') { 'graphql' } elseif ($Uri.AbsolutePath -cmatch '^/search/code(?:/|$)') { 'code_search' } elseif ($Uri.AbsolutePath -cmatch '^/search(?:/|$)') { 'search' } else { 'core' }
   $Meta = @{
-    IsRateLimited        = $true
-    IsSecondaryRateLimit = $IsSecondary
-    CooldownSeconds      = $FinalTiming.CooldownSeconds
-    Resource             = if (-not [string]::IsNullOrWhiteSpace($ResourceHdr)) { $ResourceHdr } else { $DefaultRes }
+    IsRateLimited              = $true
+    IsSecondaryRateLimit       = $IsSecondary
+    IsUnauthenticatedRateLimit = $false
+    CooldownSeconds            = $FinalTiming.CooldownSeconds
+    Resource                   = $EffectiveRes
   }
-  return Resolve-GitHubCooldownMetadata -ErrorMeta $Meta -BucketPlan $BucketPlan
+  return Resolve-GitHubCooldownMetadata -ErrorMeta $Meta -BucketPlan $BucketPlan -SentAuthenticated:$SentAuthenticated
 }
 
 function Invoke-GitHubApi {
@@ -940,6 +1237,8 @@ function Invoke-GitHubApi {
   )
 
   begin {
+    $ExplicitAllowNonGitHub = [bool]($PSBoundParameters.ContainsKey('AllowNonGitHubUri') -and $PSBoundParameters['AllowNonGitHubUri'])
+    $CallerMaxRedirection = if ($PSBoundParameters.ContainsKey('MaximumRedirection')) { [int]$PSBoundParameters['MaximumRedirection'] } else { $null }
     $ExplicitRetryCount = if ($PSBoundParameters.ContainsKey('MaximumRetryCount')) { [int]$PSBoundParameters['MaximumRetryCount'] } else { $null }
     $CallerRetryInterval = if ($PSBoundParameters.ContainsKey('RetryIntervalSec')) { [int]$PSBoundParameters['RetryIntervalSec'] } else { 2 }
     $CallerRhv = if ($PSBoundParameters.ContainsKey('ResponseHeadersVariable')) { [string]$PSBoundParameters['ResponseHeadersVariable'] } else { $null }
@@ -1010,6 +1309,7 @@ function Invoke-GitHubApi {
     $ItemBucketPlan = Get-GitHubRateLimitBucketPlan -TokenFingerprint $TokenFingerprint -Classification $ItemClassification
     $Lease = $null
     $CooldownInfo = @{ BucketIds = @(); CooldownSeconds = $null }
+    $AttemptState = @{ SentAuthenticated = $true; FinalUri = $Uri; ResponseHeaders = $null; StatusCode = $null; Session = $null }
     try {
       if ($null -ne $ItemBucketPlan) {
         $Lease = Request-NetworkRateLimitLease `
@@ -1018,21 +1318,30 @@ function Invoke-GitHubApi {
           -MaximumTotalRetryDelaySeconds $ItemBucketPlan.MaximumTotalRetryDelaySeconds `
           -Limiter $Script:GitHubLimiterOverride
       }
-      $__GitHubRespHeaders = $null
-      $__GitHubStatusCode = $null
-      $__GitHubSession = $null
-      $RawItems = @(& $WrappedCommand @ItemParams)
+      $RawItems = @(Invoke-GitHubTransportWithSafeRedirect `
+          -WrappedCommand $WrappedCommand `
+          -RequestParams $ItemParams `
+          -SupportsCaptureVars:$SupportsCaptureVars `
+          -AllowNonGitHubUri:$ExplicitAllowNonGitHub `
+          -CallerMaxRedirection $CallerMaxRedirection `
+          -AttemptState $AttemptState)
       if ($SupportsCaptureVars) {
-        if (-not [string]::IsNullOrWhiteSpace($CallerRhv)) { $PSCmdlet.SessionState.PSVariable.Set($CallerRhv, $__GitHubRespHeaders) }
-        if (-not [string]::IsNullOrWhiteSpace($CallerScv)) { $PSCmdlet.SessionState.PSVariable.Set($CallerScv, $__GitHubStatusCode) }
-        if (-not [string]::IsNullOrWhiteSpace($CallerSv)) { $PSCmdlet.SessionState.PSVariable.Set($CallerSv, $__GitHubSession) }
+        if (-not [string]::IsNullOrWhiteSpace($CallerRhv)) { $PSCmdlet.SessionState.PSVariable.Set($CallerRhv, $AttemptState['ResponseHeaders']) }
+        if (-not [string]::IsNullOrWhiteSpace($CallerScv)) { $PSCmdlet.SessionState.PSVariable.Set($CallerScv, $AttemptState['StatusCode']) }
+        if (-not [string]::IsNullOrWhiteSpace($CallerSv)) { $PSCmdlet.SessionState.PSVariable.Set($CallerSv, $AttemptState['Session']) }
       }
       if ($IsSkipHttpErrorCheck) {
-        $CooldownInfo = Resolve-GitHubSuppressedHttpCooldown -StatusCode $__GitHubStatusCode -ResponseHeaders $__GitHubRespHeaders -ResponseItems $RawItems -Uri $Uri -BucketPlan $ItemBucketPlan
+        $CooldownInfo = Resolve-GitHubSuppressedHttpCooldown `
+          -StatusCode $AttemptState['StatusCode'] `
+          -ResponseHeaders $AttemptState['ResponseHeaders'] `
+          -ResponseItems $RawItems `
+          -Uri $Uri `
+          -BucketPlan $ItemBucketPlan `
+          -SentAuthenticated:([bool]$AttemptState['SentAuthenticated'])
       }
       foreach ($Item in $RawItems) {
         if ($null -ne $Item) {
-          Write-GitHubApiResponse -InputObject $Item -Uri $Uri -ResponseHeaders $__GitHubRespHeaders
+          Write-GitHubApiResponse -InputObject $Item -Uri $Uri -ResponseHeaders $AttemptState['ResponseHeaders']
         }
       }
       $DoneLease = $Lease
@@ -1041,6 +1350,11 @@ function Invoke-GitHubApi {
     } catch [OperationCanceledException] {
       throw
     } catch {
+      if ($SupportsCaptureVars) {
+        if (-not [string]::IsNullOrWhiteSpace($CallerRhv) -and $null -ne $AttemptState['ResponseHeaders']) { $PSCmdlet.SessionState.PSVariable.Set($CallerRhv, $AttemptState['ResponseHeaders']) }
+        if (-not [string]::IsNullOrWhiteSpace($CallerScv) -and $null -ne $AttemptState['StatusCode']) { $PSCmdlet.SessionState.PSVariable.Set($CallerScv, $AttemptState['StatusCode']) }
+        if (-not [string]::IsNullOrWhiteSpace($CallerSv) -and $null -ne $AttemptState['Session']) { $PSCmdlet.SessionState.PSVariable.Set($CallerSv, $AttemptState['Session']) }
+      }
       if ($_.Exception.GetType().FullName -ceq 'Dumplings.Networking.NetworkRateLimitException' -and $_.Exception.ExceededWaitCap) {
         throw
       }
@@ -1050,7 +1364,7 @@ function Invoke-GitHubApi {
         ConvertTo-GitHubApiException -ErrorRecord $_ -Uri $Uri -Method $RequestMethod
       }
       $Meta = if ($Ex.Data -and $Ex.Data.Contains('GitHubError')) { $Ex.Data['GitHubError'] } else { $null }
-      $CooldownInfo = Resolve-GitHubCooldownMetadata -ErrorMeta $Meta -BucketPlan $ItemBucketPlan
+      $CooldownInfo = Resolve-GitHubCooldownMetadata -ErrorMeta $Meta -BucketPlan $ItemBucketPlan -SentAuthenticated:([bool]$AttemptState['SentAuthenticated'])
       $DoneLease = $Lease
       $Lease = $null
       $null = Complete-GitHubAttemptLease -Lease $DoneLease -CooldownInfo $CooldownInfo -PreserveOriginalError:$true
@@ -1088,6 +1402,7 @@ function Invoke-GitHubApi {
     for ($Attempt = 0; $Attempt -le $MaxReadRetries; $Attempt++) {
       $Lease = $null
       $CooldownInfo = @{ BucketIds = @(); CooldownSeconds = $null }
+      $AttemptState = @{ SentAuthenticated = $true; FinalUri = $Uri; ResponseHeaders = $null; StatusCode = $null; Session = $null }
       try {
         if ($null -ne $BucketPlan) {
           $Lease = Request-NetworkRateLimitLease `
@@ -1098,22 +1413,31 @@ function Invoke-GitHubApi {
             -Limiter $Script:GitHubLimiterOverride
           $UsedBudgetSec = [double]$Lease.TotalCooldownWaitedSec
         }
-        $__GitHubRespHeaders = $null
-        $__GitHubStatusCode = $null
-        $__GitHubSession = $null
-        $RawItems = @(& $WrappedCommand @BaseParams)
+        $RawItems = @(Invoke-GitHubTransportWithSafeRedirect `
+            -WrappedCommand $WrappedCommand `
+            -RequestParams $BaseParams `
+            -SupportsCaptureVars:$SupportsCaptureVars `
+            -AllowNonGitHubUri:$ExplicitAllowNonGitHub `
+            -CallerMaxRedirection $CallerMaxRedirection `
+            -AttemptState $AttemptState)
         if ($SupportsCaptureVars) {
-          if (-not [string]::IsNullOrWhiteSpace($CallerRhv)) { $PSCmdlet.SessionState.PSVariable.Set($CallerRhv, $__GitHubRespHeaders) }
-          if (-not [string]::IsNullOrWhiteSpace($CallerScv)) { $PSCmdlet.SessionState.PSVariable.Set($CallerScv, $__GitHubStatusCode) }
-          if (-not [string]::IsNullOrWhiteSpace($CallerSv)) { $PSCmdlet.SessionState.PSVariable.Set($CallerSv, $__GitHubSession) }
+          if (-not [string]::IsNullOrWhiteSpace($CallerRhv)) { $PSCmdlet.SessionState.PSVariable.Set($CallerRhv, $AttemptState['ResponseHeaders']) }
+          if (-not [string]::IsNullOrWhiteSpace($CallerScv)) { $PSCmdlet.SessionState.PSVariable.Set($CallerScv, $AttemptState['StatusCode']) }
+          if (-not [string]::IsNullOrWhiteSpace($CallerSv)) { $PSCmdlet.SessionState.PSVariable.Set($CallerSv, $AttemptState['Session']) }
         }
         if ($IsSkipHttpErrorCheck) {
-          $CooldownInfo = Resolve-GitHubSuppressedHttpCooldown -StatusCode $__GitHubStatusCode -ResponseHeaders $__GitHubRespHeaders -ResponseItems $RawItems -Uri $Uri -BucketPlan $BucketPlan
+          $CooldownInfo = Resolve-GitHubSuppressedHttpCooldown `
+            -StatusCode $AttemptState['StatusCode'] `
+            -ResponseHeaders $AttemptState['ResponseHeaders'] `
+            -ResponseItems $RawItems `
+            -Uri $Uri `
+            -BucketPlan $BucketPlan `
+            -SentAuthenticated:([bool]$AttemptState['SentAuthenticated'])
         }
         $Validated = [Collections.Generic.List[object]]::new($RawItems.Count)
         foreach ($Item in $RawItems) {
           if ($null -ne $Item) {
-            foreach ($Emitted in @(Write-GitHubApiResponse -InputObject $Item -Uri $Uri -ResponseHeaders $__GitHubRespHeaders)) {
+            foreach ($Emitted in @(Write-GitHubApiResponse -InputObject $Item -Uri $Uri -ResponseHeaders $AttemptState['ResponseHeaders'])) {
               if ($null -ne $Emitted) { $Validated.Add($Emitted) }
             }
           }
@@ -1128,6 +1452,11 @@ function Invoke-GitHubApi {
       } catch [OperationCanceledException] {
         throw
       } catch {
+        if ($SupportsCaptureVars) {
+          if (-not [string]::IsNullOrWhiteSpace($CallerRhv) -and $null -ne $AttemptState['ResponseHeaders']) { $PSCmdlet.SessionState.PSVariable.Set($CallerRhv, $AttemptState['ResponseHeaders']) }
+          if (-not [string]::IsNullOrWhiteSpace($CallerScv) -and $null -ne $AttemptState['StatusCode']) { $PSCmdlet.SessionState.PSVariable.Set($CallerScv, $AttemptState['StatusCode']) }
+          if (-not [string]::IsNullOrWhiteSpace($CallerSv) -and $null -ne $AttemptState['Session']) { $PSCmdlet.SessionState.PSVariable.Set($CallerSv, $AttemptState['Session']) }
+        }
         if ($_.Exception.GetType().FullName -ceq 'Dumplings.Networking.NetworkRateLimitException' -and $_.Exception.ExceededWaitCap) {
           throw
         }
@@ -1137,7 +1466,7 @@ function Invoke-GitHubApi {
           ConvertTo-GitHubApiException -ErrorRecord $_ -Uri $Uri -Method $RequestMethod
         }
         $Meta = if ($Ex.Data -and $Ex.Data.Contains('GitHubError')) { $Ex.Data['GitHubError'] } else { $null }
-        $CooldownInfo = Resolve-GitHubCooldownMetadata -ErrorMeta $Meta -BucketPlan $BucketPlan
+        $CooldownInfo = Resolve-GitHubCooldownMetadata -ErrorMeta $Meta -BucketPlan $BucketPlan -SentAuthenticated:([bool]$AttemptState['SentAuthenticated'])
 
         $DoneLease = $Lease
         $Lease = $null
@@ -1149,8 +1478,9 @@ function Invoke-GitHubApi {
 
         $RetryKind = Test-GitHubTransientReadFailure -ErrorRecord $_ -ErrorMeta $Meta
         if ($RetryKind -ceq 'RateLimited' -and $null -ne $BucketPlan) {
-          # Never loop into another rate-limit retry if cooldown publication failed.
-          if (-not $CompletionSucceeded) { throw $Ex }
+          # Never loop into another rate-limit retry if cooldown publication failed or was skipped
+          # (e.g. unauthenticated IP limit or cross-origin redirect).
+          if (-not $CompletionSucceeded -or @($CooldownInfo.BucketIds).Count -eq 0) { throw $Ex }
           $RequestedSec = if ($null -ne $CooldownInfo.CooldownSeconds) { [double]$CooldownInfo.CooldownSeconds } else { 60.0 }
           $BudgetOk = if (Get-Command -Name 'Test-NetworkRetryDelayBudget' -ErrorAction Ignore) {
             Test-NetworkRetryDelayBudget -DelaySeconds $RequestedSec -UsedSeconds $UsedBudgetSec -MaximumSeconds $MaxReadDelaySec -MaximumTotalSeconds $MaxReadTotalSec

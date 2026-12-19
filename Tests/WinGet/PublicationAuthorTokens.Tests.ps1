@@ -2516,4 +2516,131 @@ Describe 'WinGet.Publication PR author title credentials (GitHubPullRequestAutho
       }
     }
   }
+
+  It 'surfaces binding GetIdentity failures accurately during Resume-DumplingsTaskPublicationPlan instead of misreporting missing bound service' {
+    $Script:SavedData = $null
+    $Script:ResLogs = $null
+    Mock -ModuleName WinGet.Publication Get-DumplingsTaskData { $Script:SavedData }
+    Mock -ModuleName WinGet.Publication Save-DumplingsTaskData { param($Context, $Data) $Script:SavedData = $Data }
+    Mock -ModuleName WinGet.Publication New-DumplingsTaskLogger {
+      return { param($Msg, $Lvl) $Script:ResLogs.Add("[$Lvl] $Msg") }
+    }
+
+    $HttpMod = Get-Module Http | Select-Object -First 1
+    if ($null -eq $HttpMod) {
+      $HttpMod = Import-Module (Join-Path $PSScriptRoot '../../Plugins/Network.Http/Libraries/Networking/Http.psm1') -PassThru -ErrorAction Stop
+    }
+    & $HttpMod { Import-NetworkHttpAssembly }
+
+    $NewPlanData = {
+      param([string]$PlanKey, [string]$ManifestRoot = 'manifests', [string]$Owner = 'SpecterShell', [string]$TargetId = 'winget-publication')
+      [ordered]@{
+        PendingPublicationPlans = [ordered]@{
+          $PlanKey = [ordered]@{
+            PlanKey = $PlanKey; SnapshotId = 3; PackageIdentifier = 'Amazon.Kiro'; PackageVersion = '1.7.61'; SourceVersion = '1.7.61'
+            TargetBinding = [ordered]@{
+              TargetId = $TargetId; Mode = 'PullRequest'; BaseRef = 'master'
+              Writer      = [ordered]@{ Kind = 'GitHub'; RepositoryId = 101; Owner = $Owner; Repository = 'winget-pkgs'; Ref = 'master'; ManifestPath = $ManifestRoot }
+              Destination = [ordered]@{ Kind = 'GitHub'; RepositoryId = 202; Owner = 'microsoft'; Repository = 'winget-pkgs'; Ref = 'master'; ManifestPath = $ManifestRoot }
+            }
+            Actions = @([ordered]@{ ActionIndex = 0; Kind = 'BranchAction'; Shape = 'Add'; Status = 'Prepared'; Branch = 'kiro-1.7.61'; BaseSha = ('1' * 40); Message = 'New version'; Deletions = @(); AdditionsBase64 = [ordered]@{ 'manifests/a/Amazon/Kiro/1.7.61/Amazon.Kiro.yaml' = 'dGVzdA==' }; PlanHash = ('1' * 64); ContentHash = ('2' * 64) })
+          }
+        }
+      }
+    }
+
+    # 1. Rate-limit cooldown on GetIdentity() logs real failure (NOT 'has no matching bound publication service') and retains plan!
+    $RateEx = [Dumplings.Networking.NetworkRateLimitException]::new('Network rate-limit cooldown (219s remaining on bucket github:cred:x:resource:core) exceeds configured wait limit.', $null, $null, 219, $null, 'core', 'github:cred:x:resource:core', $false, $true, 'CooldownExceededWaitCap')
+    $FailWriter = [pscustomobject]@{}
+    $FailWriter | Add-Member ScriptMethod GetDescriptor { @{ Kind = 'GitHub'; Owner = 'SpecterShell'; Repository = 'winget-pkgs'; Ref = 'master'; ManifestPath = 'manifests' } }
+    $FailWriter | Add-Member ScriptMethod GetIdentity { throw $RateEx }.GetNewClosure()
+    $FailPr = [pscustomobject]@{}
+    $FailPr | Add-Member ScriptMethod GetDescriptor { @{ Kind = 'GitHub'; Owner = 'microsoft'; Repository = 'winget-pkgs'; Ref = 'master'; ManifestPath = 'manifests' } }
+    $FailPr | Add-Member ScriptMethod GetIdentity { @{ Kind = 'GitHub'; RepositoryId = 202; Owner = 'microsoft'; Repository = 'winget-pkgs'; Ref = 'master'; ManifestPath = 'manifests' } }
+    $FailPub = [pscustomobject]@{
+      Id = 'winget-publication'; ManifestPath = 'manifests'
+      Descriptor = @{ Kind = 'GitHub'; Owner = 'SpecterShell'; Repository = 'winget-pkgs'; Ref = 'master'; ManifestPath = 'manifests' }
+      Config = @{ Mode = 'PullRequest'; BaseRef = 'master'; ForkBaseRef = 'master' }
+      Writer = $FailWriter; PullRequest = $FailPr
+    }
+    $Task1 = [pscustomobject]@{ Name = 'Amazon.Kiro'; Config = @{}; Path = 'Tasks/Amazon.Kiro'; TaskData = @{}; Services = @{ publish = @($FailPub) }; PublicationResults = [Collections.Generic.List[object]]::new() }
+    $Script:SavedData = & $NewPlanData -PlanKey 'cdd32bd9339c1111'
+    $Script:ResLogs = [Collections.Generic.List[string]]::new()
+    Resume-DumplingsTaskPublicationPlan -Context $Task1
+    ($Script:ResLogs -join "`n") | Should -Match 'Failed to resolve potentially matching bound publication service.*winget-publication.*Network rate-limit cooldown'
+    ($Script:ResLogs -join "`n") | Should -Not -Match 'has no matching bound publication service'
+    $Script:SavedData['PendingPublicationPlans'].Contains('cdd32bd9339c1111') | Should -BeTrue
+
+    # 2. Matching TargetId with CONTRADICTORY canonical ManifestPath ('fonts' vs 'manifests') must NOT falsely attribute failure!
+    $FontsFailPub = [pscustomobject]@{
+      Id = 'winget-publication'; ManifestPath = 'fonts'
+      Descriptor = @{ Kind = 'GitHub'; Owner = 'SpecterShell'; Repository = 'winget-pkgs'; Ref = 'master'; ManifestPath = 'fonts' }
+      Config = @{ Mode = 'PullRequest'; BaseRef = 'master'; ForkBaseRef = 'master' }
+      Writer = $FailWriter; PullRequest = $FailPr
+    }
+    $Task2 = [pscustomobject]@{ Name = 'Amazon.Kiro'; Config = @{}; Path = 'Tasks/Amazon.Kiro'; TaskData = @{}; Services = @{ publish = @($FontsFailPub) }; PublicationResults = [Collections.Generic.List[object]]::new() }
+    $Script:SavedData = & $NewPlanData -PlanKey 'plan-mismatch-root' -ManifestRoot 'manifests' -TargetId 'winget-publication'
+    $Script:ResLogs = [Collections.Generic.List[string]]::new()
+    Resume-DumplingsTaskPublicationPlan -Context $Task2
+    ($Script:ResLogs -join "`n") | Should -Match 'has no matching bound publication service'
+
+    # 3. Renamed repository (different Owner in descriptor vs saved plan) with compatible canonical fields still reports potential match, and disposed GetDescriptor() does NOT abort!
+    $DisposedWriter = [pscustomobject]@{}
+    $DisposedWriter | Add-Member ScriptMethod GetDescriptor { throw [ObjectDisposedException]::new('GitHub WinGet repository') }
+    $DisposedWriter | Add-Member ScriptMethod GetIdentity { throw $RateEx }.GetNewClosure()
+    $RenamedPub = [pscustomobject]@{
+      Id = 'winget-publication'; ManifestPath = 'manifests'; Descriptor = $null
+      Config = @{ Mode = 'PullRequest'; BaseRef = 'master'; ForkBaseRef = 'master' }
+      Writer = $DisposedWriter; PullRequest = $FailPr
+    }
+    $Task3 = [pscustomobject]@{ Name = 'Amazon.Kiro'; Config = @{}; Path = 'Tasks/Amazon.Kiro'; TaskData = @{}; Services = @{ publish = @($RenamedPub) }; PublicationResults = [Collections.Generic.List[object]]::new() }
+    $Script:SavedData = & $NewPlanData -PlanKey 'plan-renamed-repo' -Owner 'OldOwnerName'
+    $Script:ResLogs = [Collections.Generic.List[string]]::new()
+    Resume-DumplingsTaskPublicationPlan -Context $Task3
+    ($Script:ResLogs -join "`n") | Should -Match 'Failed to resolve potentially matching bound publication service'
+    $Script:SavedData['PendingPublicationPlans'].Contains('plan-renamed-repo') | Should -BeTrue
+
+    # 4. Wrapped genuine OperationCanceledException propagates immediately; wrapped HttpClient.Timeout is retained & logged!
+    $CancelCts = [Threading.CancellationTokenSource]::new()
+    $CancelCts.Cancel()
+    try {
+      $WrappedCancelWriter = [pscustomobject]@{}
+      $WrappedCancelWriter | Add-Member ScriptMethod GetIdentity { throw [Threading.Tasks.TaskCanceledException]::new('Caller canceled', $null, $CancelCts.Token) }.GetNewClosure()
+      $CancelPub = [pscustomobject]@{
+        Id = 'winget-publication'; ManifestPath = 'manifests'
+        Config = @{ Mode = 'PullRequest'; BaseRef = 'master' }; Writer = $WrappedCancelWriter; PullRequest = $FailPr
+      }
+      $TaskCancel = [pscustomobject]@{ Name = 'Amazon.Kiro'; Config = @{}; Path = 'Tasks/Amazon.Kiro'; TaskData = @{}; Services = @{ publish = @($CancelPub) } }
+      $Script:SavedData = & $NewPlanData -PlanKey 'plan-cancel'
+      { Resume-DumplingsTaskPublicationPlan -Context $TaskCancel } | Should -Throw '*Caller canceled*'
+
+      $Tcs = [Threading.Tasks.TaskCompletionSource[object]]::new()
+      $Tcs.SetCanceled()
+      $TokenlessCancelWriter = [pscustomobject]@{}
+      $TokenlessCancelWriter | Add-Member ScriptMethod GetIdentity { throw [Threading.Tasks.TaskCanceledException]::new($Tcs.Task) }.GetNewClosure()
+      $TokenlessCancelPub = [pscustomobject]@{
+        Id = 'winget-publication'; ManifestPath = 'manifests'
+        Config = @{ Mode = 'PullRequest'; BaseRef = 'master' }; Writer = $TokenlessCancelWriter; PullRequest = $FailPr
+      }
+      $TaskTokenless = [pscustomobject]@{ Name = 'Amazon.Kiro'; Config = @{}; Path = 'Tasks/Amazon.Kiro'; TaskData = @{}; Services = @{ publish = @($TokenlessCancelPub) } }
+      $Script:SavedData = & $NewPlanData -PlanKey 'plan-tokenless-cancel'
+      { Resume-DumplingsTaskPublicationPlan -Context $TaskTokenless } | Should -Throw '*canceled*'
+
+      $TimeoutEx = [Threading.Tasks.TaskCanceledException]::new('HttpClient.Timeout elapsed', [TimeoutException]::new('Timed out'), $CancelCts.Token)
+      $TimeoutWriter = [pscustomobject]@{}
+      $TimeoutWriter | Add-Member ScriptMethod GetIdentity { throw $TimeoutEx }.GetNewClosure()
+      $TimeoutPub = [pscustomobject]@{
+        Id = 'winget-publication'; ManifestPath = 'manifests'
+        Config = @{ Mode = 'PullRequest'; BaseRef = 'master' }; Writer = $TimeoutWriter; PullRequest = $FailPr
+      }
+      $TaskTimeout = [pscustomobject]@{ Name = 'Amazon.Kiro'; Config = @{}; Path = 'Tasks/Amazon.Kiro'; TaskData = @{}; Services = @{ publish = @($TimeoutPub) } }
+      $Script:SavedData = & $NewPlanData -PlanKey 'plan-timeout'
+      $Script:ResLogs = [Collections.Generic.List[string]]::new()
+      Resume-DumplingsTaskPublicationPlan -Context $TaskTimeout
+      ($Script:ResLogs -join "`n") | Should -Match 'Failed to resolve potentially matching bound publication service.*HttpClient\.Timeout'
+      $Script:SavedData['PendingPublicationPlans'].Contains('plan-timeout') | Should -BeTrue
+    } finally {
+      $CancelCts.Dispose()
+    }
+  }
 }

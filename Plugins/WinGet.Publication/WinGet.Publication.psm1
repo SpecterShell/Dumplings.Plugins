@@ -2719,6 +2719,126 @@ function Invoke-WinGetManifestPublication {
   return $Receipt
 }
 
+function Test-WinGetCancellationException {
+  param ([AllowNull()][Exception]$Exception)
+
+  if ($null -eq $Exception) { return $false }
+  # Affirmative TimeoutException anywhere in the chain indicates HttpClient.Timeout, not caller cancellation.
+  for ($Cause = $Exception; $null -ne $Cause; $Cause = $Cause.InnerException) {
+    if ($Cause -is [TimeoutException]) { return $false }
+  }
+  for ($Cause = $Exception; $null -ne $Cause; $Cause = $Cause.InnerException) {
+    if ($Cause -is [Threading.Tasks.TaskCanceledException]) {
+      if ($Cause.CancellationToken.IsCancellationRequested -or ($null -ne $Cause.Task -and $Cause.Task.IsCanceled)) { return $true }
+    } elseif ($Cause -is [OperationCanceledException]) {
+      return $true
+    }
+  }
+  return $false
+}
+
+function Get-WinGetSafeServiceDescriptor {
+  param (
+    [AllowNull()]$Service,
+    [AllowNull()]$CachedDescriptor
+  )
+
+  if ($CachedDescriptor -is [Collections.IDictionary]) { return $CachedDescriptor }
+  if ($null -eq $Service -or -not $Service.PSObject.Methods['GetDescriptor']) { return $null }
+  try {
+    $Desc = $Service.GetDescriptor()
+    if ($Desc -is [Collections.IDictionary]) { return $Desc }
+  } catch {
+    if (Test-WinGetCancellationException -Exception $_.Exception) { throw }
+  }
+  return $null
+}
+
+function Test-WinGetPublicationOfflineBindingCandidate {
+  <#
+  .SYNOPSIS
+    Diagnostic-only offline check to decide whether a publication service whose GetIdentity() failed
+    could canonically match a pending plan's TargetBinding (never used to select a service for execution).
+  #>
+  param (
+    [Parameter(Mandatory)]$Publication,
+    [Parameter(Mandatory)][Collections.IDictionary]$TargetBinding
+  )
+
+  $Config = Get-WinGetPubField $Publication 'Config'
+  $PubMode = [string](Get-WinGetPubField $Config 'Mode')
+  $PlanMode = [string](Get-WinGetPubField $TargetBinding 'Mode')
+  if (-not [string]::IsNullOrWhiteSpace($PubMode) -and -not [string]::IsNullOrWhiteSpace($PlanMode) -and
+    -not [string]::Equals($PubMode, $PlanMode, [StringComparison]::Ordinal)) {
+    return $false
+  }
+
+  $PubBaseRef = if ([string]::Equals($PubMode, 'Commit', [StringComparison]::Ordinal)) {
+    [string](Get-WinGetPubField $Config 'Branch')
+  } else {
+    [string](Get-WinGetPubField $Config 'BaseRef')
+  }
+  $PlanBaseRef = [string](Get-WinGetPubField $TargetBinding 'BaseRef')
+  if (-not [string]::IsNullOrWhiteSpace($PubBaseRef) -and -not [string]::IsNullOrWhiteSpace($PlanBaseRef) -and
+    -not [string]::Equals($PubBaseRef, $PlanBaseRef, [StringComparison]::Ordinal)) {
+    return $false
+  }
+
+  $CachedManifestPath = Get-WinGetPubField $Publication 'ManifestPath'
+  $WriterDesc = Get-WinGetSafeServiceDescriptor -Service (Get-WinGetPubField $Publication 'Writer') -CachedDescriptor (Get-WinGetPubField $Publication 'Descriptor')
+  $PlanWriter = Get-WinGetPubField $TargetBinding 'Writer'
+  if ($PlanWriter -is [Collections.IDictionary]) {
+    $PlanWriterKind = [string](Get-WinGetPubField $PlanWriter 'Kind')
+    $PubWriterKind = if ($null -ne $WriterDesc) { [string](Get-WinGetPubField $WriterDesc 'Kind') } else { '' }
+    if (-not [string]::IsNullOrWhiteSpace($PubWriterKind) -and -not [string]::IsNullOrWhiteSpace($PlanWriterKind) -and
+      -not [string]::Equals($PubWriterKind, $PlanWriterKind, [StringComparison]::Ordinal)) {
+      return $false
+    }
+    $PlanWriterRoot = if (Test-WinGetPubKey $PlanWriter 'ManifestPath') { ([string]$PlanWriter['ManifestPath']).Replace('\', '/').Trim('/') } else { $null }
+    $PubWriterRoot = if ($null -ne $CachedManifestPath) {
+      ([string]$CachedManifestPath).Replace('\', '/').Trim('/')
+    } elseif ($null -ne $WriterDesc -and (Test-WinGetPubKey $WriterDesc 'ManifestPath')) {
+      ([string]$WriterDesc['ManifestPath']).Replace('\', '/').Trim('/')
+    } else {
+      $null
+    }
+    if ($null -ne $PubWriterRoot -and $null -ne $PlanWriterRoot -and
+      -not [string]::Equals($PubWriterRoot, $PlanWriterRoot, [StringComparison]::Ordinal)) {
+      return $false
+    }
+  }
+
+  $DestSvc = if ([string]::Equals($PubMode, 'PullRequest', [StringComparison]::Ordinal)) {
+    Get-WinGetPubField $Publication 'PullRequest'
+  } else {
+    Get-WinGetPubField $Publication 'Writer'
+  }
+  $DestDesc = Get-WinGetSafeServiceDescriptor -Service $DestSvc -CachedDescriptor $(if (-not [string]::Equals($PubMode, 'PullRequest', [StringComparison]::Ordinal)) { Get-WinGetPubField $Publication 'Descriptor' })
+  $PlanDest = Get-WinGetPubField $TargetBinding 'Destination'
+  if ($PlanDest -is [Collections.IDictionary]) {
+    $PlanDestKind = [string](Get-WinGetPubField $PlanDest 'Kind')
+    $PubDestKind = if ($null -ne $DestDesc) { [string](Get-WinGetPubField $DestDesc 'Kind') } else { '' }
+    if (-not [string]::IsNullOrWhiteSpace($PubDestKind) -and -not [string]::IsNullOrWhiteSpace($PlanDestKind) -and
+      -not [string]::Equals($PubDestKind, $PlanDestKind, [StringComparison]::Ordinal)) {
+      return $false
+    }
+    $PlanDestRoot = if (Test-WinGetPubKey $PlanDest 'ManifestPath') { ([string]$PlanDest['ManifestPath']).Replace('\', '/').Trim('/') } else { $null }
+    $PubDestRoot = if ($null -ne $DestDesc -and (Test-WinGetPubKey $DestDesc 'ManifestPath')) {
+      ([string]$DestDesc['ManifestPath']).Replace('\', '/').Trim('/')
+    } elseif ($null -ne $CachedManifestPath) {
+      ([string]$CachedManifestPath).Replace('\', '/').Trim('/')
+    } else {
+      $null
+    }
+    if ($null -ne $PubDestRoot -and $null -ne $PlanDestRoot -and
+      -not [string]::Equals($PubDestRoot, $PlanDestRoot, [StringComparison]::Ordinal)) {
+      return $false
+    }
+  }
+
+  return $true
+}
+
 function Resume-DumplingsTaskPublicationPlan {
   <#
   .SYNOPSIS
@@ -2751,8 +2871,15 @@ function Resume-DumplingsTaskPublicationPlan {
   foreach ($P in @($BoundList)) { if ($null -ne $P) { $AllPubs.Add($P) } }
   if ($AllPubs.Count -eq 0) { return }
 
+  $Logger = if (Get-Command -Name 'New-DumplingsTaskLogger' -ErrorAction Ignore) {
+    New-DumplingsTaskLogger -Context $Owner
+  } else {
+    { param($Message, $Level) Write-Verbose "[$Level] $Message" }
+  }
+
   $PubByBindingKey = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
   $AmbiguousKeys = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  $BindingErrors = [Collections.Generic.List[object]]::new()
   foreach ($Pub in $AllPubs) {
     try {
       $B = Get-WinGetPublicationBinding -Publication $Pub
@@ -2765,13 +2892,16 @@ function Resume-DumplingsTaskPublicationPlan {
       } else {
         $PubByBindingKey[$BKey] = $Pub
       }
-    } catch { $null = $_ }
-  }
-
-  $Logger = if (Get-Command -Name 'New-DumplingsTaskLogger' -ErrorAction Ignore) {
-    New-DumplingsTaskLogger -Context $Owner
-  } else {
-    { param($Message, $Level) Write-Verbose "[$Level] $Message" }
+    } catch {
+      if (Test-WinGetCancellationException -Exception $_.Exception) { throw }
+      $PubIdVal = [string](Get-WinGetPubField $Pub 'Id')
+      $SafeReason = Format-WinGetDiagnosticToken -Value (Format-WinGetSanitizedCredentialError -ErrorRecord $_ -Token $null) -MaxLength 320
+      $BindingErrors.Add([pscustomobject]@{
+          Publication   = $Pub
+          PublicationId = $PubIdVal
+          Reason        = $SafeReason
+        })
+    }
   }
 
   # For multiple single-action Prepared InPlaceUpdate plans sharing the exact same route, package, PR, branch,
@@ -2864,7 +2994,19 @@ function Resume-DumplingsTaskPublicationPlan {
     }
     if (-not $PubByBindingKey.ContainsKey($BKey)) {
       $SafeUnkKey = Format-WinGetDiagnosticToken -Value $PlanKey -MaxLength 12
-      $null = & $Logger "Pending publication plan '$SafeUnkKey' has no matching bound publication service; retaining for later recovery." 'Warning'
+      $MatchingErrors = @($BindingErrors | Where-Object { Test-WinGetPublicationOfflineBindingCandidate -Publication $_.Publication -TargetBinding $TB })
+      if ($MatchingErrors.Count -gt 0) {
+        $SafePlanId = Format-WinGetDiagnosticToken -Value (Get-WinGetPubField $Plan 'PackageIdentifier') -MaxLength 128
+        $SafePlanVer = Format-WinGetDiagnosticToken -Value (Get-WinGetPubField $Plan 'PackageVersion') -MaxLength 64
+        $SafePlanSnap = Format-WinGetDiagnosticToken -Value (Get-WinGetPubField $Plan 'SnapshotId') -MaxLength 32
+        $ErrDetails = @($MatchingErrors | ForEach-Object {
+            $PidLabel = Format-WinGetDiagnosticToken -Value $_.PublicationId -MaxLength 64 -Fallback 'unknown'
+            "$PidLabel ($($_.Reason))"
+          }) -join '; '
+        $null = & $Logger "Failed to resolve potentially matching bound publication service while resuming pending publication plan '$SafeUnkKey' for '$SafePlanId' $SafePlanVer (snapshot $SafePlanSnap): $ErrDetails; retaining for later recovery." 'Warning'
+      } else {
+        $null = & $Logger "Pending publication plan '$SafeUnkKey' has no matching bound publication service; retaining for later recovery." 'Warning'
+      }
       continue
     }
     $Publication = $PubByBindingKey[$BKey]
