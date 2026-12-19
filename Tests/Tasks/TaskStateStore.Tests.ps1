@@ -231,7 +231,7 @@ Describe 'Package task state file I/O' -Tag Unit, Offline {
     $Item.DeliveryStatus = $Status
     $Item.PullRequestNumber = 41
     if ($Status -ne 'Delivered') { $Item['Values'].ReleaseTime = '2026-11-23' }
-    $Task.TaskData.Submissions = @{ Log_1 = @{ PackageIdentifier = 'StateStore.Fixture'; PackageVersion = '8.0'; PullRequestNumber = 41 } }
+    $Task.TaskData.Publications = @{ Rec_1 = @{ PackageIdentifier = 'StateStore.Fixture'; PackageVersion = '8.0'; PullRequestNumber = 41 } }
     Save-DumplingsTaskData -Context $Task
     $BeforeReplay = [IO.File]::ReadAllText($DataPath)
 
@@ -258,7 +258,7 @@ Describe 'Package task state file I/O' -Tag Unit, Offline {
       $Row.DeliveryStatus | Should -BeExactly $Status
       $Row.PullRequestNumber | Should -Be 41
       if ($Status -ne 'Delivered') { $Row['Values'].ReleaseTime | Should -Be '2026-11-23' }
-      $Data.Submissions.Log_1.PullRequestNumber | Should -Be 41
+      $Data.Publications.Rec_1.PullRequestNumber | Should -Be 41
     }
   }
 
@@ -525,5 +525,50 @@ Describe 'Package task state file I/O' -Tag Unit, Offline {
     $DictCtx['WrittenStatePath'] | Should -BeExactly (Join-Path $Directory 'Log_1.yaml')
     $DictCtx['InstallerFiles']['https://example.invalid/v3.exe'] | Should -BeExactly $StagedPath
     $DictCtx['InstallerFileEvidence'][$StagedPath].Sha256 | Should -BeExactly ('A' * 64)
+  }
+
+  It 'strips obsolete Submissions and FullSubmissionAttempts keys and prunes only older-version Delivered PendingMetadata on accepted snapshots' {
+    $Task = New-StateStoreContext
+    Set-StateStoreCandidate $Task '2.0'
+    $Task.IceSnapshot = $Ice
+    Write-DumplingsTaskState -Context $Task
+    $Row1 = $Task.TaskData.PendingMetadata[0]
+    $Row1.PendingFields = @()
+    $Row1['Values'] = [ordered]@{}
+    $Row1.DeliveryStatus = 'Delivered'
+    $Task.TaskData['Submissions'] = [ordered]@{ Log_1 = @{ PullRequestNumber = 11 } }
+    $Task.TaskData['FullSubmissionAttempts'] = [ordered]@{ a1 = @{ Version = '2.0' } }
+    Save-DumplingsTaskData -Context $Task
+
+    # Obsolete keys are stripped on save; Delivered current-version row survives even if candidate CurrentState changes without accepting a snapshot!
+    $AfterLegacyClean = Read-StateStoreFile 'Data.yaml'
+    $AfterLegacyClean.Contains('Submissions') | Should -BeFalse
+    $AfterLegacyClean.Contains('FullSubmissionAttempts') | Should -BeFalse
+    $AfterLegacyClean.PendingMetadata | Should -HaveCount 1
+
+    Set-StateStoreCandidate $Task '3.0'
+    $Task.TaskData['Marker'] = 'candidate-only-save'
+    Save-DumplingsTaskData -Context $Task
+    $AfterCandidateOnly = Read-StateStoreFile 'Data.yaml'
+    $AfterCandidateOnly.PendingMetadata | Should -HaveCount 1
+    $AfterCandidateOnly.PendingMetadata[0].SnapshotId | Should -Be 1
+
+    # Add an exhausted row for 2.0 (must NOT be pruned even after 3.0 is accepted)
+    $Exhausted = Copy-Object $Row1
+    $Exhausted.Target.PackageLocale = 'zh-CN'
+    $Exhausted.PendingFields = @('ReleaseNotes')
+    $Exhausted.RemainingRuns = 0
+    $Exhausted.DeliveryStatus = 'Pending'
+    $Task.TaskData.PendingMetadata = @($Task.TaskData.PendingMetadata) + $Exhausted
+    Save-DumplingsTaskData -Context $Task
+
+    # Accepting snapshot 2 for version 3.0 prunes Delivered 2.0 row while retaining exhausted 2.0 row
+    $Task.IceSnapshot = $null
+    Set-StateStoreCandidate $Task '3.0'
+    Write-DumplingsTaskState -Context $Task
+    $AfterAccept = Read-StateStoreFile 'Data.yaml'
+    $AfterAccept.PendingMetadata | Should -HaveCount 1
+    $AfterAccept.PendingMetadata[0].Target.PackageLocale | Should -BeExactly 'zh-CN'
+    $AfterAccept.PendingMetadata[0].RemainingRuns | Should -Be 0
   }
 }

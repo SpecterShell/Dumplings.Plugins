@@ -112,7 +112,70 @@ Describe 'Installer-specific manifest update logging' -Tag Unit {
 
       $Errors = @($Script:LogMessages.Where({ $_.Level -eq 'Error' }))
       $Errors.Count | Should -Be 1
-      $Errors[0].Message | Should -Match '^\[Installer #1/1\] \[WinGetManifestUpdate.DeclaredFamilyMismatch\]'
+      $Errors[0].Message | Should -Match '^\[Installer #1/1\] \[WinGetManifestUpdate\.DeclaredFamilyMismatch\]'
+    }
+  }
+}
+
+Describe 'Locale entry validation logging' -Tag Unit {
+  InModuleScope WinGetManifestUpdate {
+    BeforeEach {
+      $Script:LogMessages = [Collections.Generic.List[object]]::new()
+      $Script:Logger = { param($Message, $Level) $Script:LogMessages.Add([pscustomobject]@{ Message = $Message; Level = $Level }) }
+      $Script:BaseLocale = [ordered]@{
+        PackageIdentifier = 'Example.App'
+        PackageVersion    = '1.0.0'
+        PackageLocale     = 'en-US'
+        Publisher         = 'Example'
+        PackageName       = 'Example App'
+        License           = 'MIT'
+        ShortDescription  = 'Valid short description'
+        ManifestType      = 'defaultLocale'
+        ManifestVersion   = '1.28.0'
+      }
+    }
+
+    It 'distinguishes empty, too-short, over-length, and nested locale validation failures without logging raw values' {
+      $OverLong = 'A' * 10005
+      $Entries = @(
+        [ordered]@{ Key = 'ReleaseNotes'; Value = '' }
+        [ordered]@{ Key = 'ShortDescription'; Value = 'ab' }
+        [ordered]@{ Key = 'Tags'; Value = @('valid', '') }
+      )
+      $Result = @(Update-WinGetLocaleManifest -OldLocaleManifests @((Copy-Object $Script:BaseLocale)) -LocaleEntries $Entries -PackageVersion '1.0.1' -Logger $Script:Logger)
+      $Result.Count | Should -Be 1
+      $Result[0].Contains('ReleaseNotes') | Should -BeFalse
+      $Result[0].ShortDescription | Should -BeExactly 'Valid short description'
+      $Result[0].Contains('Tags') | Should -BeFalse
+
+      $Warnings = @($Script:LogMessages.Where({ $_.Level -eq 'Warning' }).Message)
+      $Warnings.Count | Should -Be 3
+      $Warnings[0] | Should -Match 'The locale entry "ReleaseNotes" has an invalid value and thus discarded \(value is empty; minimum length is 1\)'
+      $Warnings[1] | Should -Match 'The locale entry "ShortDescription" has an invalid value and thus discarded \(length 2 is shorter than minimum 3\)'
+      $Warnings[2] | Should -Match 'The locale entry "Tags" has an invalid value and thus discarded \(String is shorter than 1 characters\.\)'
+      $Warnings[2] | Should -Not -Match 'value is empty'
+
+      $Script:LogMessages.Clear()
+      $LongResult = @(Update-WinGetLocaleManifest -OldLocaleManifests @((Copy-Object $Script:BaseLocale)) -LocaleEntries @([ordered]@{ Key = 'ReleaseNotes'; Value = $OverLong }) -PackageVersion '1.0.2' -Logger $Script:Logger)
+      $LongResult[0].Contains('ReleaseNotes') | Should -BeFalse
+      $LongWarnings = @($Script:LogMessages.Where({ $_.Level -eq 'Warning' }).Message)
+      $LongWarnings.Count | Should -Be 1
+      $LongWarnings[0] | Should -Match 'The locale entry "ReleaseNotes" has an invalid value and thus discarded \(length 10005 exceeds maximum 10000\)'
+      $LongWarnings[0] | Should -Not -Match 'AAAAAAAAAA'
+    }
+
+    It 'handles Boolean Test-YamlObject mocks cleanly' {
+      Mock Test-YamlObject { $false }
+      $FalseRes = @(Update-WinGetLocaleManifest -OldLocaleManifests @((Copy-Object $Script:BaseLocale)) -LocaleEntries @([ordered]@{ Key = 'ReleaseNotes'; Value = 'Notes' }) -PackageVersion '1.0.1' -Logger $Script:Logger)
+      $FalseRes[0].Contains('ReleaseNotes') | Should -BeFalse
+      $Warnings = @($Script:LogMessages.Where({ $_.Level -eq 'Warning' }).Message)
+      $Warnings | Should -Be @('The locale entry "ReleaseNotes" has an invalid value and thus discarded')
+
+      $Script:LogMessages.Clear()
+      Mock Test-YamlObject { $true }
+      $TrueRes = @(Update-WinGetLocaleManifest -OldLocaleManifests @((Copy-Object $Script:BaseLocale)) -LocaleEntries @([ordered]@{ Key = 'ReleaseNotes'; Value = 'Notes' }) -PackageVersion '1.0.1' -Logger $Script:Logger)
+      $TrueRes[0].ReleaseNotes | Should -BeExactly 'Notes'
+      $Script:LogMessages.Count | Should -Be 0
     }
   }
 }

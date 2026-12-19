@@ -10,7 +10,13 @@ BeforeAll {
     $Service | Add-Member ScriptMethod GetVersions { param($Id) @{ Status = 'Found'; Versions = @('1.0') } }
     $Service | Add-Member ScriptMethod ReadManifests { param($Id, $Version) @{ Status = 'Found'; Documents = @{ Version = 'old'; Locale = @{} }; Provenance = @{} } }
     $Service | Add-Member ScriptMethod ReadManifestsAt { param($Id, $Version, $Sha) @{ Status = 'Found'; Documents = @{ Version = 'old'; Locale = @{} } } }
-    $Service | Add-Member ScriptMethod GetHead { param($Ref) @{ Sha = ('a' * 40) } }
+    $Service | Add-Member ScriptMethod GetHead {
+      param($Ref)
+      foreach ($P in @($this.Pulls)) {
+        if ($null -ne $P -and $P.head -and $P.head.ref -ceq $Ref -and $P.head.sha) { return @{ Sha = $P.head.sha } }
+      }
+      @{ Sha = ('a' * 40) }
+    }
     $Service | Add-Member ScriptMethod GetAuthenticatedUser { @{ login = 'token-user' } }
     $Service | Add-Member ScriptMethod FindPackagePullRequests { param($Id, $Version, $Limit) $this.Pulls }
     $Service | Add-Member ScriptMethod GetPullRequest { param($Number) $this.Pulls.Where({ $_.number -eq $Number })[0] }

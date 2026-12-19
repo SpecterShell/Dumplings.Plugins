@@ -661,4 +661,72 @@ Describe 'Historical Ice task state' -Tag Unit, Offline {
       $Global:DumplingsPreference = $SavedPref
     }
   }
+
+  It 'updates open owned PR via live writer branch and CompareBranchFiles even when PR view head.sha is frozen' {
+    $SavedPref = $Global:DumplingsPreference
+    try {
+      $Global:DumplingsPreference = @{ Dry = $false; EnableWrite = $true }
+      $StalePrSha = '1' * 40
+      $LiveBranchSha = '5' * 40
+      $NewIceSha = '9' * 40
+      $Writer = New-IceRoutingRepository -Id 10
+      $Writer.Sha = $LiveBranchSha
+      $Writer.CommitSha = $NewIceSha
+      $Dest = New-IceRoutingRepository -Id 20
+      $Dest.Pr = @{
+        number = 77; state = 'open'; merged = $false
+        head   = @{ ref = 'hydor-Newpackage'; sha = $StalePrSha; repo = @{ id = 10 } }
+        base   = @{ ref = 'master'; repo = @{ id = 20 } }
+      }
+      $Dest | Add-Member ScriptMethod CompareBranchFiles {
+        param($BaseRef, $HeadOwner, $HeadBranch)
+        $this.Calls.Add(@{ Operation = 'CompareBranchFiles'; BaseRef = $BaseRef; HeadOwner = $HeadOwner; HeadBranch = $HeadBranch })
+        @{
+          Status        = 'diverged'
+          AheadBy       = 4
+          BehindBy      = 100
+          HeadSha       = $LiveBranchSha
+          BaseCommitSha = ('2' * 40)
+          Files         = @(@{ filename = 'fonts/e/Example/Task/2.7/Example.Task.yaml'; status = 'added' })
+        }
+      }.GetNewClosure() -Force
+      $Dest | Add-Member ScriptMethod GetPullRequestFiles {
+        param($Number)
+        throw 'Should not rely on stale PR files when CompareBranchFiles is available on open owned PR'
+      } -Force
+
+      $Pub = [pscustomobject]@{
+        Id = 'pub-branch-ice'; Config = @{ Mode = 'PullRequest'; BaseRef = 'master' }
+        Writer = $Writer; PullRequest = $Dest; Reader = $Dest
+      }
+      $Binding = Get-WinGetPublicationBinding -Publication $Pub
+      $Item = [ordered]@{
+        SnapshotId = 1
+        Target     = [ordered]@{
+          PackageIdentifier = 'Example.Task'; PackageVersion = '2.7'; SourceVersion = '2.7'; PackageLocale = 'en-US'
+          PublicationBindings = @($Binding)
+        }
+      }
+      $Context = [pscustomobject]@{
+        Path = $TestDrive; Services = @{ publish = @($Pub) }
+        TaskData = [ordered]@{
+          Publications = [ordered]@{
+            'r-open' = [ordered]@{
+              SnapshotId = 1; Mode = 'PullRequest'; BaseRef = 'master'; Status = 'Submitted'
+              PackageIdentifier = 'Example.Task'; PackageVersion = '2.7'; SourceVersion = '2.7'
+              PullRequestNumber = 77; Branch = 'hydor-Newpackage'
+              Writer = $Binding.Writer; Destination = $Binding.Destination
+            }
+          }
+        }
+      }
+      Mock Get-DumplingsTaskData -ModuleName WinGetPublicationIce { $Context.TaskData }
+      Submit-DumplingsPublicationIceMetadata -Context $Context -Item $Item -Values @{ ReleaseNotes = 'Fresh Ice notes' } | Should -BeExactly 'Delivered'
+      @($Dest.Calls | Where-Object Operation -EQ 'CompareBranchFiles').Count | Should -Be 1
+      @($Writer.Calls | Where-Object { $_.Operation -eq 'Read' -and $_.Sha -ceq $LiveBranchSha }).Count | Should -Be 1
+      @($Writer.Calls | Where-Object { $_.Operation -eq 'Commit' -and $_.Ref -ceq 'hydor-Newpackage' -and $_.Sha -ceq $LiveBranchSha }).Count | Should -Be 1
+    } finally {
+      $Global:DumplingsPreference = $SavedPref
+    }
+  }
 }

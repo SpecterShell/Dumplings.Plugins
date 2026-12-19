@@ -195,6 +195,7 @@ function Invoke-PublicationIceTarget {
     $null = Get-WinGetGitHubPackagePath -PackageIdentifier $Id -PackageVersion $Version -ManifestType locale -Locale $Target.PackageLocale
   } catch [System.Management.Automation.ParameterBindingException] { return 'Conflict' }
   $Open = $null
+  $OpenWriterSha = $null
   if ($Receipt.Mode -ceq 'PullRequest' -and ($State.Followup -or $Receipt.Status -cin $Script:IcePullRequestReceiptStatuses)) {
     $Reference = $State.Followup ?? $Receipt
     if ([int]$Reference.PullRequestNumber -le 0 -or !$Reference.Branch) { return 'Conflict' }
@@ -204,13 +205,30 @@ function Invoke-PublicationIceTarget {
       # Never edit a default branch or a PR that no longer contains this version.
       if ($Pull.head.ref -ceq $BaseRef -or $Pull.head.ref -ceq $Publication.Config.ForkBaseRef) { return 'Conflict' }
       $Leaf = '\A' + [regex]::Escape("$Prefix/$Id") + '(?:\.installer|\.locale\.[^/]+)?\.yaml\z'
-      if (!@($Pulls.GetPullRequestFiles([int]$Pull.number) | Where-Object { $_.status -cin 'added', 'modified', 'renamed' -and $_.filename -cmatch $Leaf }).Count) { return 'Conflict' }
+      $WriterIdentity = if ($Writer.PSObject.Methods['GetIdentity']) { $Writer.GetIdentity() } else { $null }
+      $UseWriterBranchIce = (
+        $null -ne $WriterIdentity -and
+        -not [string]::IsNullOrWhiteSpace([string]$WriterIdentity['Owner']) -and
+        $Writer.PSObject.Methods['GetHead'] -and
+        $Pulls.PSObject.Methods['CompareBranchFiles']
+      )
+      if ($UseWriterBranchIce) {
+        $BranchHead = $Writer.GetHead([string]$Pull.head.ref)
+        $BranchSha = if ($null -ne $BranchHead) { [string]$BranchHead.Sha } else { '' }
+        if ($BranchSha -notmatch '\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z') { return 'Conflict' }
+        $Compare = $Pulls.CompareBranchFiles($BaseRef, [string]$WriterIdentity.Owner, [string]$Pull.head.ref)
+        if ($null -eq $Compare -or [string]$Compare['HeadSha'] -cne $BranchSha) { return 'Conflict' }
+        if (!@($Compare['Files'] | Where-Object { $_.status -cin 'added', 'modified', 'renamed' -and $_.filename -cmatch $Leaf }).Count) { return 'Conflict' }
+        $OpenWriterSha = $BranchSha
+      } else {
+        if (!@($Pulls.GetPullRequestFiles([int]$Pull.number) | Where-Object { $_.status -cin 'added', 'modified', 'renamed' -and $_.filename -cmatch $Leaf }).Count) { return 'Conflict' }
+      }
       $Open = $Pull
     } elseif ($Pull.state -cne 'closed' -or (!$Pull.merged -and !$Pull.merged_at)) { return 'Conflict' }
   }
 
   $Reader = if ($Open -or $Receipt.Mode -ceq 'Commit') { $Writer } else { $Pulls }
-  $Sha = if ($Open) { $Open.head.sha } else { $Reader.GetHead($BaseRef).Sha }
+  $Sha = if ($Open) { if ($OpenWriterSha) { $OpenWriterSha } else { $Open.head.sha } } else { $Reader.GetHead($BaseRef).Sha }
   if ($Sha -notmatch '\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z') { throw 'The historical Ice target did not return a valid commit.' }
   $Read = $Reader.ReadManifestsAt($Id, $Version, $Sha)
   if ($Read.Status -cne 'Found') { return 'Conflict' }
@@ -220,8 +238,16 @@ function Invoke-PublicationIceTarget {
   $Changes = @{ Message = $Title; Additions = $Patch.Additions; Deletions = @(); BaseSha = $Sha }
   if ($Open) {
     $Current = $Pulls.GetPullRequest([int]$Open.number)
-    if ($Current.number -ne $Open.number -or $Current.state -cne 'open' -or $Current.head.sha -cne $Sha -or
+    if ($Current.number -ne $Open.number -or $Current.state -cne 'open' -or
       !(Test-PublicationIcePullRequest -Pull $Current -Binding $Receipt -Branch $Open.head.ref)) { throw 'The original Ice PR changed during inspection; retry from its current head.' }
+    if ($OpenWriterSha) {
+      $CurrentBranchHead = $Writer.GetHead([string]$Open.head.ref)
+      if ($null -eq $CurrentBranchHead -or [string]$CurrentBranchHead.Sha -cne $Sha) {
+        throw 'The original Ice PR branch changed during inspection; retry from its current head.'
+      }
+    } elseif ($Current.head.sha -cne $Sha) {
+      throw 'The original Ice PR changed during inspection; retry from its current head.'
+    }
     $null = $Writer.Commit($Open.head.ref, $Sha, $Changes)
   } elseif ($Receipt.Mode -ceq 'Commit') {
     $null = $Writer.Commit($BaseRef, $Sha, $Changes)

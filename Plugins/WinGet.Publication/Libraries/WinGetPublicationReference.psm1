@@ -98,6 +98,23 @@ function Find-WinGetPublicationReference {
   $Service = $Publication.PullRequest
   if (!$Service) { throw 'Reference discovery requires a bound pull-request service.' }
   $Destination = $Service.GetIdentity()
+  $Writer = if ($Publication -is [Collections.IDictionary]) {
+    if (([Collections.IDictionary]$Publication).Contains('Writer')) { $Publication['Writer'] } else { $null }
+  } elseif ($null -ne $Publication.PSObject.Properties['Writer']) {
+    $Publication.Writer
+  } else {
+    $null
+  }
+  $WriterIdentity = if ($null -ne $Writer -and $Writer.PSObject.Methods['GetIdentity']) { $Writer.GetIdentity() } else { $null }
+  $WriterCanReadBranch = (
+    $null -ne $Writer -and
+    $null -ne $WriterIdentity -and
+    [long]($WriterIdentity['RepositoryId'] ?? 0L) -gt 0 -and
+    -not [string]::IsNullOrWhiteSpace([string]$WriterIdentity['Owner']) -and
+    $Writer.PSObject.Methods['GetHead'] -and
+    $Writer.PSObject.Methods['ReadManifestsAt'] -and
+    $Service.PSObject.Methods['CompareBranchFiles']
+  )
   $BaseRef = $Publication.Config['BaseRef']
   if (!$Destination.RepositoryId -or $Destination.ManifestPath -isnot [string] -or !$BaseRef) {
     throw 'Reference discovery requires a repository identity, manifest root and base branch.'
@@ -112,34 +129,94 @@ function Find-WinGetPublicationReference {
   # Search failure is not evidence of absence. Errors in individual candidates
   # can be skipped after a complete bounded search succeeds.
   $Hits = $Service.FindPackagePullRequests($PackageIdentifier, $null, ($Policy['SearchLimit'] ?? 30))
+  $ShaPattern = '\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z'
   foreach ($Hit in $Hits) {
     $Number = [int]$Hit.number
     if (!$Seen.Add($Number)) { continue }
     try {
       $PullRequest = $Service.GetPullRequest($Number)
       Assert-PublicationReferencePullRequest -PullRequest $PullRequest -Number $Number -Destination $Destination -BaseRef $BaseRef -TrustedAuthors $TrustedAuthors
-      $Files = @($Service.GetPullRequestFiles($Number))
-      if ($Files.Count -lt 3 -or $Files.Count -ne $PullRequest.changed_files) {
-        throw 'The complete multi-file addition could not be established.'
-      }
-      $Delta = Get-PublicationReferenceDelta -Files $Files -FilePattern $FilePattern -PublishedVersion $PublishedVersion
-      $Version = $Delta.Version
-      if ($Delta.RemovedPaths.Count) {
-        $BaseFiles = [string[]]@($Service.ReadVersionFiles($PackageIdentifier, $Delta.RemovedVersion, $PullRequest.base.sha))
-        if ($BaseFiles.Count -ne $Delta.RemovedPaths.Count -or !$Delta.RemovedPaths.SetEquals($BaseFiles)) {
-          throw 'The pull request does not remove the complete older manifest set.'
+      $UseWriterBranch = $WriterCanReadBranch -and ([long]$PullRequest.head.repo.id -eq [long]$WriterIdentity.RepositoryId)
+      $SourceKind = 'PullRequestHead'
+      $ResolvedHeadSha = $null
+      $ResolvedBaseSha = $null
+      $Files = @()
+      $Content = $null
+      $Delta = $null
+      $Version = $null
+
+      if ($UseWriterBranch) {
+        $SourceKind = 'WriterBranch'
+        $BranchRef = [string]$PullRequest.head.ref
+        $BranchHead = $Writer.GetHead($BranchRef)
+        $BranchSha = if ($null -ne $BranchHead) { [string]$BranchHead.Sha } else { '' }
+        if ($BranchSha -cnotmatch $ShaPattern) {
+          throw "Writer branch '$BranchRef' did not return a valid head commit."
         }
+        $BranchCompare = $Service.CompareBranchFiles($BaseRef, [string]$WriterIdentity.Owner, $BranchRef)
+        if ($null -eq $BranchCompare) {
+          throw "Branch comparison for '$BranchRef' returned no data."
+        }
+        $CompareStatus = [string]$BranchCompare['Status']
+        $CompareAhead = [int]($BranchCompare['AheadBy'] ?? 0)
+        $CompareHeadSha = [string]$BranchCompare['HeadSha']
+        $CompareBaseSha = [string]$BranchCompare['BaseCommitSha']
+        $Files = @($BranchCompare['Files'] | Where-Object { $null -ne $_ })
+        if ($CompareStatus -cnotin 'ahead', 'diverged' -or $CompareAhead -le 0 -or
+          $CompareHeadSha -cnotmatch $ShaPattern -or $CompareHeadSha -cne $BranchSha -or
+          $CompareBaseSha -cnotmatch $ShaPattern -or $Files.Count -lt 3 -or $Files.Count -ge 300) {
+          throw "Writer branch '$BranchRef' comparison does not match a complete multi-file addition at head '$BranchSha'."
+        }
+        $Delta = Get-PublicationReferenceDelta -Files $Files -FilePattern $FilePattern -PublishedVersion $PublishedVersion
+        $Version = $Delta.Version
+        if ($Delta.RemovedPaths.Count) {
+          $BaseFiles = [string[]]@($Service.ReadVersionFiles($PackageIdentifier, $Delta.RemovedVersion, $CompareBaseSha))
+          if ($BaseFiles.Count -ne $Delta.RemovedPaths.Count -or !$Delta.RemovedPaths.SetEquals($BaseFiles)) {
+            throw 'The branch does not remove the complete older manifest set.'
+          }
+        }
+        $Read = $Writer.ReadManifestsAt($PackageIdentifier, $Version, $BranchSha)
+        $Pin = if ($null -ne $Read -and $Read -is [Collections.IDictionary] -and $Read.Contains('Provenance')) { $Read['Provenance'] } else { $null }
+        $PinRev = if ($null -ne $Pin -and $Pin -is [Collections.IDictionary] -and $Pin.Contains('Revision')) { [string]$Pin['Revision'] } else { '' }
+        $PinIdent = if ($null -ne $Pin -and $Pin -is [Collections.IDictionary] -and $Pin.Contains('Identity')) { $Pin['Identity'] } else { $null }
+        $PinRepoId = if ($null -ne $PinIdent -and $PinIdent -is [Collections.IDictionary] -and $PinIdent.Contains('RepositoryId')) { [long]($PinIdent['RepositoryId'] ?? 0L) } else { 0L }
+        $PinManifestPath = if ($null -ne $PinIdent -and $PinIdent -is [Collections.IDictionary] -and $PinIdent.Contains('ManifestPath')) { $PinIdent['ManifestPath'] } else { $null }
+        if ($null -eq $Read -or $Read.Status -cne 'Found' -or
+          (-not [string]::IsNullOrWhiteSpace($PinRev) -and $PinRev -cne $BranchSha) -or
+          ($PinRepoId -gt 0 -and $PinRepoId -ne [long]$WriterIdentity.RepositoryId) -or
+          ($null -ne $PinManifestPath -and [string]$PinManifestPath -cne [string]$Destination.ManifestPath)) {
+          throw "The pinned writer branch manifest read for '$BranchRef' does not match commit '$BranchSha'."
+        }
+        $Content = $Read.Documents
+        $ResolvedHeadSha = $BranchSha
+        $ResolvedBaseSha = $CompareBaseSha
+      } else {
+        $Files = @($Service.GetPullRequestFiles($Number))
+        if ($Files.Count -lt 3 -or $Files.Count -ne $PullRequest.changed_files) {
+          throw 'The complete multi-file addition could not be established.'
+        }
+        $Delta = Get-PublicationReferenceDelta -Files $Files -FilePattern $FilePattern -PublishedVersion $PublishedVersion
+        $Version = $Delta.Version
+        if ($Delta.RemovedPaths.Count) {
+          $BaseFiles = [string[]]@($Service.ReadVersionFiles($PackageIdentifier, $Delta.RemovedVersion, $PullRequest.base.sha))
+          if ($BaseFiles.Count -ne $Delta.RemovedPaths.Count -or !$Delta.RemovedPaths.SetEquals($BaseFiles)) {
+            throw 'The pull request does not remove the complete older manifest set.'
+          }
+        }
+
+        $Read = $Service.ReadPullRequestManifests($Number, $PackageIdentifier, $Version)
+        $Pin = $Read.Provenance
+        if ($Read.Status -cne 'Found' -or $Pin.Revision -cne $PullRequest.head.sha -or $Pin.HeadSha -cne $PullRequest.head.sha -or
+          $Pin.HeadRepositoryId -ne $PullRequest.head.repo.id -or $Pin.HeadRef -cne $PullRequest.head.ref -or
+          $Pin.BaseRepositoryId -ne $Destination.RepositoryId -or $Pin.BaseRef -cne $BaseRef -or
+          $Pin.BaseSha -cne $PullRequest.base.sha -or $Pin.ManifestPath -cne $Destination.ManifestPath) {
+          throw 'The pinned manifest read does not match the examined pull request.'
+        }
+        $Content = $Read.Documents
+        $ResolvedHeadSha = [string]$Pin.HeadSha
+        $ResolvedBaseSha = [string]$Pin.BaseSha
       }
 
-      $Read = $Service.ReadPullRequestManifests($Number, $PackageIdentifier, $Version)
-      $Pin = $Read.Provenance
-      if ($Read.Status -cne 'Found' -or $Pin.Revision -cne $PullRequest.head.sha -or $Pin.HeadSha -cne $PullRequest.head.sha -or
-        $Pin.HeadRepositoryId -ne $PullRequest.head.repo.id -or $Pin.HeadRef -cne $PullRequest.head.ref -or
-        $Pin.BaseRepositoryId -ne $Destination.RepositoryId -or $Pin.BaseRef -cne $BaseRef -or
-        $Pin.BaseSha -cne $PullRequest.base.sha -or $Pin.ManifestPath -cne $Destination.ManifestPath) {
-        throw 'The pinned manifest read does not match the examined pull request.'
-      }
-      $Content = $Read.Documents
       $Manifest = ConvertFrom-WinGetManifestYaml -Content $Content -ErrorAction Stop
       if ($Manifest.PackageIdentifier -cne $PackageIdentifier -or $Manifest.PackageVersion -cne $Version -or $Manifest.SourceFormat -cne 'MultiFile') {
         throw 'The pinned manifests do not match the exact added package and version in multi-file form.'
@@ -159,13 +236,25 @@ function Find-WinGetPublicationReference {
       $Validation = Get-WinGetManifestValidationResult -Manifest $Manifest -ErrorAction Stop
       if ($Validation.HasErrors) { throw "Reference manifest validation failed: $($Validation.Errors.Message -join '; ')" }
 
-      # File lists and PR status are live, even though the manifest read is
-      # pinned. A candidate that changes before qualification must be retried.
+      # Re-verify live PR lifecycle/coordinates (and live writer head when using WriterBranch) before qualifying.
       $Current = $Service.GetPullRequest($Number)
       Assert-PublicationReferencePullRequest -PullRequest $Current -Number $Number -Destination $Destination -BaseRef $BaseRef -TrustedAuthors $TrustedAuthors
-      if ($Current.head.sha -cne $Pin.HeadSha -or $Current.head.ref -cne $Pin.HeadRef -or $Current.head.repo.id -ne $Pin.HeadRepositoryId -or
-        $Current.base.sha -cne $Pin.BaseSha -or $Current.changed_files -ne $Files.Count -or $Current.user.login -ine $PullRequest.user.login) {
-        throw 'The pull request changed during reference discovery.'
+      if ($UseWriterBranch) {
+        $CurrentBranchHead = $Writer.GetHead([string]$PullRequest.head.ref)
+        $CurrentBranchSha = if ($null -ne $CurrentBranchHead) { [string]$CurrentBranchHead.Sha } else { '' }
+        if ($CurrentBranchSha -cne $ResolvedHeadSha -or
+          $Current.head.ref -cne $PullRequest.head.ref -or
+          [long]$Current.head.repo.id -ne [long]$PullRequest.head.repo.id -or
+          $Current.base.ref -cne $BaseRef -or
+          [long]$Current.base.repo.id -ne [long]$Destination.RepositoryId -or
+          $Current.user.login -ine $PullRequest.user.login) {
+          throw 'The pull request or writer branch changed during reference discovery.'
+        }
+      } else {
+        if ($Current.head.sha -cne $ResolvedHeadSha -or $Current.head.ref -cne $PullRequest.head.ref -or $Current.head.repo.id -ne $PullRequest.head.repo.id -or
+          $Current.base.sha -cne $ResolvedBaseSha -or $Current.changed_files -ne $Files.Count -or $Current.user.login -ine $PullRequest.user.login) {
+          throw 'The pull request changed during reference discovery.'
+        }
       }
       $Activity = [DateTimeOffset]$Current.updated_at
       $Comparison = if ($Best) { ([WinGetVersion]$Version).CompareTo([WinGetVersion]$Best.PackageVersion) } else { 1 }
@@ -173,7 +262,8 @@ function Find-WinGetPublicationReference {
         $Best = [pscustomobject]@{
           PullRequest = $Current; PackageVersion = $Version; Content = $Content; Manifest = $Manifest
           Paths = [string[]]@($Delta.Paths); RemovedPaths = [string[]]@($Delta.RemovedPaths)
-          RemovedPackageVersion = $Delta.RemovedVersion; HeadSha = $Pin.HeadSha
+          RemovedPackageVersion = $Delta.RemovedVersion; HeadSha = $ResolvedHeadSha
+          SourceKind = $SourceKind; BaseCommitSha = $ResolvedBaseSha
         }
         $BestActivity = $Activity
       }

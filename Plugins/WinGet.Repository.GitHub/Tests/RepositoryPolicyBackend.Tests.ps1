@@ -421,4 +421,39 @@ ManifestType: defaultLocale
       $AuthorToken.Dispose()
     }
   }
+
+  It 'validates CompareBranchFiles for diverged/ahead branches and rejects identical, behind, empty, or truncated comparisons' {
+    $HeadSha = '5' * 40
+    $BaseSha = '2' * 40
+    $Script:CompareResp = $null
+    Mock Invoke-GitHubApi { $Script:CompareResp }
+
+    # Diverged with positive ahead_by succeeds (normal for long-running fork PRs)
+    $Script:CompareResp = @{
+      status            = 'diverged'
+      ahead_by          = 11
+      behind_by         = 5000
+      merge_base_commit = @{ sha = $BaseSha }
+      commits           = @(@{ sha = ('1' * 40) }, @{ sha = $HeadSha })
+      files             = @(@{ filename = 'manifests/a/App/Pkg/0.158.0/App.Pkg.yaml'; status = 'added' })
+    }
+    $Res = $Pulls.CompareBranchFiles('master', 'SpecterShell', 'hydor-Newpackage')
+    $Res.Status | Should -BeExactly 'diverged'
+    $Res.AheadBy | Should -Be 11
+    $Res.HeadSha | Should -BeExactly $HeadSha
+    $Res.BaseCommitSha | Should -BeExactly $BaseSha
+    $Res.Files.Count | Should -Be 1
+
+    # Identical / behind / zero ahead_by / empty files / 300+ files must throw
+    foreach ($Bad in @(
+        @{ status = 'identical'; ahead_by = 0; merge_base_commit = @{ sha = $BaseSha }; commits = @(@{ sha = $HeadSha }); files = @(@{ filename = 'a.yaml'; status = 'added' }) }
+        @{ status = 'behind'; ahead_by = 0; merge_base_commit = @{ sha = $BaseSha }; commits = @(@{ sha = $HeadSha }); files = @(@{ filename = 'a.yaml'; status = 'added' }) }
+        @{ status = 'ahead'; ahead_by = 1; merge_base_commit = @{ sha = $BaseSha }; commits = @(); files = @(@{ filename = 'a.yaml'; status = 'added' }) }
+        @{ status = 'ahead'; ahead_by = 1; merge_base_commit = @{ sha = $BaseSha }; commits = @(@{ sha = $HeadSha }); files = @() }
+        @{ status = 'ahead'; ahead_by = 1; merge_base_commit = @{ sha = $BaseSha }; commits = @(@{ sha = $HeadSha }); files = @(1..300 | ForEach-Object { @{ filename = "f$_.yaml"; status = 'added' } }) }
+      )) {
+      $Script:CompareResp = $Bad
+      { $Pulls.CompareBranchFiles('master', 'SpecterShell', 'hydor-Newpackage') } | Should -Throw
+    }
+  }
 }

@@ -1182,6 +1182,53 @@ class WinGetGitHubRepositoryClient : IDisposable {
     return $Pull
   }
 
+  [hashtable] CompareBranchFiles([string]$BaseRef, [string]$HeadOwner, [string]$HeadBranch) {
+    $this.AssertRef($BaseRef)
+    $this.AssertRef($HeadBranch)
+    if ($HeadOwner -cnotmatch '\A[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*\z') {
+      throw 'Expected an explicit comparison head owner.'
+    }
+    $BaseSeg = [Uri]::EscapeDataString($BaseRef)
+    $HeadSeg = [Uri]::EscapeDataString("${HeadOwner}:${HeadBranch}")
+    $Comparison = $this.Request("$($this.Endpoint)/compare/${BaseSeg}...${HeadSeg}", 'Get', $null, -1)
+    if ($null -eq $Comparison) {
+      throw "GitHub comparison for '${BaseRef}...${HeadOwner}:${HeadBranch}' returned an empty response."
+    }
+    $Status = [string]$Comparison.status
+    $AheadBy = [int]($Comparison.ahead_by ?? 0)
+    $BehindBy = [int]($Comparison.behind_by ?? 0)
+    if ($Status -cnotin 'ahead', 'diverged' -or $AheadBy -le 0) {
+      throw "Branch '${HeadOwner}:${HeadBranch}' is not ahead of '${BaseRef}' (status '$Status', ahead_by $AheadBy)."
+    }
+    $Commits = @(if ($null -ne $Comparison.commits) { $Comparison.commits | Where-Object { $null -ne $_ } })
+    if ($Commits.Count -eq 0) {
+      throw "GitHub comparison for '${BaseRef}...${HeadOwner}:${HeadBranch}' returned no commits."
+    }
+    $HeadSha = [string]$Commits[-1].sha
+    $this.AssertSha($HeadSha)
+    $MergeBaseSha = if ($null -ne $Comparison.merge_base_commit) { [string]$Comparison.merge_base_commit.sha } else { '' }
+    $this.AssertSha($MergeBaseSha)
+    $RawFiles = @(if ($null -ne $Comparison.files) { $Comparison.files | Where-Object { $null -ne $_ } })
+    if ($RawFiles.Count -eq 0 -or $RawFiles.Count -ge 300) {
+      throw "GitHub comparison for '${BaseRef}...${HeadOwner}:${HeadBranch}' returned an empty or truncated file list ($($RawFiles.Count) file(s))."
+    }
+    $Names = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($File in $RawFiles) {
+      if ($File.filename -isnot [string] -or [string]::IsNullOrWhiteSpace($File.filename) -or
+        [string]::IsNullOrWhiteSpace([string]$File.status) -or -not $Names.Add($File.filename)) {
+        throw "GitHub comparison for '${BaseRef}...${HeadOwner}:${HeadBranch}' returned an invalid or repeated file change."
+      }
+    }
+    return @{
+      Status        = $Status
+      AheadBy       = $AheadBy
+      BehindBy      = $BehindBy
+      HeadSha       = $HeadSha
+      BaseCommitSha = $MergeBaseSha
+      Files         = $RawFiles
+    }
+  }
+
   [object[]] GetPullRequestFiles([int]$Number) {
     $Pull = $this.GetPullRequest($Number)
     $Expected = 0
@@ -1634,6 +1681,9 @@ class WinGetGitHubRepositoryPullRequests {
     return $this.Client.FindPackagePullRequests($PackageIdentifier, $PackageVersion, $Limit, $FailOnTruncation)
   }
   [object] GetPullRequest([int]$Number) { return $this.Client.GetPullRequest($Number) }
+  [hashtable] CompareBranchFiles([string]$BaseRef, [string]$HeadOwner, [string]$HeadBranch) {
+    return $this.Client.CompareBranchFiles($BaseRef, $HeadOwner, $HeadBranch)
+  }
   [object[]] GetPullRequestFiles([int]$Number) { return $this.Client.GetPullRequestFiles($Number) }
   [hashtable] ReadPullRequestManifests([int]$Number, [string]$PackageIdentifier, [string]$PackageVersion) {
     return $this.Client.ReadPullRequestManifests($Number, $PackageIdentifier, $PackageVersion)

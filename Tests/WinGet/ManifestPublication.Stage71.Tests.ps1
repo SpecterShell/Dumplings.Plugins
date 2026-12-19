@@ -66,7 +66,12 @@ BeforeAll {
     $Writer | Add-Member ScriptMethod GetHead {
       param($Ref)
       $State.Calls.Add("writer.head:$Ref")
-      $RefSha = if ($State.Branches.Contains($Ref)) { $State.Branches[$Ref] } else { $State.BaseSha }
+      $RefSha = if ($State.Branches.Contains($Ref)) {
+        $State.Branches[$Ref]
+      } else {
+        $MatchPr = @(@($State.PullRequests.Values) + @($State.OpenPrs) | Where-Object { $null -ne $_ -and $null -ne $_.head -and $_.head.ref -ceq $Ref } | Select-Object -First 1)
+        if ($MatchPr) { [string]$MatchPr.head.sha } else { $State.BaseSha }
+      }
       @{ Sha = $RefSha; TreeSha = ('2' * 40) }
     }.GetNewClosure()
     $Writer | Add-Member ScriptMethod FastForward { param($Ref, $Up, $Sha, $UpBranch) $State.Calls.Add("writer.sync:$Ref"); 'Skipped' }.GetNewClosure()
@@ -876,6 +881,7 @@ Describe 'Stage 7.1 — Pre-write Prepared recovery, guarded task:before hook, a
     }
     $Pub.State.PullRequests[55] = $ExistingPr
     $Pub.State.OpenPrs = @($ExistingPr)
+    $Pub.State.Branches['dumplings/tencent-2.0.0'] = $OrigSha
     # Accept commit remotely, then throw to simulate a lost HTTP response!
     $Pub.State.FailOnCommitCall = 1
     $Pub.State.CommitAcceptedThenThrow = $true
@@ -1507,6 +1513,7 @@ Describe 'Stage 7.1 — Pre-write Prepared recovery, guarded task:before hook, a
       ExistingPackage = @{ Action = 'UpdatePullRequest'; TrustedAuthors = @('SpecterShell'); SearchLimit = 30 }
     }
     $HeadShaA = ('8' * 40)
+    $PubA.State.Branches['feat-title'] = $HeadShaA
     $PubA.State.PullRequests[70] = [pscustomobject]@{
       number = 70; html_url = 'https://github.com/microsoft/winget-pkgs/pull/70'; state = 'open'; merged = $false; draft = $false
       title = 'Contoso.Title version 1.0.0'; user = @{ login = 'SpecterShell' }
@@ -1959,6 +1966,7 @@ Describe 'Stage 7.1 — Pre-write Prepared recovery, guarded task:before hook, a
           [pscustomobject]@{ filename = "$Pfx8/Contoso.TitleOnly.locale.en-US.yaml"; status = 'added' }
         )
       }
+      $Pub8.State.Branches['title-only-801'] = ('b' * 40)
       $Pub8.State.OpenPrs = @($RefPr8)
       $Pub8.State.PullRequests[801] = $RefPr8
       $Task8 = New-DumplingsPackageTaskContext -Properties @{

@@ -340,6 +340,11 @@ function Save-DumplingsTaskData {
   if (-not $Saved.PendingMetadata.Count -and -not ([Collections.IDictionary]$PriorSaved).Contains('PendingMetadata')) {
     $null = $Saved.Remove('PendingMetadata')
   }
+  foreach ($ObsoleteKey in @('Submissions', 'FullSubmissionAttempts')) {
+    if (([Collections.IDictionary]$Saved).Contains($ObsoleteKey)) {
+      $null = $Saved.Remove($ObsoleteKey)
+    }
+  }
   if (Test-ObjectValueEqual $Saved $PriorSaved) { return }
   Write-TaskStateMapping -Path (Join-Path (Get-TaskStateDirectory $Context) 'Data.yaml') -Mapping $Saved -Replace
   Set-TaskStateField -Target $Context -Name 'SavedTaskData' -Value $Saved
@@ -404,6 +409,41 @@ function Get-TaskStateComparison {
     InstallerUrls     = @($State.Installer | ForEach-Object { [string]$_.InstallerUrl })
     InstallerTracking = $State.InstallerTracking
   }
+}
+
+function Remove-DeliveredHistoricalPendingMetadataEntry {
+  param (
+    [Parameter(Mandatory)][Collections.IDictionary]$Data,
+    [Parameter(Mandatory)][long]$AcceptedSnapshotId,
+    [AllowNull()][string]$AcceptedVersion
+  )
+  if ([string]::IsNullOrWhiteSpace($AcceptedVersion)) { return }
+  if (-not $Data.Contains('PendingMetadata') -or $Data['PendingMetadata'] -isnot [Collections.IList]) { return }
+  $Retained = [Collections.Generic.List[object]]::new()
+  foreach ($Item in @($Data['PendingMetadata'])) {
+    $Prune = $false
+    if ($Item -is [Collections.IDictionary]) {
+      $ItemStatus = if ($Item.Contains('DeliveryStatus')) { [string]$Item['DeliveryStatus'] } else { '' }
+      $ItemPending = @(if ($Item.Contains('PendingFields') -and $null -ne $Item['PendingFields']) { $Item['PendingFields'] })
+      $ItemValuesCount = if ($Item.Contains('Values') -and $Item['Values'] -is [Collections.IDictionary]) { $Item['Values'].psbase.Count } else { 0 }
+      $ItemSnap = 0L
+      $HasItemSnap = $Item.Contains('SnapshotId') -and [long]::TryParse([string]$Item['SnapshotId'], [ref]$ItemSnap) -and $ItemSnap -gt 0
+      $TargetObj = if ($Item.Contains('Target') -and $Item['Target'] -is [Collections.IDictionary]) { $Item['Target'] } else { $null }
+      $ItemPkgVer = if ($null -ne $TargetObj -and $TargetObj.Contains('PackageVersion')) { [string]$TargetObj['PackageVersion'] } else { '' }
+      $ItemSrcVer = if ($null -ne $TargetObj -and $TargetObj.Contains('SourceVersion')) { [string]$TargetObj['SourceVersion'] } else { '' }
+      if ($ItemStatus -ceq 'Delivered' -and
+        $ItemPending.Count -eq 0 -and
+        $ItemValuesCount -eq 0 -and
+        $HasItemSnap -and $ItemSnap -lt $AcceptedSnapshotId -and
+        -not [string]::IsNullOrWhiteSpace($ItemPkgVer) -and
+        $ItemPkgVer -cne $AcceptedVersion -and
+        ([string]::IsNullOrWhiteSpace($ItemSrcVer) -or $ItemSrcVer -cne $AcceptedVersion)) {
+        $Prune = $true
+      }
+    }
+    if (-not $Prune) { $Retained.Add($Item) }
+  }
+  $Data['PendingMetadata'] = @($Retained.ToArray())
 }
 
 function Write-DumplingsTaskSnapshot {
@@ -484,6 +524,12 @@ function Write-DumplingsTaskSnapshot {
     }
     foreach ($Ice in $Snapshot.IceSnapshot) { Add-TaskPendingMetadataItem -Data $Data -Id $Id -Ice $Ice -State $State }
     $Data.LastScannedSnapshotId = $Id
+    $AcceptedVer = if ($State -is [Collections.IDictionary] -and $State.Contains('Version') -and -not [string]::IsNullOrWhiteSpace([string]$State['Version'])) {
+      [string]$State['Version']
+    } else {
+      $null
+    }
+    Remove-DeliveredHistoricalPendingMetadataEntry -Data $Data -AcceptedSnapshotId $Id -AcceptedVersion $AcceptedVer
   }
   Save-DumplingsTaskData -Context $Context
 

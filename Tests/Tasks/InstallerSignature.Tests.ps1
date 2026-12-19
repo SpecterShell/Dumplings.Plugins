@@ -1103,4 +1103,104 @@ Describe 'Exact ZIP extraction, portable multi-payload signatures, AppX aliases,
       $Global:DumplingsPreference = $SavedPref
     }
   }
+
+  It 'compacts identical Observation==Baseline and Unsigned records on persistence while preserving inconclusive observations and partial-run history' {
+    $SavedPref = $Global:DumplingsPreference
+    try {
+      $Global:DumplingsPreference = @{ EnableWrite = $true; Dry = $false }
+      $Dir = Join-Path $TestDrive ("sig-compact-" + [guid]::NewGuid().ToString('N'))
+      $null = New-Item -Path $Dir -ItemType Directory -Force
+      $SignedBin = Join-Path $Dir 'signed.exe'
+      $UnsignedBin = Join-Path $Dir 'unsigned.exe'
+      $InconclusiveBin = Join-Path $Dir 'inconclusive.exe'
+      [IO.File]::WriteAllBytes($SignedBin, [byte[]]@(1, 2, 3, 4))
+      [IO.File]::WriteAllBytes($UnsignedBin, [byte[]]@(5, 6, 7, 8))
+      [IO.File]::WriteAllBytes($InconclusiveBin, [byte[]]@(9, 10, 11, 12))
+
+      $SignedObs = [ordered]@{
+        ObservedAt = '2026-12-19T00:00:00Z'; Presence = 'Signed'; VerificationStatus = 'Valid'; SignatureType = 'Authenticode'
+        CertificateSha256 = ('A' * 64); Subject = 'CN=Example Corp'; Issuer = 'CN=Example CA'
+      }
+      $UnsignedObs = [ordered]@{
+        ObservedAt = '2026-12-19T00:00:01Z'; Presence = 'Unsigned'; VerificationStatus = 'NotSigned'; SignatureType = 'None'
+      }
+      $UnknownObs = [ordered]@{
+        ObservedAt = '2026-12-19T00:00:02Z'; Presence = 'Signed'; VerificationStatus = 'UnknownError'; SignatureType = 'Authenticode'
+        CertificateSha256 = ('B' * 64); Subject = 'CN=Temp Error'; Issuer = 'CN=Example CA'
+      }
+      $Script:CompactObsMap = @{
+        $SignedBin       = $SignedObs
+        $UnsignedBin     = $UnsignedObs
+        $InconclusiveBin = $UnknownObs
+      }
+      Mock Get-InstallerSignatureObservation -ModuleName InstallerSignature {
+        param($Path)
+        return Copy-Object $Script:CompactObsMap[$Path]
+      }
+
+      $Task1 = [ordered]@{
+        Name = 'Contoso.CompactSig'; Path = $Dir; TaskData = $null
+        CurrentState = @{ Version = '1.0'; Installer = @() }; InstallerFiles = @{}; InstallerFileEvidence = @{}
+        InstallerSignatureRecords = [ordered]@{}; InstallerSignatureFiles = @{}; InstallerSignatureSources = @{}
+        InstallerSignatureBaseline = $null
+      }
+      $Logs1 = [Collections.Generic.List[string]]::new()
+      $LogCb = { param($m, $l) $Logs1.Add("$l`: $m") }.GetNewClosure()
+      Register-PackageTaskInstallerSignature -Task $Task1 -Installer @{ Architecture = 'x64'; InstallerType = 'inno'; InstallerUrl = 'https://example.invalid/s.exe' } -Path $SignedBin -Logger $LogCb
+      Register-PackageTaskInstallerSignature -Task $Task1 -Installer @{ Architecture = 'arm64'; InstallerType = 'portable'; InstallerUrl = 'https://example.invalid/u.exe' } -Path $UnsignedBin -Logger $LogCb
+      Register-PackageTaskInstallerSignature -Task $Task1 -Installer @{ Architecture = 'x86'; InstallerType = 'exe'; InstallerUrl = 'https://example.invalid/i.exe' } -Path $InconclusiveBin -Logger $LogCb
+
+      $DataPath = Join-Path $Dir 'Data.yaml'
+      $Saved1 = Get-Content -LiteralPath $DataPath -Raw | ConvertFrom-Yaml -Ordered
+      $Variants1 = $Saved1['InstallerSignatures']['Variants']
+      $Variants1.Count | Should -Be 3
+
+      $SignedKey = Get-InstallerSignatureVariantKey -Installer @{ Architecture = 'x64'; InstallerType = 'inno' }
+      $UnsignedKey = Get-InstallerSignatureVariantKey -Installer @{ Architecture = 'arm64'; InstallerType = 'portable' }
+      $IncKey = Get-InstallerSignatureVariantKey -Installer @{ Architecture = 'x86'; InstallerType = 'exe' }
+
+      # Valid signed identical Observation==Baseline -> Baseline only
+      $Variants1[$SignedKey].Contains('Observation') | Should -BeFalse
+      $Variants1[$SignedKey]['Baseline']['CertificateSha256'] | Should -BeExactly ('A' * 64)
+
+      # Normal Unsigned identical Observation==Baseline -> compact Baseline only (no VerificationStatus/SignatureType)
+      $Variants1[$UnsignedKey].Contains('Observation') | Should -BeFalse
+      $Variants1[$UnsignedKey]['Baseline']['Presence'] | Should -BeExactly 'Unsigned'
+      $Variants1[$UnsignedKey]['Baseline'].Contains('VerificationStatus') | Should -BeFalse
+      $Variants1[$UnsignedKey]['Baseline'].Contains('SignatureType') | Should -BeFalse
+
+      # Inconclusive without prior baseline -> preserves Observation and null Baseline
+      $Variants1[$IncKey].Contains('Observation') | Should -BeTrue
+      $Variants1[$IncKey]['Observation']['VerificationStatus'] | Should -BeExactly 'UnknownError'
+      $Variants1[$IncKey]['Baseline'] | Should -BeNullOrEmpty
+
+      # Run 2 (partial run: observe ONLY unsigned variant again + inconclusive on signed variant) ->
+      # 1) Re-observing Unsigned against compact baseline emits NO false signer-changed warning!
+      # 2) Inconclusive on previously valid Signed preserves BOTH Observation (UnknownError) and Baseline (Valid A*64)!
+      # 3) Unobserved variant ($IncKey) survives partial run intact!
+      $Logs2 = [Collections.Generic.List[string]]::new()
+      $LogCb2 = { param($m, $l) $Logs2.Add("$l`: $m") }.GetNewClosure()
+      $Script:CompactObsMap[$SignedBin] = $UnknownObs
+      $Task2 = [ordered]@{
+        Name = 'Contoso.CompactSig'; Path = $Dir; TaskData = $null
+        CurrentState = @{ Version = '1.1'; Installer = @() }; InstallerFiles = @{}; InstallerFileEvidence = @{}
+        InstallerSignatureRecords = [ordered]@{}; InstallerSignatureFiles = @{}; InstallerSignatureSources = @{}
+        InstallerSignatureBaseline = $Saved1['InstallerSignatures']
+      }
+      Register-PackageTaskInstallerSignature -Task $Task2 -Installer @{ Architecture = 'arm64'; InstallerType = 'portable'; InstallerUrl = 'https://example.invalid/u2.exe' } -Path $UnsignedBin -Logger $LogCb2
+      ($Logs2 -join "`n") | Should -Not -Match 'signer changed'
+      Register-PackageTaskInstallerSignature -Task $Task2 -Installer @{ Architecture = 'x64'; InstallerType = 'inno'; InstallerUrl = 'https://example.invalid/s2.exe' } -Path $SignedBin -Logger $LogCb2
+
+      $Saved2 = Get-Content -LiteralPath $DataPath -Raw | ConvertFrom-Yaml -Ordered
+      $Variants2 = $Saved2['InstallerSignatures']['Variants']
+      $Variants2.Count | Should -Be 3
+      $Variants2[$UnsignedKey].Contains('Observation') | Should -BeFalse
+      $Variants2[$SignedKey].Contains('Observation') | Should -BeTrue
+      $Variants2[$SignedKey]['Observation']['VerificationStatus'] | Should -BeExactly 'UnknownError'
+      $Variants2[$SignedKey]['Baseline']['CertificateSha256'] | Should -BeExactly ('A' * 64)
+      $Variants2.Contains($IncKey) | Should -BeTrue
+    } finally {
+      $Global:DumplingsPreference = $SavedPref
+    }
+  }
 }

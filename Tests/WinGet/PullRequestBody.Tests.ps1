@@ -1,4 +1,4 @@
-﻿# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: Apache-2.0
 #Requires -Version 7.6
 
 BeforeAll {
@@ -433,7 +433,7 @@ Describe 'WinGet.Publication PullRequestBody configuration, hooks, Rune limits, 
       $Writer = [pscustomobject]@{}
       $Writer | Add-Member ScriptMethod GetDescriptor { $WriterId }.GetNewClosure()
       $Writer | Add-Member ScriptMethod GetIdentity { $WriterId }.GetNewClosure()
-      $Writer | Add-Member ScriptMethod GetHead { param($r) @{ Sha = '1' * 40 } }
+      $Writer | Add-Member ScriptMethod GetHead { param($r) if ($r -ceq 'mp-1.0.0') { return @{ Sha = '8' * 40 } }; @{ Sha = '1' * 40 } }
       $Writer | Add-Member ScriptMethod CreateBranch { param($b, $s) }
       $Writer | Add-Member ScriptMethod CreateBranchFromTarget { param($b, $s, $t, $r) }
       $Writer | Add-Member ScriptMethod FastForward { param($r, $u, $s, $ub) 'Skipped' }

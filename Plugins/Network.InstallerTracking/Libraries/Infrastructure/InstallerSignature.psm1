@@ -367,6 +367,73 @@ function Get-InstallerSigField {
   return $null
 }
 
+function Expand-InstallerSignatureEntry {
+  param ([AllowNull()]$Entry)
+  if ($Entry -isnot [Collections.IDictionary]) { return $Entry }
+  $Expanded = Copy-Object $Entry
+  $Presence = [string](Get-InstallerSigField $Expanded 'Presence')
+  if ($Presence -ceq 'Unsigned') {
+    if (-not (Test-InstallerSigKey $Expanded 'VerificationStatus')) {
+      $Expanded['VerificationStatus'] = 'NotSigned'
+    }
+    if (-not (Test-InstallerSigKey $Expanded 'SignatureType')) {
+      $Expanded['SignatureType'] = 'None'
+    }
+  }
+  return $Expanded
+}
+
+function ConvertTo-CompactInstallerSignatureEntry {
+  param ([AllowNull()]$Entry)
+  if ($Entry -isnot [Collections.IDictionary]) { return $Entry }
+  $Expanded = Expand-InstallerSignatureEntry -Entry $Entry
+  $Compact = [ordered]@{}
+  $Presence = [string](Get-InstallerSigField $Expanded 'Presence')
+  $VerStatus = [string](Get-InstallerSigField $Expanded 'VerificationStatus')
+  $SigType = [string](Get-InstallerSigField $Expanded 'SignatureType')
+  $IsStandardUnsigned = (
+    $Presence -ceq 'Unsigned' -and
+    $VerStatus -ceq 'NotSigned' -and
+    $SigType -ceq 'None' -and
+    [string]::IsNullOrWhiteSpace([string](Get-InstallerSigField $Expanded 'CertificateSha256')) -and
+    [string]::IsNullOrWhiteSpace([string](Get-InstallerSigField $Expanded 'Subject')) -and
+    [string]::IsNullOrWhiteSpace([string](Get-InstallerSigField $Expanded 'Issuer'))
+  )
+  foreach ($Pair in ([Collections.IDictionary]$Expanded).GetEnumerator()) {
+    $KeyName = [string]$Pair.Key
+    if ($IsStandardUnsigned -and ($KeyName -ceq 'VerificationStatus' -or $KeyName -ceq 'SignatureType')) {
+      continue
+    }
+    $Compact[$KeyName] = Copy-Object $Pair.Value
+  }
+  return $Compact
+}
+
+function ConvertTo-CompactInstallerSignatureVariant {
+  param ([AllowNull()]$Variant)
+  if ($Variant -isnot [Collections.IDictionary]) { return $Variant }
+  $HasObs = Test-InstallerSigKey $Variant 'Observation'
+  $HasBase = Test-InstallerSigKey $Variant 'Baseline'
+  $RawObs = if ($HasObs) { Get-InstallerSigField $Variant 'Observation' } else { $null }
+  $RawBase = if ($HasBase) { Get-InstallerSigField $Variant 'Baseline' } else { $null }
+  $NormObs = Expand-InstallerSignatureEntry -Entry $RawObs
+  $NormBase = Expand-InstallerSignatureEntry -Entry $RawBase
+  $Out = [ordered]@{}
+  if ($null -ne $NormBase) {
+    $CompactBase = ConvertTo-CompactInstallerSignatureEntry -Entry $NormBase
+    if ($null -eq $NormObs -or (Test-ObjectValueEqual $NormObs $NormBase)) {
+      $Out['Baseline'] = $CompactBase
+    } else {
+      $Out['Observation'] = ConvertTo-CompactInstallerSignatureEntry -Entry $NormObs
+      $Out['Baseline'] = $CompactBase
+    }
+  } else {
+    if ($HasObs) { $Out['Observation'] = ConvertTo-CompactInstallerSignatureEntry -Entry $NormObs }
+    $Out['Baseline'] = $null
+  }
+  return $Out
+}
+
 function Get-PackageTaskSignatureHistory {
   param ($Task)
 
@@ -395,9 +462,9 @@ function Sync-PackageTaskInstallerSignature {
     $Previous = Get-PackageTaskSignatureHistory $Task
     if ($Previous -is [Collections.IDictionary] -and (Test-InstallerSigKey $Previous 'SchemaVersion') -and $Previous['SchemaVersion'] -eq 1 -and (Test-InstallerSigKey $Previous 'Variants') -and $Previous['Variants'] -is [Collections.IDictionary]) {
       $PrevVariants = $Previous['Variants']
-      foreach ($Key in $PrevVariants.Keys) { $Records[$Key] = Copy-Object $PrevVariants[$Key] }
+      foreach ($Key in $PrevVariants.Keys) { $Records[$Key] = ConvertTo-CompactInstallerSignatureVariant -Variant $PrevVariants[$Key] }
     }
-    foreach ($Key in $TaskRecords.Keys) { $Records[$Key] = Copy-Object $TaskRecords[$Key] }
+    foreach ($Key in $TaskRecords.Keys) { $Records[$Key] = ConvertTo-CompactInstallerSignatureVariant -Variant $TaskRecords[$Key] }
     # A detached effect view, script-text task, or pathless child must not persist signer history on disk.
     if (Test-InstallerSigFieldPresent $Task 'StateOwner') {
       if ($null -eq (Get-InstallerSigField $Task 'StateOwner')) { return }
@@ -536,7 +603,8 @@ function Register-PackageTaskInstallerSignature {
       }
       if (Test-InstallerSigKey $SigRecords $Key) { $Previous = $SigRecords[$Key] }
     }
-    $Baseline = if ($Previous -is [Collections.IDictionary]) { Get-InstallerSigField $Previous 'Baseline' } else { $null }
+    $RawBaseline = if ($Previous -is [Collections.IDictionary]) { Get-InstallerSigField $Previous 'Baseline' } else { $null }
+    $Baseline = Expand-InstallerSignatureEntry -Entry $RawBaseline
     $ObsPresence = [string](Get-InstallerSigField $Observation 'Presence')
     $ObsVerStatus = [string](Get-InstallerSigField $Observation 'VerificationStatus')
     $ObsSigType = [string](Get-InstallerSigField $Observation 'SignatureType')

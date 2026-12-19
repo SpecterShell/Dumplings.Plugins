@@ -139,15 +139,34 @@ Describe 'Repository-bound manifest publication' -Tag Unit, Offline {
     Mock Get-DumplingsTaskData -ModuleName WinGet.Publication { $Script:ReceiptData }
     Mock Save-DumplingsTaskData -ModuleName WinGet.Publication {}
     $Receipt = Invoke-WinGetManifestPublication -Publication $Publication -Task $Task -Dry
-    $Receipt.Status = 'Submitted'
     $Receipt.OutputPath = "$TestDrive/host-private/output"
     $Receipt.Baseline = @{ Identity = @{ Kind = 'Local'; RepositoryId = "$TestDrive/host-private"; Path = "$TestDrive/host-private"; ManifestPath = 'fonts' }; FileHashes = @{ 'Example.Package.yaml' = 'A' * 64 } }
+
+    # Unfinished receipt retains sanitized Baseline fingerprint without private host paths
+    $Unfinished = Copy-Object $Receipt
+    $Unfinished.Status = 'Prepared'
+    Save-WinGetPublicationReceipt -Task $Task -Receipt $Unfinished
+    $SavedUnfinished = @($Script:ReceiptData.Publications.Values)[0]
+    $SavedUnfinished.Contains('Content') | Should -BeFalse
+    $SavedUnfinished.Contains('OutputPath') | Should -BeFalse
+    $SavedUnfinished.Baseline.Identity.RepositoryId | Should -Match '^sha256:[0-9a-f]{64}$'
+    ($SavedUnfinished | ConvertTo-Json -Depth 12) | Should -Not -Match 'host-private'
+
+    # Settled receipt slims Baseline/Deletions/RemovalReason and keeps canonical Writer/Destination without private host paths
+    $Script:ReceiptData = [ordered]@{}
+    $Receipt.Status = 'Submitted'
     Save-WinGetPublicationReceipt -Task $Task -Receipt $Receipt
     $Saved = @($Script:ReceiptData.Publications.Values)[0]
     $Saved.Contains('Content') | Should -BeFalse
     $Saved.Contains('OutputPath') | Should -BeFalse
-    $Saved.Baseline.Identity.RepositoryId | Should -Match '^sha256:[0-9a-f]{64}$'
+    $Saved.Contains('Baseline') | Should -BeFalse
+    $Saved.Contains('Deletions') | Should -BeFalse
+    $Saved.Contains('RemovalReason') | Should -BeFalse
+    $Saved.Writer.Contains('Owner') | Should -BeFalse
+    $Saved.Writer.Contains('ManifestPath') | Should -BeTrue
     ($Saved | ConvertTo-Json -Depth 12) | Should -Not -Match 'host-private'
+    # In-memory returned receipt remains intact and unmutated
+    $Receipt.Contains('Baseline') | Should -BeTrue
   }
 
   It 'performs zero POST or PATCH mutations during -Dry even through a real ReadChain with SyncUpstream: true and valid token' {

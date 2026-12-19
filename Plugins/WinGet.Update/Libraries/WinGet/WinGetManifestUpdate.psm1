@@ -2454,10 +2454,41 @@ function Update-WinGetLocaleManifest {
           $LocaleManifest[$LocaleEntry.Key] = $LocaleManifest[$LocaleEntry.Key] | ForEach-Object -Process $LocaleEntry.Value
         } else {
           try {
-            if (Test-YamlObject -InputObject $LocaleEntry.Value -Schema $LocaleSchema.properties[$LocaleEntry.Key] -WarningAction Stop) {
+            $EntrySchema = $LocaleSchema.properties[$LocaleEntry.Key]
+            $ValidationResult = Test-YamlObject -InputObject $LocaleEntry.Value -Schema $EntrySchema -PassThru -WarningAction Stop
+            $IsEntryValid = if ($ValidationResult -is [bool]) {
+              $ValidationResult
+            } elseif ($null -ne $ValidationResult -and $null -ne $ValidationResult.PSObject.Properties['IsValid']) {
+              [bool]$ValidationResult.IsValid
+            } else {
+              $false
+            }
+            if ($IsEntryValid) {
               $LocaleManifest[$LocaleEntry.Key] = $LocaleEntry.Value
             } else {
-              $Logger.Invoke("The locale entry `"$($LocaleEntry.Key)`" has an invalid value and thus discarded", 'Warning')
+              $ReasonParts = [Collections.Generic.List[string]]::new()
+              $RawDiagnostics = @(if ($ValidationResult -isnot [bool] -and $null -ne $ValidationResult -and $null -ne $ValidationResult.PSObject.Properties['Diagnostics']) {
+                  $ValidationResult.Diagnostics | Where-Object { $null -ne $_ }
+                })
+              foreach ($Diag in $RawDiagnostics) {
+                $DiagReason = [string]$Diag.Reason
+                $DiagObjPath = [string]$Diag.ObjectPath
+                if ($LocaleEntry.Value -is [string] -and $DiagObjPath -ceq '$' -and $DiagReason -ceq 'TooShort' -and $EntrySchema -is [Collections.IDictionary] -and $EntrySchema.Contains('minLength')) {
+                  $MinLen = [int]$EntrySchema['minLength']
+                  if ($LocaleEntry.Value.Length -eq 0) {
+                    $ReasonParts.Add("value is empty; minimum length is $MinLen")
+                  } else {
+                    $ReasonParts.Add("length $($LocaleEntry.Value.Length) is shorter than minimum $MinLen")
+                  }
+                } elseif ($LocaleEntry.Value -is [string] -and $DiagObjPath -ceq '$' -and $DiagReason -ceq 'TooLong' -and $EntrySchema -is [Collections.IDictionary] -and $EntrySchema.Contains('maxLength')) {
+                  $MaxLen = [int]$EntrySchema['maxLength']
+                  $ReasonParts.Add("length $($LocaleEntry.Value.Length) exceeds maximum $MaxLen")
+                } elseif (-not [string]::IsNullOrWhiteSpace([string]$Diag.Message)) {
+                  $ReasonParts.Add([string]$Diag.Message)
+                }
+              }
+              $ReasonSuffix = if ($ReasonParts.Count -gt 0) { " ($($ReasonParts -join '; '))" } else { '' }
+              $Logger.Invoke("The locale entry `"$($LocaleEntry.Key)`" has an invalid value and thus discarded$ReasonSuffix", 'Warning')
             }
           } catch {
             $Logger.Invoke("The locale entry `"$($LocaleEntry.Key)`" has an invalid value and thus discarded: ${_}", 'Warning')

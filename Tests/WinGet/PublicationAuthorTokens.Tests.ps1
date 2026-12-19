@@ -2643,4 +2643,912 @@ Describe 'WinGet.Publication PR author title credentials (GitHubPullRequestAutho
       $CancelCts.Dispose()
     }
   }
+
+  It 'uses live writer branch as authoritative for open owned PRs (frozen Hydor PR self-heals, diverged writer fails closed, merged PR never trusts writer branch)' {
+    $StalePrSha = '1' * 40
+    $Writer0158Sha = '5' * 40
+    $New01593Sha = '9' * 40
+    $MergeBaseSha = '2' * 40
+
+    # 1. Frozen Hydor PR (#504153 stuck at 0.157.0 / 1*40 while fork branch hydor-Newpackage is at 0.158.0 / 5*40):
+    # Find-WinGetPublicationReference reads 0.158.0 directly from writer branch via CompareBranchFiles + ReadManifestsAt!
+    $HydorDocs0158 = @{
+      Version   = "PackageIdentifier: algoprog.Hydor`nPackageVersion: 0.158.0`nDefaultLocale: en-US`nManifestType: version`nManifestVersion: 1.28.0`n"
+      Installer = "PackageIdentifier: algoprog.Hydor`nPackageVersion: 0.158.0`nInstallerType: nullsoft`nInstallers:`n- Architecture: x64`n  InstallerUrl: https://example.test/hydor-0.158.0.exe`n  InstallerSha256: " + ('A' * 64) + "`nManifestType: installer`nManifestVersion: 1.28.0`n"
+      Locale    = @{ 'en-US' = "PackageIdentifier: algoprog.Hydor`nPackageVersion: 0.158.0`nPackageLocale: en-US`nPublisher: Hydor Devs`nPackageName: Hydor`nLicense: AGPL-3.0-only`nShortDescription: Hydor app`nManifestType: defaultLocale`nManifestVersion: 1.28.0`n" }
+    }
+    $HydorPr = [pscustomobject]@{
+      number = 504153; html_url = 'https://github.com/microsoft/winget-pkgs/pull/504153'; state = 'open'; draft = $false; merged = $false
+      title = 'New package: algoprog.Hydor version 0.157.0'; user = [pscustomobject]@{ login = 'spectopo' }
+      head = [pscustomobject]@{ ref = 'hydor-Newpackage'; sha = $StalePrSha; repo = [pscustomobject]@{ id = 200; default_branch = 'master' } }
+      base = [pscustomobject]@{ ref = 'master'; sha = $MergeBaseSha; repo = [pscustomobject]@{ id = 100 } }
+      changed_files = 3; updated_at = '2026-12-17T11:20:00Z'
+    }
+    $HydorWriter = [pscustomobject]@{ BranchSha = $Writer0158Sha; Commits = [Collections.Generic.List[object]]::new() }
+    $HydorWriter | Add-Member ScriptMethod GetIdentity { @{ Kind = 'GitHub'; RepositoryId = 200; Owner = 'SpecterShell'; Repository = 'winget-pkgs'; Ref = 'master'; ManifestPath = 'manifests' } }
+    $HydorWriter | Add-Member ScriptMethod GetHead { param($Ref) @{ Sha = $this.BranchSha; TreeSha = ('3' * 40) } }
+    $HydorWriter | Add-Member ScriptMethod ReadManifestsAt {
+      param($PkgId, $Ver, $Rev)
+      if ($Ver -ceq '0.158.0' -and $Rev -ceq $Writer0158Sha) {
+        return @{ Status = 'Found'; Documents = $HydorDocs0158; Provenance = @{ Revision = $Rev; Identity = @{ RepositoryId = 200; ManifestPath = 'manifests' } } }
+      }
+      return @{ Status = 'VersionNotFound' }
+    }.GetNewClosure()
+    $HydorWriter | Add-Member ScriptMethod Commit {
+      param($Ref, $ExpectedSha, $Changes)
+      $this.Commits.Add([pscustomobject]@{ Branch = $Ref; Expected = $ExpectedSha; Deletions = @($Changes.Deletions) })
+      if ($ExpectedSha -cne $this.BranchSha) { throw "Branch '$Ref' no longer points to expected commit." }
+      $this.BranchSha = $New01593Sha
+      return $New01593Sha
+    }.GetNewClosure()
+
+    $HydorPulls = [pscustomobject]@{}
+    $HydorPulls | Add-Member ScriptMethod GetIdentity { @{ Kind = 'GitHub'; RepositoryId = 100; Owner = 'microsoft'; Repository = 'winget-pkgs'; Ref = 'master'; ManifestPath = 'manifests' } }
+    $HydorPulls | Add-Member ScriptMethod FindPackagePullRequests { param($PkgId, $Ver, $Lim) @($HydorPr) }.GetNewClosure()
+    $HydorPulls | Add-Member ScriptMethod GetPullRequest { param($Num) $HydorPr }.GetNewClosure()
+    $HydorPulls | Add-Member ScriptMethod GetPullRequestFiles { param($Num) throw 'Stale GetPullRequestFiles must not be called for owned writer branch' }
+    $HydorPulls | Add-Member ScriptMethod CompareBranchFiles {
+      param($Base, $Owner, $Branch)
+      @{
+        Status = 'diverged'; AheadBy = 11; BehindBy = 5887; HeadSha = $Writer0158Sha; BaseCommitSha = $MergeBaseSha
+        Files = @(
+          [pscustomobject]@{ filename = 'manifests/a/algoprog/Hydor/0.158.0/algoprog.Hydor.yaml'; status = 'added' }
+          [pscustomobject]@{ filename = 'manifests/a/algoprog/Hydor/0.158.0/algoprog.Hydor.installer.yaml'; status = 'added' }
+          [pscustomobject]@{ filename = 'manifests/a/algoprog/Hydor/0.158.0/algoprog.Hydor.locale.en-US.yaml'; status = 'added' }
+        )
+      }
+    }.GetNewClosure()
+    $HydorPulls | Add-Member ScriptMethod SetPullRequestTitle {
+      param($Num, $Title, $ExpectedAuthor)
+      $HydorPr.title = $Title
+      return $HydorPr
+    }.GetNewClosure()
+
+    $HydorPub = [pscustomobject]@{
+      Id = 'winget-publication'; Writer = $HydorWriter; PullRequest = $HydorPulls; Reader = $HydorPulls
+      Config = @{ Mode = 'PullRequest'; BaseRef = 'master'; ForkBaseRef = 'master'; PendingPackage = @{ Enabled = $true; Action = 'UpdatePullRequest'; TrustedAuthors = @('spectopo') } }
+    }
+    $RefRes = Find-WinGetPublicationReference -Publication $HydorPub -PackageIdentifier 'algoprog.Hydor'
+    $RefRes | Should -Not -BeNullOrEmpty
+    $RefRes.SourceKind | Should -BeExactly 'WriterBranch'
+    $RefRes.PackageVersion | Should -BeExactly '0.158.0'
+    $RefRes.HeadSha | Should -BeExactly $Writer0158Sha
+    $RefRes.Paths | Should -Contain 'manifests/a/algoprog/Hydor/0.158.0/algoprog.Hydor.yaml'
+
+    # 2. Assert-WinGetInPlacePostUpdateLiveHead decision table:
+    # (a) Open PR with stale PR SHA (1*40) + matching writer head (9*40) -> settles UpdatedPullRequest with warning!
+    $HydorWriter.BranchSha = $New01593Sha
+    $HydorPr.title = 'New package: algoprog.Hydor version 0.159.3'
+    $LiveRes = InModuleScope WinGet.Publication -Parameters @{ P = $HydorPub; Pr = $HydorPr; Exp = $New01593Sha; Prev = $Writer0158Sha } {
+      param($P, $Pr, $Exp, $Prev)
+      Assert-WinGetInPlacePostUpdateLiveHead -Publication $P -UpdatedPull $Pr -PrNumber 504153 -ExpectedHeadSha $Exp -ExpectedBranch 'hydor-Newpackage' `
+        -ExpectedHeadRepoId 200 -ExpectedBaseRepoId 100 -ExpectedBaseRef 'master' -ExpectedTitle 'New package: algoprog.Hydor version 0.159.3' `
+        -Identifier 'algoprog.Hydor' -Version '0.159.3' -PreviousHeadSha $Prev -RetryDelaysMs @() -WarningAction SilentlyContinue
+    }
+    $LiveRes.LiveHeadSha | Should -BeExactly $New01593Sha
+    $LiveRes.IsMerged | Should -BeFalse
+
+    # (b) Open PR where PR SHA matches expected (9*40) BUT writer branch diverged to another SHA (d*40) -> FAILS CLOSED!
+    $HydorPr.head.sha = $New01593Sha
+    $HydorWriter.BranchSha = 'd' * 40
+    { InModuleScope WinGet.Publication -Parameters @{ P = $HydorPub; Pr = $HydorPr; Exp = $New01593Sha } {
+        param($P, $Pr, $Exp)
+        Assert-WinGetInPlacePostUpdateLiveHead -Publication $P -UpdatedPull $Pr -PrNumber 504153 -ExpectedHeadSha $Exp -ExpectedBranch 'hydor-Newpackage' `
+          -ExpectedHeadRepoId 200 -ExpectedBaseRepoId 100 -ExpectedBaseRef 'master' -ExpectedTitle 'New package: algoprog.Hydor version 0.159.3' `
+          -Identifier 'algoprog.Hydor' -Version '0.159.3' -RetryDelaysMs @()
+      } } | Should -Throw '*head or coordinates changed before settlement*'
+
+    # (c) Merged PR reporting older SHA (1*40) while writer branch has expected SHA (9*40) -> FAILS CLOSED (never false AlreadyPublished)!
+    $HydorPr.state = 'closed'
+    $HydorPr.merged = $true
+    $HydorPr.head.sha = $StalePrSha
+    $HydorWriter.BranchSha = $New01593Sha
+    { InModuleScope WinGet.Publication -Parameters @{ P = $HydorPub; Pr = $HydorPr; Exp = $New01593Sha } {
+        param($P, $Pr, $Exp)
+        Assert-WinGetInPlacePostUpdateLiveHead -Publication $P -UpdatedPull $Pr -PrNumber 504153 -ExpectedHeadSha $Exp -ExpectedBranch 'hydor-Newpackage' `
+          -ExpectedHeadRepoId 200 -ExpectedBaseRepoId 100 -ExpectedBaseRef 'master' -ExpectedTitle 'New package: algoprog.Hydor version 0.159.3' `
+          -Identifier 'algoprog.Hydor' -Version '0.159.3' -RetryDelaysMs @()
+      } } | Should -Throw '*head or coordinates changed before settlement*'
+
+    # 3. Supersession removes obsolete in-place plans AND their unfinished Prepared/AwaitingTitle receipts atomically, and rolls back on save failure!
+    $H = New-AuthorTokenHarness -Author 'spectopo' -EnablePendingPackage
+    $H.Publication | Add-Member NoteProperty Descriptor @{ Kind = 'GitHub'; Owner = 'SpecterShell'; Repository = 'winget-pkgs'; Ref = 'master'; ManifestPath = 'manifests' } -Force
+    $Binding = Get-WinGetPublicationBinding -Publication $H.Publication
+    $AddB64 = [ordered]@{ 'manifests/a/algoprog/Hydor/0.158.0/algoprog.Hydor.yaml' = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("PackageIdentifier: algoprog.Hydor`n")) }
+    $Script:SavedData = [ordered]@{
+      Publications = [ordered]@{
+        'rec-old-prepared' = [ordered]@{
+          TargetId = $Binding.TargetId; Mode = 'PullRequest'; PackageIdentifier = 'algoprog.Hydor'; PackageVersion = '0.158.0'
+          Writer = $Binding.Writer; Destination = $Binding.Destination; BaseRef = 'master'; Status = 'Prepared'
+          SnapshotId = 3; PlanHash = ('a' * 64); Branch = 'hydor-Newpackage'; PullRequestNumber = 504153
+        }
+        'rec-old-settled' = [ordered]@{
+          TargetId = $Binding.TargetId; Mode = 'PullRequest'; PackageIdentifier = 'algoprog.Hydor'; PackageVersion = '0.157.0'
+          Writer = $Binding.Writer; Destination = $Binding.Destination; BaseRef = 'master'; Status = 'UpdatedPullRequest'
+          SnapshotId = 2; PlanHash = ('2' * 64); ContentHash = ('3' * 64); Branch = 'hydor-Newpackage'; Commit = $StalePrSha; PullRequestNumber = 504153
+        }
+      }
+      PendingPublicationPlans = [ordered]@{
+        'hydor-plan-01580' = [ordered]@{
+          PlanKey = 'hydor-plan-01580'; SnapshotId = 3; PackageIdentifier = 'algoprog.Hydor'; PackageVersion = '0.158.0'; SourceVersion = '0.158.0'; TargetBinding = $Binding
+          Actions = @([ordered]@{
+              ActionIndex = 0; Kind = 'InPlaceUpdate'; ReferencePolicy = 'PendingPackage'; Shape = 'Add'; TargetVersion = '0.158.0'
+              PullRequestNumber = 504153; PullRequestUrl = 'https://github.com/microsoft/winget-pkgs/pull/504153'; Branch = 'hydor-Newpackage'
+              OriginalHeadSha = $StalePrSha; BaseSha = $StalePrSha; ExpectedTitle = 'New package: algoprog.Hydor version 0.158.0'
+              Message = 'New package: algoprog.Hydor version 0.158.0'; Deletions = @(); AdditionsBase64 = $AddB64
+              PlanHash = ('a' * 64); ContentHash = ('b' * 64); Status = 'Prepared'; Commit = ''
+            })
+        }
+      }
+    }
+    $NewReceipt = [ordered]@{
+      TargetId = $Binding.TargetId; Mode = 'PullRequest'; PackageIdentifier = 'algoprog.Hydor'; PackageVersion = '0.159.3'; SourceVersion = '0.159.3'
+      Writer = $Binding.Writer; Destination = $Binding.Destination; BaseRef = 'master'; Status = 'UpdatedPullRequest'
+      SnapshotId = 8; PlanHash = ('9' * 64); ContentHash = ('8' * 64); Branch = 'hydor-Newpackage'; Commit = $New01593Sha; PullRequestNumber = 504153
+      Baseline = @{ Revision = $Writer0158Sha; PullRequestNumber = 504153 }; Deletions = @('old.yaml'); RemovalReason = 'Replace'
+    }
+    Mock -ModuleName WinGet.Publication Get-DumplingsTaskData { $Script:SavedData }
+    Mock -ModuleName WinGet.Publication Save-DumplingsTaskData { }
+    InModuleScope WinGet.Publication -Parameters @{ Task = $H.Task; Rec = $NewReceipt; Sha = $New01593Sha } {
+      param($Task, $Rec, $Sha)
+      Save-WinGetPublicationStateAtomically -Task $Task -Receipt $Rec -VerifiedLiveHeadSha $Sha
+    }
+    # Superseded plan AND its unfinished Prepared receipt removed; same-PR older settled receipt (Snapshot 2) collapsed!
+    $Script:SavedData.Contains('PendingPublicationPlans') | Should -BeFalse
+    $Script:SavedData.Publications.Contains('rec-old-prepared') | Should -BeFalse
+    $Script:SavedData.Publications.Contains('rec-old-settled') | Should -BeFalse
+    $Script:SavedData.Publications.Count | Should -Be 1
+    $Kept = @($Script:SavedData.Publications.Values)[0]
+    $Kept.SnapshotId | Should -Be 8
+    $Kept.Contains('Baseline') | Should -BeFalse
+    $Kept.Contains('Deletions') | Should -BeFalse
+    $Kept.Contains('RemovalReason') | Should -BeFalse
+    $Kept.Writer.Contains('Owner') | Should -BeFalse
+    $Kept.Writer['ManifestPath'] | Should -BeExactly 'manifests'
+
+    # 4. Per-route retention cap (3) preserves Ice-referenced & pending-referenced snapshots and compacts retained legacy receipts
+    $Script:SavedData = [ordered]@{
+      LastScannedSnapshotId = 10
+      PendingMetadata = @(
+        [ordered]@{ SnapshotId = 2; PublicationSnapshotId = 2; DeliveryStatus = 'Pending'; PendingFields = @('ReleaseNotes'); Values = [ordered]@{} }
+      )
+      Publications = [ordered]@{}
+    }
+    foreach ($S in @(1, 2, 3, 4, 5, 6)) {
+      $LegacyRec = [ordered]@{
+        TargetId = $Binding.TargetId; Mode = 'PullRequest'; PackageIdentifier = 'Acme.Retain'; PackageVersion = "1.$S"; SourceVersion = "1.$S"
+        Writer = @{ Kind = 'GitHub'; RepositoryId = 200; Owner = 'SpecterShell'; Repository = 'winget-pkgs'; Ref = 'master'; ManifestPath = 'manifests' }
+        Destination = @{ Kind = 'GitHub'; RepositoryId = 100; Owner = 'microsoft'; Repository = 'winget-pkgs'; Ref = 'master'; ManifestPath = 'manifests' }
+        BaseRef = 'master'; Status = 'Submitted'; SnapshotId = $S; PlanHash = ("$S" * 64); ContentHash = ("$S" * 64)
+        Branch = "dumplings/acme-1.$S"; Commit = ("$S" * 40); PullRequestNumber = (1000 + $S)
+        Baseline = @{ Revision = ('0' * 40) }; Deletions = @('old.yaml'); RemovalReason = 'Reuse'
+      }
+      $Script:SavedData.Publications["legacy-$S"] = $LegacyRec
+    }
+    $LatestRec = [ordered]@{
+      TargetId = $Binding.TargetId; Mode = 'PullRequest'; PackageIdentifier = 'Acme.Retain'; PackageVersion = '1.7'; SourceVersion = '1.7'
+      Writer = $Binding.Writer; Destination = $Binding.Destination; BaseRef = 'master'; Status = 'Submitted'
+      SnapshotId = 7; PlanHash = ('7' * 64); ContentHash = ('7' * 64); Branch = 'dumplings/acme-1.7'; Commit = ('7' * 40); PullRequestNumber = 1007
+    }
+    InModuleScope WinGet.Publication -Parameters @{ Task = $H.Task; Rec = $LatestRec } {
+      param($Task, $Rec)
+      Save-WinGetPublicationStateAtomically -Task $Task -Receipt $Rec
+    }
+    $KeptSnaps = @($Script:SavedData.Publications.Values | ForEach-Object { [long]$_.SnapshotId } | Sort-Object)
+    # Keeps newest 3 (5, 6, 7) PLUS Ice-protected Snapshot 2; drops 1, 3, 4; compacts retained legacy receipts!
+    $KeptSnaps | Should -Be @(2, 5, 6, 7)
+    foreach ($RecVal in @($Script:SavedData.Publications.Values)) {
+      $RecVal.Contains('Baseline') | Should -BeFalse
+      $RecVal.Writer.Contains('Owner') | Should -BeFalse
+      $RecVal.Writer.Contains('ManifestPath') | Should -BeTrue
+    }
+  }
+
+  It 'retires exact closed-unmerged BranchAction plans atomically with unfinished receipts while staying fail-closed on ambiguity' {
+    $AddB64 = [ordered]@{ 'manifests/s/Snowflake/CortexCode/2.2.1/Snowflake.CortexCode.yaml' = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("PackageIdentifier: Snowflake.CortexCode`n")) }
+    $CommitSha = ('8' * 40)
+    $BaseSha = ('7' * 40)
+    $PlanHash = ('e' * 64)
+
+    $NewScenario = {
+      param([object[]]$ListPrs, [hashtable]$PrByNum, [switch]$MultiAction, [switch]$FailSave)
+      $H = New-AuthorTokenHarness -Author 'spectopo'
+      $H.Publication | Add-Member NoteProperty Descriptor @{ Kind = 'GitHub'; Owner = 'SpecterShell'; Repository = 'winget-pkgs'; Ref = 'master'; ManifestPath = 'manifests' } -Force
+      $WriterId = [long]$H.Publication.Writer.GetIdentity().RepositoryId
+      $TargetId = [long]$H.Publication.PullRequest.GetIdentity().RepositoryId
+      $Binding = Get-WinGetPublicationBinding -Publication $H.Publication
+      $CommitCopy = $CommitSha
+      $ListCopy = $ListPrs
+      $MapCopy = $PrByNum
+      $H.Publication.Writer | Add-Member ScriptMethod GetPlanCommit { param($Ref, $Changes) $CommitCopy }.GetNewClosure() -Force
+      $H.Publication.PullRequest | Add-Member ScriptMethod FindPullRequests { param($O, $B, $Base) $ListCopy }.GetNewClosure() -Force
+      $H.Publication.PullRequest | Add-Member ScriptMethod GetPullRequest {
+        param($Num)
+        if ($MapCopy.ContainsKey([int]$Num)) { return $MapCopy[[int]$Num] }
+        throw "PR #$Num not found"
+      }.GetNewClosure() -Force
+      $RemoveCalled = [ref]0
+      $H.Publication.PullRequest | Add-Member ScriptMethod ReadVersionFiles {
+        param($Pkg, $Ver, $Rev)
+        $RemoveCalled.Value++
+        @("manifests/s/Snowflake/CortexCode/$Ver/Snowflake.CortexCode.yaml")
+      }.GetNewClosure() -Force
+      $Actions = [Collections.Generic.List[object]]::new()
+      $Actions.Add([ordered]@{
+          ActionIndex = 0; Kind = 'BranchAction'; Shape = 'AddAndRemove'; TargetVersion = '2.2.1'; RemoveVersion = '2.1.5'
+          Branch = 'dumplings/Snowflake.CortexCode-2.2.1-e5ce7eebba1c3366'; BaseSha = $BaseSha
+          Message = 'New version: Snowflake.CortexCode version 2.2.1'; AdditionsBase64 = $AddB64
+          Deletions = @('manifests/s/Snowflake/CortexCode/2.1.5/Snowflake.CortexCode.yaml', 'manifests/s/Snowflake/CortexCode/2.1.5/Snowflake.CortexCode.installer.yaml', 'manifests/s/Snowflake/CortexCode/2.1.5/Snowflake.CortexCode.locale.en-US.yaml')
+          ContentHash = ('2' * 64); PlanHash = $PlanHash; Status = 'Prepared'; Commit = ''
+        })
+      if ($MultiAction) {
+        $Actions.Add([ordered]@{
+            ActionIndex = 1; Kind = 'BranchAction'; Shape = 'Remove'; TargetVersion = $null; RemoveVersion = '2.1.5'
+            Branch = 'dumplings/remove-Snowflake.CortexCode-2.1.5-1111222233334444'; BaseSha = $BaseSha
+            Message = 'Remove version: Snowflake.CortexCode version 2.1.5'; Additions = [ordered]@{}
+            Deletions = @('manifests/s/Snowflake/CortexCode/2.1.5/Snowflake.CortexCode.yaml', 'manifests/s/Snowflake/CortexCode/2.1.5/Snowflake.CortexCode.installer.yaml', 'manifests/s/Snowflake/CortexCode/2.1.5/Snowflake.CortexCode.locale.en-US.yaml')
+            ContentHash = ''; PlanHash = ('f' * 64); Status = 'Prepared'; Commit = ''
+          })
+      }
+      $Script:SavedData = [ordered]@{
+        Publications = [ordered]@{
+          'rec-221-prepared' = [ordered]@{
+            TargetId = $Binding.TargetId; Mode = 'PullRequest'; PackageIdentifier = 'Snowflake.CortexCode'; PackageVersion = '2.2.1'
+            Writer = $Binding.Writer; Destination = $Binding.Destination; BaseRef = 'master'; Status = 'Prepared'
+            SnapshotId = 3; PlanHash = $PlanHash; Branch = 'dumplings/Snowflake.CortexCode-2.2.1-e5ce7eebba1c3366'
+          }
+          'rec-222-submitted' = [ordered]@{
+            TargetId = $Binding.TargetId; Mode = 'PullRequest'; PackageIdentifier = 'Snowflake.CortexCode'; PackageVersion = '2.2.2'
+            Writer = $Binding.Writer; Destination = $Binding.Destination; BaseRef = 'master'; Status = 'Submitted'
+            SnapshotId = 4; PlanHash = ('3' * 64); Branch = 'dumplings/Snowflake.CortexCode-2.2.2-36119a99e09b1112'; PullRequestNumber = 511171
+          }
+        }
+        PendingPublicationPlans = [ordered]@{
+          'cortex-221' = [ordered]@{
+            PlanKey = 'cortex-221'; SnapshotId = 3; ReferenceIdentifier = 'Snowflake.CortexCode'; PackageIdentifier = 'Snowflake.CortexCode'
+            PackageVersion = '2.2.1'; SourceVersion = '2.2.1'; TargetBinding = $Binding; Actions = @($Actions.ToArray())
+          }
+        }
+      }
+      $Script:SaveCount = 0
+      $Script:ResLogs = [Collections.Generic.List[string]]::new()
+      Mock -ModuleName WinGet.Publication Get-DumplingsTaskData { $Script:SavedData }
+      if ($FailSave) {
+        Mock -ModuleName WinGet.Publication Save-DumplingsTaskData { throw 'Simulated disk full during save' }
+      } else {
+        Mock -ModuleName WinGet.Publication Save-DumplingsTaskData { $Script:SaveCount++ }
+      }
+      Mock -ModuleName WinGet.Publication New-DumplingsTaskLogger {
+        param($Context)
+        $ListRef = $Script:ResLogs
+        return { param($Msg, $Level) $ListRef.Add("[$Level] $Msg") }.GetNewClosure()
+      }
+      $H.Task | Add-Member NoteProperty Services @{ publish = @($H.Publication) } -Force
+      return [pscustomobject]@{ Harness = $H; WriterId = $WriterId; TargetId = $TargetId; RemoveCalled = $RemoveCalled }
+    }
+
+    # 1. Exact closed unmerged PR (#510764) on multi-action plan retires plan + unfinished 2.2.1 receipt in ONE save, keeps 2.2.2 Submitted receipt, and never runs trailing Remove
+    $ClosedListPr = [pscustomobject]@{
+      number = 510764; html_url = 'https://github.com/microsoft/winget-pkgs/pull/510764'; state = 'closed'; merged_at = $null
+      head = [pscustomobject]@{ ref = 'dumplings/Snowflake.CortexCode-2.2.1-e5ce7eebba1c3366'; sha = $CommitSha; repo = [pscustomobject]@{ id = 200 } }
+      base = [pscustomobject]@{ ref = 'master'; repo = [pscustomobject]@{ id = 100 } }
+    }
+    $ClosedAuthPr = [pscustomobject]@{
+      number = 510764; html_url = 'https://github.com/microsoft/winget-pkgs/pull/510764'; state = 'closed'; merged = $false; merged_at = $null
+      head = [pscustomobject]@{ ref = 'dumplings/Snowflake.CortexCode-2.2.1-e5ce7eebba1c3366'; sha = $CommitSha; repo = [pscustomobject]@{ id = 200 } }
+      base = [pscustomobject]@{ ref = 'master'; repo = [pscustomobject]@{ id = 100 } }
+    }
+    $S1 = & $NewScenario -ListPrs @($ClosedListPr) -PrByNum @{ 510764 = $ClosedAuthPr } -MultiAction
+    Resume-DumplingsTaskPublicationPlan -Context $S1.Harness.Task
+    $Script:SaveCount | Should -Be 1
+    $Script:SavedData.Contains('PendingPublicationPlans') | Should -BeFalse
+    $Script:SavedData.Publications.Contains('rec-221-prepared') | Should -BeFalse
+    $Script:SavedData.Publications.Contains('rec-222-submitted') | Should -BeTrue
+    $S1.RemoveCalled.Value | Should -Be 0
+    ($Script:ResLogs -join "`n") | Should -Match '\[Info\] Retiring pending publication plan .* pull request #510764 .* closed without merge'
+
+    # 2. Malformed merge metadata (merged_at = $false) must fail closed and retain plan + receipt
+    $BadAuthPr = [pscustomobject]@{
+      number = 510764; html_url = 'https://github.com/microsoft/winget-pkgs/pull/510764'; state = 'closed'; merged = $false; merged_at = $false
+      head = [pscustomobject]@{ ref = 'dumplings/Snowflake.CortexCode-2.2.1-e5ce7eebba1c3366'; sha = $CommitSha; repo = [pscustomobject]@{ id = 200 } }
+      base = [pscustomobject]@{ ref = 'master'; repo = [pscustomobject]@{ id = 100 } }
+    }
+    $S2 = & $NewScenario -ListPrs @($ClosedListPr) -PrByNum @{ 510764 = $BadAuthPr }
+    Resume-DumplingsTaskPublicationPlan -Context $S2.Harness.Task
+    $Script:SavedData.PendingPublicationPlans.Contains('cortex-221') | Should -BeTrue
+    $Script:SavedData.Publications.Contains('rec-221-prepared') | Should -BeTrue
+    ($Script:ResLogs -join "`n") | Should -Match 'lacks authoritative unmerged closure evidence'
+
+    # 3. Exact closed PR + another OPEN PR on the same branch (e.g., fixup head) must fail closed and retain plan
+    $AdvancedOpenPr = [pscustomobject]@{
+      number = 510999; html_url = 'https://github.com/microsoft/winget-pkgs/pull/510999'; state = 'open'; merged_at = $null
+      head = [pscustomobject]@{ ref = 'dumplings/Snowflake.CortexCode-2.2.1-e5ce7eebba1c3366'; sha = ('9' * 40); repo = [pscustomobject]@{ id = 200 } }
+      base = [pscustomobject]@{ ref = 'master'; repo = [pscustomobject]@{ id = 100 } }
+    }
+    $S3 = & $NewScenario -ListPrs @($ClosedListPr, $AdvancedOpenPr) -PrByNum @{ 510764 = $ClosedAuthPr }
+    Resume-DumplingsTaskPublicationPlan -Context $S3.Harness.Task
+    $Script:SavedData.PendingPublicationPlans.Contains('cortex-221') | Should -BeTrue
+    ($Script:ResLogs -join "`n") | Should -Match 'has open pull request #510999 .* differs from the planned commit'
+
+    # 4. Persistence failure during retirement rolls back in-memory Data cleanly
+    $S4 = & $NewScenario -ListPrs @($ClosedListPr) -PrByNum @{ 510764 = $ClosedAuthPr } -FailSave
+    Resume-DumplingsTaskPublicationPlan -Context $S4.Harness.Task
+    $Script:SavedData.PendingPublicationPlans.Contains('cortex-221') | Should -BeTrue
+    $Script:SavedData.Publications.Contains('rec-221-prepared') | Should -BeTrue
+    ($Script:ResLogs -join "`n") | Should -Match 'Simulated disk full during save'
+
+    # 5. Missing authoritative coordinates (head.ref, base.ref, or base.repo.id) or missing GetPullRequest must fail closed
+    foreach ($IncompleteAuth in @(
+      [pscustomobject]@{ number = 510764; state = 'closed'; merged = $false; merged_at = $null; head = [pscustomobject]@{ ref = ''; sha = $CommitSha; repo = [pscustomobject]@{ id = 200 } }; base = [pscustomobject]@{ ref = 'master'; repo = [pscustomobject]@{ id = 100 } } }
+      [pscustomobject]@{ number = 510764; state = 'closed'; merged = $false; merged_at = $null; head = [pscustomobject]@{ ref = 'dumplings/Snowflake.CortexCode-2.2.1-e5ce7eebba1c3366'; sha = $CommitSha; repo = [pscustomobject]@{ id = 200 } }; base = [pscustomobject]@{ ref = ''; repo = [pscustomobject]@{ id = 100 } } }
+      [pscustomobject]@{ number = 510764; state = 'closed'; merged = $false; merged_at = $null; head = [pscustomobject]@{ ref = 'dumplings/Snowflake.CortexCode-2.2.1-e5ce7eebba1c3366'; sha = $CommitSha; repo = [pscustomobject]@{ id = 200 } }; base = [pscustomobject]@{ ref = 'master'; repo = [pscustomobject]@{ id = 0 } } }
+    )) {
+      $SInc = & $NewScenario -ListPrs @($ClosedListPr) -PrByNum @{ 510764 = $IncompleteAuth }
+      Resume-DumplingsTaskPublicationPlan -Context $SInc.Harness.Task
+      $Script:SavedData.PendingPublicationPlans.Contains('cortex-221') | Should -BeTrue
+      ($Script:ResLogs -join "`n") | Should -Match 'lacks authoritative unmerged closure evidence'
+    }
+
+    $SNoGet = & $NewScenario -ListPrs @($ClosedListPr) -PrByNum @{ 510764 = $ClosedAuthPr }
+    $SNoGet.Harness.Publication.PullRequest.PSObject.Members.Remove('GetPullRequest')
+    Resume-DumplingsTaskPublicationPlan -Context $SNoGet.Harness.Task
+    $Script:SavedData.PendingPublicationPlans.Contains('cortex-221') | Should -BeTrue
+    ($Script:ResLogs -join "`n") | Should -Match 'GetPullRequest is unavailable'
+  }
+
+  It 'reconciles advanced-head merged BranchAction PRs only when destination intent is verified and updates Action Commit SHA' {
+    $AddB64 = [ordered]@{ 'manifests/a/Argente/Utilities/3.1.1.8/Argente.Utilities.yaml' = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("PackageIdentifier: Argente.Utilities`n")) }
+    $PlannedCommit = ('8' * 40)
+    $MergedFixupSha = ('4' * 40)
+    $BaseSha = ('f' * 40)
+    $ArgenteBranch = 'dumplings/Argente.Utilities-3.1.1.8-5461c2cef82c088c'
+    $ArgenteDels = @(
+      'manifests/a/Argente/Utilities/3.0.8.9/Argente.Utilities.yaml'
+      'manifests/a/Argente/Utilities/3.0.8.9/Argente.Utilities.installer.yaml'
+      'manifests/a/Argente/Utilities/3.0.8.9/Argente.Utilities.locale.en-US.yaml'
+    )
+    $MergedPrObj = [pscustomobject]@{
+      number = 510765; html_url = 'https://github.com/microsoft/winget-pkgs/pull/510765'; state = 'closed'; merged = $true; merged_at = '2026-12-19T04:52:25Z'
+      head = [pscustomobject]@{ ref = $ArgenteBranch; sha = $MergedFixupSha; repo = [pscustomobject]@{ id = 200 } }
+      base = [pscustomobject]@{ ref = 'master'; repo = [pscustomobject]@{ id = 100 } }
+    }
+    $ExactClosedPrObj = [pscustomobject]@{
+      number = 510700; html_url = 'https://github.com/microsoft/winget-pkgs/pull/510700'; state = 'closed'; merged = $false; merged_at = $null
+      head = [pscustomobject]@{ ref = $ArgenteBranch; sha = $PlannedCommit; repo = [pscustomobject]@{ id = 200 } }
+      base = [pscustomobject]@{ ref = 'master'; repo = [pscustomobject]@{ id = 100 } }
+    }
+
+    $RunMergeCase = {
+      param([string]$Shape, [object[]]$PrList, [scriptblock]$ReadFilesImpl, [string[]]$Deletions = $ArgenteDels, [string]$RemoveVer = '3.0.8.9', [bool]$IsPlanAppliedVal = $false, [switch]$OmitReadFiles)
+      $H = New-AuthorTokenHarness -Author 'spectopo'
+      $H.Publication | Add-Member NoteProperty Descriptor @{ Kind = 'GitHub'; Owner = 'SpecterShell'; Repository = 'winget-pkgs'; Ref = 'master'; ManifestPath = 'manifests' } -Force
+      $Binding = Get-WinGetPublicationBinding -Publication $H.Publication
+      $PrListCopy = $PrList
+      $H.Publication.Writer | Add-Member ScriptMethod GetPlanCommit { param($Ref, $Changes) throw 'Branch changed after fixup commit' } -Force
+      $H.Publication.PullRequest | Add-Member ScriptMethod FindPullRequests { param($O, $B, $Base) $PrListCopy }.GetNewClosure() -Force
+      $H.Publication.PullRequest | Add-Member ScriptMethod GetHead { param($Ref) @{ Sha = ('a' * 40); TreeSha = ('b' * 40) } } -Force
+      if (-not $OmitReadFiles) {
+        $H.Publication.PullRequest | Add-Member ScriptMethod ReadVersionFiles $ReadFilesImpl -Force
+      }
+      $AppliedCopy = $IsPlanAppliedVal
+      $H.Publication.PullRequest | Add-Member ScriptMethod IsPlanApplied { param($Ref, $Ch) $AppliedCopy }.GetNewClosure() -Force
+      $Script:SavedData = [ordered]@{
+        PendingPublicationPlans = [ordered]@{
+          'argente-3118' = [ordered]@{
+            PlanKey = 'argente-3118'; SnapshotId = 2; ReferenceIdentifier = 'Argente.Utilities'; PackageIdentifier = 'Argente.Utilities'
+            PackageVersion = '3.1.1.8'; SourceVersion = '3.1.1.8'; TargetBinding = $Binding
+            Actions = @([ordered]@{
+                ActionIndex = 0; Kind = 'BranchAction'; Shape = $Shape; TargetVersion = '3.1.1.8'; RemoveVersion = $RemoveVer
+                Branch = $ArgenteBranch; BaseSha = $BaseSha; Message = 'New version: Argente.Utilities version 3.1.1.8'
+                AdditionsBase64 = $AddB64; Deletions = $Deletions; ContentHash = ('1' * 64); PlanHash = ('5' * 64)
+                Status = 'AwaitingPullRequest'; Commit = $PlannedCommit
+              })
+          }
+        }
+      }
+      $Script:ResLogs = [Collections.Generic.List[string]]::new()
+      Mock -ModuleName WinGet.Publication Get-DumplingsTaskData { $Script:SavedData }
+      Mock -ModuleName WinGet.Publication Save-DumplingsTaskData { }
+      Mock -ModuleName WinGet.Publication New-DumplingsTaskLogger {
+        param($Context)
+        $ListRef = $Script:ResLogs
+        return { param($Msg, $Level) $ListRef.Add("[$Level] $Msg") }.GetNewClosure()
+      }
+      $H.Task | Add-Member NoteProperty Services @{ publish = @($H.Publication) } -Force
+      $H.Task | Add-Member NoteProperty PublicationResults ([Collections.Generic.List[object]]::new()) -Force
+      Resume-DumplingsTaskPublicationPlan -Context $H.Task
+      return $H
+    }
+
+    # 1. Exact closed PR + verified advanced-head merged PR (#510765) prefers verified merge -> AlreadyPublished with fixup Commit SHA
+    $H1 = & $RunMergeCase -Shape 'AddAndRemove' -PrList @($ExactClosedPrObj, $MergedPrObj) -ReadFilesImpl {
+      param($Pkg, $Ver, $Rev)
+      if ($Pkg -ceq 'Argente.Utilities' -and $Ver -ceq '3.1.1.8') {
+        return @(
+          'manifests/a/Argente/Utilities/3.1.1.8/Argente.Utilities.yaml'
+          'manifests/a/Argente/Utilities/3.1.1.8/Argente.Utilities.installer.yaml'
+          'manifests/a/Argente/Utilities/3.1.1.8/Argente.Utilities.locale.en-US.yaml'
+        )
+      }
+      return , [string[]]@()
+    }
+    $Script:SavedData.Contains('PendingPublicationPlans') | Should -BeFalse
+    $H1.Task.PublicationResults.Count | Should -Be 1
+    $H1.Task.PublicationResults[0].Status | Should -BeExactly 'AlreadyPublished'
+    $H1.Task.PublicationResults[0].PullRequestNumber | Should -Be 510765
+    $H1.Task.PublicationResults[0].Commit | Should -BeExactly $MergedFixupSha
+
+    # 2. AddAndRemove where old version (or renamed reference package version) is STILL present on destination must fail closed
+    $RenameDels = @(
+      'manifests/o/OldVendor/Utilities/3.0.8.9/OldVendor.Utilities.yaml'
+      'manifests/o/OldVendor/Utilities/3.0.8.9/OldVendor.Utilities.installer.yaml'
+      'manifests/o/OldVendor/Utilities/3.0.8.9/OldVendor.Utilities.locale.en-US.yaml'
+    )
+    $null = & $RunMergeCase -Shape 'AddAndRemove' -PrList @($MergedPrObj) -Deletions $RenameDels -ReadFilesImpl {
+      param($Pkg, $Ver, $Rev)
+      if ($Pkg -ceq 'Argente.Utilities' -and $Ver -ceq '3.1.1.8') {
+        return @(
+          'manifests/a/Argente/Utilities/3.1.1.8/Argente.Utilities.yaml'
+          'manifests/a/Argente/Utilities/3.1.1.8/Argente.Utilities.installer.yaml'
+          'manifests/a/Argente/Utilities/3.1.1.8/Argente.Utilities.locale.en-US.yaml'
+        )
+      }
+      if ($Pkg -ceq 'OldVendor.Utilities' -and $Ver -ceq '3.0.8.9') {
+        return @('manifests/o/OldVendor/Utilities/3.0.8.9/OldVendor.Utilities.yaml')
+      }
+      return @()
+    }
+    $Script:SavedData.PendingPublicationPlans.Contains('argente-3118') | Should -BeTrue
+    ($Script:ResLogs -join "`n") | Should -Match 'could not be verified against current destination state'
+
+    # 3. Missing, null, or throwing ReadVersionFiles fails closed and retains plan
+    $null = & $RunMergeCase -Shape 'AddAndRemove' -PrList @($MergedPrObj) -ReadFilesImpl { param($Pkg, $Ver, $Rev) throw 'Simulated transient API error' }
+    $Script:SavedData.PendingPublicationPlans.Contains('argente-3118') | Should -BeTrue
+    ($Script:ResLogs -join "`n") | Should -Match 'Simulated transient API error'
+
+    $null = & $RunMergeCase -Shape 'AddAndRemove' -PrList @($MergedPrObj) -ReadFilesImpl {
+      param($Pkg, $Ver, $Rev)
+      if ($Pkg -ceq 'Argente.Utilities' -and $Ver -ceq '3.1.1.8') {
+        return @(
+          'manifests/a/Argente/Utilities/3.1.1.8/Argente.Utilities.yaml'
+          'manifests/a/Argente/Utilities/3.1.1.8/Argente.Utilities.installer.yaml'
+          'manifests/a/Argente/Utilities/3.1.1.8/Argente.Utilities.locale.en-US.yaml'
+        )
+      }
+      return $null
+    }
+    $Script:SavedData.PendingPublicationPlans.Contains('argente-3118') | Should -BeTrue
+
+    $null = & $RunMergeCase -Shape 'AddAndRemove' -PrList @($MergedPrObj) -OmitReadFiles -ReadFilesImpl { , [string[]]@() }
+    $Script:SavedData.PendingPublicationPlans.Contains('argente-3118') | Should -BeTrue
+
+    # 4. Update shape rejects merged PR when IsPlanApplied is false, settles when IsPlanApplied is true
+    $null = & $RunMergeCase -Shape 'Update' -PrList @($MergedPrObj) -Deletions @() -RemoveVer '' -IsPlanAppliedVal $false -ReadFilesImpl { @() }
+    $Script:SavedData.PendingPublicationPlans.Contains('argente-3118') | Should -BeTrue
+    $H4 = & $RunMergeCase -Shape 'Update' -PrList @($MergedPrObj) -Deletions @() -RemoveVer '' -IsPlanAppliedVal $true -ReadFilesImpl { @() }
+    $Script:SavedData.Contains('PendingPublicationPlans') | Should -BeFalse
+    $H4.Task.PublicationResults[0].Status | Should -BeExactly 'AlreadyPublished'
+
+    # 5. Merged PR missing base.repo.id fails closed on strict coordinate check
+    $MergedNoBaseRepo = [pscustomobject]@{
+      number = 510765; html_url = 'https://github.com/microsoft/winget-pkgs/pull/510765'; state = 'closed'; merged = $true; merged_at = '2026-12-19T04:52:25Z'
+      head = [pscustomobject]@{ ref = $ArgenteBranch; sha = $MergedFixupSha; repo = [pscustomobject]@{ id = 200 } }
+      base = [pscustomobject]@{ ref = 'master'; repo = $null }
+    }
+    $null = & $RunMergeCase -Shape 'Add' -PrList @($MergedNoBaseRepo) -Deletions @() -RemoveVer '' -ReadFilesImpl {
+      param($Pkg, $Ver, $Rev)
+      @(
+        'manifests/a/Argente/Utilities/3.1.1.8/Argente.Utilities.yaml'
+        'manifests/a/Argente/Utilities/3.1.1.8/Argente.Utilities.installer.yaml'
+        'manifests/a/Argente/Utilities/3.1.1.8/Argente.Utilities.locale.en-US.yaml'
+      )
+    }
+    $Script:SavedData.PendingPublicationPlans.Contains('argente-3118') | Should -BeTrue
+    ($Script:ResLogs -join "`n") | Should -Match 'incomplete or mismatched coordinates'
+  }
+
+  It 'settles exact-commit merged AwaitingTitle InPlaceUpdate as AlreadyPublished even if title was not patched before merge and rolls back cleanly on save failure' {
+    $H = New-AuthorTokenHarness -Author 'SpecterShell'
+    $H.Repo.Pull.head.sha = ('c' * 40)
+    $H.Repo.Pull.title = 'New package: Vibex.Vibex version 0.1.16'
+    $H.Repo.Pull.state = 'closed'
+    $H.Repo.Pull.merged = $true
+    $H.Publication | Add-Member NoteProperty Descriptor @{ Kind = 'GitHub'; Owner = 'SpecterShell'; Repository = 'winget-pkgs'; Ref = 'master'; ManifestPath = 'manifests' } -Force
+    $Binding = Get-WinGetPublicationBinding -Publication $H.Publication
+    $Script:SavedData = [ordered]@{
+      PendingPublicationPlans = [ordered]@{
+        'merged-old-title' = [ordered]@{
+          PlanKey = 'merged-old-title'; SnapshotId = 3; PackageIdentifier = 'Vibex.Vibex'; PackageVersion = '0.1.17'; SourceVersion = '0.1.17'; TargetBinding = $Binding
+          Actions = @([ordered]@{
+              ActionIndex = 0; Kind = 'InPlaceUpdate'; Shape = 'Add'; TargetVersion = '0.1.17'; PullRequestNumber = 42
+              PullRequestUrl = 'https://github.com/upstream/winget-pkgs/pull/42'; Branch = 'example-1.5'; OriginalHeadSha = ('b' * 40)
+              BaseSha = ('b' * 40); ExpectedTitle = 'New package: Vibex.Vibex version 0.1.17'; Message = 'New package: Vibex.Vibex version 0.1.17'
+              Deletions = @(); PlanHash = ('1' * 64); ContentHash = ('2' * 64); Status = 'AwaitingTitle'; Commit = ('c' * 40)
+            })
+        }
+      }
+    }
+    $Script:FailOnce = $true
+    Mock -ModuleName WinGet.Publication Get-DumplingsTaskData { $Script:SavedData }
+    Mock -ModuleName WinGet.Publication Save-DumplingsTaskData {
+      if ($Script:FailOnce) { $Script:FailOnce = $false; throw 'Simulated transient save failure' }
+    }
+    $H.Task | Add-Member NoteProperty Services @{ publish = @($H.Publication) } -Force
+    $H.Task | Add-Member NoteProperty PublicationResults ([Collections.Generic.List[object]]::new()) -Force
+
+    # First attempt fails on Save-DumplingsTaskData -> in-memory plan must remain valid AwaitingTitle (never mutated to AlreadyPublished!)
+    Resume-DumplingsTaskPublicationPlan -Context $H.Task
+    $Script:SavedData.PendingPublicationPlans.Contains('merged-old-title') | Should -BeTrue
+    $Script:SavedData.PendingPublicationPlans['merged-old-title'].Actions[0].Status | Should -BeExactly 'AwaitingTitle'
+    $H.Task.PublicationResults.Count | Should -Be 0
+
+    # Immediate retry succeeds cleanly -> AlreadyPublished and pending plan removed
+    Resume-DumplingsTaskPublicationPlan -Context $H.Task
+    @($H.Repo.Calls | Where-Object { $_.Kind -in 'commit', 'title-token', 'title-default' }).Count | Should -Be 0
+    $Script:SavedData.Contains('PendingPublicationPlans') | Should -BeFalse
+    $H.Task.PublicationResults.Count | Should -Be 1
+    $H.Task.PublicationResults[0].Status | Should -BeExactly 'AlreadyPublished'
+  }
+
+  It 'recovers lost commit via GetPlanCommit despite frozen PR view, handles WriterBranch equality title-only shortcut, and rolls back supersession unfinished-receipt removal on save failure' {
+    $StalePrSha = '1' * 40
+    $BranchSha = '5' * 40
+    $CommittedSha = '9' * 40
+    $MergeBaseSha = '2' * 40
+
+    # 1. Lost commit response during Prepared InPlaceUpdate resume recovers via Writer.GetPlanCommit even when PR view stays frozen at StalePrSha!
+    $HLost = New-AuthorTokenHarness -Author 'spectopo'
+    $HLost.Repo.Pull.head.sha = $StalePrSha
+    $HLost.Repo.Pull.title = 'New package: algoprog.Hydor version 0.157.0'
+    $HLost.Publication | Add-Member NoteProperty Descriptor @{ Kind = 'GitHub'; Owner = 'SpecterShell'; Repository = 'winget-pkgs'; Ref = 'master'; ManifestPath = 'manifests' } -Force
+    $BindingLost = Get-WinGetPublicationBinding -Publication $HLost.Publication
+    $LostBranchState = [pscustomobject]@{ Sha = $BranchSha; CommitCalls = 0; GetPlanCommitCalls = 0 }
+    $HLost.Publication.Writer | Add-Member ScriptMethod GetHead { param($Ref) @{ Sha = $LostBranchState.Sha; TreeSha = ('3' * 40) } }.GetNewClosure() -Force
+    $HLost.Publication.Writer | Add-Member ScriptMethod Commit {
+      param($Ref, $ExpectedSha, $Changes)
+      $LostBranchState.CommitCalls++
+      $LostBranchState.Sha = $CommittedSha
+      throw 'Simulated lost HTTP response after commit succeeded'
+    }.GetNewClosure() -Force
+    $HLost.Publication.Writer | Add-Member ScriptMethod GetPlanCommit {
+      param($Ref, $Changes)
+      $LostBranchState.GetPlanCommitCalls++
+      if ($LostBranchState.Sha -ceq $CommittedSha) { return $CommittedSha }
+      throw 'Not applied'
+    }.GetNewClosure() -Force
+    # Keep PR view head.sha frozen at StalePrSha even after title patch!
+    $HLost.Publication.PullRequest | Add-Member ScriptMethod SetPullRequestTitle {
+      param($Num, $Title)
+      $this.Calls.Add(@{ Kind = 'title-default'; Number = $Num; Title = $Title })
+      $this.Pull.title = $Title
+      return $this.Pull
+    } -Force
+    $LostAdd = [ordered]@{ 'manifests/a/algoprog/Hydor/0.159.3/algoprog.Hydor.yaml' = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("PackageIdentifier: algoprog.Hydor`nPackageVersion: 0.159.3`n")) }
+    $Script:SavedData = [ordered]@{
+      PendingPublicationPlans = [ordered]@{
+        'lost-commit-frozen' = [ordered]@{
+          PlanKey = 'lost-commit-frozen'; SnapshotId = 8; PackageIdentifier = 'algoprog.Hydor'; PackageVersion = '0.159.3'; SourceVersion = '0.159.3'; TargetBinding = $BindingLost
+          Actions = @([ordered]@{
+              ActionIndex = 0; Kind = 'InPlaceUpdate'; Shape = 'Add'; TargetVersion = '0.159.3'; PullRequestNumber = 42
+              PullRequestUrl = 'https://github.com/upstream/winget-pkgs/pull/42'; Branch = 'example-1.5'; OriginalHeadSha = $BranchSha
+              BaseSha = $BranchSha; ExpectedTitle = 'New package: algoprog.Hydor version 0.159.3'; Message = 'New package: algoprog.Hydor version 0.159.3'
+              Deletions = @(); AdditionsBase64 = $LostAdd; PlanHash = ('1' * 64); ContentHash = ('2' * 64); Status = 'Prepared'; Commit = $null
+              ReferencePolicy = 'PendingPackage'
+            })
+        }
+      }
+    }
+    Mock -ModuleName WinGet.Publication Get-DumplingsTaskData { $Script:SavedData }
+    Mock -ModuleName WinGet.Publication Save-DumplingsTaskData { }
+    $HLost.Task | Add-Member NoteProperty Services @{ publish = @($HLost.Publication) } -Force
+    $HLost.Task | Add-Member NoteProperty PublicationResults ([Collections.Generic.List[object]]::new()) -Force
+    # First attempt: Commit pushes CommittedSha to writer branch then throws lost HTTP response -> plan retained as Prepared
+    Resume-DumplingsTaskPublicationPlan -Context $HLost.Task
+    $LostBranchState.CommitCalls | Should -Be 1
+    $Script:SavedData.PendingPublicationPlans.Contains('lost-commit-frozen') | Should -BeTrue
+    # Second attempt (PR view still frozen at StalePrSha): recovers CommittedSha via Writer.GetPlanCommit without re-committing!
+    Resume-DumplingsTaskPublicationPlan -Context $HLost.Task
+    $LostBranchState.CommitCalls | Should -Be 1
+    $LostBranchState.GetPlanCommitCalls | Should -Be 1
+    $Script:SavedData.Contains('PendingPublicationPlans') | Should -BeFalse
+    $HLost.Task.PublicationResults.Count | Should -Be 1
+    $HLost.Task.PublicationResults[0].Status | Should -BeExactly 'UpdatedPullRequest'
+    $HLost.Task.PublicationResults[0].Commit | Should -BeExactly $CommittedSha
+    @($HLost.Repo.Calls | Where-Object Kind -EQ 'title-default').Count | Should -Be 1
+
+    # 2. WriterBranch equality shortcut + title-only reconciliation with stale PR view: 0 commits, 1 title patch, Commit == BranchSha
+    $HEq = New-AuthorTokenHarness -Author 'spectopo'
+    $HEq.Repo.Pull.head.sha = $StalePrSha
+    $HEq.Repo.Pull.title = 'New package: Example.Package version 1.0'
+    $HEq.Publication | Add-Member NoteProperty Descriptor @{ Kind = 'GitHub'; Owner = 'SpecterShell'; Repository = 'winget-pkgs'; Ref = 'master'; ManifestPath = 'manifests' } -Force
+    $HEq.Publication.Config.PendingPackage = @{ Enabled = $true; Action = 'UpdatePullRequest'; TrustedAuthors = @('spectopo'); SearchLimit = 30 }
+    $HEq.Publication.Writer | Add-Member ScriptMethod GetHead { param($Ref) @{ Sha = $BranchSha; TreeSha = ('3' * 40) } }.GetNewClosure() -Force
+    $HEq.Publication.PullRequest | Add-Member ScriptMethod SetPullRequestTitle {
+      param($Num, $Title)
+      $this.Calls.Add(@{ Kind = 'title-default'; Number = $Num; Title = $Title })
+      $this.Pull.title = $Title
+      return $this.Pull
+    } -Force
+    $Script:SavedData = [ordered]@{}
+    $HEq.Task.CurrentState = [ordered]@{
+      Version   = '1.5'
+      Installer = @([ordered]@{ Architecture = 'x64'; InstallerUrl = 'https://example.test/app-1.5.exe'; InstallerSha256 = ('B' * 64) })
+    }
+    $EqInitDocs = @{
+      Version   = "PackageIdentifier: Example.Package`nPackageVersion: 1.5`nDefaultLocale: en-US`nManifestType: version`nManifestVersion: 1.12.0`n"
+      Installer = "PackageIdentifier: Example.Package`nPackageVersion: 1.5`nInstallerType: nullsoft`nInstallers:`n- Architecture: x64`n  InstallerUrl: https://example.test/app-1.5.exe`n  InstallerSha256: " + ('B' * 64) + "`nManifestType: installer`nManifestVersion: 1.12.0`n"
+      Locale    = @{ 'en-US' = "PackageIdentifier: Example.Package`nPackageVersion: 1.5`nPackageLocale: en-US`nPublisher: Example`nPackageName: Package`nLicense: MIT`nShortDescription: Example`nManifestType: defaultLocale`nManifestVersion: 1.12.0`n" }
+    }
+    $EqRef = [pscustomobject]@{
+      SourceKind = 'WriterBranch'; PackageVersion = '1.5'; PullRequest = $HEq.Repo.Pull
+      HeadSha = $BranchSha; BaseCommitSha = $MergeBaseSha; RemovedPaths = [string[]]@()
+      Content = $EqInitDocs
+      Manifest = (ConvertFrom-WinGetManifestYaml -Content $EqInitDocs)
+    }
+    $Script:EqActiveRef = $EqRef
+    Mock Find-WinGetPublicationReference -ModuleName WinGet.Publication { $Script:EqActiveRef }
+    $EqDry = Invoke-WinGetManifestPublication -Publication $HEq.Publication -Task $HEq.Task -SkipInstallerAnalysis -Dry
+    $EqRef.Content = @{ Version = $EqDry.Content.Version; Installer = $EqDry.Content.Installer; Locale = $EqDry.Content.Locale }
+    $EqRes = Invoke-WinGetManifestPublication -Publication $HEq.Publication -Task $HEq.Task -SkipInstallerAnalysis
+    $EqRes.Status | Should -BeExactly 'UpdatedPullRequest'
+    $EqRes.Commit | Should -BeExactly $BranchSha
+    @($HEq.Repo.Calls | Where-Object Kind -EQ 'commit').Count | Should -Be 0
+    @($HEq.Repo.Calls | Where-Object Kind -EQ 'title-default').Count | Should -Be 1
+    $HEq.Repo.Pull.title | Should -BeExactly 'New package: Example.Package version 1.5'
+
+    # 3. Save-failure rollback during supersession unfinished-receipt removal keeps both older pending plan AND its Prepared receipt intact!
+    $SupData = [ordered]@{
+      Publications = [ordered]@{
+        'old-prep-rec' = [ordered]@{
+          SnapshotId = 5L; Mode = 'PullRequest'; BaseRef = 'master'; Status = 'Prepared'
+          PackageIdentifier = 'algoprog.Hydor'; PackageVersion = '0.159.1'; SourceVersion = '0.159.1'
+          PullRequestNumber = 42; Branch = 'example-1.5'; PlanHash = ('5' * 64); ContentHash = ('6' * 64)
+          Writer = $BindingLost.Writer; Destination = $BindingLost.Destination
+        }
+      }
+      PendingPublicationPlans = [ordered]@{
+        'old-prep-plan' = [ordered]@{
+          PlanKey = 'old-prep-plan'; SnapshotId = 5L; PackageIdentifier = 'algoprog.Hydor'; PackageVersion = '0.159.1'; SourceVersion = '0.159.1'
+          TargetBinding = $BindingLost
+          Actions = @([ordered]@{
+              ActionIndex = 0; Kind = 'InPlaceUpdate'; Shape = 'Add'; TargetVersion = '0.159.1'; PullRequestNumber = 42
+              Branch = 'example-1.5'; OriginalHeadSha = $BranchSha; BaseSha = $BranchSha
+              ExpectedTitle = 'New package: algoprog.Hydor version 0.159.1'; Deletions = @(); AdditionsBase64 = $LostAdd
+              Status = 'Prepared'; Commit = $null; PlanHash = ('5' * 64); ContentHash = ('6' * 64)
+            })
+        }
+      }
+    }
+    $Script:SavedData = $SupData
+    Mock -ModuleName WinGet.Publication Get-DumplingsTaskData { $Script:SavedData }
+    Mock -ModuleName WinGet.Publication Save-DumplingsTaskData { throw 'Simulated write error during supersession' }
+    $SupTask = [pscustomobject]@{ Name = 'algoprog.Hydor'; Path = 'Tasks/algoprog.Hydor'; Config = @{}; SnapshotId = 8L; TaskData = $SupData }
+    $NewSettled = [ordered]@{
+      SnapshotId = 8L; Mode = 'PullRequest'; BaseRef = 'master'; Status = 'UpdatedPullRequest'
+      PackageIdentifier = 'algoprog.Hydor'; PackageVersion = '0.159.3'; SourceVersion = '0.159.3'
+      PullRequestNumber = 42; Branch = 'example-1.5'; Commit = $CommittedSha; PlanHash = ('9' * 64); ContentHash = ('8' * 64)
+      Writer = $BindingLost.Writer; Destination = $BindingLost.Destination
+    }
+    $Script:FailSupSave = $true
+    Mock -ModuleName WinGet.Publication Save-DumplingsTaskData {
+      if ($Script:FailSupSave) { $Script:FailSupSave = $false; throw 'Simulated write error during supersession' }
+    }
+    {
+      InModuleScope WinGet.Publication -Parameters @{ Task = $SupTask; Receipt = $NewSettled; Commit = $CommittedSha } {
+        param($Task, $Receipt, $Commit)
+        Save-WinGetPublicationStateAtomically -Task $Task -Receipt $Receipt -VerifiedLiveHeadSha $Commit
+      }
+    } | Should -Throw '*Simulated write error during supersession*'
+    $SupData.PendingPublicationPlans.Contains('old-prep-plan') | Should -BeTrue
+    $SupData.Publications.Contains('old-prep-rec') | Should -BeTrue
+    @($SupData.Publications.Values | Where-Object { $_.SnapshotId -eq 8L }).Count | Should -Be 0
+    # Once save succeeds, both the superseded pending plan AND its unfinished Prepared receipt are removed atomically!
+    InModuleScope WinGet.Publication -Parameters @{ Task = $SupTask; Receipt = $NewSettled; Commit = $CommittedSha } {
+      param($Task, $Receipt, $Commit)
+      Save-WinGetPublicationStateAtomically -Task $Task -Receipt $Receipt -VerifiedLiveHeadSha $Commit
+    }
+    $SupData.Contains('PendingPublicationPlans') | Should -BeFalse
+    $SupData.Publications.Contains('old-prep-rec') | Should -BeFalse
+    @($SupData.Publications.Values | Where-Object { $_.SnapshotId -eq 8L }).Count | Should -Be 1
+  }
+
+  It 'protects superseding UpdatedPullRequest outside cap-3 window, does not over-protect delivered empty-PendingFields Ice rows, blocks stale equality/auto-close on frozen owned PR, and supports empty ManifestPath on merged recovery' {
+    $H = New-AuthorTokenHarness -Author 'spectopo'
+    $H.Publication | Add-Member NoteProperty Descriptor @{ Kind = 'GitHub'; Owner = 'SpecterShell'; Repository = 'winget-pkgs'; Ref = 'master'; ManifestPath = 'manifests' } -Force
+    $Binding = Get-WinGetPublicationBinding -Publication $H.Publication
+    $LiveHead = 'd' * 40
+
+    # 1. P1 #1 + P2 #4: Pending InPlaceUpdate at SnapshotId=1 + superseding UpdatedPullRequest at SnapshotId=2
+    #    + 4 newer settled receipts (SnapshotId=3..6) + delivered Ice row at SnapshotId=3 with empty PendingFields=@() & Values=@{}:
+    #    SnapshotId=2 MUST stay retained (protected by supersession), while SnapshotId=3 MUST be pruned (outside cap 3 and delivered Ice row is settled)!
+    $PruneData = [ordered]@{
+      LastScannedSnapshotId = 6L
+      PendingPublicationPlans = [ordered]@{
+        'old-plan-s1' = [ordered]@{
+          PlanKey = 'old-plan-s1'; SnapshotId = 1L; PackageIdentifier = 'Example.Package'; PackageVersion = '1.0'; SourceVersion = '1.0'
+          TargetBinding = $Binding
+          Actions = @([ordered]@{
+              ActionIndex = 0; Kind = 'InPlaceUpdate'; Shape = 'Add'; TargetVersion = '1.0'; PullRequestNumber = 42
+              Branch = 'example-1.5'; OriginalHeadSha = ('a' * 40); BaseSha = ('a' * 40)
+              ExpectedTitle = 'New package: Example.Package version 1.0'; Deletions = @(); AdditionsBase64 = [ordered]@{ 'manifests/e/Example/Package/1.0/Example.Package.yaml' = 'dGVzdA==' }
+              Status = 'Prepared'; Commit = $null; PlanHash = ('1' * 64); ContentHash = ('1' * 64)
+            })
+        }
+      }
+      PendingMetadata = @(
+        [ordered]@{
+          SnapshotId = 3L; PublicationSnapshotId = 3L; DeliveryStatus = 'Delivered'
+          PendingFields = @(); Values = [ordered]@{}
+          PublicationDelivery = [ordered]@{ 'winget-publication' = [ordered]@{ ReceiptSnapshotId = 3L } }
+        }
+      )
+      Publications = [ordered]@{
+        'rec-s2-super' = [ordered]@{
+          SnapshotId = 2L; Mode = 'PullRequest'; BaseRef = 'master'; Status = 'UpdatedPullRequest'
+          PackageIdentifier = 'Example.Package'; PackageVersion = '1.1'; SourceVersion = '1.1'
+          PullRequestNumber = 42; Branch = 'example-1.5'; Commit = $LiveHead; PlanHash = ('2' * 64); ContentHash = ('2' * 64)
+          Writer = $Binding.Writer; Destination = $Binding.Destination
+        }
+        'rec-s3-old' = [ordered]@{
+          SnapshotId = 3L; Mode = 'PullRequest'; BaseRef = 'master'; Status = 'Submitted'
+          PackageIdentifier = 'Example.Package'; PackageVersion = '1.2'; SourceVersion = '1.2'
+          PullRequestNumber = 103; Branch = 'br-103'; Commit = ('3' * 40); PlanHash = ('3' * 64); ContentHash = ('3' * 64)
+          Writer = $Binding.Writer; Destination = $Binding.Destination
+        }
+        'rec-s4' = [ordered]@{
+          SnapshotId = 4L; Mode = 'PullRequest'; BaseRef = 'master'; Status = 'Submitted'
+          PackageIdentifier = 'Example.Package'; PackageVersion = '1.3'; SourceVersion = '1.3'
+          PullRequestNumber = 104; Branch = 'br-104'; Commit = ('4' * 40); PlanHash = ('4' * 64); ContentHash = ('4' * 64)
+          Writer = $Binding.Writer; Destination = $Binding.Destination
+        }
+        'rec-s5' = [ordered]@{
+          SnapshotId = 5L; Mode = 'PullRequest'; BaseRef = 'master'; Status = 'Submitted'
+          PackageIdentifier = 'Example.Package'; PackageVersion = '1.4'; SourceVersion = '1.4'
+          PullRequestNumber = 105; Branch = 'br-105'; Commit = ('5' * 40); PlanHash = ('5' * 64); ContentHash = ('5' * 64)
+          Writer = $Binding.Writer; Destination = $Binding.Destination
+        }
+        'rec-s6' = [ordered]@{
+          SnapshotId = 6L; Mode = 'PullRequest'; BaseRef = 'master'; Status = 'Submitted'
+          PackageIdentifier = 'Example.Package'; PackageVersion = '1.5'; SourceVersion = '1.5'
+          PullRequestNumber = 106; Branch = 'br-106'; Commit = ('6' * 40); PlanHash = ('6' * 64); ContentHash = ('6' * 64)
+          Writer = $Binding.Writer; Destination = $Binding.Destination
+        }
+      }
+    }
+    $PruneOwner = [pscustomobject]@{ Name = 'Example.Package'; SnapshotId = 6L }
+    $PruneRes = InModuleScope WinGet.Publication -Parameters @{ Data = $PruneData; Owner = $PruneOwner; Binding = $Binding; LiveHead = $LiveHead } {
+      param($Data, $Owner, $Binding, $LiveHead)
+      $null = Invoke-WinGetPublicationReceiptPruning -Data $Data -Owner $Owner -CurrentReceipt $Data['Publications']['rec-s6']
+      $BKey = Get-WinGetPublicationCanonicalBindingKey -Binding $Binding
+      $Found = Find-SupersededWinGetInPlaceReceipt -Data $Data -BindingKey $BKey -Identifier 'Example.Package' -PrNumber 42 -Branch 'example-1.5' -PlanSnapshotId 1L -LiveHeadSha $LiveHead
+      return @{ HasS2 = $Data['Publications'].Contains('rec-s2-super'); HasS3 = $Data['Publications'].Contains('rec-s3-old'); FoundSnap = if ($Found) { [long]$Found['SnapshotId'] } else { 0L } }
+    }
+    $PruneRes.HasS2 | Should -BeTrue -Because 'superseding UpdatedPullRequest receipt for remaining pending InPlaceUpdate plan must be protected outside cap-3 window'
+    $PruneRes.FoundSnap | Should -Be 2L
+    $PruneRes.HasS3 | Should -BeFalse -Because 'delivered Ice row with empty PendingFields and Values must not protect SnapshotId=3 outside cap-3 window'
+
+    # 2. P1 #2: Existing published package + frozen PR view at commit A (matching candidate) + writer branch at commit B + CompareBranchFiles fails:
+    #    MUST NOT settle as ExistingPullRequest against stale commit A AND MUST NOT close PR #42!
+    $StaleShaA = 'a' * 40
+    $LiveShaB = 'b' * 40
+    $HFrozen = New-AuthorTokenHarness -Author 'spectopo'
+    $HFrozen.Repo.Pull.head.sha = $StaleShaA
+    $HFrozen.Repo.Pull.title = 'New version: Example.Package version 2.0'
+    $HFrozen.Repo.Pull.Files = @(@{ filename = 'manifests/e/Example/Package/2.0/Example.Package.yaml'; status = 'added' })
+    $HFrozen.Publication.Config.ExistingPackage = @{ Action = 'UpdatePullRequest'; TrustedAuthors = @('spectopo'); SearchLimit = 30 }
+    $HFrozen.Publication.Config['CloseOldPullRequests'] = $true
+    $PubDocs10 = @{
+      Version   = "PackageIdentifier: Example.Package`nPackageVersion: 1.0`nDefaultLocale: en-US`nManifestType: version`nManifestVersion: 1.12.0`n"
+      Installer = "PackageIdentifier: Example.Package`nPackageVersion: 1.0`nInstallerType: nullsoft`nInstallers:`n- Architecture: x64`n  InstallerUrl: https://example.test/app-1.0.exe`n  InstallerSha256: " + ('A' * 64) + "`nManifestType: installer`nManifestVersion: 1.12.0`n"
+      Locale    = @{ 'en-US' = "PackageIdentifier: Example.Package`nPackageVersion: 1.0`nPackageLocale: en-US`nPublisher: Example`nPackageName: Package`nLicense: MIT`nShortDescription: Example`nManifestType: defaultLocale`nManifestVersion: 1.12.0`n" }
+    }
+    $HFrozen.Publication.Reader | Add-Member ScriptMethod GetVersions { param($Id) @{ Status = 'Found'; Versions = @('1.0'); Provenance = @{ Revision = ('1' * 40) } } } -Force
+    $HFrozen.Publication.Reader | Add-Member ScriptMethod ReadManifests { param($Id, $Ver, $Snap) @{ Status = 'Found'; Documents = $PubDocs10; Provenance = @{ Revision = ('1' * 40) } } }.GetNewClosure() -Force
+    $HFrozen.Publication.Writer | Add-Member ScriptMethod GetHead { param($Ref) @{ Sha = $LiveShaB; TreeSha = ('3' * 40) } }.GetNewClosure() -Force
+    $HFrozen.Publication.PullRequest | Add-Member ScriptMethod CompareBranchFiles { param($Base, $Owner, $Branch) throw 'Simulated compare transient failure' } -Force
+    $Script:FrozenClosedPrs = [Collections.Generic.List[int]]::new()
+    $HFrozen.Publication.PullRequest | Add-Member ScriptMethod ClosePullRequest { param($Num) $Script:FrozenClosedPrs.Add([int]$Num); @{ number = $Num; state = 'closed' } } -Force
+    $HFrozen.Publication.PullRequest | Add-Member ScriptMethod ReadPullRequestManifests {
+      param($Num, $PkgId, $Ver)
+      @{
+        Status     = 'Found'
+        Documents  = @{ Version = "PackageIdentifier: Example.Package`nPackageVersion: '2.0'`n"; Installer = ''; Locale = @{} }
+        Provenance = @{ Revision = $StaleShaA; HeadSha = $StaleShaA; HeadRepositoryId = 200; HeadRef = 'example-1.5'; BaseRepositoryId = 100; BaseRef = 'master'; BaseSha = ('a' * 40); ManifestPath = 'manifests' }
+      }
+    }.GetNewClosure() -Force
+    $HFrozen.Task.CurrentState = [ordered]@{
+      Version   = '2.0'
+      Installer = @([ordered]@{ Architecture = 'x64'; InstallerUrl = 'https://example.test/app-2.0.exe'; InstallerSha256 = ('C' * 64) })
+    }
+    $FrozenDry = Invoke-WinGetManifestPublication -Publication $HFrozen.Publication -Task $HFrozen.Task -SkipInstallerAnalysis -Dry
+    $FrozenDry.Status | Should -BeExactly 'Planned' -Because 'diverged writer branch must prevent stale ExistingPullRequest equality settlement'
+    $Script:FrozenClosedPrs.Count | Should -Be 0 -Because 'diverged writer branch must not mark frozen owned PR eligible for automatic closure'
+
+    # 3. P1 #3: Advanced-head merged BranchAction recovery succeeds with empty ManifestPath = '' (root-level manifest repository)!
+    $EmptyRootAdd = [ordered]@{ 'a/Argente/Utilities/3.1.1.8/Argente.Utilities.yaml' = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("PackageIdentifier: Argente.Utilities`n")) }
+    $HEmpty = New-AuthorTokenHarness -Author 'spectopo'
+    $HEmpty.Publication.Writer | Add-Member ScriptMethod GetIdentity { @{ Kind = 'GitHub'; RepositoryId = 200; Owner = 'SpecterShell'; Repository = 'winget-pkgs'; Ref = 'master'; ManifestPath = '' } } -Force
+    $HEmpty.Publication.PullRequest | Add-Member ScriptMethod GetIdentity { @{ Kind = 'GitHub'; RepositoryId = 100; Owner = 'upstream'; Repository = 'winget-pkgs'; Ref = 'master'; ManifestPath = '' } } -Force
+    $HEmpty.Publication | Add-Member NoteProperty Descriptor @{ Kind = 'GitHub'; Owner = 'SpecterShell'; Repository = 'winget-pkgs'; Ref = 'master'; ManifestPath = '' } -Force
+    $EmptyBinding = Get-WinGetPublicationBinding -Publication $HEmpty.Publication
+    $MergedEmptyPr = [pscustomobject]@{
+      number = 510766; html_url = 'https://github.com/microsoft/winget-pkgs/pull/510766'; state = 'closed'; merged = $true; merged_at = '2026-12-19T05:00:00Z'
+      head = [pscustomobject]@{ ref = 'dumplings/empty-root'; sha = ('4' * 40); repo = [pscustomobject]@{ id = 200 } }
+      base = [pscustomobject]@{ ref = 'master'; repo = [pscustomobject]@{ id = 100 } }
+    }
+    $HEmpty.Publication.Writer | Add-Member ScriptMethod GetPlanCommit { param($Ref, $Changes) throw 'Branch changed after fixup commit' } -Force
+    $HEmpty.Publication.PullRequest | Add-Member ScriptMethod FindPullRequests { param($O, $B, $Base) @($MergedEmptyPr) }.GetNewClosure() -Force
+    $HEmpty.Publication.PullRequest | Add-Member ScriptMethod GetHead { param($Ref) @{ Sha = ('a' * 40); TreeSha = ('b' * 40) } } -Force
+    $HEmpty.Publication.PullRequest | Add-Member ScriptMethod ReadVersionFiles {
+      param($Pkg, $Ver, $Rev)
+      @(
+        'a/Argente/Utilities/3.1.1.8/Argente.Utilities.yaml'
+        'a/Argente/Utilities/3.1.1.8/Argente.Utilities.installer.yaml'
+        'a/Argente/Utilities/3.1.1.8/Argente.Utilities.locale.en-US.yaml'
+      )
+    } -Force
+    $Script:SavedData = [ordered]@{
+      PendingPublicationPlans = [ordered]@{
+        'empty-root-plan' = [ordered]@{
+          PlanKey = 'empty-root-plan'; SnapshotId = 2; ReferenceIdentifier = 'Argente.Utilities'; PackageIdentifier = 'Argente.Utilities'
+          PackageVersion = '3.1.1.8'; SourceVersion = '3.1.1.8'; TargetBinding = $EmptyBinding
+          Actions = @([ordered]@{
+              ActionIndex = 0; Kind = 'BranchAction'; Shape = 'Add'; TargetVersion = '3.1.1.8'; RemoveVersion = ''
+              Branch = 'dumplings/empty-root'; BaseSha = ('f' * 40); Message = 'New version: Argente.Utilities version 3.1.1.8'
+              AdditionsBase64 = $EmptyRootAdd; Deletions = @(); ContentHash = ('1' * 64); PlanHash = ('5' * 64)
+              Status = 'AwaitingPullRequest'; Commit = ('8' * 40)
+            })
+        }
+      }
+    }
+    Mock -ModuleName WinGet.Publication Get-DumplingsTaskData { $Script:SavedData }
+    Mock -ModuleName WinGet.Publication Save-DumplingsTaskData { }
+    $HEmpty.Task | Add-Member NoteProperty Services @{ publish = @($HEmpty.Publication) } -Force
+    $HEmpty.Task | Add-Member NoteProperty PublicationResults ([Collections.Generic.List[object]]::new()) -Force
+    Resume-DumplingsTaskPublicationPlan -Context $HEmpty.Task
+    $Script:SavedData.Contains('PendingPublicationPlans') | Should -BeFalse
+    $HEmpty.Task.PublicationResults.Count | Should -Be 1
+    $HEmpty.Task.PublicationResults[0].Status | Should -BeExactly 'AlreadyPublished'
+    $HEmpty.Task.PublicationResults[0].Commit | Should -BeExactly ('4' * 40)
+
+    # 4. R2 P1: Pending BranchAction resume fails closed when an owned open self PR view lags behind its live writer branch (cannot verify non-conflict)!
+    $HResFrozen = New-AuthorTokenHarness -Author 'spectopo'
+    $HResFrozen.Repo.Pull.head.sha = $StaleShaA
+    $HResFrozen.Repo.Pull.Files = @(@{ filename = 'manifests/e/Example/Package/1.5/Example.Package.yaml'; status = 'added' })
+    $HResFrozen.Publication | Add-Member NoteProperty Descriptor @{ Kind = 'GitHub'; Owner = 'SpecterShell'; Repository = 'winget-pkgs'; Ref = 'master'; ManifestPath = 'manifests' } -Force
+    $ResFrozenBinding = Get-WinGetPublicationBinding -Publication $HResFrozen.Publication
+    $HResFrozen.Publication.Writer | Add-Member ScriptMethod GetHead { param($Ref) @{ Sha = $LiveShaB; TreeSha = ('3' * 40) } }.GetNewClosure() -Force
+    $HResFrozen.Publication.Writer | Add-Member ScriptMethod GetPlanCommit { param($Ref, $Ch) throw 'not yet committed' } -Force
+    $HResFrozen.Publication.PullRequest | Add-Member ScriptMethod FindPullRequests { param($O, $B, $Base) @() } -Force
+    $Script:ResFrozenOpens = 0
+    $HResFrozen.Publication.PullRequest | Add-Member ScriptMethod OpenPullRequest { param($Plan) $Script:ResFrozenOpens++; @{ number = 999; state = 'open'; merged = $false } } -Force
+    $Script:SavedData = [ordered]@{
+      PendingPublicationPlans = [ordered]@{
+        'branch-frozen-self' = [ordered]@{
+          PlanKey = 'branch-frozen-self'; SnapshotId = 3; ReferenceIdentifier = 'Example.Package'; PackageIdentifier = 'Example.Package'
+          PackageVersion = '2.0'; SourceVersion = '2.0'; TargetBinding = $ResFrozenBinding
+          Actions = @([ordered]@{
+              ActionIndex = 0; Kind = 'BranchAction'; Shape = 'Add'; TargetVersion = '2.0'; RemoveVersion = ''
+              Branch = 'dumplings/example-2.0'; BaseSha = ('f' * 40); Message = 'New version: Example.Package version 2.0'
+              AdditionsBase64 = [ordered]@{ 'manifests/e/Example/Package/2.0/Example.Package.yaml' = 'dGVzdA==' }
+              Deletions = @(); ContentHash = ('1' * 64); PlanHash = ('2' * 64); Status = 'Prepared'; Commit = $null
+            })
+        }
+      }
+    }
+    $Script:ResFrozenLogs = [Collections.Generic.List[string]]::new()
+    Mock -ModuleName WinGet.Publication Get-DumplingsTaskData { $Script:SavedData }
+    Mock -ModuleName WinGet.Publication Save-DumplingsTaskData { }
+    Mock -ModuleName WinGet.Publication New-DumplingsTaskLogger {
+      param($Context)
+      $ListRef = $Script:ResFrozenLogs
+      return { param($Msg, $Level) $ListRef.Add([string]$Msg) }.GetNewClosure()
+    }
+    $HResFrozen.Task | Add-Member NoteProperty Services @{ publish = @($HResFrozen.Publication) } -Force
+    $HResFrozen.Task | Add-Member NoteProperty PublicationResults ([Collections.Generic.List[object]]::new()) -Force
+    Resume-DumplingsTaskPublicationPlan -Context $HResFrozen.Task
+    $Script:ResFrozenOpens | Should -Be 0 -Because 'pending BranchAction recovery must not open a PR when an owned self PR view lags behind its live writer branch'
+    $Script:SavedData.PendingPublicationPlans.Contains('branch-frozen-self') | Should -BeTrue
+    ($Script:ResFrozenLogs -join "`n") | Should -Match 'lags behind live writer branch.*cannot verify conflicts'
+  }
 }
