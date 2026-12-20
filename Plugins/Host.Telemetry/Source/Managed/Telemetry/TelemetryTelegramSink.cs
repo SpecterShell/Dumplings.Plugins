@@ -105,6 +105,7 @@ namespace Dumplings.Host
         private const string LimiterOwnerId = "Host.Telemetry";
 
         private readonly object _sync = new object();
+        private readonly string _cleanToken;
         private readonly string _chatId;
         private readonly Uri _sendMessageUri;
         private readonly Uri _editMessageTextUri;
@@ -129,6 +130,7 @@ namespace Dumplings.Host
         private int _updateCount;
         private int _errorCount;
         private int _skippedCount;
+        private string _lastError;
 
         public TelemetryTelegramSink(
             string botToken,
@@ -158,9 +160,21 @@ namespace Dumplings.Host
             _clock = clock ?? new SystemTelemetryClock();
 
             Uri baseUri = apiBaseUri ?? new Uri("https://api.telegram.org/");
+            if (!baseUri.IsAbsoluteUri ||
+                (!string.Equals(baseUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) &&
+                 !string.Equals(baseUri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)) ||
+                !string.IsNullOrEmpty(baseUri.Query) ||
+                !string.IsNullOrEmpty(baseUri.Fragment))
+            {
+                throw new ArgumentException("API base URI must be an absolute HTTP or HTTPS URI without query or fragment.", nameof(apiBaseUri));
+            }
             string cleanToken = botToken.Trim();
-            _sendMessageUri = new Uri(baseUri, "bot" + cleanToken + "/sendMessage");
-            _editMessageTextUri = new Uri(baseUri, "bot" + cleanToken + "/editMessageText");
+            _cleanToken = cleanToken;
+            // Telegram tokens contain ':' (e.g. "123456:ABC..."). Do NOT use new Uri(baseUri, "bot" + token + "/..."),
+            // because RFC 3986 parses "bot123456:" as a custom URI scheme instead of a relative path segment.
+            string normalizedBase = baseUri.AbsoluteUri.TrimEnd('/');
+            _sendMessageUri = new Uri(normalizedBase + "/bot" + cleanToken + "/sendMessage", UriKind.Absolute);
+            _editMessageTextUri = new Uri(normalizedBase + "/bot" + cleanToken + "/editMessageText", UriKind.Absolute);
 
             _httpClient = httpHandler != null
                 ? new HttpClient(httpHandler, disposeHandler: false)
@@ -178,6 +192,7 @@ namespace Dumplings.Host
         public int UpdateCount { get { lock (_sync) return _updateCount; } }
         public int ErrorCount { get { lock (_sync) return _errorCount; } }
         public int SkippedCount { get { lock (_sync) return _skippedCount; } }
+        public string LastError { get { lock (_sync) return _lastError; } }
         public bool IsDisabled { get { lock (_sync) return _disabled; } }
         public long MessageId { get { lock (_sync) return _messageId; } }
         public bool HasRateLimiterBinding { get { lock (_sync) return _rateLimiterBinding != null; } }
@@ -596,6 +611,7 @@ namespace Dumplings.Host
             string responseBody = null;
             int statusCode = 0;
             bool transportFailed = false;
+            string transportErrorSummary = null;
 
             using (var timeoutCts = new CancellationTokenSource(timeoutMs))
             using (var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(_shutdownCts.Token, timeoutCts.Token))
@@ -610,9 +626,10 @@ namespace Dumplings.Host
                         ? response.Content.ReadAsStringAsync(linkedCts.Token).GetAwaiter().GetResult()
                         : string.Empty;
                 }
-                catch
+                catch (Exception ex)
                 {
                     transportFailed = true;
+                    transportErrorSummary = SanitizeErrorSummary(ex.GetType().Name + ": " + ex.Message);
                 }
             }
 
@@ -620,7 +637,7 @@ namespace Dumplings.Host
             {
                 if (transportFailed || response == null)
                 {
-                    HandleTransientOrCreateFailure(isCreate, isConfirmedTelegram429: false, retryAfterSec: null);
+                    HandleTransientOrCreateFailure(isCreate, isConfirmedTelegram429: false, retryAfterSec: null, errorSummary: transportErrorSummary ?? "Transport failure");
                     return;
                 }
 
@@ -642,6 +659,7 @@ namespace Dumplings.Host
                             lock (_sync)
                             {
                                 _errorCount++;
+                                _lastError = "sendMessage response missing valid message_id";
                                 _disabled = true;
                             }
                             return;
@@ -678,6 +696,11 @@ namespace Dumplings.Host
                     return;
                 }
 
+                string httpErrorSummary = SanitizeErrorSummary(
+                    string.IsNullOrEmpty(description)
+                        ? string.Format(CultureInfo.InvariantCulture, "HTTP {0}", effectiveErrorCode)
+                        : string.Format(CultureInfo.InvariantCulture, "HTTP {0}: {1}", effectiveErrorCode, description));
+
                 double? headerRetryAfterSec = TryParseRetryAfterHeader(response, _clock.UtcNow);
                 double? effectiveRetryAfterSec = bodyRetryAfterSec ?? headerRetryAfterSec;
                 bool isConfirmed429 = isStructuredJson && !jsonOk && hasErrorCode && jsonErrorCode == 429;
@@ -688,7 +711,7 @@ namespace Dumplings.Host
                         ? Math.Ceiling(effectiveRetryAfterSec.Value)
                         : 15.0;
                     cooldownToPublishSec = delaySec;
-                    HandleTransientOrCreateFailure(isCreate, isConfirmedTelegram429: isConfirmed429, retryAfterSec: delaySec);
+                    HandleTransientOrCreateFailure(isCreate, isConfirmedTelegram429: isConfirmed429, retryAfterSec: delaySec, errorSummary: httpErrorSummary);
                     return;
                 }
 
@@ -702,12 +725,13 @@ namespace Dumplings.Host
                     lock (_sync)
                     {
                         _errorCount++;
+                        _lastError = httpErrorSummary;
                         _disabled = true;
                     }
                     return;
                 }
 
-                HandleTransientOrCreateFailure(isCreate, isConfirmedTelegram429: false, retryAfterSec: cooldownToPublishSec);
+                HandleTransientOrCreateFailure(isCreate, isConfirmedTelegram429: false, retryAfterSec: cooldownToPublishSec, errorSummary: httpErrorSummary);
             }
             finally
             {
@@ -718,12 +742,39 @@ namespace Dumplings.Host
             }
         }
 
-        private void HandleTransientOrCreateFailure(bool isCreate, bool isConfirmedTelegram429, double? retryAfterSec)
+        private string SanitizeErrorSummary(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                return string.Empty;
+            }
+            string s = raw.Replace('\r', ' ').Replace('\n', ' ').Trim();
+            if (!string.IsNullOrEmpty(_cleanToken))
+            {
+                s = s.Replace(_cleanToken, "<redacted>", StringComparison.Ordinal);
+                string escaped = Uri.EscapeDataString(_cleanToken);
+                if (!string.Equals(escaped, _cleanToken, StringComparison.Ordinal))
+                {
+                    s = s.Replace(escaped, "<redacted>", StringComparison.OrdinalIgnoreCase);
+                }
+            }
+            if (s.Length > 200)
+            {
+                s = s.Substring(0, 200);
+            }
+            return s;
+        }
+
+        private void HandleTransientOrCreateFailure(bool isCreate, bool isConfirmedTelegram429, double? retryAfterSec, string errorSummary)
         {
             long nowMs = _clock.MonotonicMilliseconds;
             lock (_sync)
             {
                 _errorCount++;
+                if (!string.IsNullOrEmpty(errorSummary))
+                {
+                    _lastError = errorSummary;
+                }
                 if (isCreate && !isConfirmedTelegram429)
                 {
                     // At-most-once create guarantee: never send a second sendMessage after an ambiguous or non-429 result.

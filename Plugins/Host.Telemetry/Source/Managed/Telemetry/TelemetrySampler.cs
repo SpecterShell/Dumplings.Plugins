@@ -80,6 +80,7 @@ namespace Dumplings.Host
         public int SlowTaskHeartbeatCount { get; set; }
         public int TelegramUpdateCount { get; set; }
         public int TelegramErrorCount { get; set; }
+        public string TelegramLastError { get; set; }
         public TelemetrySample Baseline { get; set; }
         public TelemetrySample Final { get; set; }
         public Dictionary<string, long> Peaks { get; set; }
@@ -590,6 +591,7 @@ namespace Dumplings.Host
                     SlowTaskHeartbeatCount = _slowTaskHeartbeatCount,
                     TelegramUpdateCount = _telegramSink != null ? _telegramSink.UpdateCount : 0,
                     TelegramErrorCount = _telegramSink != null ? _telegramSink.ErrorCount : 0,
+                    TelegramLastError = _telegramSink != null ? _telegramSink.LastError : null,
                     Baseline = baseline,
                     Final = finalSample,
                     Peaks = new Dictionary<string, long>(StringComparer.Ordinal)

@@ -180,6 +180,7 @@ $TelegramSinkSourcePath = Join-Path $PSScriptRoot 'Source/Managed/Telemetry/Tele
           SlowTaskHeartbeatCount  = $Snap.SlowTaskHeartbeatCount
           TelegramUpdateCount     = $Snap.TelegramUpdateCount
           TelegramErrorCount      = $Snap.TelegramErrorCount
+          TelegramLastError       = $Snap.TelegramLastError
         }
         $Result['Baseline'] = $Snap.Baseline
         $Result['Final'] = $Snap.Final

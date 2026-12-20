@@ -430,7 +430,10 @@ namespace Dumplings.TestSupport
     public sealed class FakeTelegramCall
     {
         public string Method { get; set; }
+        public string Scheme { get; set; }
+        public string Host { get; set; }
         public string Path { get; set; }
+        public string AbsoluteUri { get; set; }
         public string Body { get; set; }
         public bool WasCancelled { get; set; }
     }
@@ -490,10 +493,20 @@ namespace Dumplings.TestSupport
 
         protected override HttpResponseMessage Send(HttpRequestMessage request, CancellationToken cancellationToken)
         {
+            // Mirror SocketsHttpHandler: reject non-HTTP(S) schemes or missing host so RFC 3986 relative-URI bugs fail loudly
+            if (request.RequestUri == null ||
+                !request.RequestUri.IsAbsoluteUri ||
+                (!string.Equals(request.RequestUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) &&
+                 !string.Equals(request.RequestUri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)) ||
+                string.IsNullOrEmpty(request.RequestUri.Host))
+            {
+                throw new NotSupportedException("Unsupported URI scheme or missing host: " + (request.RequestUri != null ? request.RequestUri.OriginalString : "<null>"));
+            }
+
             string body = request.Content != null
                 ? request.Content.ReadAsStringAsync(CancellationToken.None).GetAwaiter().GetResult()
                 : string.Empty;
-            string path = request.RequestUri != null ? request.RequestUri.AbsolutePath : string.Empty;
+            string path = request.RequestUri.AbsolutePath;
             string method = path.EndsWith("/sendMessage", StringComparison.OrdinalIgnoreCase)
                 ? "sendMessage"
                 : (path.EndsWith("/editMessageText", StringComparison.OrdinalIgnoreCase) ? "editMessageText" : path);
@@ -519,7 +532,10 @@ namespace Dumplings.TestSupport
                 _calls.Add(new FakeTelegramCall
                 {
                     Method = method,
+                    Scheme = request.RequestUri.Scheme,
+                    Host = request.RequestUri.Host,
                     Path = path,
+                    AbsoluteUri = request.RequestUri.AbsoluteUri,
                     Body = body,
                     WasCancelled = cancelled
                 });
@@ -638,8 +654,15 @@ namespace Dumplings.TestSupport
       $Calls = $Handler.GetCalls()
       $Calls.Count | Should -Be 3
       $Calls[0].Method | Should -BeExactly 'sendMessage'
+      $Calls[0].Scheme | Should -BeExactly 'https'
+      $Calls[0].Host | Should -BeExactly 'telegram.test'
+      $Calls[0].Path | Should -BeExactly "/bot${SecretToken}/sendMessage"
       $Calls[1].Method | Should -BeExactly 'editMessageText'
+      $Calls[1].Scheme | Should -BeExactly 'https'
+      $Calls[1].Host | Should -BeExactly 'telegram.test'
+      $Calls[1].Path | Should -BeExactly "/bot${SecretToken}/editMessageText"
       $Calls[2].Method | Should -BeExactly 'editMessageText'
+      $Calls[2].Path | Should -BeExactly "/bot${SecretToken}/editMessageText"
 
       $Body0 = $Calls[0].Body | ConvertFrom-Json -AsHashtable
       $Body0.chat_id | Should -BeExactly '-100999'
@@ -693,11 +716,85 @@ namespace Dumplings.TestSupport
       $Calls = $Handler.GetCalls()
       $Calls.Count | Should -Be 1
       $Calls[0].Method | Should -BeExactly 'sendMessage'
+      $Calls[0].Scheme | Should -BeExactly 'https'
+      $Calls[0].Host | Should -BeExactly 'telegram.test'
       $Sink.MessageId | Should -Be 0
       $Sink.ErrorCount | Should -Be 1
+      $Sink.LastError | Should -Match 'HttpRequestException'
+      $Sink.LastError | Should -Not -Match '111:TOKEN'
     } finally {
       $Sink.Dispose()
       $Handler.Dispose()
+    }
+  }
+
+  It 'builds valid HTTPS absolute URIs for colon-containing bot tokens with default and path-prefixed apiBaseUri' {
+    $TokenWithColon = '7890123456:AAH-example_Token_With_Colon-99'
+
+    # Default apiBaseUri ($null -> https://api.telegram.org/)
+    $DefaultHandler = [Dumplings.TestSupport.FakeTelemetryTelegramHandler]::new()
+    $DefaultHandler.EnqueueResponse(200, '{"ok":true,"result":{"message_id":301}}')
+    $DefaultHandler.EnqueueResponse(200, '{"ok":true,"result":{"message_id":301}}')
+    $DefaultSink = [Dumplings.Host.TelemetryTelegramSink]::new($TokenWithColon, '-100777', 5000, $false, $DefaultHandler, $null, $null)
+    try {
+      $DefaultSink.Submit('<b>default base create</b>')
+      $DefaultHandler.WaitForCallCount(1, 3000) | Should -BeTrue
+      $DefaultSink.CompleteAndFlush('<b>default base edit</b>', 2000)
+      $DefaultHandler.WaitForCallCount(2, 3000) | Should -BeTrue
+      $DC = $DefaultHandler.GetCalls()
+      $DC[0].Scheme | Should -BeExactly 'https'
+      $DC[0].Host | Should -BeExactly 'api.telegram.org'
+      $DC[0].AbsoluteUri | Should -BeExactly "https://api.telegram.org/bot${TokenWithColon}/sendMessage"
+      $DC[1].Scheme | Should -BeExactly 'https'
+      $DC[1].Host | Should -BeExactly 'api.telegram.org'
+      $DC[1].AbsoluteUri | Should -BeExactly "https://api.telegram.org/bot${TokenWithColon}/editMessageText"
+    } finally {
+      $DefaultSink.Dispose()
+      $DefaultHandler.Dispose()
+    }
+
+    # Path-prefixed custom apiBaseUri (with trailing slash)
+    $PrefixHandler = [Dumplings.TestSupport.FakeTelemetryTelegramHandler]::new()
+    $PrefixHandler.EnqueueResponse(200, '{"ok":true,"result":{"message_id":302}}')
+    $PrefixSink = [Dumplings.Host.TelemetryTelegramSink]::new($TokenWithColon, '-100777', 5000, $false, $PrefixHandler, $null, [Uri]'https://proxy.example.test/tg-api/')
+    try {
+      $PrefixSink.Submit('<b>prefixed base create</b>')
+      $PrefixHandler.WaitForCallCount(1, 3000) | Should -BeTrue
+      $PC = $PrefixHandler.GetCalls()
+      $PC[0].Scheme | Should -BeExactly 'https'
+      $PC[0].Host | Should -BeExactly 'proxy.example.test'
+      $PC[0].AbsoluteUri | Should -BeExactly "https://proxy.example.test/tg-api/bot${TokenWithColon}/sendMessage"
+    } finally {
+      $PrefixSink.Dispose()
+      $PrefixHandler.Dispose()
+    }
+
+    # Reject custom apiBaseUri containing query or fragment
+    { [Dumplings.Host.TelemetryTelegramSink]::new($TokenWithColon, '-100777', 5000, $false, $null, $null, [Uri]'https://proxy.example.test/tg/?a=1') } | Should -Throw
+    { [Dumplings.Host.TelemetryTelegramSink]::new($TokenWithColon, '-100777', 5000, $false, $null, $null, [Uri]'https://proxy.example.test/tg/#frag') } | Should -Throw
+
+    # LastError redacts both literal and URL-escaped (lowercase %3a) token variants and caps single-line length at 200
+    $RedactHandler = [Dumplings.TestSupport.FakeTelemetryTelegramHandler]::new()
+    $LowerEscaped = ([Uri]::EscapeDataString($TokenWithColon)).Replace('%3A', '%3a')
+    $LongPad = 'x' * 220
+    $LeakyDesc = "Gateway failed for /bot${TokenWithColon}/sendMessage`nand /bot${LowerEscaped}/sendMessage ${LongPad}"
+    $LeakyBody = @{ ok = $false; error_code = 502; description = $LeakyDesc } | ConvertTo-Json -Compress
+    $RedactHandler.EnqueueResponse(502, $LeakyBody)
+    $RedactSink = [Dumplings.Host.TelemetryTelegramSink]::new($TokenWithColon, '-100777', 5000, $false, $RedactHandler, $null, [Uri]'https://telegram.test/')
+    try {
+      $RedactSink.Submit('<b>redact test</b>')
+      $RedactHandler.WaitForCallCount(1, 3000) | Should -BeTrue
+      $RSw = [Diagnostics.Stopwatch]::StartNew()
+      while (-not $RedactSink.IsDisabled -and $RSw.ElapsedMilliseconds -lt 2000) { Start-Sleep -Milliseconds 10 }
+      $RedactSink.LastError | Should -Not -BeNullOrEmpty
+      $RedactSink.LastError | Should -Not -Match ([regex]::Escape($TokenWithColon))
+      $RedactSink.LastError | Should -Not -Match ([regex]::Escape($LowerEscaped))
+      $RedactSink.LastError | Should -Match '<redacted>'
+      $RedactSink.LastError | Should -Not -Match '[\r\n]'
+      $RedactSink.LastError.Length | Should -BeLessOrEqual 200
+    } finally {
+      $RedactSink.Dispose()
+      $RedactHandler.Dispose()
     }
   }
 
