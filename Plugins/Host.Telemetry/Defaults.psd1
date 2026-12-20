@@ -12,4 +12,9 @@
   TopSlowTasksCount            = 20
   SlowTaskHeartbeatThresholdMs = 30000
   SlowTaskHeartbeatIntervalMs  = 30000
+  TelegramHeartbeat            = $false
+  TelegramHeartbeatIntervalMs  = 60000
+  TelegramHighMemoryIntervalMs = 30000
+  TelegramRequestTimeoutMs     = 10000
+  TelegramShutdownTimeoutMs    = 5000
 }

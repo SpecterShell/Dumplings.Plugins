@@ -23,6 +23,11 @@ Settings live in `Defaults.psd1` and are validated by `Config.schema.json`:
 - `TopSlowTasksCount`: maximum number of slowest completed tasks recorded in `performance.json` (`0`–`200`, default `20`; set to `0` to omit task names).
 - `SlowTaskHeartbeatThresholdMs`: elapsed milliseconds before a long-running task emits `[DumplingsWokN][TaskName] [Heartbeat] Still running (<elapsed>s)` when `ConsoleHeartbeat` is enabled (`0`–`3600000`, default `30000`; `0` disables).
 - `SlowTaskHeartbeatIntervalMs`: interval in milliseconds between repeated slow-task `[Heartbeat]` lines for the same running task (`100`–`3600000`, default `30000`).
+- `TelegramHeartbeat`: stream a single live-updating Telegram telemetry message when `EnableMessage` is active, `TG_BOT_TOKEN`/`TG_CHAT_ID` are set, and `Messaging.Telegram` binds the shared rate limiter on `runner:starting` (default `false`; enabled in `Presets/core.yaml`).
+- `TelegramHeartbeatIntervalMs`: minimum interval in milliseconds between routine in-place Telegram message edits (`1000`–`3600000`, default `60000`).
+- `TelegramHighMemoryIntervalMs`: minimum interval in milliseconds between Telegram edits while memory load is at or above `MemoryWarningPercent` (`1000`–`3600000`, default `30000`).
+- `TelegramRequestTimeoutMs`: per-request HTTP timeout in milliseconds for Telegram telemetry requests (`1000`–`60000`, default `10000`).
+- `TelegramShutdownTimeoutMs`: unified shutdown deadline in milliseconds for flushing the final Telegram edit during `host:stopping` (`100`–`30000`, default `5000`).
 
 ## License
 

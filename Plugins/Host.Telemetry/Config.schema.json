@@ -66,6 +66,34 @@
       "minimum": 100,
       "maximum": 3600000,
       "description": "Minimum interval in milliseconds between repeated slow-task [Heartbeat] lines for the same running task."
+    },
+    "TelegramHeartbeat": {
+      "type": "boolean",
+      "description": "Stream a single live-updating telemetry message to Telegram when EnableMessage is enabled and TG_BOT_TOKEN/TG_CHAT_ID are present."
+    },
+    "TelegramHeartbeatIntervalMs": {
+      "type": "integer",
+      "minimum": 1000,
+      "maximum": 3600000,
+      "description": "Minimum interval in milliseconds between routine in-place Telegram telemetry message edits."
+    },
+    "TelegramHighMemoryIntervalMs": {
+      "type": "integer",
+      "minimum": 1000,
+      "maximum": 3600000,
+      "description": "Minimum interval in milliseconds between Telegram telemetry edits while memory load is at or above MemoryWarningPercent."
+    },
+    "TelegramRequestTimeoutMs": {
+      "type": "integer",
+      "minimum": 1000,
+      "maximum": 60000,
+      "description": "Per-request HTTP timeout in milliseconds for Telegram telemetry sendMessage/editMessageText calls."
+    },
+    "TelegramShutdownTimeoutMs": {
+      "type": "integer",
+      "minimum": 100,
+      "maximum": 30000,
+      "description": "Unified shutdown deadline in milliseconds to flush the final Telegram telemetry edit on host:stopping."
     }
   }
 }

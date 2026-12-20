@@ -78,6 +78,8 @@ namespace Dumplings.Host
         public bool Truncated { get; set; }
         public int HighMemoryAlertCount { get; set; }
         public int SlowTaskHeartbeatCount { get; set; }
+        public int TelegramUpdateCount { get; set; }
+        public int TelegramErrorCount { get; set; }
         public TelemetrySample Baseline { get; set; }
         public TelemetrySample Final { get; set; }
         public Dictionary<string, long> Peaks { get; set; }
@@ -104,6 +106,8 @@ namespace Dumplings.Host
         private readonly string _diskMonitorPath;
         private readonly int _slowTaskHeartbeatThresholdMs;
         private readonly int _slowTaskHeartbeatIntervalMs;
+        private readonly int _telegramHeartbeatIntervalMs;
+        private readonly int _telegramHighMemoryIntervalMs;
         private readonly int _currentPid = Environment.ProcessId;
         private readonly List<TelemetrySample> _samples;
         private readonly Dictionary<string, ActiveTaskState> _activeTasks = new Dictionary<string, ActiveTaskState>(StringComparer.Ordinal);
@@ -114,12 +118,21 @@ namespace Dumplings.Host
         private DateTimeOffset? _stoppedUtc;
         private Timer _timer;
         private StreamWriter _samplesWriter;
+        private TelemetryTelegramSink _telegramSink;
+        private string _telegramRunLabel = string.Empty;
+        private string _telegramRunUrl = string.Empty;
         private string _phase = "init";
+        private string _stopReason = string.Empty;
         private bool _disposed;
         private int _totalSamples;
         private bool _truncated;
         private int _highMemoryAlertCount;
         private int _slowTaskHeartbeatCount;
+        private int _totalTaskCount;
+        private System.Collections.ICollection _taskPlanCollection;
+        private int _completedTaskCount;
+        private int _failedTaskCount;
+        private long _lastTaskCompletedTimestamp;
         private TelemetrySample _baseline;
         private TelemetrySample _final;
         private long _lastCpuWallMs;
@@ -127,6 +140,7 @@ namespace Dumplings.Host
         private bool _hasCpuPrev;
         private long _lastHeartbeatMs;
         private long _lastHighMemAlertMs = -10000;
+        private long _lastTelegramEmitMs = long.MinValue;
         private long _peakWorkingSet;
         private long _peakPrivateMemory;
         private long _peakProcessWorkingSet;
@@ -155,7 +169,9 @@ namespace Dumplings.Host
             int topSlowTasksCount = 20,
             string diskMonitorPath = null,
             int slowTaskHeartbeatThresholdMs = 30000,
-            int slowTaskHeartbeatIntervalMs = 30000)
+            int slowTaskHeartbeatIntervalMs = 30000,
+            int telegramHeartbeatIntervalMs = 60000,
+            int telegramHighMemoryIntervalMs = 30000)
         {
             if (sampleIntervalMs < 100 || sampleIntervalMs > 300000)
             {
@@ -185,6 +201,14 @@ namespace Dumplings.Host
             {
                 throw new ArgumentOutOfRangeException(nameof(slowTaskHeartbeatIntervalMs));
             }
+            if (telegramHeartbeatIntervalMs < 1000 || telegramHeartbeatIntervalMs > 3600000)
+            {
+                throw new ArgumentOutOfRangeException(nameof(telegramHeartbeatIntervalMs));
+            }
+            if (telegramHighMemoryIntervalMs < 1000 || telegramHighMemoryIntervalMs > 3600000)
+            {
+                throw new ArgumentOutOfRangeException(nameof(telegramHighMemoryIntervalMs));
+            }
 
             _sampleIntervalMs = sampleIntervalMs;
             _maxSamples = maxSamples;
@@ -195,9 +219,133 @@ namespace Dumplings.Host
             _diskMonitorPath = string.IsNullOrWhiteSpace(diskMonitorPath) ? Path.GetTempPath() : diskMonitorPath.Trim();
             _slowTaskHeartbeatThresholdMs = slowTaskHeartbeatThresholdMs;
             _slowTaskHeartbeatIntervalMs = slowTaskHeartbeatIntervalMs;
+            _telegramHeartbeatIntervalMs = telegramHeartbeatIntervalMs;
+            _telegramHighMemoryIntervalMs = telegramHighMemoryIntervalMs;
             _samples = new List<TelemetrySample>(Math.Min(maxSamples, 256));
             _startedUtc = DateTimeOffset.UtcNow;
             _stopwatch.Start();
+        }
+
+        public void AttachTelegramSink(TelemetryTelegramSink sink, string runLabel = null, string runUrl = null)
+        {
+            lock (_sync)
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+                _telegramSink = sink;
+                _telegramRunLabel = runLabel ?? string.Empty;
+                _telegramRunUrl = runUrl ?? string.Empty;
+            }
+        }
+
+        public void SetTotalTaskCount(int totalTasks)
+        {
+            if (totalTasks < 0) totalTasks = 0;
+            lock (_sync)
+            {
+                _totalTaskCount = totalTasks;
+            }
+        }
+
+        public void SetTaskPlanCollection(System.Collections.ICollection taskPlanCollection)
+        {
+            lock (_sync)
+            {
+                _taskPlanCollection = taskPlanCollection;
+            }
+        }
+
+        public void SetStopReason(string stopReason)
+        {
+            lock (_sync)
+            {
+                _stopReason = string.IsNullOrWhiteSpace(stopReason) ? string.Empty : stopReason.Trim();
+            }
+        }
+
+        public string FormatTelegramSummary(TelemetrySample sample = null, bool isFinal = false)
+        {
+            lock (_sync)
+            {
+                var target = sample ?? _final;
+                if (target == null)
+                {
+                    return string.Empty;
+                }
+
+                bool isHighMem = target.TotalAvailableMemoryBytes > 0 && target.SystemMemoryLoadPercent >= _memoryWarningPercent;
+                return FormatTelegramSummaryLocked(target, isFinal, isHighMem);
+            }
+        }
+
+        public void EmitTelegramUpdateNow()
+        {
+            TelemetryTelegramSink sink;
+            string html = null;
+            lock (_sync)
+            {
+                if (_disposed || _telegramSink == null)
+                {
+                    return;
+                }
+
+                sink = _telegramSink;
+                TelemetrySample target = _final ?? CaptureSampleLocked(_phase, emitConsoleHeartbeat: false, emitTelegramHeartbeat: false, out _);
+                if (target == null)
+                {
+                    return;
+                }
+
+                bool isHighMem = target.TotalAvailableMemoryBytes > 0 && target.SystemMemoryLoadPercent >= _memoryWarningPercent;
+                _lastTelegramEmitMs = target.ElapsedMs;
+                html = FormatTelegramSummaryLocked(target, isFinal: false, isHighMem: isHighMem);
+            }
+
+            if (!string.IsNullOrEmpty(html))
+            {
+                sink.Submit(html);
+            }
+        }
+
+        private string FormatTelegramSummaryLocked(TelemetrySample sample, bool isFinal, bool isHighMem)
+        {
+            long? lastDoneAgeSec = null;
+            if (_lastTaskCompletedTimestamp > 0)
+            {
+                double deltaMs = Math.Max(0.0, (Stopwatch.GetTimestamp() - _lastTaskCompletedTimestamp) * TickToMs);
+                lastDoneAgeSec = (long)(deltaMs / 1000.0);
+            }
+
+            TelemetryTaskTiming[] active = isFinal ? Array.Empty<TelemetryTaskTiming>() : CaptureActiveTasksLocked(maxCount: 3);
+            int effectiveTotalTasks = _totalTaskCount;
+            if (_taskPlanCollection != null)
+            {
+                try { effectiveTotalTasks = Math.Max(effectiveTotalTasks, _taskPlanCollection.Count); } catch { }
+            }
+            if (effectiveTotalTasks > 0)
+            {
+                effectiveTotalTasks = Math.Max(effectiveTotalTasks, _completedTaskCount + _activeTasks.Count);
+            }
+            return TelemetryTelegramSink.FormatTelemetryHtml(
+                sample: sample,
+                runLabel: _telegramRunLabel,
+                runUrl: _telegramRunUrl,
+                isFinal: isFinal,
+                isHighMem: isHighMem,
+                stopReason: _stopReason,
+                totalTasks: effectiveTotalTasks,
+                completedTasks: _completedTaskCount,
+                failedTasks: _failedTaskCount,
+                lastDoneAgeSeconds: lastDoneAgeSec,
+                peakMemLoadPercent: _peakSystemMemoryLoadPercent,
+                peakCpuPercent: _peakProcessCpuPercent,
+                peakChildCount: _peakChildProcessCount,
+                peakChildWorkingSetBytes: _peakChildWorkingSet,
+                minDiskFreeBytes: _minDiskAvailableFreeBytes,
+                highMemoryAlertCount: _highMemoryAlertCount,
+                activeTasks: active);
         }
 
         public void Start(string samplesFilePath = null)
@@ -299,6 +447,17 @@ namespace Dumplings.Host
                     }
                 }
 
+                _completedTaskCount++;
+                _lastTaskCompletedTimestamp = now;
+                if (!string.IsNullOrWhiteSpace(outcome) &&
+                    (outcome.IndexOf("Fail", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                     outcome.IndexOf("Timeout", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                     outcome.IndexOf("TimedOut", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                     outcome.IndexOf("Error", StringComparison.OrdinalIgnoreCase) >= 0))
+                {
+                    _failedTaskCount++;
+                }
+
                 if (_topSlowTasksCount <= 0 || startTs <= 0)
                 {
                     return;
@@ -369,7 +528,11 @@ namespace Dumplings.Host
                     return _final;
                 }
 
-                return CaptureSampleLocked(string.IsNullOrWhiteSpace(phase) ? _phase : phase.Trim(), emitHeartbeat: false);
+                return CaptureSampleLocked(
+                    string.IsNullOrWhiteSpace(phase) ? _phase : phase.Trim(),
+                    emitConsoleHeartbeat: false,
+                    emitTelegramHeartbeat: false,
+                    out _);
             }
         }
 
@@ -425,6 +588,8 @@ namespace Dumplings.Host
                     Truncated = _truncated,
                     HighMemoryAlertCount = _highMemoryAlertCount,
                     SlowTaskHeartbeatCount = _slowTaskHeartbeatCount,
+                    TelegramUpdateCount = _telegramSink != null ? _telegramSink.UpdateCount : 0,
+                    TelegramErrorCount = _telegramSink != null ? _telegramSink.ErrorCount : 0,
                     Baseline = baseline,
                     Final = finalSample,
                     Peaks = new Dictionary<string, long>(StringComparer.Ordinal)
@@ -536,6 +701,8 @@ namespace Dumplings.Host
                 return;
             }
 
+            TelemetryTelegramSink sink = null;
+            string telegramHtml = null;
             try
             {
                 if (_disposed || _timer == null)
@@ -543,7 +710,12 @@ namespace Dumplings.Host
                     return;
                 }
 
-                CaptureSampleLocked(_phase, emitHeartbeat: _consoleHeartbeat);
+                sink = _telegramSink;
+                CaptureSampleLocked(
+                    _phase,
+                    emitConsoleHeartbeat: _consoleHeartbeat,
+                    emitTelegramHeartbeat: sink != null,
+                    out telegramHtml);
             }
             catch
             {
@@ -552,10 +724,20 @@ namespace Dumplings.Host
             {
                 Monitor.Exit(_sync);
             }
+
+            if (sink != null && !string.IsNullOrEmpty(telegramHtml))
+            {
+                sink.Submit(telegramHtml);
+            }
         }
 
-        private TelemetrySample CaptureSampleLocked(string phase, bool emitHeartbeat)
+        private TelemetrySample CaptureSampleLocked(
+            string phase,
+            bool emitConsoleHeartbeat,
+            bool emitTelegramHeartbeat,
+            out string telegramHtml)
         {
+            telegramHtml = null;
             long ws = 0;
             long priv = 0;
             long peakWs = 0;
@@ -713,9 +895,9 @@ namespace Dumplings.Host
                 _truncated = true;
             }
 
-            if (emitHeartbeat)
+            var isHighMem = totalAvail > 0 && sysMemPct >= _memoryWarningPercent;
+            if (emitConsoleHeartbeat)
             {
-                var isHighMem = sysMemPct >= _memoryWarningPercent;
                 var shouldEmitHighMem = isHighMem && (elapsedMs - _lastHighMemAlertMs >= 10000);
                 var shouldEmitRoutine = elapsedMs - _lastHeartbeatMs >= _consoleHeartbeatIntervalMs;
                 if (shouldEmitHighMem || shouldEmitRoutine)
@@ -733,6 +915,18 @@ namespace Dumplings.Host
                 if (_slowTaskHeartbeatThresholdMs > 0 && _activeTasks.Count > 0)
                 {
                     EmitSlowTaskHeartbeatsLocked(sample);
+                }
+            }
+
+            if (emitTelegramHeartbeat && _telegramSink != null && _telegramSink.IsReadyToSend)
+            {
+                int effectiveIntervalMs = isHighMem
+                    ? Math.Min(_telegramHeartbeatIntervalMs, _telegramHighMemoryIntervalMs)
+                    : _telegramHeartbeatIntervalMs;
+                if (_lastTelegramEmitMs == long.MinValue || (elapsedMs - _lastTelegramEmitMs) >= effectiveIntervalMs)
+                {
+                    _lastTelegramEmitMs = elapsedMs;
+                    telegramHtml = FormatTelegramSummaryLocked(sample, isFinal: false, isHighMem: isHighMem);
                 }
             }
 

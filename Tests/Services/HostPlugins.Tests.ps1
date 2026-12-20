@@ -331,3 +331,669 @@ Describe 'Cordis Host.* plugins and Lazy pipeline activation' {
     $LoadCalls.Count | Should -Be 1
   }
 }
+
+Describe 'Host.Telemetry live Telegram streaming' -Tag Unit {
+  BeforeAll {
+    $Script:PluginsRoot = (Resolve-Path (Join-Path $PSScriptRoot '../../Plugins')).Path
+    $Script:CoreRoot = (Resolve-Path (Join-Path $PSScriptRoot '../../../../Core')).Path
+
+    Import-Module (Join-Path $Script:CoreRoot 'Libraries/Framework.psm1') -ErrorAction Stop
+    Import-Module (Join-Path $Script:CoreRoot 'Libraries/Execution.psm1') -ErrorAction Stop
+    Import-Module (Join-Path $Script:CoreRoot 'Libraries/Logging.psm1') -ErrorAction Stop
+    Import-Module (Join-Path $Script:CoreRoot 'Libraries/PluginRuntime.psm1') -ErrorAction Stop
+    Import-Module (Join-Path $Script:CoreRoot 'Libraries/AssemblyCache.psm1') -ErrorAction Stop
+    Import-Module (Join-Path $Script:PluginsRoot 'Network.Http/Libraries/Networking/Http.psm1') -ErrorAction Stop
+    Import-Module (Join-Path $Script:PluginsRoot 'Network.Web/Libraries/Networking/Web.psm1') -ErrorAction Stop
+    Import-Module (Join-Path $Script:PluginsRoot 'Content.Text/Libraries/Data/Text.psm1') -ErrorAction Stop
+    Import-Module (Join-Path $Script:PluginsRoot 'Messaging.Core/Libraries/Messaging/Messaging.psm1') -ErrorAction Stop
+    Import-Module (Join-Path $Script:PluginsRoot 'Messaging.Core/Libraries/Messaging/MessageQueue.psm1') -ErrorAction Stop
+    Import-Module (Join-Path $Script:PluginsRoot 'Messaging.Telegram/Libraries/Messaging/Telegram.psm1') -ErrorAction Stop
+    $null = Get-NetworkRateLimiter
+
+    $SamplerSrc = Join-Path $Script:PluginsRoot 'Host.Telemetry/Source/Managed/Telemetry/TelemetrySampler.cs'
+    $SinkSrc = Join-Path $Script:PluginsRoot 'Host.Telemetry/Source/Managed/Telemetry/TelemetryTelegramSink.cs'
+    $null = Import-DumplingsManagedAssembly `
+      -Name 'Dumplings.Host.Telemetry' `
+      -Path @($SamplerSrc, $SinkSrc) `
+      -RequiredType @(
+        'Dumplings.Host.TelemetrySampler'
+        'Dumplings.Host.TelemetrySample'
+        'Dumplings.Host.TelemetrySnapshot'
+        'Dumplings.Host.TelemetryTaskTiming'
+        'Dumplings.Host.ITelemetryClock'
+        'Dumplings.Host.SystemTelemetryClock'
+        'Dumplings.Host.TelemetryTelegramSink'
+      )
+
+    if (-not ([Management.Automation.PSTypeName]'Dumplings.TestSupport.FakeTelemetryTelegramHandler').Type) {
+      Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Net;
+using System.Net.Http;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using Dumplings.Host;
+using Dumplings.Networking;
+
+namespace Dumplings.TestSupport
+{
+    public sealed class FakeNetworkClock : INetworkClock
+    {
+        private long _monoMs;
+
+        public FakeNetworkClock(long initialMonoMs = 10000)
+        {
+            _monoMs = initialMonoMs;
+        }
+
+        public long MonotonicMilliseconds { get { return Interlocked.Read(ref _monoMs); } }
+        public DateTimeOffset UtcNow { get { return new DateTimeOffset(2026, 12, 20, 12, 0, 0, TimeSpan.Zero).AddMilliseconds(Interlocked.Read(ref _monoMs)); } }
+
+        public void AdvanceMs(long deltaMs)
+        {
+            Interlocked.Add(ref _monoMs, deltaMs);
+        }
+
+        public void Wait(TimeSpan delay, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (delay > TimeSpan.Zero)
+            {
+                AdvanceMs((long)Math.Ceiling(delay.TotalMilliseconds));
+            }
+        }
+    }
+
+    public sealed class FakeTelemetryClock : ITelemetryClock
+    {
+        private long _monoMs;
+        private long _utcTicks;
+
+        public FakeTelemetryClock(long initialMonoMs = 10000)
+        {
+            _monoMs = initialMonoMs;
+            _utcTicks = new DateTimeOffset(2026, 12, 20, 12, 0, 0, TimeSpan.Zero).UtcTicks;
+        }
+
+        public long MonotonicMilliseconds { get { return Interlocked.Read(ref _monoMs); } }
+        public DateTimeOffset UtcNow { get { return new DateTimeOffset(Interlocked.Read(ref _utcTicks), TimeSpan.Zero); } }
+
+        public void AdvanceMs(long deltaMs)
+        {
+            Interlocked.Add(ref _monoMs, deltaMs);
+            Interlocked.Add(ref _utcTicks, deltaMs * TimeSpan.TicksPerMillisecond);
+        }
+    }
+
+    public sealed class FakeTelegramCall
+    {
+        public string Method { get; set; }
+        public string Path { get; set; }
+        public string Body { get; set; }
+        public bool WasCancelled { get; set; }
+    }
+
+    public sealed class FakeTelegramScriptedResponse
+    {
+        public int StatusCode { get; set; } = 200;
+        public string Body { get; set; } = "{\"ok\":true,\"result\":{\"message_id\":777}}";
+        public bool ThrowTransport { get; set; }
+        public int BlockMs { get; set; }
+        public int? RetryAfterHeaderSec { get; set; }
+    }
+
+    public sealed class FakeTelemetryTelegramHandler : HttpMessageHandler
+    {
+        private readonly Queue<FakeTelegramScriptedResponse> _scripted = new Queue<FakeTelegramScriptedResponse>();
+        private readonly List<FakeTelegramCall> _calls = new List<FakeTelegramCall>();
+        private readonly object _sync = new object();
+        private readonly ManualResetEventSlim _inFlightEntered = new ManualResetEventSlim(false);
+
+        public ManualResetEventSlim InFlightEntered { get { return _inFlightEntered; } }
+
+        public void EnqueueResponse(int statusCode, string body, bool throwTransport = false, int blockMs = 0, int? retryAfterHeaderSec = null)
+        {
+            lock (_sync)
+            {
+                _scripted.Enqueue(new FakeTelegramScriptedResponse
+                {
+                    StatusCode = statusCode,
+                    Body = body,
+                    ThrowTransport = throwTransport,
+                    BlockMs = blockMs,
+                    RetryAfterHeaderSec = retryAfterHeaderSec
+                });
+            }
+        }
+
+        public FakeTelegramCall[] GetCalls()
+        {
+            lock (_sync) return _calls.ToArray();
+        }
+
+        public bool WaitForCallCount(int count, int timeoutMs = 5000)
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            lock (_sync)
+            {
+                while (_calls.Count < count)
+                {
+                    int rem = timeoutMs - (int)sw.ElapsedMilliseconds;
+                    if (rem <= 0) return false;
+                    Monitor.Wait(_sync, rem);
+                }
+                return true;
+            }
+        }
+
+        protected override HttpResponseMessage Send(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            string body = request.Content != null
+                ? request.Content.ReadAsStringAsync(CancellationToken.None).GetAwaiter().GetResult()
+                : string.Empty;
+            string path = request.RequestUri != null ? request.RequestUri.AbsolutePath : string.Empty;
+            string method = path.EndsWith("/sendMessage", StringComparison.OrdinalIgnoreCase)
+                ? "sendMessage"
+                : (path.EndsWith("/editMessageText", StringComparison.OrdinalIgnoreCase) ? "editMessageText" : path);
+
+            FakeTelegramScriptedResponse next;
+            lock (_sync)
+            {
+                next = _scripted.Count > 0 ? _scripted.Dequeue() : new FakeTelegramScriptedResponse();
+            }
+
+            bool cancelled = false;
+            if (next.BlockMs > 0)
+            {
+                _inFlightEntered.Set();
+                if (cancellationToken.WaitHandle.WaitOne(next.BlockMs))
+                {
+                    cancelled = true;
+                }
+            }
+
+            lock (_sync)
+            {
+                _calls.Add(new FakeTelegramCall
+                {
+                    Method = method,
+                    Path = path,
+                    Body = body,
+                    WasCancelled = cancelled
+                });
+                Monitor.PulseAll(_sync);
+            }
+
+            if (cancelled)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+            if (next.ThrowTransport)
+            {
+                throw new HttpRequestException("Simulated transport loss");
+            }
+
+            var resp = new HttpResponseMessage((HttpStatusCode)next.StatusCode);
+            resp.Content = new StringContent(next.Body ?? string.Empty, Encoding.UTF8, "application/json");
+            if (next.RetryAfterHeaderSec.HasValue)
+            {
+                resp.Headers.TryAddWithoutValidation("Retry-After", next.RetryAfterHeaderSec.Value.ToString());
+            }
+            return resp;
+        }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            return Task.FromResult(Send(request, cancellationToken));
+        }
+    }
+}
+'@ -ReferencedAssemblies @(
+        [Dumplings.Host.TelemetryTelegramSink].Assembly.Location
+        [Dumplings.Networking.INetworkClock].Assembly.Location
+        'System.Runtime'
+        'System.Collections'
+        'System.Threading'
+        'System.Net.Http'
+        'System.Net.Primitives'
+        'System.Diagnostics.Process'
+      ) -ErrorAction Stop
+    }
+
+    function Script:New-TelemetryTestPluginDef {
+      param([Parameter(Mandatory)][string]$PluginId, [hashtable]$Config = @{})
+      $RuntimePath = Join-Path $Script:PluginsRoot "$PluginId/Runtime.ps1"
+      $Def = & $RuntimePath
+      @{
+        Id       = $PluginId
+        Provides = if ($Def.Provides) { @($Def.Provides) } else { @() }
+        Requires = $Def.Requires
+        Apply    = $Def.Apply
+        Config   = $Config
+      }
+    }
+  }
+
+  It 'creates one Telegram message then edits in place, formats compact HTML safely, and never leaks the bot token' {
+    $Handler = [Dumplings.TestSupport.FakeTelemetryTelegramHandler]::new()
+    $Clock = [Dumplings.TestSupport.FakeTelemetryClock]::new(10000)
+    $Handler.EnqueueResponse(200, '{"ok":true,"result":{"message_id":4242}}')
+    $Handler.EnqueueResponse(200, '{"ok":true,"result":{"message_id":4242}}')
+    $Handler.EnqueueResponse(200, '{"ok":true,"result":{"message_id":4242}}')
+
+    $SecretToken = '123456:TEST_SECRET_TOKEN_XYZ'
+    $Sink = [Dumplings.Host.TelemetryTelegramSink]::new($SecretToken, '-100999', 5000, $false, $Handler, $Clock, [Uri]'https://telegram.test/')
+    $Sampler = [Dumplings.Host.TelemetrySampler]::new(1000, 100, $false, 60000, 80, 0, $null, 30000, 30000, 60000, 30000)
+    try {
+      $Sampler.AttachTelegramSink($Sink, 'Automation #99 <beta>', 'https://github.com/SpecterShell/Dumplings/actions/runs/555')
+      $Sampler.SetTotalTaskCount(120)
+      $Sampler.RecordTaskStart('Contoso.A&B', 'DumplingsWok0')
+      $Sampler.RecordTaskComplete('Contoso.A&B', 'Succeeded')
+      $Sampler.RecordTaskStart('Contoso.Failed', 'DumplingsWok1')
+      $Sampler.RecordTaskComplete('Contoso.Failed', 'Failed')
+      $Sampler.RecordTaskStart('Contoso.<Live>', 'DumplingsWok2')
+
+      $null = $Sampler.SampleNow('running')
+      $Sampler.EmitTelegramUpdateNow()
+      $Handler.WaitForCallCount(1, 3000) | Should -BeTrue
+
+      # Second edit updates the exact same message ID
+      $Sampler.RecordTaskStart('Contoso.Second', 'DumplingsWok3')
+      $null = $Sampler.SampleNow('running')
+      $Sampler.EmitTelegramUpdateNow()
+      $Handler.WaitForCallCount(2, 3000) | Should -BeTrue
+
+      # Verify live plan collection reflects a dynamically queued child before completion (0/2, not 0/1)
+      $DynSampler = [Dumplings.Host.TelemetrySampler]::new(1000, 50, $false, 60000, 80, 0)
+      try {
+        $DynPlanDict = [Collections.Concurrent.ConcurrentDictionary[string, object]]::new([StringComparer]::Ordinal)
+        $null = $DynPlanDict.TryAdd('Contoso.Parent', @{})
+        $DynSampler.SetTotalTaskCount(1)
+        $DynSampler.SetTaskPlanCollection($DynPlanDict)
+        $DynSampler.RecordTaskStart('Contoso.Parent', 'DumplingsWok0')
+        $null = $DynPlanDict.TryAdd('Contoso.Child', @{})
+        $DynHtml = $DynSampler.FormatTelegramSummary(($DynSampler.SampleNow('running')), $false)
+        $DynHtml | Should -Match 'Tasks: 0/2'
+      } finally {
+        $DynSampler.Dispose()
+      }
+
+      # Complete remaining active tasks
+      $Sampler.RecordTaskComplete('Contoso.<Live>', 'Succeeded')
+      $Sampler.RecordTaskComplete('Contoso.Second', 'Succeeded')
+      $Sampler.RecordTaskStart('Contoso.Parent', 'DumplingsWok0')
+      $Sampler.RecordTaskComplete('Contoso.Parent', 'Succeeded')
+      $Sampler.RecordTaskStart('Contoso.Child', 'DumplingsWok1')
+      $Sampler.RecordTaskComplete('Contoso.Child', 'Succeeded')
+
+      # Final flush edits the exact same message with Completed state
+      $Sampler.SetStopReason('Completed')
+      $FinalSample = $Sampler.SampleNow('stopping')
+      $Sampler.Stop()
+      $FinalHtml = $Sampler.FormatTelegramSummary($FinalSample, $true)
+      $Sink.CompleteAndFlush($FinalHtml, 3000)
+
+      $Calls = $Handler.GetCalls()
+      $Calls.Count | Should -Be 3
+      $Calls[0].Method | Should -BeExactly 'sendMessage'
+      $Calls[1].Method | Should -BeExactly 'editMessageText'
+      $Calls[2].Method | Should -BeExactly 'editMessageText'
+
+      $Body0 = $Calls[0].Body | ConvertFrom-Json -AsHashtable
+      $Body0.chat_id | Should -BeExactly '-100999'
+      $Body0.parse_mode | Should -BeExactly 'HTML'
+      $Body0.disable_notification | Should -BeTrue
+      $Body0.disable_web_page_preview | Should -BeTrue
+      # TopSlowTasksCount=0 must not block completed/failed counters
+      $Body0.text | Should -Match 'Tasks: 2/120'
+      $Body0.text | Should -Match '1 fail'
+      $Body0.text | Should -Match 'lastDone \d+s'
+      $Body0.text | Should -Match 'Automation #99 &lt;beta&gt;'
+      $Body0.text | Should -Match 'Contoso\.&lt;Live&gt;'
+      $Body0.text | Should -Match 'Sample: \d{2}:\d{2}:\d{2}Z'
+      $Body0.text | Should -Not -Match ([regex]::Escape($SecretToken))
+
+      $Body1 = $Calls[1].Body | ConvertFrom-Json -AsHashtable
+      [long]$Body1.message_id | Should -Be 4242
+
+      $Body2 = $Calls[2].Body | ConvertFrom-Json -AsHashtable
+      [long]$Body2.message_id | Should -Be 4242
+      $Body2.text | Should -Match 'completed'
+      $Body2.text | Should -Match 'Tasks: 6/120'
+
+      $Snap = $Sampler.GetSnapshot()
+      $Snap.TelegramUpdateCount | Should -Be 3
+      $Snap.TelegramErrorCount | Should -Be 0
+    } finally {
+      $Sink.Dispose()
+      $Sampler.Dispose()
+      $Handler.Dispose()
+    }
+  }
+
+  It 'enforces at-most-once sendMessage after an ambiguous transport failure on initial create' {
+    $Handler = [Dumplings.TestSupport.FakeTelemetryTelegramHandler]::new()
+    $Clock = [Dumplings.TestSupport.FakeTelemetryClock]::new(10000)
+    $Handler.EnqueueResponse(200, '', $true)
+
+    $Sink = [Dumplings.Host.TelemetryTelegramSink]::new('111:TOKEN', '-1001', 5000, $false, $Handler, $Clock, [Uri]'https://telegram.test/')
+    try {
+      $Sink.Submit('<b>tick 1</b>')
+      $Handler.WaitForCallCount(1, 3000) | Should -BeTrue
+      $Sw = [Diagnostics.Stopwatch]::StartNew()
+      while (-not $Sink.IsDisabled -and $Sw.ElapsedMilliseconds -lt 2000) { Start-Sleep -Milliseconds 10 }
+      $Sink.IsDisabled | Should -BeTrue
+
+      # Subsequent routine tick and final flush must never attempt a second sendMessage
+      $Sink.Submit('<b>tick 2</b>')
+      $Sink.CompleteAndFlush('<b>final</b>', 1000)
+
+      $Calls = $Handler.GetCalls()
+      $Calls.Count | Should -Be 1
+      $Calls[0].Method | Should -BeExactly 'sendMessage'
+      $Sink.MessageId | Should -Be 0
+      $Sink.ErrorCount | Should -Be 1
+    } finally {
+      $Sink.Dispose()
+      $Handler.Dispose()
+    }
+  }
+
+  It 'retries sendMessage only after confirmed Telegram 429, handles 400 not-modified, and disables on terminal 403' {
+    $Handler = [Dumplings.TestSupport.FakeTelemetryTelegramHandler]::new()
+    $Clock = [Dumplings.TestSupport.FakeTelemetryClock]::new(10000)
+    $Handler.EnqueueResponse(429, '{"ok":false,"error_code":429,"description":"Too Many Requests","parameters":{"retry_after":1}}')
+    $Handler.EnqueueResponse(200, '{"ok":true,"result":{"message_id":888}}')
+    $Handler.EnqueueResponse(400, '{"ok":false,"error_code":400,"description":"Bad Request: message is not modified"}')
+    $Handler.EnqueueResponse(403, '{"ok":false,"error_code":403,"description":"Forbidden: bot was kicked"}')
+
+    $Sink = [Dumplings.Host.TelemetryTelegramSink]::new('111:TOKEN', '-1001', 5000, $false, $Handler, $Clock, [Uri]'https://telegram.test/')
+    try {
+      # Confirmed 429 on sendMessage triggers backoff without disabling creation
+      $Sink.Submit('<b>tick 1</b>')
+      $Handler.WaitForCallCount(1, 3000) | Should -BeTrue
+      $Sw = [Diagnostics.Stopwatch]::StartNew()
+      while ($Sink.ErrorCount -lt 1 -and $Sw.ElapsedMilliseconds -lt 2000) { Start-Sleep -Milliseconds 10 }
+      $Sink.IsDisabled | Should -BeFalse
+
+      # Submission during backoff is skipped
+      $Sink.Submit('<b>tick skipped</b>')
+      Start-Sleep -Milliseconds 80
+      $Handler.GetCalls().Count | Should -Be 1
+
+      # After backoff elapses, sendMessage succeeds and stores message_id=888
+      $Clock.AdvanceMs(3000)
+      $Sink.Submit('<b>tick 2</b>')
+      $Handler.WaitForCallCount(2, 3000) | Should -BeTrue
+      $Sw.Restart()
+      while ($Sink.MessageId -ne 888 -and $Sw.ElapsedMilliseconds -lt 2000) { Start-Sleep -Milliseconds 10 }
+      $Sink.MessageId | Should -Be 888
+
+      # 400 message is not modified does not increment ErrorCount or disable
+      $Sink.Submit('<b>tick 3</b>')
+      $Handler.WaitForCallCount(3, 3000) | Should -BeTrue
+      Start-Sleep -Milliseconds 60
+      $Sink.ErrorCount | Should -Be 1
+      $Sink.IsDisabled | Should -BeFalse
+
+      # Terminal 403 disables sink without creating another message
+      $Sink.Submit('<b>tick 4</b>')
+      $Handler.WaitForCallCount(4, 3000) | Should -BeTrue
+      $Sw.Restart()
+      while (-not $Sink.IsDisabled -and $Sw.ElapsedMilliseconds -lt 2000) { Start-Sleep -Milliseconds 10 }
+      $Sink.IsDisabled | Should -BeTrue
+      $Sink.CompleteAndFlush('<b>final</b>', 500)
+      $Handler.GetCalls().Count | Should -Be 4
+    } finally {
+      $Sink.Dispose()
+      $Handler.Dispose()
+    }
+  }
+
+  It 'enforces a single shutdown deadline on both a blocked in-flight request and a retry_after longer than the budget' {
+    # Case 1: Blocked in-flight HTTP request is cancelled at the shutdown deadline
+    $BlockedHandler = [Dumplings.TestSupport.FakeTelemetryTelegramHandler]::new()
+    $BlockedClock = [Dumplings.TestSupport.FakeTelemetryClock]::new(10000)
+    $BlockedHandler.EnqueueResponse(200, '{"ok":true,"result":{"message_id":1}}', $false, 15000)
+    $BlockedSink = [Dumplings.Host.TelemetryTelegramSink]::new('111:TOKEN', '-1001', 15000, $false, $BlockedHandler, $BlockedClock, [Uri]'https://telegram.test/')
+    try {
+      $BlockedSink.Submit('<b>slow tick</b>')
+      $BlockedHandler.InFlightEntered.Wait(3000) | Should -BeTrue
+      $Sw = [Diagnostics.Stopwatch]::StartNew()
+      $BlockedSink.CompleteAndFlush('<b>final</b>', 250)
+      $Sw.Stop()
+      $Sw.ElapsedMilliseconds | Should -BeLessThan 600
+      $BlockedHandler.WaitForCallCount(1, 2000) | Should -BeTrue
+      $Calls = $BlockedHandler.GetCalls()
+      $Calls.Count | Should -Be 1
+      $Calls[0].WasCancelled | Should -BeTrue
+    } finally {
+      $BlockedSink.Dispose()
+      $BlockedHandler.Dispose()
+    }
+
+    # Case 2: retry_after exceeding the entire shutdown budget exits immediately without sleeping
+    $CooldownHandler = [Dumplings.TestSupport.FakeTelemetryTelegramHandler]::new()
+    $CooldownClock = [Dumplings.TestSupport.FakeTelemetryClock]::new(10000)
+    $CooldownHandler.EnqueueResponse(200, '{"ok":true,"result":{"message_id":99}}')
+    $CooldownHandler.EnqueueResponse(429, '{"ok":false,"error_code":429,"description":"Too Many Requests","parameters":{"retry_after":60}}')
+    $CooldownSink = [Dumplings.Host.TelemetryTelegramSink]::new('111:TOKEN', '-1001', 5000, $false, $CooldownHandler, $CooldownClock, [Uri]'https://telegram.test/')
+    try {
+      $CooldownSink.Submit('<b>tick 1</b>')
+      $CooldownHandler.WaitForCallCount(1, 3000) | Should -BeTrue
+      $CooldownSink.Submit('<b>tick 2</b>')
+      $CooldownHandler.WaitForCallCount(2, 3000) | Should -BeTrue
+      $WaitSw = [Diagnostics.Stopwatch]::StartNew()
+      while ($CooldownSink.ErrorCount -lt 1 -and $WaitSw.ElapsedMilliseconds -lt 2000) { Start-Sleep -Milliseconds 10 }
+
+      $FlushSw = [Diagnostics.Stopwatch]::StartNew()
+      $CooldownSink.CompleteAndFlush('<b>final</b>', 400)
+      $FlushSw.Stop()
+      $FlushSw.ElapsedMilliseconds | Should -BeLessThan 1500
+      $CooldownHandler.GetCalls().Count | Should -Be 2
+    } finally {
+      $CooldownSink.Dispose()
+      $CooldownHandler.Dispose()
+    }
+  }
+
+  It 'shares NetworkRateLimiter buckets with custom group window and queue interval so telemetry first never breaks task notifications' {
+    $HttpMod = Get-Module -Name Http | Select-Object -First 1
+    $PriorHttpCfg = & $HttpMod { $Script:DumplingsPluginConfiguration }
+    $FakeClock = [Dumplings.TestSupport.FakeNetworkClock]::new(10000)
+    $SharedLimiter = [Dumplings.Networking.NetworkRateLimiter]::new($FakeClock, 25)
+    $Handler = [Dumplings.TestSupport.FakeTelemetryTelegramHandler]::new()
+    $SinkClock = [Dumplings.TestSupport.FakeTelemetryClock]::new(10000)
+    $Handler.EnqueueResponse(200, '{"ok":true,"result":{"message_id":500}}')
+    $Handler.EnqueueResponse(429, '{"ok":false,"error_code":429,"description":"Too Many Requests","parameters":{"retry_after":12}}')
+
+    $CustomPolicies = @{
+      'telegram.account' = @{ MaxConcurrency = 0; MinimumIntervalSeconds = 0.05; SpacingMode = 'StartToStart'; MaxRequestsPerWindow = 0; WindowSeconds = 0 }
+      'telegram.group'   = @{ MaxConcurrency = 1; MinimumIntervalSeconds = 1; SpacingMode = 'CompletionToStart'; MaxRequestsPerWindow = 10; WindowSeconds = 90 }
+      'telegram.chat'    = @{ MaxConcurrency = 1; MinimumIntervalSeconds = 1; SpacingMode = 'CompletionToStart'; MaxRequestsPerWindow = 0; WindowSeconds = 0 }
+    }
+    $QueueCtx = [pscustomobject]@{
+      NetworkPolicies = $CustomPolicies
+      IntervalSeconds = 3
+    }
+
+    $Token = '999:SHARED_TOKEN'
+    $ChatId = '-100555666'
+    $BucketSpec = Get-TelegramRateLimitBucketSpec -Token $Token -ChatID $ChatId -RateLimitContext $QueueCtx
+    $BucketRequests = @(foreach ($Spec in @($BucketSpec.Buckets)) { ConvertTo-NetworkBucketRequest -Spec $Spec })
+
+    $Sink = [Dumplings.Host.TelemetryTelegramSink]::new($Token, $ChatId, 5000, $true, $Handler, $SinkClock, [Uri]'https://telegram.test/')
+    try {
+      # Unbound sink must skip delivery when RequireRateLimiter is true
+      $Sink.Submit('<b>before bind</b>')
+      $Sw = [Diagnostics.Stopwatch]::StartNew()
+      while ($Sink.SkippedCount -lt 1 -and $Sw.ElapsedMilliseconds -lt 2000) { Start-Sleep -Milliseconds 10 }
+      $Handler.GetCalls().Count | Should -Be 0
+
+      # Telemetry binds the shared limiter using the single builder and sends FIRST
+      $Sink.BindRateLimiter($SharedLimiter, [object[]]$BucketRequests, [string[]]@($BucketSpec.CooldownBucketId))
+      $Sink.Submit('<b>telemetry first</b>')
+      $Handler.WaitForCallCount(1, 3000) | Should -BeTrue
+      $Sw.Restart()
+      while ($Sink.UpdateCount -lt 1 -and $Sw.ElapsedMilliseconds -lt 2000) { Start-Sleep -Milliseconds 10 }
+
+      # Subsequent task notification using the exact same custom 90s window & 3s interval must NOT throw
+      # Incompatible rolling window duration, and must observe the 3s completion spacing
+      $TaskImmediate = $SharedLimiter.TryAcquire([Dumplings.Networking.NetworkBucketRequest[]]$BucketRequests, 'TaskWorker', 30000)
+      $TaskImmediate.Granted | Should -BeFalse
+      $TaskImmediate.RetryAfterMs | Should -BeGreaterOrEqual 2500
+
+      $FakeClock.AdvanceMs(3000)
+      $TaskAfterDelay = $SharedLimiter.TryAcquire([Dumplings.Networking.NetworkBucketRequest[]]$BucketRequests, 'TaskWorker', 30000)
+      $TaskAfterDelay.Granted | Should -BeTrue
+      $null = $SharedLimiter.CompleteAttempt($TaskAfterDelay.LeaseId, $null, $null, $true)
+
+      # When telemetry receives a 429, it publishes cooldown back into the shared limiter for task workers
+      $FakeClock.AdvanceMs(3000)
+      $SinkClock.AdvanceMs(6000)
+      $Sink.Submit('<b>telemetry 429</b>')
+      $Handler.WaitForCallCount(2, 3000) | Should -BeTrue
+      $Sw.Restart()
+      while ($Sink.ErrorCount -lt 1 -and $Sw.ElapsedMilliseconds -lt 2000) { Start-Sleep -Milliseconds 10 }
+
+      $TaskDuringCooldown = $SharedLimiter.TryAcquire([Dumplings.Networking.NetworkBucketRequest[]]$BucketRequests, 'TaskWorker', 30000)
+      $TaskDuringCooldown.Granted | Should -BeFalse
+      $TaskDuringCooldown.IsCooldown | Should -BeTrue
+      $TaskDuringCooldown.CooldownRemainingMs | Should -BeGreaterOrEqual 11000
+    } finally {
+      & $HttpMod { param($C) $Script:DumplingsPluginConfiguration = $C } $PriorHttpCfg
+      $Sink.Dispose()
+      $Handler.Dispose()
+    }
+
+    # Gateway HTTP 429 with empty body + Retry-After: 60 must BOTH keep create at-most-once
+    # (disable sink after 1 sendMessage) AND publish the 60s cooldown to the shared limiter
+    $GwClock = [Dumplings.TestSupport.FakeNetworkClock]::new(20000)
+    $GwLimiter = [Dumplings.Networking.NetworkRateLimiter]::new($GwClock, 25)
+    $GwHandler = [Dumplings.TestSupport.FakeTelemetryTelegramHandler]::new()
+    $GwSinkClock = [Dumplings.TestSupport.FakeTelemetryClock]::new(20000)
+    $GwHandler.EnqueueResponse(429, '', $false, 0, 60)
+    $GwSink = [Dumplings.Host.TelemetryTelegramSink]::new($Token, $ChatId, 5000, $true, $GwHandler, $GwSinkClock, [Uri]'https://telegram.test/')
+    try {
+      $GwSink.BindRateLimiter($GwLimiter, [object[]]$BucketRequests, [string[]]@($BucketSpec.CooldownBucketId))
+      $GwSink.Submit('<b>gateway 429 create</b>')
+      $GwHandler.WaitForCallCount(1, 3000) | Should -BeTrue
+      $GwSw = [Diagnostics.Stopwatch]::StartNew()
+      while (-not $GwSink.IsDisabled -and $GwSw.ElapsedMilliseconds -lt 2000) { Start-Sleep -Milliseconds 10 }
+      $GwSink.IsDisabled | Should -BeTrue
+
+      $GwSink.Submit('<b>must not retry create</b>')
+      $GwSink.CompleteAndFlush('<b>final</b>', 500)
+      $GwHandler.GetCalls().Count | Should -Be 1
+
+      $GwTaskLease = $GwLimiter.TryAcquire([Dumplings.Networking.NetworkBucketRequest[]]$BucketRequests, 'TaskWorker', 30000)
+      $GwTaskLease.Granted | Should -BeFalse
+      $GwTaskLease.IsCooldown | Should -BeTrue
+      $GwTaskLease.CooldownRemainingMs | Should -BeGreaterOrEqual 59000
+    } finally {
+      $GwSink.Dispose()
+      $GwHandler.Dispose()
+    }
+  }
+
+  It 'gates Telegram sink creation on EnableMessage and env vars, and distinguishes missing StopReason from Completed' {
+    $Dir = Join-Path $TestDrive 'host-telemetry-tg-gate'
+    $null = New-Item -ItemType Directory -Path $Dir -Force
+    $PriorToken = [Environment]::GetEnvironmentVariable('TG_BOT_TOKEN')
+    $PriorChat = [Environment]::GetEnvironmentVariable('TG_CHAT_ID')
+    try {
+      [Environment]::SetEnvironmentVariable('TG_BOT_TOKEN', '777:GATE_TEST_TOKEN')
+      [Environment]::SetEnvironmentVariable('TG_CHAT_ID', '-10012345')
+
+      # EnableMessage=$false must not attach a Telegram sink
+      $DisabledCtx = [ordered]@{
+        RootPath           = $Dir
+        OutputPath         = $Dir
+        MeasurePerformance = $false
+        Preference         = [ordered]@{ EnableMessage = $false }
+        Storage            = [hashtable]::Synchronized(@{})
+        Performance        = $null
+      }
+      $Core1 = @{ Id = 'Core.Host'; Provides = @('core.host'); Apply = { param($C) $C.Provide('core.host', $DisabledCtx) }.GetNewClosure() }
+      $Tel1 = New-TelemetryTestPluginDef -PluginId 'Host.Telemetry' -Config @{
+        Enabled           = $true
+        TelegramHeartbeat = $true
+        WriteSamples      = $false
+      }
+      $Rt1 = Start-DumplingsPluginRuntime -Plugin @($Core1, $Tel1) -Confirm:$false
+      try {
+        Invoke-DumplingsPluginHook -Runtime $Rt1 -Name 'host:bootstrap' -Context $DisabledCtx
+        Invoke-DumplingsPluginHook -Runtime $Rt1 -Name 'host:starting' -Context $DisabledCtx
+        $DisabledCtx['Storage'].ContainsKey('__DumplingsTelemetryTelegramSink') | Should -BeFalse
+        Invoke-DumplingsPluginHook -Runtime $Rt1 -Name 'host:stopping' -Context $DisabledCtx -Reverse
+      } finally {
+        $Rt1.Dispose()
+      }
+
+      # EnableMessage=$true attaches sink at host:starting, binds on Messaging.Telegram runner:starting,
+      # and missing runner:stopping StopReason formats neutral 'stopped' rather than 'completed'
+      $EnabledCtx = [ordered]@{
+        RootPath           = $Dir
+        OutputPath         = $Dir
+        MeasurePerformance = $false
+        Preference         = [ordered]@{ EnableMessage = $true }
+        Storage            = [hashtable]::Synchronized(@{})
+        Performance        = $null
+      }
+      $Core2 = @{ Id = 'Core.Host'; Provides = @('core.host'); Apply = { param($C) $C.Provide('core.host', $EnabledCtx) }.GetNewClosure() }
+      $Tel2 = New-TelemetryTestPluginDef -PluginId 'Host.Telemetry' -Config @{
+        Enabled           = $true
+        TelegramHeartbeat = $true
+        WriteSamples      = $false
+      }
+      $Rt2 = Start-DumplingsPluginRuntime -Plugin @($Core2, $Tel2) -Confirm:$false
+      try {
+        $Svc2 = $Rt2.Registry.Resolve('host.telemetry', '')
+        Invoke-DumplingsPluginHook -Runtime $Rt2 -Name 'host:bootstrap' -Context $EnabledCtx
+        Invoke-DumplingsPluginHook -Runtime $Rt2 -Name 'host:starting' -Context $EnabledCtx
+        $EnabledCtx['Storage'].ContainsKey('__DumplingsTelemetryTelegramSink') | Should -BeTrue
+        $SinkObj = $EnabledCtx['Storage']['__DumplingsTelemetryTelegramSink']
+        $SinkObj.HasRateLimiterBinding | Should -BeFalse
+
+        # Messaging.Telegram runner:starting binds the shared NetworkRateLimiter & effective buckets to Host.Telemetry
+        # Swap in an offline fake-handler sink for the binding check so host:stopping never touches api.telegram.org
+        $BindHandler = [Dumplings.TestSupport.FakeTelemetryTelegramHandler]::new()
+        $FakeSink = [Dumplings.Host.TelemetryTelegramSink]::new('777:GATE_TEST_TOKEN', '-10012345', 5000, $true, $BindHandler, $null, [Uri]'https://telegram.test/')
+        $TgDef = New-TelemetryTestPluginDef -PluginId 'Messaging.Telegram' -Config @{}
+        $TgRt = Start-DumplingsPluginRuntime -Plugin @($TgDef) -Confirm:$false
+        try {
+          $EnabledCtx['Storage']['__DumplingsTelemetryTelegramSink'] = $FakeSink
+          Invoke-DumplingsPluginHook -Runtime $TgRt -Name 'runner:starting' -Context $EnabledCtx
+          $FakeSink.HasRateLimiterBinding | Should -BeTrue
+          $EnabledCtx['Storage'].ContainsKey('__DumplingsNetworkRateLimiter') | Should -BeTrue
+        } finally {
+          $EnabledCtx['Storage']['__DumplingsTelemetryTelegramSink'] = $SinkObj
+          $TgRt.Dispose()
+          $FakeSink.Dispose()
+          $BindHandler.Dispose()
+        }
+
+        # Absent StopReason must render neutral 'stopped', never 'completed'
+        $Sample = $Svc2.Sampler.SampleNow('stopping')
+        $NeutralHtml = $Svc2.Sampler.FormatTelegramSummary($Sample, $true)
+        $NeutralHtml | Should -Match '\(stopped '
+        $NeutralHtml | Should -Not -Match 'completed'
+
+        # Explicit WorkerFailure StopReason is preserved
+        $Svc2.Sampler.SetStopReason('WorkerFailure')
+        $FailHtml = $Svc2.Sampler.FormatTelegramSummary($Sample, $true)
+        $FailHtml | Should -Match '\(WorkerFailure '
+
+        Invoke-DumplingsPluginHook -Runtime $Rt2 -Name 'host:stopping' -Context $EnabledCtx -Reverse
+      } finally {
+        $Rt2.Dispose()
+      }
+      $EnabledCtx['Storage'].ContainsKey('__DumplingsTelemetryTelegramSink') | Should -BeFalse
+    } finally {
+      [Environment]::SetEnvironmentVariable('TG_BOT_TOKEN', $PriorToken)
+      [Environment]::SetEnvironmentVariable('TG_CHAT_ID', $PriorChat)
+    }
+  }
+}

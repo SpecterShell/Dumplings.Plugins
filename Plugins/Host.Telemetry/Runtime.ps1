@@ -3,6 +3,7 @@
 
 $Defaults = Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot 'Defaults.psd1')
 $SamplerSourcePath = Join-Path $PSScriptRoot 'Source/Managed/Telemetry/TelemetrySampler.cs'
+$TelegramSinkSourcePath = Join-Path $PSScriptRoot 'Source/Managed/Telemetry/TelemetryTelegramSink.cs'
 
 @{
   Provides = @('host.telemetry')
@@ -28,6 +29,11 @@ $SamplerSourcePath = Join-Path $PSScriptRoot 'Source/Managed/Telemetry/Telemetry
     $TopSlowTasksCount = if ($Config -and $Config.Contains('TopSlowTasksCount')) { [int]$Config['TopSlowTasksCount'] } else { [int]$Defaults.TopSlowTasksCount }
     $SlowTaskHeartbeatThresholdMs = if ($Config -and $Config.Contains('SlowTaskHeartbeatThresholdMs')) { [int]$Config['SlowTaskHeartbeatThresholdMs'] } else { [int]$Defaults.SlowTaskHeartbeatThresholdMs }
     $SlowTaskHeartbeatIntervalMs = if ($Config -and $Config.Contains('SlowTaskHeartbeatIntervalMs')) { [int]$Config['SlowTaskHeartbeatIntervalMs'] } else { [int]$Defaults.SlowTaskHeartbeatIntervalMs }
+    $TelegramHeartbeat = if ($Config -and $Config.Contains('TelegramHeartbeat')) { [bool]$Config['TelegramHeartbeat'] } else { [bool]$Defaults.TelegramHeartbeat }
+    $TelegramHeartbeatIntervalMs = if ($Config -and $Config.Contains('TelegramHeartbeatIntervalMs')) { [int]$Config['TelegramHeartbeatIntervalMs'] } else { [int]$Defaults.TelegramHeartbeatIntervalMs }
+    $TelegramHighMemoryIntervalMs = if ($Config -and $Config.Contains('TelegramHighMemoryIntervalMs')) { [int]$Config['TelegramHighMemoryIntervalMs'] } else { [int]$Defaults.TelegramHighMemoryIntervalMs }
+    $TelegramRequestTimeoutMs = if ($Config -and $Config.Contains('TelegramRequestTimeoutMs')) { [int]$Config['TelegramRequestTimeoutMs'] } else { [int]$Defaults.TelegramRequestTimeoutMs }
+    $TelegramShutdownTimeoutMs = if ($Config -and $Config.Contains('TelegramShutdownTimeoutMs')) { [int]$Config['TelegramShutdownTimeoutMs'] } else { [int]$Defaults.TelegramShutdownTimeoutMs }
     $DiskMonitorPath = if ($HostContext -and $HostContext.Contains('CachePath') -and -not [string]::IsNullOrWhiteSpace([string]$HostContext['CachePath'])) {
       [string]$HostContext['CachePath']
     } else {
@@ -46,6 +52,8 @@ $SamplerSourcePath = Join-Path $PSScriptRoot 'Source/Managed/Telemetry/Telemetry
     $PriorStoragePerf = if ($HadStoragePerf) { $Storage['__DumplingsPerformance'] } else { $null }
     $HadStorageSampler = $Storage -is [Collections.IDictionary] -and $Storage.Contains('__DumplingsTelemetrySampler')
     $PriorStorageSampler = if ($HadStorageSampler) { $Storage['__DumplingsTelemetrySampler'] } else { $null }
+    $HadStorageTgSink = $Storage -is [Collections.IDictionary] -and $Storage.Contains('__DumplingsTelemetryTelegramSink')
+    $PriorStorageTgSink = if ($HadStorageTgSink) { $Storage['__DumplingsTelemetryTelegramSink'] } else { $null }
 
     if ($Enabled) {
       if ($null -ne $PriorPerformance) {
@@ -58,17 +66,46 @@ $SamplerSourcePath = Join-Path $PSScriptRoot 'Source/Managed/Telemetry/Telemetry
         if ($Storage -is [Collections.IDictionary]) { $Storage['__DumplingsPerformance'] = $Recorder }
       }
 
-      if (-not ([Management.Automation.PSTypeName]'Dumplings.Host.TelemetrySampler').Type) {
+      $ManagedSources = @($SamplerSourcePath, $TelegramSinkSourcePath)
+      $RequiredTypes = @(
+        'Dumplings.Host.TelemetrySampler'
+        'Dumplings.Host.TelemetrySample'
+        'Dumplings.Host.TelemetrySnapshot'
+        'Dumplings.Host.TelemetryTaskTiming'
+        'Dumplings.Host.ITelemetryClock'
+        'Dumplings.Host.SystemTelemetryClock'
+        'Dumplings.Host.TelemetryTelegramSink'
+      )
+      $AllTypesLoaded = $true
+      foreach ($TypeName in $RequiredTypes) {
+        if (-not ([Management.Automation.PSTypeName]$TypeName).Type) {
+          $AllTypesLoaded = $false
+          break
+        }
+      }
+      if (-not $AllTypesLoaded) {
         if (Get-Command -Name 'Import-DumplingsManagedAssembly' -ErrorAction Ignore) {
           Import-DumplingsManagedAssembly `
             -Name 'Dumplings.Host.Telemetry' `
-            -Path @($SamplerSourcePath) `
-            -RequiredType @('Dumplings.Host.TelemetrySampler', 'Dumplings.Host.TelemetrySample', 'Dumplings.Host.TelemetrySnapshot', 'Dumplings.Host.TelemetryTaskTiming')
+            -Path $ManagedSources `
+            -RequiredType $RequiredTypes
         } else {
-          Add-Type -LiteralPath $SamplerSourcePath -ErrorAction Stop
+          Add-Type -LiteralPath $ManagedSources -ErrorAction Stop
         }
       }
-      $Sampler = [Dumplings.Host.TelemetrySampler]::new($SampleIntervalMs, $MaxSamples, $ConsoleHeartbeat, $ConsoleHeartbeatIntervalMs, $MemoryWarningPercent, $TopSlowTasksCount, $DiskMonitorPath, $SlowTaskHeartbeatThresholdMs, $SlowTaskHeartbeatIntervalMs)
+      $Sampler = [Dumplings.Host.TelemetrySampler]::new(
+        $SampleIntervalMs,
+        $MaxSamples,
+        $ConsoleHeartbeat,
+        $ConsoleHeartbeatIntervalMs,
+        $MemoryWarningPercent,
+        $TopSlowTasksCount,
+        $DiskMonitorPath,
+        $SlowTaskHeartbeatThresholdMs,
+        $SlowTaskHeartbeatIntervalMs,
+        $TelegramHeartbeatIntervalMs,
+        $TelegramHighMemoryIntervalMs
+      )
       if ($Storage -is [Collections.IDictionary]) { $Storage['__DumplingsTelemetrySampler'] = $Sampler }
       $TaskObservers = if ($HostContext -and $HostContext.Contains('TaskObservers')) { $HostContext['TaskObservers'] } else { $null }
       if ($null -ne $TaskObservers) {
@@ -141,6 +178,8 @@ $SamplerSourcePath = Join-Path $PSScriptRoot 'Source/Managed/Telemetry/Telemetry
           Truncated               = $Snap.Truncated
           HighMemoryAlertCount    = $Snap.HighMemoryAlertCount
           SlowTaskHeartbeatCount  = $Snap.SlowTaskHeartbeatCount
+          TelegramUpdateCount     = $Snap.TelegramUpdateCount
+          TelegramErrorCount      = $Snap.TelegramErrorCount
         }
         $Result['Baseline'] = $Snap.Baseline
         $Result['Final'] = $Snap.Final
@@ -177,6 +216,8 @@ $SamplerSourcePath = Join-Path $PSScriptRoot 'Source/Managed/Telemetry/Telemetry
       $Target
     }.GetNewClosure()
 
+    $TelegramSinkHolder = @{ Sink = $null }
+
     if ($Enabled) {
       if ($null -ne $Sampler) {
         $null = $Context.On('host:bootstrap', {
@@ -192,12 +233,93 @@ $SamplerSourcePath = Join-Path $PSScriptRoot 'Source/Managed/Telemetry/Telemetry
             }
             $Sampler.Start($SamplesLivePath)
           }.GetNewClosure())
+
+        $null = $Context.On('host:starting', {
+            param($StartContext)
+            if (-not $TelegramHeartbeat -or $null -ne $TelegramSinkHolder.Sink) { return }
+            $Pref = if ($StartContext -and $StartContext.Contains('Preference')) {
+              $StartContext['Preference']
+            } elseif ($HostContext -and $HostContext.Contains('Preference')) {
+              $HostContext['Preference']
+            } else {
+              $null
+            }
+            $EnableMsg = $Pref -is [Collections.IDictionary] -and $Pref.Contains('EnableMessage') -and [bool]$Pref['EnableMessage']
+            if (-not $EnableMsg) { return }
+
+            $BotToken = [Environment]::GetEnvironmentVariable('TG_BOT_TOKEN')
+            $ChatId = [Environment]::GetEnvironmentVariable('TG_CHAT_ID')
+            if ([string]::IsNullOrWhiteSpace($BotToken) -or [string]::IsNullOrWhiteSpace($ChatId)) { return }
+
+            $Workflow = [Environment]::GetEnvironmentVariable('GITHUB_WORKFLOW')
+            $RunNumber = [Environment]::GetEnvironmentVariable('GITHUB_RUN_NUMBER')
+            $RunLabel = if (-not [string]::IsNullOrWhiteSpace($Workflow) -and -not [string]::IsNullOrWhiteSpace($RunNumber)) {
+              "${Workflow} #${RunNumber}"
+            } elseif (-not [string]::IsNullOrWhiteSpace($Workflow)) {
+              $Workflow
+            } else {
+              'Dumplings'
+            }
+            $ServerUrl = [Environment]::GetEnvironmentVariable('GITHUB_SERVER_URL')
+            $Repo = [Environment]::GetEnvironmentVariable('GITHUB_REPOSITORY')
+            $RunId = [Environment]::GetEnvironmentVariable('GITHUB_RUN_ID')
+            $RunUrl = if (-not [string]::IsNullOrWhiteSpace($ServerUrl) -and -not [string]::IsNullOrWhiteSpace($Repo) -and -not [string]::IsNullOrWhiteSpace($RunId)) {
+              "$($ServerUrl.TrimEnd('/'))/${Repo}/actions/runs/${RunId}"
+            } else {
+              $null
+            }
+
+            try {
+              $Sink = [Dumplings.Host.TelemetryTelegramSink]::new($BotToken, $ChatId, $TelegramRequestTimeoutMs, $true)
+              $TelegramSinkHolder.Sink = $Sink
+              $Sampler.AttachTelegramSink($Sink, $RunLabel, $RunUrl)
+              if ($Storage -is [Collections.IDictionary]) {
+                $Storage['__DumplingsTelemetryTelegramSink'] = $Sink
+              }
+            } catch {
+              $null = $_
+            }
+          }.GetNewClosure())
+
+        $null = $Context.On('task-loop:planned', {
+            param($PlanContext)
+            if ($PlanContext -and $PlanContext.Contains('Plan') -and $null -ne $PlanContext['Plan'] -and
+              $PlanContext['Plan'].PSObject.Properties['Tasks'] -and $PlanContext['Plan'].Tasks -is [Collections.ICollection]) {
+              $Sampler.SetTaskPlanCollection($PlanContext['Plan'].Tasks)
+            }
+            if ($PlanContext -and $PlanContext.Contains('Scheduler') -and $null -ne $PlanContext['Scheduler']) {
+              $CountProp = $PlanContext['Scheduler'].PSObject.Properties['Count']
+              if ($CountProp -and $null -ne $CountProp.Value) {
+                $Sampler.SetTotalTaskCount([int]$CountProp.Value)
+              }
+            }
+            if ($null -ne $TelegramSinkHolder.Sink) {
+              $Sampler.EmitTelegramUpdateNow()
+            }
+          }.GetNewClosure())
+
+        $null = $Context.On('runner:stopping', {
+            param($RunnerStopContext)
+            if ($RunnerStopContext -and $RunnerStopContext.Contains('StopReason') -and -not [string]::IsNullOrWhiteSpace([string]$RunnerStopContext['StopReason'])) {
+              $Sampler.SetStopReason([string]$RunnerStopContext['StopReason'])
+            }
+          }.GetNewClosure())
       }
       $null = $Context.On('host:stopping', {
           param($StopContext)
+          $FinalSample = $null
           if ($null -ne $Sampler) {
-            $null = $Sampler.SampleNow('stopping')
+            $FinalSample = $Sampler.SampleNow('stopping')
             $Sampler.Stop()
+          }
+          $ActiveSink = $TelegramSinkHolder.Sink
+          if ($null -ne $ActiveSink -and $null -ne $Sampler) {
+            try {
+              $FinalHtml = $Sampler.FormatTelegramSummary($FinalSample, $true)
+              $ActiveSink.CompleteAndFlush($FinalHtml, $TelegramShutdownTimeoutMs)
+            } catch {
+              $null = $_
+            }
           }
           $null = & $ExportFn
         }.GetNewClosure())
@@ -205,6 +327,10 @@ $SamplerSourcePath = Join-Path $PSScriptRoot 'Source/Managed/Telemetry/Telemetry
 
     $UndoTelemetry = {
       if ($null -ne $ObserverSubscription) { $ObserverSubscription.Dispose() }
+      if ($null -ne $TelegramSinkHolder.Sink) {
+        try { $TelegramSinkHolder.Sink.Dispose() } catch { $null = $_ }
+        $TelegramSinkHolder.Sink = $null
+      }
       if ($null -ne $Sampler) { $Sampler.Dispose() }
       if ($HostContext -is [Collections.IDictionary]) { $HostContext['Performance'] = $PriorPerformance }
       if ($Storage -is [Collections.IDictionary]) {
@@ -212,18 +338,21 @@ $SamplerSourcePath = Join-Path $PSScriptRoot 'Source/Managed/Telemetry/Telemetry
         else { $Storage.Remove('__DumplingsPerformance') }
         if ($HadStorageSampler) { $Storage['__DumplingsTelemetrySampler'] = $PriorStorageSampler }
         else { $Storage.Remove('__DumplingsTelemetrySampler') }
+        if ($HadStorageTgSink) { $Storage['__DumplingsTelemetryTelegramSink'] = $PriorStorageTgSink }
+        else { $Storage.Remove('__DumplingsTelemetryTelegramSink') }
       }
     }.GetNewClosure()
     $null = $Context.Effect({ $UndoTelemetry }.GetNewClosure())
 
     $Context.Provide('host.telemetry', [pscustomobject]@{
-        Recorder = $Recorder
-        Sampler  = $Sampler
-        Enabled  = $Enabled
-        Record   = $RecordFn
-        SampleNow = $SampleNowFn
-        SetPhase = $SetPhaseFn
-        Export   = $ExportFn
+        Recorder     = $Recorder
+        Sampler      = $Sampler
+        TelegramSink = { $TelegramSinkHolder.Sink }.GetNewClosure()
+        Enabled      = $Enabled
+        Record       = $RecordFn
+        SampleNow    = $SampleNowFn
+        SetPhase     = $SetPhaseFn
+        Export       = $ExportFn
       })
   }.GetNewClosure()
 }

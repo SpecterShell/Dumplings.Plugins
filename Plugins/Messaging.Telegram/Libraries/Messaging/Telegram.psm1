@@ -71,6 +71,106 @@ function Get-TelegramApiException {
   return $Exception
 }
 
+function Get-TelegramRateLimitBucketSpec {
+  <#
+  .SYNOPSIS
+    Build the effective account and target Network.Http bucket specs for a Telegram bot and chat.
+  .PARAMETER Token
+    Telegram bot token.
+  .PARAMETER ChatID
+    Optional Telegram chat identifier.
+  .PARAMETER TargetPolicy
+    Target policy selection (Auto, Chat, or Group).
+  .PARAMETER RateLimitContext
+    Optional message-queue runtime or rate-limit context carrying effective policies and IntervalSeconds.
+  .PARAMETER MaximumRetryDelaySeconds
+    Initial per-retry delay ceiling to intersect with effective policy ceilings.
+  .PARAMETER MaximumTotalRetryDelaySeconds
+    Initial cumulative retry delay ceiling to intersect with effective policy ceilings.
+  #>
+  [OutputType([pscustomobject])]
+  param (
+    [Parameter(Mandatory)]
+    [ValidateNotNullOrWhiteSpace()]
+    [string]$Token,
+
+    [AllowNull()]
+    [AllowEmptyString()]
+    [string]$ChatID = $null,
+
+    [ValidateSet('Auto', 'Chat', 'Group')]
+    [string]$TargetPolicy = 'Auto',
+
+    [AllowNull()]
+    [object]$RateLimitContext = $null,
+
+    [int]$MaximumRetryDelaySeconds = [int]::MaxValue,
+
+    [int]$MaximumTotalRetryDelaySeconds = [int]::MaxValue
+  )
+
+  $Policies = if ($RateLimitContext -and $RateLimitContext.PSObject.Properties['NetworkPolicies'] -and $RateLimitContext.NetworkPolicies -is [Collections.IDictionary]) {
+    $RateLimitContext.NetworkPolicies
+  } else {
+    @{}
+  }
+  $AccountPolicy = if ($Policies.Contains('telegram.account')) { $Policies['telegram.account'] } else { Get-NetworkHttpPolicy -Name 'telegram.account' }
+  if ($null -ne $AccountPolicy.MaximumRetryDelaySeconds) {
+    $MaximumRetryDelaySeconds = [Math]::Min($MaximumRetryDelaySeconds, [int]$AccountPolicy.MaximumRetryDelaySeconds)
+  }
+  if ($null -ne $AccountPolicy.MaximumTotalRetryDelaySeconds) {
+    $MaximumTotalRetryDelaySeconds = [Math]::Min($MaximumTotalRetryDelaySeconds, [int]$AccountPolicy.MaximumTotalRetryDelaySeconds)
+  }
+  $AccountBucketId = Get-NetworkRateLimitBucketId -Scope 'telegram' -Component @($Token) -Suffix 'account'
+  $BucketList = [Collections.Generic.List[hashtable]]::new()
+  $BucketList.Add(@{
+      BucketId               = $AccountBucketId
+      MaxConcurrency         = $AccountPolicy.MaxConcurrency
+      MinimumIntervalSeconds = $AccountPolicy.MinimumIntervalSeconds
+      SpacingMode            = $AccountPolicy.SpacingMode
+      MaxRequestsPerWindow   = $AccountPolicy.MaxRequestsPerWindow
+      WindowSeconds          = $AccountPolicy.WindowSeconds
+    })
+  $CooldownBucketId = $AccountBucketId
+
+  if (-not [string]::IsNullOrWhiteSpace($ChatID)) {
+    $EffectivePolicyName = switch ($TargetPolicy) {
+      'Group' { 'telegram.group' }
+      'Chat' { 'telegram.chat' }
+      default { if ($ChatID -match '^(-|@)') { 'telegram.group' } else { 'telegram.chat' } }
+    }
+    $TargetPol = if ($Policies.Contains($EffectivePolicyName)) { $Policies[$EffectivePolicyName] } else { Get-NetworkHttpPolicy -Name $EffectivePolicyName }
+    if ($null -ne $TargetPol.MaximumRetryDelaySeconds) {
+      $MaximumRetryDelaySeconds = [Math]::Min($MaximumRetryDelaySeconds, [int]$TargetPol.MaximumRetryDelaySeconds)
+    }
+    if ($null -ne $TargetPol.MaximumTotalRetryDelaySeconds) {
+      $MaximumTotalRetryDelaySeconds = [Math]::Min($MaximumTotalRetryDelaySeconds, [int]$TargetPol.MaximumTotalRetryDelaySeconds)
+    }
+    $TargetInterval = if ($RateLimitContext -and $RateLimitContext.PSObject.Properties['IntervalSeconds'] -and $null -ne $RateLimitContext.IntervalSeconds) {
+      [Math]::Max([double]$RateLimitContext.IntervalSeconds, [double]$TargetPol.MinimumIntervalSeconds)
+    } else {
+      [double]$TargetPol.MinimumIntervalSeconds
+    }
+    $TargetBucketId = Get-NetworkRateLimitBucketId -Scope 'telegram' -Component @($Token, $ChatID) -Suffix 'target'
+    $BucketList.Add(@{
+        BucketId               = $TargetBucketId
+        MaxConcurrency         = [Math]::Max(1, [int]$TargetPol.MaxConcurrency)
+        MinimumIntervalSeconds = $TargetInterval
+        SpacingMode            = $TargetPol.SpacingMode
+        MaxRequestsPerWindow   = $TargetPol.MaxRequestsPerWindow
+        WindowSeconds          = $TargetPol.WindowSeconds
+      })
+    $CooldownBucketId = $TargetBucketId
+  }
+
+  return [pscustomobject]@{
+    Buckets                       = $BucketList.ToArray()
+    CooldownBucketId              = $CooldownBucketId
+    MaximumRetryDelaySeconds      = $MaximumRetryDelaySeconds
+    MaximumTotalRetryDelaySeconds = $MaximumTotalRetryDelaySeconds
+  }
+}
+
 function Invoke-TelegramApi {
   <#
   .SYNOPSIS
@@ -166,61 +266,18 @@ function Invoke-TelegramApi {
     $Buckets = $null
     $CooldownBucketId = $null
     if ($UseNetworkLimiter) {
-      $Policies = if ($RateLimitContext -and $RateLimitContext.PSObject.Properties['NetworkPolicies'] -and $RateLimitContext.NetworkPolicies -is [Collections.IDictionary]) {
-        $RateLimitContext.NetworkPolicies
-      } else {
-        @{}
-      }
-      $AccountPolicy = if ($Policies.Contains('telegram.account')) { $Policies['telegram.account'] } else { Get-NetworkHttpPolicy -Name 'telegram.account' }
-      if ($null -ne $AccountPolicy.MaximumRetryDelaySeconds) {
-        $MaximumRetryDelaySeconds = [Math]::Min($MaximumRetryDelaySeconds, [int]$AccountPolicy.MaximumRetryDelaySeconds)
-      }
-      if ($null -ne $AccountPolicy.MaximumTotalRetryDelaySeconds) {
-        $MaximumTotalRetryDelaySeconds = [Math]::Min($MaximumTotalRetryDelaySeconds, [int]$AccountPolicy.MaximumTotalRetryDelaySeconds)
-      }
-      $AccountBucketId = Get-NetworkRateLimitBucketId -Scope 'telegram' -Component @($Token) -Suffix 'account'
-      $BucketList = [Collections.Generic.List[hashtable]]::new()
-      $BucketList.Add(@{
-          BucketId               = $AccountBucketId
-          MaxConcurrency         = $AccountPolicy.MaxConcurrency
-          MinimumIntervalSeconds = $AccountPolicy.MinimumIntervalSeconds
-          SpacingMode            = $AccountPolicy.SpacingMode
-          MaxRequestsPerWindow   = $AccountPolicy.MaxRequestsPerWindow
-          WindowSeconds          = $AccountPolicy.WindowSeconds
-        })
-      $CooldownBucketId = $AccountBucketId
-
       $ChatIdValue = if ($Body.Contains('chat_id') -and -not [string]::IsNullOrWhiteSpace([string]$Body['chat_id'])) { [string]$Body['chat_id'] } else { $null }
-      if (-not [string]::IsNullOrWhiteSpace($ChatIdValue)) {
-        $EffectivePolicyName = switch ($TargetPolicy) {
-          'Group' { 'telegram.group' }
-          'Chat' { 'telegram.chat' }
-          default { if ($ChatIdValue -match '^(-|@)') { 'telegram.group' } else { 'telegram.chat' } }
-        }
-        $TargetPol = if ($Policies.Contains($EffectivePolicyName)) { $Policies[$EffectivePolicyName] } else { Get-NetworkHttpPolicy -Name $EffectivePolicyName }
-        if ($null -ne $TargetPol.MaximumRetryDelaySeconds) {
-          $MaximumRetryDelaySeconds = [Math]::Min($MaximumRetryDelaySeconds, [int]$TargetPol.MaximumRetryDelaySeconds)
-        }
-        if ($null -ne $TargetPol.MaximumTotalRetryDelaySeconds) {
-          $MaximumTotalRetryDelaySeconds = [Math]::Min($MaximumTotalRetryDelaySeconds, [int]$TargetPol.MaximumTotalRetryDelaySeconds)
-        }
-        $TargetInterval = if ($RateLimitContext -and $RateLimitContext.PSObject.Properties['IntervalSeconds'] -and $null -ne $RateLimitContext.IntervalSeconds) {
-          [Math]::Max([double]$RateLimitContext.IntervalSeconds, [double]$TargetPol.MinimumIntervalSeconds)
-        } else {
-          [double]$TargetPol.MinimumIntervalSeconds
-        }
-        $TargetBucketId = Get-NetworkRateLimitBucketId -Scope 'telegram' -Component @($Token, $ChatIdValue) -Suffix 'target'
-        $BucketList.Add(@{
-            BucketId               = $TargetBucketId
-            MaxConcurrency         = [Math]::Max(1, [int]$TargetPol.MaxConcurrency)
-            MinimumIntervalSeconds = $TargetInterval
-            SpacingMode            = $TargetPol.SpacingMode
-            MaxRequestsPerWindow   = $TargetPol.MaxRequestsPerWindow
-            WindowSeconds          = $TargetPol.WindowSeconds
-          })
-        $CooldownBucketId = $TargetBucketId
-      }
-      $Buckets = $BucketList.ToArray()
+      $BucketSpec = Get-TelegramRateLimitBucketSpec `
+        -Token $Token `
+        -ChatID $ChatIdValue `
+        -TargetPolicy $TargetPolicy `
+        -RateLimitContext $RateLimitContext `
+        -MaximumRetryDelaySeconds $MaximumRetryDelaySeconds `
+        -MaximumTotalRetryDelaySeconds $MaximumTotalRetryDelaySeconds
+      $Buckets = $BucketSpec.Buckets
+      $CooldownBucketId = $BucketSpec.CooldownBucketId
+      $MaximumRetryDelaySeconds = $BucketSpec.MaximumRetryDelaySeconds
+      $MaximumTotalRetryDelaySeconds = $BucketSpec.MaximumTotalRetryDelaySeconds
     }
 
     while ($true) {
@@ -674,4 +731,4 @@ if (Get-Command -Name Register-MessageQueueTransport -ErrorAction Ignore) {
     -SessionType ([System.Collections.Generic.List[System.Tuple[string, long]]])
 }
 
-Export-ModuleMember -Function ConvertTo-TelegramEscapedCode, ConvertTo-TelegramEscapedText, ConvertFrom-TelegramMarkdownV2, Get-TelegramApiException, Invoke-TelegramApi, Invoke-TelegramMessageWrite, New-TelegramMessage, Remove-TelegramMessage, Send-TelegramMessage, Update-TelegramMessage
+Export-ModuleMember -Function ConvertTo-TelegramEscapedCode, ConvertTo-TelegramEscapedText, ConvertFrom-TelegramMarkdownV2, Get-TelegramApiException, Get-TelegramRateLimitBucketSpec, Invoke-TelegramApi, Invoke-TelegramMessageWrite, New-TelegramMessage, Remove-TelegramMessage, Send-TelegramMessage, Update-TelegramMessage

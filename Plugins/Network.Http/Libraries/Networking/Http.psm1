@@ -774,6 +774,7 @@ Export-ModuleMember -Function `
   Get-NetworkWorkerInstanceId, `
   Get-NetworkHttpConfiguration, `
   Get-NetworkHttpPolicy, `
+  ConvertTo-NetworkBucketRequest, `
   Get-NetworkRateLimiter, `
   Get-NetworkRateLimitBucketId, `
   Test-NetworkRetryDelayBudget, `
