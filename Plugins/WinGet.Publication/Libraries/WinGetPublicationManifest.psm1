@@ -112,8 +112,18 @@ function New-WinGetPublicationManifest {
   if ($EffectiveServices.Count -gt 0) { $Options.Services = $EffectiveServices }
   if ($SkipInstallerAnalysis) { $null = & $Logger 'Skipping installer analysis while generating WinGet manifests as configured' 'Info' }
   $ReplaceMode = [bool](& $ReadField $TaskCfg 'WinGetReplaceMode')
+  $PruneUnmatched = $false
+  if (& $HasKey $TaskCfg 'WinGetPruneUnmatchedInstallers') {
+    if ($TaskCfg['WinGetPruneUnmatchedInstallers'] -isnot [bool]) {
+      throw 'Task WinGetPruneUnmatchedInstallers must be a boolean.'
+    }
+    $PruneUnmatched = [bool]$TaskCfg['WinGetPruneUnmatchedInstallers']
+  }
+  if ($ReplaceMode -and $PruneUnmatched) {
+    throw 'WinGetReplaceMode and WinGetPruneUnmatchedInstallers cannot both be enabled.'
+  }
   $TaskFiles = (& $ReadField $Task 'InstallerFiles') ?? @{}
-  Update-WinGetManifest -Manifest $Manifest -NewPackageIdentifier $Identifier -PackageVersion $Version -InstallerEntries $Installers -LocaleEntries (& $ReadField $TaskState 'Locale') -InstallerFiles $TaskFiles @Options -ReplaceInstallers:$ReplaceMode -SkipInstallerAnalysis:$SkipInstallerAnalysis -PreserveReleaseNotes:$PreserveReleaseNotes -Logger $Logger
+  Update-WinGetManifest -Manifest $Manifest -NewPackageIdentifier $Identifier -PackageVersion $Version -InstallerEntries $Installers -LocaleEntries (& $ReadField $TaskState 'Locale') -InstallerFiles $TaskFiles @Options -ReplaceInstallers:$ReplaceMode -PruneUnmatchedInstallers:$PruneUnmatched -SkipInstallerAnalysis:$SkipInstallerAnalysis -PreserveReleaseNotes:$PreserveReleaseNotes -Logger $Logger
 }
 
 Export-ModuleMember -Function ConvertTo-WinGetPublicationReleaseDate, New-WinGetPublicationManifest

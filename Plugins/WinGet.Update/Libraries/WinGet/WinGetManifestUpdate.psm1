@@ -1162,6 +1162,7 @@ function Update-WinGetInstallerPartialMetadata {
     [Parameter(Mandatory)]$Operation,
     [Parameter(Mandatory)][AllowEmptyCollection()][Collections.Generic.List[object]]$DiagnosticCollection,
     [int]$InstallerIndex = 0,
+    [int]$PriorObservationIndex = 0,
     [switch]$ArtifactVerified,
     [string]$ObservedHash,
     $TransferEvidence,
@@ -1171,7 +1172,8 @@ function Update-WinGetInstallerPartialMetadata {
     { $_ -cin 'msi', 'wix' } { 'ProductCode'; 'UpgradeCode' }
     { $_ -cin 'msix', 'appx' } { 'SignatureSha256' }
   }
-  $PriorObservation = Get-WinGetUpdatePartialPriorObservation -Operation $Operation -Installer $Installer -OriginalInstallerUrl $OriginalInstallerUrl -InstallerIndex $InstallerIndex
+  $ObservationLookupIndex = if ($PriorObservationIndex -gt 0) { $PriorObservationIndex } else { $InstallerIndex }
+  $PriorObservation = Get-WinGetUpdatePartialPriorObservation -Operation $Operation -Installer $Installer -OriginalInstallerUrl $OriginalInstallerUrl -InstallerIndex $ObservationLookupIndex
   $Binding = $null
   $Read = $null
   $ProjectedSource = $null
@@ -1683,6 +1685,7 @@ function Update-WinGetInstallerManifestInstallerMetadata {
     [System.Collections.Generic.List[object]]$DiagnosticCollection = [System.Collections.Generic.List[object]]::new(),
     [Parameter(DontShow)]$Operation,
     [Parameter(DontShow)][int]$InstallerIndex = 0,
+    [Parameter(DontShow)][int]$PriorObservationIndex = 0,
     [Parameter(DontShow, HelpMessage = 'The scriptblock or method for logging')]
     [ValidateScript({ Get-Member -InputObject $_ -Name 'Invoke' -MemberType 'Method' })]
     $Logger = { param($Message, $Level) Write-Host $Message }
@@ -2005,6 +2008,7 @@ function Update-WinGetInstallerManifestInstallerMetadata {
 
     if (!$SkipInstallerAnalysis -and $Operation.AnalysisMode -ceq 'Partial') {
       $PartialArguments = @{ Installer = $Installer; OldInstaller = $OldInstaller; InstallerEntry = $InstallerEntry; Operation = $Operation; DiagnosticCollection = $DiagnosticCollection; InstallerIndex = $InstallerIndex; OriginalInstallerUrl = $OriginalInstallerUrl }
+      if ($PriorObservationIndex -gt 0) { $PartialArguments.PriorObservationIndex = $PriorObservationIndex }
       if ($Artifact) {
         $PartialArguments.Path = $Artifact.FullName
         $PartialArguments.ArtifactVerified = $true
@@ -2121,6 +2125,60 @@ function New-WinGetInstallerEntryLogger {
   return { param($Message, $Level) $null = $Logger.Invoke("$Prefix $Message", $Level) }.GetNewClosure()
 }
 
+function Resolve-WinGetMatchingInstallerEntry {
+  param (
+    [Parameter(Mandatory)][Collections.IDictionary]$OldInstaller,
+    [Parameter(Mandatory)][Collections.IDictionary[]]$InstallerEntries,
+    [Parameter(Mandatory)]$EntryIndex,
+    [AllowNull()][Collections.Generic.HashSet[int]]$MatchedEntryOrdinals = $null
+  )
+
+  $MatchingInstallerEntry = $null
+  foreach ($CandidateOrdinal in (Get-WinGetInstallerEntryCandidate -Index $EntryIndex -Installer $OldInstaller)) {
+    $InstallerEntry = $InstallerEntries[$CandidateOrdinal]
+    $Updatable = $true
+    # Find matching installer entry
+    if ($InstallerEntry.Contains('Query')) {
+      if ($InstallerEntry.Query -is [scriptblock]) {
+        # The installer entry will be chosen if the scriptblock passed with the installer entry returns something
+        if (-not (Invoke-Command -ScriptBlock $InstallerEntry.Query -InputObject $OldInstaller)) {
+          $Updatable = $false
+        }
+      } elseif ($InstallerEntry.Query -is [System.Collections.IDictionary]) {
+        # The installer entry will be chosen if the installer contain all the keys present in the installer entry Query field, and their values are the same
+        foreach ($Key in $InstallerEntry.Query.Keys) {
+          if ($OldInstaller.Contains($Key) -and $OldInstaller.$Key -cne $InstallerEntry.Query.$Key) {
+            # Skip this entry if the installer has this key, but with a different value
+            $Updatable = $false
+          } elseif (-not $OldInstaller.Contains($Key)) {
+            # Skip this entry if the installer doesn't have this key
+            $Updatable = $false
+          }
+        }
+      } else {
+        throw 'The installer entry Query field should be either a scriptblock or a dictionary'
+      }
+    } else {
+      # The installer entry will be chosen if the installer contain all the keys present in the installer entry, and their values are the same
+      foreach ($Key in @('InstallerLocale', 'Architecture', 'InstallerType', 'NestedInstallerType', 'Scope')) {
+        if ($InstallerEntry.Contains($Key) -and $OldInstaller.Contains($Key) -and $OldInstaller.$Key -cne $InstallerEntry.$Key) {
+          # Skip this entry if the installer has this key, but with a different value
+          $Updatable = $false
+        } elseif ($InstallerEntry.Contains($Key) -and -not $OldInstaller.Contains($Key)) {
+          # Skip this entry if the installer doesn't have this key
+          $Updatable = $false
+        }
+      }
+    }
+    # If the installer entry matches the installer, use the last matching entry for updating the installer
+    if ($Updatable) {
+      $MatchingInstallerEntry = $InstallerEntry
+      if ($null -ne $MatchedEntryOrdinals) { $null = $MatchedEntryOrdinals.Add([int]$CandidateOrdinal) }
+    }
+  }
+  return $MatchingInstallerEntry
+}
+
 function Update-WinGetInstallerManifestInstallers {
   <#
   .SYNOPSIS
@@ -2133,6 +2191,10 @@ function Update-WinGetInstallerManifestInstallers {
     The installer entries to use for updating the installers
   .PARAMETER SkipInstallerAnalysis
     Skip nested payload extraction, installer-family detection, and static metadata parsers
+  .PARAMETER PruneUnmatchedInstallers
+    When set, omit baseline installers that have no matching candidate entry instead of throwing,
+    while still requiring at least one matched installer and requiring every candidate entry to match
+    at least one baseline installer.
   #>
   param (
     [Parameter(Position = 0, Mandatory, HelpMessage = 'The old installers to update')]
@@ -2143,6 +2205,8 @@ function Update-WinGetInstallerManifestInstallers {
     [System.Collections.IDictionary]$InstallerFiles,
     [Parameter(HelpMessage = 'Skip nested payload extraction, installer-family detection, and static metadata parsers')]
     [switch]$SkipInstallerAnalysis,
+    [Parameter(HelpMessage = 'Omit baseline installers with no matching candidate entry instead of throwing')]
+    [switch]$PruneUnmatchedInstallers,
     [Parameter(DontShow)]$Operation,
     [Parameter(DontShow, HelpMessage = 'The scriptblock or method for logging')]
     [ValidateScript({ Get-Member -InputObject $_ -Name 'Invoke' -MemberType 'Method' })]
@@ -2153,56 +2217,62 @@ function Update-WinGetInstallerManifestInstallers {
   $OwnOperation = $null -eq $Operation
   if ($OwnOperation) { $Operation = New-WinGetManifestUpdateContext }
   try {
-    $iteration = 0
     $Installers = [Collections.Generic.List[Collections.IDictionary]]::new()
     $EntryIndex = New-WinGetInstallerEntryIndex -Entries $InstallerEntries
-    foreach ($OldInstaller in $OldInstallers) {
-      $iteration += 1
-      $InstallerLogger = New-WinGetInstallerEntryLogger -Logger $Logger -Index $iteration -Count $OldInstallers.Count
-      $InstallerLogger.Invoke("Updating installer #${iteration}/$($OldInstallers.Count) [$($OldInstaller['InstallerLocale']), $($OldInstaller['Architecture']), $($OldInstaller['InstallerType']), $($OldInstaller['NestedInstallerType']), $($OldInstaller['Scope'])]", 'Verbose')
+    $WorkItems = [Collections.Generic.List[object]]::new()
+    if ($PruneUnmatchedInstallers) {
+      $MatchedEntryOrdinals = [Collections.Generic.HashSet[int]]::new()
+      $UnmatchedOld = [Collections.Generic.List[Collections.IDictionary]]::new()
+      $BaselineOrdinal = 0
+      foreach ($OldInstaller in $OldInstallers) {
+        $BaselineOrdinal += 1
+        $MatchingInstallerEntry = Resolve-WinGetMatchingInstallerEntry -OldInstaller $OldInstaller -InstallerEntries $InstallerEntries -EntryIndex $EntryIndex -MatchedEntryOrdinals $MatchedEntryOrdinals
+        if ($null -eq $MatchingInstallerEntry) {
+          $UnmatchedOld.Add($OldInstaller)
+          continue
+        }
+        $WorkItems.Add([pscustomobject]@{
+            OldInstaller           = $OldInstaller
+            MatchingInstallerEntry = $MatchingInstallerEntry
+            BaselineIndex          = $BaselineOrdinal
+          })
+      }
+      if ($WorkItems.Count -eq 0) {
+        throw 'No existing installers matched any candidate installer entry; refusing to produce an empty installer set.'
+      }
+      for ($EntryOrdinal = 0; $EntryOrdinal -lt $InstallerEntries.Count; $EntryOrdinal++) {
+        if (-not $MatchedEntryOrdinals.Contains($EntryOrdinal)) {
+          $UnmatchedEntry = $InstallerEntries[$EntryOrdinal]
+          throw "Candidate installer entry #$($EntryOrdinal + 1) [$($UnmatchedEntry['InstallerLocale']), $($UnmatchedEntry['Architecture']), $($UnmatchedEntry['InstallerType']), $($UnmatchedEntry['NestedInstallerType']), $($UnmatchedEntry['Scope'])] did not match any existing installer in the baseline manifest."
+        }
+      }
+      foreach ($DroppedInstaller in $UnmatchedOld) {
+        $null = $Logger.Invoke("Removing unmatched old installer [$($DroppedInstaller['InstallerLocale']), $($DroppedInstaller['Architecture']), $($DroppedInstaller['InstallerType']), $($DroppedInstaller['NestedInstallerType']), $($DroppedInstaller['Scope'])] because no candidate installer entry matched it.", 'Warning')
+      }
+    } else {
+      $BaselineOrdinal = 0
+      foreach ($OldInstaller in $OldInstallers) {
+        $BaselineOrdinal += 1
+        $WorkItems.Add([pscustomobject]@{
+            OldInstaller           = $OldInstaller
+            MatchingInstallerEntry = $null
+            BaselineIndex          = $BaselineOrdinal
+          })
+      }
+    }
 
-      # Apply inputs
-      $MatchingInstallerEntry = $null
-      foreach ($CandidateOrdinal in (Get-WinGetInstallerEntryCandidate -Index $EntryIndex -Installer $OldInstaller)) {
-        $InstallerEntry = $InstallerEntries[$CandidateOrdinal]
-        $Updatable = $true
-        # Find matching installer entry
-        if ($InstallerEntry.Contains('Query')) {
-          if ($InstallerEntry.Query -is [scriptblock]) {
-            # The installer entry will be chosen if the scriptblock passed with the installer entry returns something
-            if (-not (Invoke-Command -ScriptBlock $InstallerEntry.Query -InputObject $OldInstaller)) {
-              $Updatable = $false
-            }
-          } elseif ($InstallerEntry.Query -is [System.Collections.IDictionary]) {
-            # The installer entry will be chosen if the installer contain all the keys present in the installer entry Query field, and their values are the same
-            foreach ($Key in $InstallerEntry.Query.Keys) {
-              if ($OldInstaller.Contains($Key) -and $OldInstaller.$Key -cne $InstallerEntry.Query.$Key) {
-                # Skip this entry if the installer has this key, but with a different value
-                $Updatable = $false
-              } elseif (-not $OldInstaller.Contains($Key)) {
-                # Skip this entry if the installer doesn't have this key
-                $Updatable = $false
-              }
-            }
-          } else {
-            throw 'The installer entry Query field should be either a scriptblock or a dictionary'
-          }
-        } else {
-          # The installer entry will be chosen if the installer contain all the keys present in the installer entry, and their values are the same
-          foreach ($Key in @('InstallerLocale', 'Architecture', 'InstallerType', 'NestedInstallerType', 'Scope')) {
-            if ($InstallerEntry.Contains($Key) -and $OldInstaller.Contains($Key) -and $OldInstaller.$Key -cne $InstallerEntry.$Key) {
-              # Skip this entry if the installer has this key, but with a different value
-              $Updatable = $false
-            } elseif ($InstallerEntry.Contains($Key) -and -not $OldInstaller.Contains($Key)) {
-              # Skip this entry if the installer doesn't have this key
-              $Updatable = $false
-            }
-          }
-        }
-        # If the installer entry matches the installer, use the last matching entry for updating the installer
-        if ($Updatable) {
-          $MatchingInstallerEntry = $InstallerEntry
-        }
+    $iteration = 0
+    $TotalCount = $WorkItems.Count
+    foreach ($WorkItem in $WorkItems) {
+      $OldInstaller = $WorkItem.OldInstaller
+      $iteration += 1
+      $InstallerLogger = New-WinGetInstallerEntryLogger -Logger $Logger -Index $iteration -Count $TotalCount
+      $InstallerLogger.Invoke("Updating installer #${iteration}/${TotalCount} [$($OldInstaller['InstallerLocale']), $($OldInstaller['Architecture']), $($OldInstaller['InstallerType']), $($OldInstaller['NestedInstallerType']), $($OldInstaller['Scope'])]", 'Verbose')
+
+      $MatchingInstallerEntry = if ($PruneUnmatchedInstallers) {
+        $WorkItem.MatchingInstallerEntry
+      } else {
+        Resolve-WinGetMatchingInstallerEntry -OldInstaller $OldInstaller -InstallerEntries $InstallerEntries -EntryIndex $EntryIndex
       }
       # If no matching installer entry is found, throw an error
       if (-not $MatchingInstallerEntry) {
@@ -2250,7 +2320,7 @@ function Update-WinGetInstallerManifestInstallers {
       }
 
       # Render deduplicated diagnostics per entry, even when parser evidence is cached.
-      $Installer = Update-WinGetInstallerManifestInstallerMetadata -Installer $Installer -OldInstaller $OldInstaller -InstallerEntry $MatchingInstallerEntry -Operation $Operation -InstallerFiles $InstallerFiles -SkipInstallerAnalysis:$SkipInstallerAnalysis -Logger $InstallerLogger -InstallerIndex $iteration
+      $Installer = Update-WinGetInstallerManifestInstallerMetadata -Installer $Installer -OldInstaller $OldInstaller -InstallerEntry $MatchingInstallerEntry -Operation $Operation -InstallerFiles $InstallerFiles -SkipInstallerAnalysis:$SkipInstallerAnalysis -Logger $InstallerLogger -InstallerIndex $iteration -PriorObservationIndex $WorkItem.BaselineIndex
 
       # Add the updated installer to the new installers array
       $Installers.Add($Installer)
@@ -2600,6 +2670,7 @@ function Update-WinGetManifest {
     [DateTimeOffset]$NowUtc = [DateTimeOffset]::UtcNow,
     $SignatureTask,
     [switch]$ReplaceInstallers,
+    [switch]$PruneUnmatchedInstallers,
     [switch]$SkipInstallerAnalysis,
     [switch]$PreserveReleaseNotes,
     [ValidateScript({ Get-Member -InputObject $_ -Name 'Invoke' -MemberType Method })]
@@ -2640,6 +2711,9 @@ function Update-WinGetManifest {
   )
 
 
+  if ($ReplaceInstallers -and $PruneUnmatchedInstallers) {
+    throw 'ReplaceInstallers and PruneUnmatchedInstallers cannot both be enabled.'
+  }
   $ManifestVersion = Get-WinGetAuthoringManifestVersion -ManifestVersion $ManifestVersion
   $InstallerAnalysisMode = $InstallerAnalysisMode -ieq 'Partial' ? 'Partial' : 'Full'
   $Download = Get-WinGetUpdateServiceCommand $Services 'WinGet.Download' 'Invoke-WinGetInstallerDownload'
@@ -2694,7 +2768,7 @@ function Update-WinGetManifest {
     if ($ReplaceInstallers) {
       $UpdatedInstallers = @(Set-WinGetInstallerManifestInstallers -OldInstallers $OldInstallers -InstallerEntries $InstallerEntries -InstallerFiles $InstallerFiles -Operation $Operation -SkipInstallerAnalysis:$SkipInstallerAnalysis -Logger $Logger)
     } else {
-      $UpdatedInstallers = @(Update-WinGetInstallerManifestInstallers -OldInstallers $OldInstallers -InstallerEntries $InstallerEntries -InstallerFiles $InstallerFiles -Operation $Operation -SkipInstallerAnalysis:$SkipInstallerAnalysis -Logger $Logger)
+      $UpdatedInstallers = @(Update-WinGetInstallerManifestInstallers -OldInstallers $OldInstallers -InstallerEntries $InstallerEntries -InstallerFiles $InstallerFiles -Operation $Operation -SkipInstallerAnalysis:$SkipInstallerAnalysis -PruneUnmatchedInstallers:$PruneUnmatchedInstallers -Logger $Logger)
     }
     foreach ($Pair in $Operation.Verifications.GetEnumerator()) {
       if ($Pair.Value.Mode -ceq 'Enforce' -and -not $Operation.ConsumedEnforcedVerifications.Contains([string]$Pair.Key)) {

@@ -202,7 +202,7 @@ function Get-TaskEffectConfigView {
   if ($null -eq $SubmissionOptions -or $SubmissionOptions.psbase.Count -eq 0) {
     return $Context.Config
   }
-  $Allowed = @('IgnorePRCheck', 'WinGetIdentifier', 'WinGetNewPackageIdentifier', 'RemoveLastVersion', 'HistoricalUpdate', 'WinGetExistingPackageAction', 'WinGetInstallerAcquisitionPolicy')
+  $Allowed = @('IgnorePRCheck', 'WinGetIdentifier', 'WinGetNewPackageIdentifier', 'RemoveLastVersion', 'HistoricalUpdate', 'WinGetExistingPackageAction', 'WinGetInstallerAcquisitionPolicy', 'WinGetPruneUnmatchedInstallers')
   $Merged = [ordered]@{}
   if ($Context.Config -is [Collections.IDictionary]) {
     foreach ($Key in $Context.Config.psbase.Keys) { $Merged[$Key] = $Context.Config[$Key] }
@@ -216,6 +216,9 @@ function Get-TaskEffectConfigView {
     }
     if ($Key -ceq 'RemoveLastVersion' -and $SubmissionOptions[$Key] -isnot [bool]) {
       throw 'Submission override RemoveLastVersion must be a boolean.'
+    }
+    if ($Key -ceq 'WinGetPruneUnmatchedInstallers' -and $SubmissionOptions[$Key] -isnot [bool]) {
+      throw 'Submission override WinGetPruneUnmatchedInstallers must be a boolean.'
     }
     if ($Key -ceq 'WinGetExistingPackageAction' -and [string]$SubmissionOptions[$Key] -cnotin 'NewPullRequest', 'UpdatePullRequest') {
       throw "Submission override WinGetExistingPackageAction must be NewPullRequest or UpdatePullRequest."

@@ -1030,6 +1030,81 @@ Describe 'Explicit task effects without class methods' -Tag Unit, Offline {
     }
   }
 
+  It 'validates WinGetPruneUnmatchedInstallers in SubmissionOptions and replays it through Resume-DumplingsTaskSubmission' {
+    $BaseCtx = [pscustomobject]@{
+      Config = [ordered]@{ Type = 'PackageTask'; WinGetIdentifier = 'Contoso.PruneOpt' }
+    }
+    { Get-TaskEffectConfigView -Context $BaseCtx -SubmissionOptions @{ WinGetPruneUnmatchedInstallers = 'true' } } | Should -Throw '*WinGetPruneUnmatchedInstallers must be a boolean*'
+    { Get-TaskEffectConfigView -Context $BaseCtx -SubmissionOptions @{ WinGetPruneUnmatchedInstallers = 1 } } | Should -Throw '*WinGetPruneUnmatchedInstallers must be a boolean*'
+    $Effective = Get-TaskEffectConfigView -Context $BaseCtx -SubmissionOptions @{ WinGetPruneUnmatchedInstallers = $true }
+    $Effective['WinGetPruneUnmatchedInstallers'] | Should -BeTrue
+
+    $Dir = Join-Path $TestDrive ("prune-replay-" + [guid]::NewGuid().ToString('N'))
+    $null = New-Item -Path $Dir -ItemType Directory -Force
+    $Pub = [pscustomobject]@{
+      Id     = 'pub-prune'
+      Config = @{ Mode = 'PullRequest'; BaseRef = 'master' }
+      Writer = [pscustomobject]@{}
+      PullRequest = [pscustomobject]@{}
+    }
+    $Pub.Writer | Add-Member ScriptMethod GetIdentity { @{ Kind = 'GitHub'; RepositoryId = 2001; Owner = 'fork'; Repository = 'pkgs'; Ref = 'master'; ManifestPath = 'manifests' } }
+    $Pub.PullRequest | Add-Member ScriptMethod GetIdentity { @{ Kind = 'GitHub'; RepositoryId = 1001; Owner = 'upstream'; Repository = 'pkgs'; Ref = 'master'; ManifestPath = 'manifests' } }
+    $Binding = [ordered]@{
+      TargetId = 'pub-prune'; Mode = 'PullRequest'; BaseRef = 'master'
+      Writer = [ordered]@{ Kind = 'GitHub'; RepositoryId = 2001; Owner = 'fork'; Repository = 'pkgs'; Ref = 'master'; ManifestPath = 'manifests' }
+      Destination = [ordered]@{ Kind = 'GitHub'; RepositoryId = 1001; Owner = 'upstream'; Repository = 'pkgs'; Ref = 'master'; ManifestPath = 'manifests' }
+    }
+    $PrevProvider = Get-DumplingsTaskDeliveryProvider -Kind 'Publication'
+    $Capture = @{ PruneReplay = $null }
+    try {
+      Register-DumplingsTaskDeliveryProvider -Kind 'Publication' -Handlers @{
+        GetIceBinding      = { param($Publication) $Binding }.GetNewClosure()
+        SelectPublications = { param($Pubs, $Cfg) @($Pubs) }
+        InvokePublication  = {
+          param($Publication, $Task, [bool]$Dry, [string]$OutputPath, [bool]$SkipAnalysis, $Logger, [bool]$IsRecovery)
+          $Capture.PruneReplay = $Task.Config['WinGetPruneUnmatchedInstallers']
+          [ordered]@{ TargetId = $Publication.Id; Status = 'Submitted'; PackageIdentifier = 'Contoso.PruneOpt'; PackageVersion = '2.0.0' }
+        }.GetNewClosure()
+        SaveReceipt        = { param($Task, $Receipt) }
+      }
+      $ReplayCtx = [pscustomobject]@{
+        Name        = 'Contoso.PruneOpt'
+        Path        = $Dir
+        SnapshotId  = 2L
+        TaskData    = [ordered]@{}
+        Config      = [ordered]@{ Type = 'PackageTask'; WinGetIdentifier = 'Contoso.PruneOpt'; StateFormat = 2 }
+        Services    = @{ publish = @($Pub) }
+        Logs        = [Collections.Generic.List[string]]::new()
+        Status      = [Collections.Generic.List[string]]::new()
+        PublicationResults = [Collections.Generic.List[object]]::new()
+        InstallerFiles = [ordered]@{}
+        LastState   = [ordered]@{
+          Version = '2.0.0'
+          Installer = @([ordered]@{ Architecture = 'x64'; InstallerUrl = 'https://example.test/app-2.0.0.exe' })
+          Locale = @()
+          FullSubmissionIntent = [ordered]@{
+            ReferenceIdentifier = 'Contoso.PruneOpt'
+            PackageIdentifier   = 'Contoso.PruneOpt'
+            PackageVersion      = '2.0.0'
+            PublicationBindings = @($Binding)
+            SubmissionOptions   = [ordered]@{ WinGetPruneUnmatchedInstallers = $true }
+          }
+        }
+        CurrentState = [ordered]@{
+          Version = '2.0.0'
+          Installer = @([ordered]@{ Architecture = 'x64'; InstallerUrl = 'https://example.test/app-2.0.0.exe' })
+          Locale = @()
+        }
+      }
+      $Global:DumplingsPreference = @{ EnableWrite = $true; Dry = $false; EnableMessage = $false; EnableSubmit = $true; SkipInstallerAnalysis = $true }
+      $Handled = Resume-DumplingsTaskSubmission -Context $ReplayCtx -SourceVersion '2.0.0' -InstallerUrl 'https://example.test/app-2.0.0.exe'
+      $Handled | Should -BeTrue
+      $Capture.PruneReplay | Should -BeTrue
+    } finally {
+      if ($PrevProvider) { Register-DumplingsTaskDeliveryProvider -Kind 'Publication' -Handlers $PrevProvider }
+    }
+  }
+
   AfterAll {
     Remove-Item -Path Function:\Write-Log -ErrorAction Ignore
   }
