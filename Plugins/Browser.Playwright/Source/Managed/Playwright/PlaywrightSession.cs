@@ -10,6 +10,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Playwright;
 
@@ -188,7 +189,7 @@ namespace Dumplings.Playwright
         public IBrowserContext Context { get { return _context; } }
         public IPage Page { get { return _page; } }
         public string EffectiveUserAgent { get { return _effectiveUserAgent; } }
-        public bool IsDisposed { get { lock (_sync) return _disposed != 0; } }
+        public bool IsDisposed { get { return Volatile.Read(ref _disposed) != 0; } }
 
         public static PlaywrightSession Create(PlaywrightSessionConfiguration configuration)
         {
@@ -269,14 +270,17 @@ namespace Dumplings.Playwright
         public PlaywrightResponseCapture BeginResponseCapture(string urlPattern)
         {
             if (string.IsNullOrWhiteSpace(urlPattern)) throw new ArgumentException("A response URL pattern is required.", "urlPattern");
-            return new PlaywrightResponseCapture(_page, urlPattern);
+            if (Volatile.Read(ref _disposed) != 0) throw new ObjectDisposedException("PlaywrightSession");
+            IPage page = _page;
+            if (page == null) throw new ObjectDisposedException("PlaywrightSession");
+            return new PlaywrightResponseCapture(page, urlPattern);
         }
 
         public bool Reset()
         {
             lock (_sync)
             {
-                if (_disposed != 0 || _browser == null || !_browser.IsConnected) return false;
+                if (Volatile.Read(ref _disposed) != 0 || _browser == null || !_browser.IsConnected) return false;
                 try
                 {
                     CloseContext();
@@ -292,10 +296,9 @@ namespace Dumplings.Playwright
 
         public void Dispose()
         {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
             lock (_sync)
             {
-                if (_disposed != 0) return;
-                _disposed = 1;
                 CloseContext();
                 if (_browser != null)
                 {
@@ -391,15 +394,26 @@ namespace Dumplings.Playwright
 
         private async Task HandleRouteAsync(IRoute route)
         {
-            IRequest request = route.Request;
-            string url = request.Url ?? string.Empty;
-            bool blocked = _blockedUrlPatterns.Any(pattern => pattern.IsMatch(url)) ||
-                _blockedResourceTypes.Contains(request.ResourceType ?? string.Empty) ||
-                IsBlockedDomain(url);
-            if (blocked)
-                await route.AbortAsync("blockedbyclient").ConfigureAwait(false);
-            else
-                await route.ContinueAsync().ConfigureAwait(false);
+            if (Volatile.Read(ref _disposed) != 0) return;
+            try
+            {
+                IRequest request = route.Request;
+                string url = request.Url ?? string.Empty;
+                bool blocked = _blockedUrlPatterns.Any(pattern => pattern.IsMatch(url)) ||
+                    _blockedResourceTypes.Contains(request.ResourceType ?? string.Empty) ||
+                    IsBlockedDomain(url);
+                if (Volatile.Read(ref _disposed) != 0) return;
+                if (blocked)
+                    await route.AbortAsync("blockedbyclient").ConfigureAwait(false);
+                else
+                    await route.ContinueAsync().ConfigureAwait(false);
+            }
+            catch (ObjectDisposedException) when (Volatile.Read(ref _disposed) != 0)
+            {
+            }
+            catch (PlaywrightException) when (Volatile.Read(ref _disposed) != 0)
+            {
+            }
         }
 
         private bool IsBlockedDomain(string url)

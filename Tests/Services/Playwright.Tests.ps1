@@ -142,11 +142,582 @@ Describe 'Scoped Playwright PowerShell API' {
     $SessionSource | Should -Match '--webrtc-ip-handling-policy=disable_non_proxied_udp'
   }
 
+  It 'uses lock-free disposal visibility and disposal-scoped guards in PlaywrightSession' {
+    $SessionSource = Get-Content -LiteralPath (Join-Path $Script:DumplingsModuleRoot 'Plugins/Browser.Playwright/Source/Managed/Playwright/PlaywrightSession.cs') -Raw
+
+    $SessionSource | Should -Match 'IsDisposed\s*\{\s*get\s*\{\s*return\s+Volatile\.Read\(ref\s+_disposed\)\s*!=\s*0;'
+    $SessionSource | Should -Match 'Interlocked\.Exchange\(ref\s+_disposed,\s*1\)\s*!=\s*0'
+    $SessionSource | Should -Match 'BeginResponseCapture[\s\S]*?ObjectDisposedException\("PlaywrightSession"\)'
+    $SessionSource | Should -Match 'catch\s*\(ObjectDisposedException\)\s*when\s*\(Volatile\.Read\(ref\s+_disposed\)\s*!=\s*0\)'
+    $SessionSource | Should -Match 'catch\s*\(PlaywrightException\)\s*when\s*\(Volatile\.Read\(ref\s+_disposed\)\s*!=\s*0\)'
+  }
+
+  It 'surfaces lease preemption instead of SemaphoreSlim ObjectDisposedException and skips disposed screenshots' {
+    $DisposedSession = [pscustomobject]@{
+      Page       = 'page'
+      Context    = 'context'
+      Browser    = 'browser'
+      IsDisposed = $true
+    }
+    Mock Get-PlaywrightSession { $DisposedSession } -ModuleName Playwright
+    Mock Save-PlaywrightScreenshot { throw 'Screenshot should not run on a disposed session.' } -ModuleName Playwright
+    Mock Exit-PlaywrightLease {
+      [pscustomobject]@{
+        OwnerId      = $OwnerId
+        Outcome      = [Dumplings.WebDriver.WebDriverLeaseOutcome]::TimedOut
+        Message      = 'The 60-second Playwright lease expired while another task was waiting.'
+        TimestampUtc = [DateTime]::UtcNow
+      }
+    } -ModuleName Playwright
+
+    $Exception = $null
+    try {
+      $null = Use-PlaywrightPage -Screenshot -WarningAction SilentlyContinue {
+        throw [ObjectDisposedException]::new('System.Threading.SemaphoreSlim')
+      }
+    } catch {
+      $Exception = $_
+    }
+
+    $Exception | Should -Not -BeNullOrEmpty
+    $Exception.Exception.Message | Should -BeLike '*TimedOut*expired while another task was waiting*'
+    $Exception.Exception.Message | Should -Not -BeLike '*SemaphoreSlim*'
+    Should -Invoke Save-PlaywrightScreenshot -ModuleName Playwright -Times 0
+  }
+
+  It 'rethrows ObjectDisposedException immediately in Invoke-PlaywrightCloudflareChallenge without calling WaitForTimeoutAsync' {
+    $Script:WaitCalled = $false
+    $FakePage = [pscustomobject]@{ IsClosed = $false }
+    $FakePage | Add-Member -MemberType ScriptMethod -Name ContentAsync -Value {
+      [Threading.Tasks.Task[string]]::FromException([ObjectDisposedException]::new('System.Threading.SemaphoreSlim'))
+    }
+    $FakePage | Add-Member -MemberType ScriptMethod -Name WaitForTimeoutAsync -Value {
+      param($Ms)
+      $Script:WaitCalled = $true
+      [Threading.Tasks.Task]::CompletedTask
+    }
+
+    { Invoke-PlaywrightCloudflareChallenge -Page $FakePage -TimeoutMilliseconds 5000 } |
+      Should -Throw '*SemaphoreSlim*'
+    $Script:WaitCalled | Should -BeFalse
+  }
+
   It 'validates fetch-only stealth settings before acquiring a browser' {
     { Invoke-PlaywrightFetch https://example.com/ -SolveCloudflare -MaximumRetryCount 1 } |
       Should -Throw '*requires*Stealth*'
     { Invoke-PlaywrightFetch https://example.com/ -CaptureXhr '[' -MaximumRetryCount 1 } |
       Should -Throw '*valid regular expression*'
+  }
+}
+
+Describe 'Playwright lease preemption, shutdown, and fetch retry lifecycle' {
+  BeforeAll {
+    if (-not ([Management.Automation.PSTypeName]'Dumplings.Playwright.Tests.SignalSession').Type) {
+      Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace Dumplings.Playwright.Tests
+{
+    public sealed class FakeLocator
+    {
+        private readonly string _text;
+        public FakeLocator(string text) { _text = text; }
+        public Task<string> InnerTextAsync() { return Task.FromResult(_text); }
+    }
+
+    public sealed class FakePage
+    {
+        public string Url { get; set; } = "https://example.test/page";
+        public bool IsClosed { get; set; }
+        public string Html { get; set; } = "<main>ok</main>";
+        public string BodyText { get; set; } = "ok";
+        public Task<string> ContentAsync() { return Task.FromResult(Html); }
+        public FakeLocator Locator(string selector) { return new FakeLocator(BodyText); }
+    }
+
+    public sealed class FakeResponse
+    {
+        public int Status { get; set; } = 200;
+        public string StatusText { get; set; } = "OK";
+        public bool Ok { get; set; } = true;
+        public Task<Dictionary<string, string>> AllHeadersAsync()
+        {
+            return Task.FromResult(new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase));
+        }
+    }
+
+    public sealed class FakeBrowser
+    {
+        public string Version { get; set; } = "136.0.0.0";
+    }
+
+    public sealed class SignalSession : IDisposable
+    {
+        private int _disposed;
+        private readonly ManualResetEventSlim _disposedSignal = new ManualResetEventSlim(false);
+        public Func<bool> OnReset { get; set; }
+        public FakePage Page { get; } = new FakePage();
+        public object Context { get; } = new object();
+        public FakeBrowser Browser { get; } = new FakeBrowser();
+        public bool IsDisposed { get { return Volatile.Read(ref _disposed) != 0; } }
+        public bool WaitForDisposed(int milliseconds) { return _disposedSignal.Wait(milliseconds); }
+        public bool Reset()
+        {
+            if (OnReset != null) return OnReset();
+            return !IsDisposed;
+        }
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            Page.IsClosed = true;
+            _disposedSignal.Set();
+        }
+    }
+}
+'@
+    }
+    $CoreRuntime = Join-Path $Script:DumplingsRepositoryRoot 'Core/Libraries/PluginRuntime.psm1'
+    if (!(Test-Path -LiteralPath $CoreRuntime -PathType Leaf)) {
+      throw "Missing Core plugin runtime at $CoreRuntime"
+    }
+    Import-Module $CoreRuntime -ErrorAction Stop
+    $PluginRoot = Join-Path $Script:DumplingsModuleRoot 'Plugins/Browser.Playwright'
+    $Definition = & (Join-Path $PluginRoot 'Runtime.ps1')
+    $Definition.Id = 'Browser.Playwright'
+    $Definition.Config = Import-PowerShellDataFile -LiteralPath (Join-Path $PluginRoot 'Defaults.psd1')
+    $Script:FetchPluginRuntime = Start-DumplingsPluginRuntime -Plugin @($Definition)
+  }
+
+  AfterAll {
+    if ($Script:FetchPluginRuntime) {
+      $Script:FetchPluginRuntime.Dispose()
+    }
+  }
+
+  BeforeEach {
+    $Global:DumplingsStorage = [hashtable]::Synchronized(@{})
+    $Global:DumplingsPreference = [ordered]@{ Timeout = 30 }
+    $Global:DumplingsPlaywrightLeaseOwnerId = 'DumplingsWok0/Lifecycle.Package/inv-1'
+    & $Script:PlaywrightModule {
+      $Script:DumplingsPluginConfiguration.LeaseDurationSeconds = 30
+      $Script:PlaywrightLeases.Clear()
+      $Script:PlaywrightLeasePools.Clear()
+    }
+  }
+
+  AfterEach {
+    & $Script:PlaywrightModule {
+      $Script:DumplingsPluginConfiguration.LeaseDurationSeconds = 30
+      $Script:PlaywrightLeases.Clear()
+      $Script:PlaywrightLeasePools.Clear()
+    }
+    if ($Global:DumplingsStorage.ContainsKey('__DumplingsPlaywrightLeasePool')) {
+      $Global:DumplingsStorage['__DumplingsPlaywrightLeasePool'].Dispose()
+      $Global:DumplingsStorage.Remove('__DumplingsPlaywrightLeasePool')
+    }
+    Remove-Variable -Name DumplingsPlaywrightLeaseOwnerId -Scope Global -ErrorAction SilentlyContinue
+  }
+
+  It 'fails fast on Attempt 1 with TimedOut when preempted under real pool contention' {
+    & $Script:PlaywrightModule { $Script:DumplingsPluginConfiguration.LeaseDurationSeconds = 1 }
+    $Script:AcquireCount = 0
+    $Script:Owner1Session = $null
+    $Script:WaiterJob = $null
+    Mock Start-Sleep { throw 'Unexpected retry sleep after lease preemption.' } -ModuleName Playwright
+    Mock Get-PlaywrightLease {
+      $Script:AcquireCount++
+      $Factory = [Func[Dumplings.WebDriver.WebDriverResource]] {
+        $Session = [Dumplings.Playwright.Tests.SignalSession]::new()
+        $Script:Owner1Session = $Session
+        [Dumplings.WebDriver.WebDriverResource]::new($Session, $null, 0, 'Test:Headless', [string[]]@())
+      }
+      & $Script:PlaywrightModule {
+        param($ResourceFactory)
+        Request-PlaywrightPoolLease -OwnerId (Get-PlaywrightLeaseOwnerId) -Configuration 'Test:Headless' -Factory $ResourceFactory
+      } $Factory
+    } -ModuleName Playwright
+    Mock Open-PlaywrightPage {
+      $Pool = $Global:DumplingsStorage['__DumplingsPlaywrightLeasePool']
+      $Script:WaiterJob = Start-ThreadJob -ArgumentList $Pool -ScriptBlock {
+        param($SharedPool)
+        $Factory = [Func[Dumplings.WebDriver.WebDriverResource]] {
+          $Session = [Dumplings.Playwright.Tests.SignalSession]::new()
+          [Dumplings.WebDriver.WebDriverResource]::new($Session, $null, 0, 'Test:Headless', [string[]]@())
+        }
+        $Next = $SharedPool.Acquire('owner-2', 'Test:Headless', $Factory, [timespan]::FromSeconds(5), [timespan]::FromSeconds(10))
+        $null = $SharedPool.Release('owner-2', $Next.Generation, 'Released', $false, 'released')
+        $Next.OwnerId
+      }
+      $QueueDeadline = [DateTime]::UtcNow.AddSeconds(5)
+      while ($Pool.PendingCount -lt 1 -and [DateTime]::UtcNow -lt $QueueDeadline) { Start-Sleep -Milliseconds 10 }
+      $Pool.PendingCount | Should -Be 1
+      $Script:Owner1Session.WaitForDisposed(5000) | Should -BeTrue
+      throw [ObjectDisposedException]::new('System.Threading.SemaphoreSlim')
+    } -ModuleName Playwright
+
+    try {
+      $Caught = $null
+      try {
+        $null = Invoke-PlaywrightFetch -Uri 'https://example.test/page' -Headless -MaximumRetryCount 3 -RetryIntervalSeconds 1
+      } catch {
+        $Caught = $_
+      }
+
+      $Caught | Should -Not -BeNullOrEmpty
+      $Caught.Exception.Message | Should -BeLike '*TimedOut*expired while another task was waiting*'
+      $Caught.Exception.Message | Should -Not -BeLike '*SemaphoreSlim*'
+      $Script:AcquireCount | Should -Be 1
+      Should -Invoke Start-Sleep -ModuleName Playwright -Times 0
+      $Script:WaiterJob | Wait-Job -Timeout 10 | Receive-Job -ErrorAction Stop | Should -BeExactly 'owner-2'
+    } finally {
+      if ($Script:WaiterJob) { $Script:WaiterJob | Remove-Job -Force -ErrorAction SilentlyContinue }
+    }
+  }
+
+  It 'propagates factory failure immediately without sleeping or retrying' {
+    $Script:AcquireCount = 0
+    Mock Start-Sleep { throw 'Unexpected retry sleep after factory failure.' } -ModuleName Playwright
+    Mock Get-PlaywrightLease {
+      $Script:AcquireCount++
+      $Factory = [Func[Dumplings.WebDriver.WebDriverResource]] {
+        throw [InvalidOperationException]::new('browser launch failed')
+      }
+      & $Script:PlaywrightModule {
+        param($ResourceFactory)
+        Request-PlaywrightPoolLease -OwnerId (Get-PlaywrightLeaseOwnerId) -Configuration 'Test:Headless' -Factory $ResourceFactory
+      } $Factory
+    } -ModuleName Playwright
+
+    { Invoke-PlaywrightFetch -Uri 'https://example.test/page' -Headless -MaximumRetryCount 3 -RetryIntervalSeconds 1 } |
+      Should -Throw '*browser launch failed*'
+
+    $Script:AcquireCount | Should -Be 1
+    Should -Invoke Start-Sleep -ModuleName Playwright -Times 0
+  }
+
+  It 'propagates genuine reset failure after callback success without sleeping or retrying' {
+    $Script:AcquireCount = 0
+    Mock Start-Sleep { throw 'Unexpected retry sleep after reset failure.' } -ModuleName Playwright
+    Mock Get-PlaywrightLease {
+      $Script:AcquireCount++
+      $Factory = [Func[Dumplings.WebDriver.WebDriverResource]] {
+        $Session = [Dumplings.Playwright.Tests.SignalSession]::new()
+        $Session.OnReset = [Func[bool]] { $false }
+        [Dumplings.WebDriver.WebDriverResource]::new($Session, $null, 0, 'Test:Headless', [string[]]@())
+      }
+      & $Script:PlaywrightModule {
+        param($ResourceFactory)
+        Request-PlaywrightPoolLease -OwnerId (Get-PlaywrightLeaseOwnerId) -Configuration 'Test:Headless' -Factory $ResourceFactory
+      } $Factory
+    } -ModuleName Playwright
+    Mock Open-PlaywrightPage { [Dumplings.Playwright.Tests.FakeResponse]::new() } -ModuleName Playwright
+
+    $Emitted = [Collections.Generic.List[object]]::new()
+    $Caught = $null
+    try {
+      Invoke-PlaywrightFetch -Uri 'https://example.test/page' -Headless -MaximumRetryCount 3 -RetryIntervalSeconds 1 |
+        ForEach-Object { $Emitted.Add($_) }
+    } catch {
+      $Caught = $_
+    }
+
+    $Emitted.Count | Should -Be 0
+    $Caught | Should -Not -BeNullOrEmpty
+    $Caught.Exception.Message | Should -BeLike '*could not be reset and was recycled*'
+    $Script:AcquireCount | Should -Be 1
+    Should -Invoke Start-Sleep -ModuleName Playwright -Times 0
+  }
+
+  It 'propagates PageSetup failure immediately with failure screenshot and without sleeping or retrying' {
+    $Script:AcquireCount = 0
+    Mock Start-Sleep { throw 'Unexpected retry sleep after PageSetup failure.' } -ModuleName Playwright
+    Mock Save-PlaywrightScreenshot { 'setup-failure.png' } -ModuleName Playwright
+    Mock Get-PlaywrightLease {
+      $Script:AcquireCount++
+      $Factory = [Func[Dumplings.WebDriver.WebDriverResource]] {
+        $Session = [Dumplings.Playwright.Tests.SignalSession]::new()
+        [Dumplings.WebDriver.WebDriverResource]::new($Session, $null, 0, 'Test:Headless', [string[]]@())
+      }
+      & $Script:PlaywrightModule {
+        param($ResourceFactory)
+        Request-PlaywrightPoolLease -OwnerId (Get-PlaywrightLeaseOwnerId) -Configuration 'Test:Headless' -Factory $ResourceFactory
+      } $Factory
+    } -ModuleName Playwright
+
+    { Invoke-PlaywrightFetch -Uri 'https://example.test/page' -Headless -Screenshot -PageSetup { throw 'page setup failed' } -MaximumRetryCount 3 -RetryIntervalSeconds 1 } |
+      Should -Throw '*page setup failed*'
+
+    $Script:AcquireCount | Should -Be 1
+    Should -Invoke Save-PlaywrightScreenshot -ModuleName Playwright -Times 1 -ParameterFilter { $Failed }
+    Should -Invoke Start-Sleep -ModuleName Playwright -Times 0
+  }
+
+  It 'surfaces cleanup failure and does not retry when both operation and recycle fail' {
+    $Script:AcquireCount = 0
+    Mock Start-Sleep { throw 'Unexpected retry sleep after cleanup failure.' } -ModuleName Playwright
+    Mock Get-PlaywrightSession {
+      $Script:AcquireCount++
+      [Dumplings.Playwright.Tests.SignalSession]::new()
+    } -ModuleName Playwright
+    Mock Open-PlaywrightPage { throw 'operation failed' } -ModuleName Playwright
+    Mock Exit-PlaywrightLease { throw 'recycle cleanup failed' } -ModuleName Playwright
+
+    $Caught = $null
+    try {
+      $null = Invoke-PlaywrightFetch -Uri 'https://example.test/page' -Headless -MaximumRetryCount 3 -RetryIntervalSeconds 1
+    } catch {
+      $Caught = $_
+    }
+
+    $Caught | Should -Not -BeNullOrEmpty
+    $Caught.Exception.Message | Should -BeLike '*recycle cleanup failed*'
+    $Caught.Exception.Message | Should -BeLike '*operation failed*'
+    $Script:AcquireCount | Should -Be 1
+    Should -Invoke Start-Sleep -ModuleName Playwright -Times 0
+  }
+
+  It 'surfaces recorded Disposed outcome when pool is disposed while queued' {
+    $Pool = [Dumplings.WebDriver.WebDriverLeasePool]::new()
+    $Global:DumplingsStorage['__DumplingsPlaywrightLeasePool'] = $Pool
+    $HolderFactory = [Func[Dumplings.WebDriver.WebDriverResource]] {
+      $Session = [Dumplings.Playwright.Tests.SignalSession]::new()
+      [Dumplings.WebDriver.WebDriverResource]::new($Session, $null, 0, 'Test:Headless', [string[]]@())
+    }
+    $null = $Pool.Acquire('holder-owner', 'Test:Headless', $HolderFactory, [timespan]::FromSeconds(30), [timespan]::FromSeconds(5))
+
+    $Script:AcquireCount = 0
+    Mock Start-Sleep { throw 'Unexpected retry sleep after queued disposal.' } -ModuleName Playwright
+    Mock Get-PlaywrightLease {
+      $Script:AcquireCount++
+      $Factory = [Func[Dumplings.WebDriver.WebDriverResource]] {
+        throw 'factory should not run for disposed waiter'
+      }
+      & $Script:PlaywrightModule {
+        param($ResourceFactory)
+        Request-PlaywrightPoolLease -OwnerId (Get-PlaywrightLeaseOwnerId) -Configuration 'Test:Headless' -Factory $ResourceFactory
+      } $Factory
+    } -ModuleName Playwright
+
+    $Disposer = Start-ThreadJob -ArgumentList $Pool -ScriptBlock {
+      param($SharedPool)
+      $Deadline = [DateTime]::UtcNow.AddSeconds(5)
+      while ($SharedPool.PendingCount -lt 1 -and [DateTime]::UtcNow -lt $Deadline) { Start-Sleep -Milliseconds 10 }
+      $SharedPool.Dispose()
+    }
+
+    try {
+      $Caught = $null
+      try {
+        $null = Invoke-PlaywrightFetch -Uri 'https://example.test/page' -Headless -MaximumRetryCount 3 -RetryIntervalSeconds 1
+      } catch {
+        $Caught = $_
+      }
+
+      $Caught | Should -Not -BeNullOrEmpty
+      $Caught.Exception.Message | Should -BeLike "*$($Global:DumplingsPlaywrightLeaseOwnerId)*Disposed*while the task was waiting*"
+      $Script:AcquireCount | Should -Be 1
+      Should -Invoke Start-Sleep -ModuleName Playwright -Times 0
+      $null = $Disposer | Wait-Job -Timeout 10
+    } finally {
+      $Disposer | Remove-Job -Force -ErrorAction SilentlyContinue
+    }
+  }
+
+  It 'gives TimedOut precedence over reset failure when preempted during successful cleanup' {
+    & $Script:PlaywrightModule { $Script:DumplingsPluginConfiguration.LeaseDurationSeconds = 1 }
+    $WaiterRef = @{ Job = $null }
+    Mock Get-PlaywrightLease {
+      $Factory = [Func[Dumplings.WebDriver.WebDriverResource]] {
+        $Session = [Dumplings.Playwright.Tests.SignalSession]::new()
+        $Session.OnReset = [Func[bool]] {
+          $null = $Session.WaitForDisposed(5000)
+          $false
+        }.GetNewClosure()
+        [Dumplings.WebDriver.WebDriverResource]::new($Session, $null, 0, 'Test:Headless', [string[]]@())
+      }
+      & $Script:PlaywrightModule {
+        param($ResourceFactory)
+        Request-PlaywrightPoolLease -OwnerId (Get-PlaywrightLeaseOwnerId) -Configuration 'Test:Headless' -Factory $ResourceFactory
+      } $Factory
+    } -ModuleName Playwright
+
+    try {
+      $Emitted = [Collections.Generic.List[object]]::new()
+      $Caught = $null
+      try {
+        Use-PlaywrightPage -Headless {
+          $Pool = $Global:DumplingsStorage['__DumplingsPlaywrightLeasePool']
+          $WaiterRef.Job = Start-ThreadJob -ArgumentList $Pool -ScriptBlock {
+            param($SharedPool)
+            $InnerFactory = [Func[Dumplings.WebDriver.WebDriverResource]] {
+              $InnerSession = [Dumplings.Playwright.Tests.SignalSession]::new()
+              [Dumplings.WebDriver.WebDriverResource]::new($InnerSession, $null, 0, 'Test:Headless', [string[]]@())
+            }
+            $Next = $SharedPool.Acquire('owner-reset-waiter', 'Test:Headless', $InnerFactory, [timespan]::FromSeconds(5), [timespan]::FromSeconds(10))
+            $null = $SharedPool.Release('owner-reset-waiter', $Next.Generation, 'Released', $false, 'released')
+            $Next.OwnerId
+          }
+          $QueueDeadline = [DateTime]::UtcNow.AddSeconds(5)
+          while ($Pool.PendingCount -lt 1 -and [DateTime]::UtcNow -lt $QueueDeadline) { Start-Sleep -Milliseconds 10 }
+          'should-not-emit'
+        } | ForEach-Object { $Emitted.Add($_) }
+      } catch {
+        $Caught = $_
+      }
+
+      $Emitted.Count | Should -Be 0
+      $Caught | Should -Not -BeNullOrEmpty
+      $Caught.Exception.Message | Should -BeLike '*TimedOut*expired while another task was waiting*'
+      $Caught.Exception.Message | Should -Not -BeLike '*could not be reset*'
+      $WaiterRef.Job | Wait-Job -Timeout 10 | Receive-Job -ErrorAction Stop | Should -BeExactly 'owner-reset-waiter'
+    } finally {
+      if ($WaiterRef.Job) { $WaiterRef.Job | Remove-Job -Force -ErrorAction SilentlyContinue }
+    }
+  }
+
+  It 'preserves Disposed outcome when pool is disposed and removed after acquisition before control returns to the scope' {
+    $Script:AcquireCount = 0
+    Mock Start-Sleep { throw 'Unexpected retry sleep after pool disposal.' } -ModuleName Playwright
+    Mock Get-PlaywrightLease {
+      $Script:AcquireCount++
+      $Factory = [Func[Dumplings.WebDriver.WebDriverResource]] {
+        $Session = [Dumplings.Playwright.Tests.SignalSession]::new()
+        [Dumplings.WebDriver.WebDriverResource]::new($Session, $null, 0, 'Test:Headless', [string[]]@())
+      }
+      $Lease = & $Script:PlaywrightModule {
+        param($ResourceFactory)
+        Request-PlaywrightPoolLease -OwnerId (Get-PlaywrightLeaseOwnerId) -Configuration 'Test:Headless' -Factory $ResourceFactory
+      } $Factory
+      # Simulate runner:stopping disposing and removing the pool from shared storage
+      # right after Acquire returns and before Invoke-PlaywrightPageScope resumes.
+      $Pool = $Global:DumplingsStorage['__DumplingsPlaywrightLeasePool']
+      $Pool.Dispose()
+      $Global:DumplingsStorage.Remove('__DumplingsPlaywrightLeasePool')
+      return $Lease
+    } -ModuleName Playwright
+    Mock Open-PlaywrightPage { [Dumplings.Playwright.Tests.FakeResponse]::new() } -ModuleName Playwright
+
+    $Emitted = [Collections.Generic.List[object]]::new()
+    $Caught = $null
+    try {
+      Invoke-PlaywrightFetch -Uri 'https://example.test/page' -Headless -MaximumRetryCount 3 -RetryIntervalSeconds 1 |
+        ForEach-Object { $Emitted.Add($_) }
+    } catch {
+      $Caught = $_
+    }
+
+    $Emitted.Count | Should -Be 0
+    $Caught | Should -Not -BeNullOrEmpty
+    $Caught.Exception.Message | Should -BeLike '*Disposed*pool was disposed*'
+    $Script:AcquireCount | Should -Be 1
+    Should -Invoke Start-Sleep -ModuleName Playwright -Times 0
+  }
+
+  It 'fails fast when acquiring from an already-disposed pool with no owner record' {
+    $DisposedPool = [Dumplings.WebDriver.WebDriverLeasePool]::new()
+    $DisposedPool.Dispose()
+    $Global:DumplingsStorage['__DumplingsPlaywrightLeasePool'] = $DisposedPool
+
+    $Script:AcquireCount = 0
+    Mock Start-Sleep { throw 'Unexpected retry sleep after pool disposal.' } -ModuleName Playwright
+    Mock Get-PlaywrightLease {
+      $Script:AcquireCount++
+      $Factory = [Func[Dumplings.WebDriver.WebDriverResource]] {
+        throw 'factory should not run on disposed pool'
+      }
+      & $Script:PlaywrightModule {
+        param($ResourceFactory)
+        Request-PlaywrightPoolLease -OwnerId (Get-PlaywrightLeaseOwnerId) -Configuration 'Test:Headless' -Factory $ResourceFactory
+      } $Factory
+    } -ModuleName Playwright
+
+    { Invoke-PlaywrightFetch -Uri 'https://example.test/page' -Headless -MaximumRetryCount 3 -RetryIntervalSeconds 1 } |
+      Should -Throw '*WebDriverLeasePool*'
+
+    $DisposedPool.GetOutcome($Global:DumplingsPlaywrightLeaseOwnerId) | Should -BeNullOrEmpty
+    $Script:AcquireCount | Should -Be 1
+    Should -Invoke Start-Sleep -ModuleName Playwright -Times 0
+  }
+
+  It 'recycles with Stopped on transient Attempt 1 failure, succeeds on Attempt 2, and passes task:after hook' {
+    $Script:OpenAttempts = 0
+    $Script:SleepCount = 0
+    Mock Start-Sleep { $Script:SleepCount++ } -ModuleName Playwright
+    Mock Get-PlaywrightLease {
+      $Factory = [Func[Dumplings.WebDriver.WebDriverResource]] {
+        $Session = [Dumplings.Playwright.Tests.SignalSession]::new()
+        [Dumplings.WebDriver.WebDriverResource]::new($Session, $null, 0, 'Test:Headless', [string[]]@())
+      }
+      & $Script:PlaywrightModule {
+        param($ResourceFactory)
+        Request-PlaywrightPoolLease -OwnerId (Get-PlaywrightLeaseOwnerId) -Configuration 'Test:Headless' -Factory $ResourceFactory
+      } $Factory
+    } -ModuleName Playwright
+    Mock Open-PlaywrightPage {
+      $Script:OpenAttempts++
+      if ($Script:OpenAttempts -eq 1) { throw 'transient navigation failure' }
+      [Dumplings.Playwright.Tests.FakeResponse]::new()
+    } -ModuleName Playwright
+
+    $HookContext = [ordered]@{
+      Storage      = $Global:DumplingsStorage
+      WorkerName   = 'DumplingsWok0'
+      TaskName     = 'Retry.Package'
+      InvocationId = 'retry-inv'
+      Task         = [pscustomobject]@{ InvocationSucceeded = $true; InvocationSkipped = $false }
+      Items        = [ordered]@{}
+    }
+
+    $null = Invoke-DumplingsPluginHook -Runtime $Script:FetchPluginRuntime -Name 'task:before' -Context $HookContext
+    $OwnerId = $Global:DumplingsPlaywrightLeaseOwnerId
+
+    $Result = Invoke-PlaywrightFetch -Uri 'https://example.test/page' -Headless -MaximumRetryCount 3 -RetryIntervalSeconds 1
+
+    $Result.AttemptCount | Should -Be 2
+    $Result.StatusCode | Should -Be 200
+    $Script:OpenAttempts | Should -Be 2
+    $Script:SleepCount | Should -Be 1
+
+    $Pool = $Global:DumplingsStorage['__DumplingsPlaywrightLeasePool']
+    $Events = @($Pool.DrainEvents().EventType)
+    $Events | Should -Contain 'Stopped'
+    $Events | Should -Contain 'Released'
+    [string]$Pool.GetOutcome($OwnerId).Outcome | Should -BeExactly 'Stopped'
+
+    $null = Invoke-DumplingsPluginHook -Runtime $Script:FetchPluginRuntime -Name 'task:after' -Context $HookContext -Reverse
+
+    $HookContext.Task.InvocationSucceeded | Should -BeTrue
+    $Pool.GetOutcome($OwnerId) | Should -BeNullOrEmpty
+  }
+
+  It 'does not retry or blame the lease when a downstream pipeline consumer fails after Invoke-PlaywrightFetch' {
+    $Script:OpenAttempts = 0
+    Mock Start-Sleep { throw 'Unexpected retry sleep on downstream failure.' } -ModuleName Playwright
+    Mock Get-PlaywrightLease {
+      $Factory = [Func[Dumplings.WebDriver.WebDriverResource]] {
+        $Session = [Dumplings.Playwright.Tests.SignalSession]::new()
+        [Dumplings.WebDriver.WebDriverResource]::new($Session, $null, 0, 'Test:Headless', [string[]]@())
+      }
+      & $Script:PlaywrightModule {
+        param($ResourceFactory)
+        Request-PlaywrightPoolLease -OwnerId (Get-PlaywrightLeaseOwnerId) -Configuration 'Test:Headless' -Factory $ResourceFactory
+      } $Factory
+    } -ModuleName Playwright
+    Mock Open-PlaywrightPage {
+      $Script:OpenAttempts++
+      [Dumplings.Playwright.Tests.FakeResponse]::new()
+    } -ModuleName Playwright
+
+    { Invoke-PlaywrightFetch -Uri 'https://example.test/page' -Headless -MaximumRetryCount 3 -RetryIntervalSeconds 1 |
+        ForEach-Object { throw 'downstream parse failure' } } | Should -Throw '*downstream parse failure*'
+
+    $Script:OpenAttempts | Should -Be 1
+    $Pool = $Global:DumplingsStorage['__DumplingsPlaywrightLeasePool']
+    [string]$Pool.GetOutcome($Global:DumplingsPlaywrightLeaseOwnerId).Outcome | Should -BeExactly 'Released'
+    Should -Invoke Start-Sleep -ModuleName Playwright -Times 0
   }
 }
 

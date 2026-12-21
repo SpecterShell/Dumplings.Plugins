@@ -23,6 +23,7 @@ $Script:DumplingsPluginConfiguration = Import-PowerShellDataFile -LiteralPath (J
 $Script:StandalonePlaywrightPool = $null
 $Script:PlaywrightRuntimePath = $null
 $Script:PlaywrightLeases = [Collections.Concurrent.ConcurrentDictionary[string, object]]::new([StringComparer]::Ordinal)
+$Script:PlaywrightLeasePools = [Collections.Concurrent.ConcurrentDictionary[string, object]]::new([StringComparer]::Ordinal)
 
 # Keep request filtering in a data variable. The compiled session converts these
 # wildcard values to Regex objects and invokes no PowerShell from route callbacks.
@@ -44,6 +45,57 @@ $Script:PlaywrightSessionParameterNames = @(
   'UserAgent', 'Locale', 'TimezoneId', 'ExtraHTTPHeaders', 'Proxy', 'ProxyCredential', 'ProxyBypass',
   'IgnoreHTTPSErrors', 'BlockWebRTC', 'DisableWebGL', 'DnsOverHttps', 'InitScriptPath', 'ExtraBrowserArgument'
 )
+
+function Test-PlaywrightDisposedException {
+  <#
+  .SYNOPSIS
+    Determine whether an exception chain contains an ObjectDisposedException.
+  .PARAMETER Exception
+    Exception to inspect.
+  .PARAMETER ObjectName
+    Optional ObjectDisposedException.ObjectName to match exactly.
+  #>
+  [OutputType([bool])]
+  param (
+    [Exception]$Exception,
+    [string]$ObjectName
+  )
+
+  if (-not $Exception) { return $false }
+  $Queue = [Collections.Generic.Queue[Exception]]::new()
+  $Queue.Enqueue($Exception)
+  while ($Queue.Count -gt 0) {
+    $Current = $Queue.Dequeue()
+    if ($Current -is [ObjectDisposedException]) {
+      if ([string]::IsNullOrEmpty($ObjectName) -or [string]::Equals($Current.ObjectName, $ObjectName, [StringComparison]::Ordinal)) {
+        return $true
+      }
+    }
+    if ($Current -is [AggregateException]) {
+      foreach ($Inner in $Current.InnerExceptions) {
+        if ($Inner) { $Queue.Enqueue($Inner) }
+      }
+    } elseif ($Current.InnerException) {
+      $Queue.Enqueue($Current.InnerException)
+    }
+  }
+  return $false
+}
+
+function Test-PlaywrightSessionDisposed {
+  <#
+  .SYNOPSIS
+    Advisory check for whether a session wrapper has started disposal.
+  .PARAMETER Session
+    PlaywrightSession instance or test double.
+  #>
+  [OutputType([bool])]
+  param ($Session)
+
+  if (-not $Session) { return $false }
+  $Property = $Session.PSObject.Properties['IsDisposed']
+  return ($null -ne $Property -and [bool]$Property.Value)
+}
 
 function Select-PlaywrightSessionParameter {
   <#
@@ -353,6 +405,26 @@ function New-PooledPlaywrightResource {
   }
 }
 
+function Request-PlaywrightPoolLease {
+  <#
+  .SYNOPSIS
+    Acquire a lease from the active Playwright pool and bind the exact pool
+    instance to the owner before entering Acquire.
+  #>
+  [OutputType([Dumplings.WebDriver.WebDriverLease])]
+  param (
+    [Parameter(Mandatory)][string]$OwnerId,
+    [Parameter(Mandatory)][string]$Configuration,
+    [Parameter(Mandatory)][Func[Dumplings.WebDriver.WebDriverResource]]$Factory
+  )
+
+  $Pool = Get-PlaywrightLeasePool
+  $Script:PlaywrightLeasePools[$OwnerId] = $Pool
+  $Lease = $Pool.Acquire($OwnerId, $Configuration, $Factory, (Get-PlaywrightLeaseDuration), (Get-PlaywrightQueueTimeout))
+  $Script:PlaywrightLeases[$OwnerId] = $Lease
+  return $Lease
+}
+
 function Get-PlaywrightLease {
   <#
   .SYNOPSIS
@@ -508,10 +580,7 @@ function Get-PlaywrightLease {
     & $ResourceFactory -Configuration $Configuration -SessionConfiguration $SessionConfiguration
   }.GetNewClosure()
   $OwnerId = Get-PlaywrightLeaseOwnerId
-  $Pool = Get-PlaywrightLeasePool
-  $Lease = $Pool.Acquire($OwnerId, $Configuration, $Factory, (Get-PlaywrightLeaseDuration), (Get-PlaywrightQueueTimeout))
-  $Script:PlaywrightLeases[$OwnerId] = $Lease
-  return $Lease
+  return Request-PlaywrightPoolLease -OwnerId $OwnerId -Configuration $Configuration -Factory $Factory
 }
 
 function Get-PlaywrightSession {
@@ -663,14 +732,22 @@ function Exit-PlaywrightLease {
     Recycle because task or Playwright work failed.
   .PARAMETER Recycle
     Force-stop the retained browser instead of reusing it.
+  .PARAMETER Pool
+    Specific lease pool used during acquisition so shutdown removal from shared
+    storage cannot lose a recorded terminal outcome.
   #>
   param (
     [string]$OwnerId = (Get-PlaywrightLeaseOwnerId),
     [switch]$Failed,
-    [switch]$Recycle
+    [switch]$Recycle,
+    $Pool
   )
 
-  $Pool = Get-PlaywrightLeasePool -ExistingOnly
+  $RecordedPool = $null
+  $HasRecordedPool = $Script:PlaywrightLeasePools.TryRemove($OwnerId, [ref]$RecordedPool)
+  if (-not $Pool) {
+    $Pool = if ($HasRecordedPool -and $RecordedPool) { $RecordedPool } else { Get-PlaywrightLeasePool -ExistingOnly }
+  }
   if (-not $Pool) {
     $Removed = $null
     $null = $Script:PlaywrightLeases.TryRemove($OwnerId, [ref]$Removed)
@@ -694,7 +771,9 @@ function Exit-PlaywrightLease {
   $Removed = $null
   $null = $Script:PlaywrightLeases.TryRemove($OwnerId, [ref]$Removed)
   $Result = ConvertTo-PlaywrightLeaseOutcome -Outcome ($Pool.GetOutcome($OwnerId))
-  if ($ResetFailed) { throw 'The shared Playwright session could not be reset and was recycled.' }
+  if ($ResetFailed -and -not ($Result -and ([string]$Result.Outcome -in @('TimedOut', 'Disposed')))) {
+    throw 'The shared Playwright session could not be reset and was recycled.'
+  }
   return $Result
 }
 
@@ -871,6 +950,97 @@ function Invoke-PlaywrightJavaScript {
   return $Json | ConvertFrom-Json -AsHashtable -NoEnumerate
 }
 
+function Invoke-PlaywrightPageScope {
+  <#
+  .SYNOPSIS
+    Internal scoped lease runner shared by Use-PlaywrightPage and Invoke-PlaywrightFetch.
+  #>
+  param (
+    [Parameter(Mandatory)][hashtable]$SessionParameters,
+    [switch]$Screenshot,
+    [switch]$ScreenshotOnSuccessOnly,
+    [switch]$RecycleOnFailure,
+    [hashtable]$ScopeState,
+    [Parameter(Mandatory)][scriptblock]$ScriptBlock
+  )
+
+  $OwnerId = Get-PlaywrightLeaseOwnerId
+  $Succeeded = $false
+  $Session = $null
+  $AcquiredPool = $null
+  $CallbackError = $null
+  $ReleaseError = $null
+  $LeaseOutcome = $null
+  $Result = $null
+  try {
+    try {
+      $Session = Get-PlaywrightSession @SessionParameters
+      $RecordedPool = $null
+      if ($Script:PlaywrightLeasePools.TryGetValue($OwnerId, [ref]$RecordedPool)) {
+        $AcquiredPool = $RecordedPool
+      } else {
+        $AcquiredPool = Get-PlaywrightLeasePool -ExistingOnly
+      }
+      # Buffer callback output until release finishes so preemption during
+      # context reset cannot leak partial results and downstream pipeline
+      # failures never blame a healthy browser lease.
+      $Result = & $ScriptBlock $Session.Page $Session.Context $Session.Browser $Session
+      $Succeeded = $true
+      if ($null -ne $ScopeState) { $ScopeState.Phase = 'Release' }
+    } catch {
+      $CallbackError = $_
+      if (-not $AcquiredPool) {
+        $RecordedPool = $null
+        if ($Script:PlaywrightLeasePools.TryGetValue($OwnerId, [ref]$RecordedPool)) {
+          $AcquiredPool = $RecordedPool
+        }
+      }
+    }
+  } finally {
+    $WillRecycleForRetry = (-not $Succeeded) -and $RecycleOnFailure -and ($null -ne $Session) -and ($null -eq $ScopeState -or $ScopeState.Phase -eq 'Operation')
+    try {
+      if ($Screenshot -and $Session -and $Session.Page -and ($Succeeded -or -not ($ScreenshotOnSuccessOnly -and $WillRecycleForRetry))) {
+        if (Test-PlaywrightSessionDisposed -Session $Session) {
+          Write-Warning -Message 'Skipped saving the Playwright screenshot because the session was already disposed.' -WarningAction Continue
+        } else {
+          try {
+            $Path = Save-PlaywrightScreenshot -Page $Session.Page -OwnerId $OwnerId -Failed:(-not $Succeeded)
+            Write-Verbose -Message "The Playwright screenshot was saved to: ${Path}"
+          } catch {
+            Write-Warning -Message "Failed to save the Playwright screenshot: $($_.Exception.Message)" -WarningAction Continue
+          }
+        }
+      }
+    } finally {
+      try {
+        $ExitParameters = @{ OwnerId = $OwnerId }
+        if ($null -ne $AcquiredPool) { $ExitParameters.Pool = $AcquiredPool }
+        if (-not $Succeeded) {
+          if ($WillRecycleForRetry) { $ExitParameters.Recycle = $true }
+          else { $ExitParameters.Failed = $true }
+        }
+        $LeaseOutcome = Exit-PlaywrightLease @ExitParameters
+      } catch {
+        $ReleaseError = $_
+        if ($null -ne $ScopeState) { $ScopeState.Phase = 'Release' }
+      }
+    }
+  }
+
+  if ($LeaseOutcome -and ([string]$LeaseOutcome.Outcome -in @('TimedOut', 'Disposed'))) {
+    if ($null -ne $ScopeState) { $ScopeState.LeaseTerminated = $true }
+    throw "Playwright lease '${OwnerId}' ended as $($LeaseOutcome.Outcome) before the operation completed: $($LeaseOutcome.Message)"
+  }
+  if ($null -ne $ReleaseError) {
+    if ($null -ne $CallbackError) {
+      throw "Playwright lease cleanup failed after operation error ($($CallbackError.Exception.Message)): $($ReleaseError.Exception.Message)"
+    }
+    throw $ReleaseError
+  }
+  if ($null -ne $CallbackError) { throw $CallbackError }
+  $Result
+}
+
 function Use-PlaywrightPage {
   <#
   .SYNOPSIS
@@ -949,35 +1119,10 @@ function Use-PlaywrightPage {
     [Parameter(Mandatory, Position = 0)][scriptblock]$ScriptBlock
   )
 
-  $OwnerId = Get-PlaywrightLeaseOwnerId
-  $Succeeded = $false
-  $Session = $null
-  try {
-    $Parameters = Select-PlaywrightSessionParameter -BoundParameters $PSBoundParameters
-    if (-not $Parameters.ContainsKey('Browser')) { $Parameters.Browser = $Browser }
-    if (-not $Parameters.ContainsKey('BlockUrlPattern')) { $Parameters.BlockUrlPattern = $BlockUrlPattern }
-    $Session = Get-PlaywrightSession @Parameters
-    # Capture callback output before publishing it to the caller. Without this
-    # boundary, a downstream pipeline failure (for example ConvertFrom-Html)
-    # can stop output enumeration before Succeeded is set and incorrectly mark
-    # a healthy browser lease as failed.
-    $Result = & $ScriptBlock $Session.Page $Session.Context $Session.Browser $Session
-    $Succeeded = $true
-    $Result
-  } finally {
-    try {
-      if ($Screenshot -and $Session -and $Session.Page) {
-        try {
-          $Path = Save-PlaywrightScreenshot -Page $Session.Page -OwnerId $OwnerId -Failed:(-not $Succeeded)
-          Write-Verbose -Message "The Playwright screenshot was saved to: ${Path}"
-        } catch {
-          Write-Warning -Message "Failed to save the Playwright screenshot: $($_.Exception.Message)" -WarningAction Continue
-        }
-      }
-    } finally {
-      $null = Exit-PlaywrightLease -OwnerId $OwnerId -Failed:(-not $Succeeded)
-    }
-  }
+  $Parameters = Select-PlaywrightSessionParameter -BoundParameters $PSBoundParameters
+  if (-not $Parameters.ContainsKey('Browser')) { $Parameters.Browser = $Browser }
+  if (-not $Parameters.ContainsKey('BlockUrlPattern')) { $Parameters.BlockUrlPattern = $BlockUrlPattern }
+  Invoke-PlaywrightPageScope -SessionParameters $Parameters -Screenshot:$Screenshot -ScriptBlock $ScriptBlock
 }
 
 function Get-PlaywrightCloudflareChallengeType {
@@ -1059,7 +1204,7 @@ function Invoke-PlaywrightCloudflareChallenge {
     try {
       $Content = [string](Wait-PlaywrightTask -Task $Page.ContentAsync() -TimeoutMilliseconds $TimeoutMilliseconds)
     } catch {
-      if ($Page.IsClosed) { throw }
+      if ($Page.IsClosed -or (Test-PlaywrightDisposedException -Exception $_.Exception)) { throw }
       # A completed challenge replaces the 403 document. ContentAsync can race
       # that navigation; retry polling instead of treating success as failure.
       $Remaining = [Math]::Max(1, [int]($Deadline - [DateTime]::UtcNow).TotalMilliseconds)
@@ -1134,6 +1279,96 @@ function Invoke-PlaywrightCloudflareChallenge {
     $null = Wait-PlaywrightTask -Task ($Page.WaitForTimeoutAsync([Math]::Min(500, $Remaining))) -TimeoutMilliseconds ([Math]::Min(1000, $Remaining + 500))
   }
   throw "The Cloudflare challenge did not complete within ${TimeoutMilliseconds} ms."
+}
+
+function Invoke-PlaywrightFetchAttempt {
+  <#
+  .SYNOPSIS
+    Execute one scoped Invoke-PlaywrightFetch attempt with explicit setup and
+    operation phase tracking.
+  #>
+  param (
+    [Parameter(Mandatory)]$Page,
+    [Parameter(Mandatory)]$Context,
+    [Parameter(Mandatory)]$Browser,
+    [Parameter(Mandatory)]$Session,
+    [Parameter(Mandatory)][hashtable]$FetchContext,
+    [Parameter(Mandatory)][hashtable]$AttemptState,
+    [Parameter(Mandatory)][int]$AttemptNumber
+  )
+
+  $AttemptState.Phase = 'Setup'
+  if ($FetchContext.Cookie) {
+    $PlaywrightCookies = foreach ($CookieItem in $FetchContext.Cookie) {
+      $PlaywrightCookie = [Microsoft.Playwright.Cookie]::new()
+      foreach ($PropertyName in 'Name', 'Value', 'Url', 'Domain', 'Path', 'Expires', 'HttpOnly', 'Secure', 'PartitionKey') {
+        if ($CookieItem.Keys -contains $PropertyName) { $PlaywrightCookie.$PropertyName = $CookieItem[$PropertyName] }
+      }
+      if ($CookieItem.Keys -contains 'SameSite') {
+        $PlaywrightCookie.SameSite = [Microsoft.Playwright.SameSiteAttribute][string]$CookieItem.SameSite
+      }
+      $PlaywrightCookie
+    }
+    $null = Wait-PlaywrightTask -Task ($Context.AddCookiesAsync([Microsoft.Playwright.Cookie[]]$PlaywrightCookies))
+  }
+  if ($FetchContext.PageSetup) { $null = & $FetchContext.PageSetup $Page $Context }
+
+  $AttemptState.Phase = 'Operation'
+  $ResponseCapture = $null
+  try {
+    if ($FetchContext.CaptureXhr) { $ResponseCapture = $Session.BeginResponseCapture($FetchContext.CaptureXhr) }
+    $OpenParameters = @{
+      Page      = $Page
+      Uri       = $FetchContext.Uri
+      WaitUntil = $FetchContext.WaitUntil
+    }
+    if ($FetchContext.Referer) { $OpenParameters.Referer = [uri]$FetchContext.Referer }
+    $Response = Open-PlaywrightPage @OpenParameters
+
+    if ($FetchContext.NetworkIdle) {
+      $null = Wait-PlaywrightTask -Task ($Page.WaitForLoadStateAsync([Microsoft.Playwright.LoadState]::NetworkIdle))
+    }
+    $ChallengeDetected = $null
+    if ($FetchContext.SolveCloudflare) {
+      $ChallengeDetected = Invoke-PlaywrightCloudflareChallenge -Page $Page -TimeoutMilliseconds ([Math]::Max(60000, $FetchContext.OperationTimeoutMilliseconds))
+    }
+    if ($FetchContext.PageAction) { $null = & $FetchContext.PageAction $Page $Context $Response }
+    if ($FetchContext.WaitSelector) {
+      $SelectorOptions = [Microsoft.Playwright.PageWaitForSelectorOptions]::new()
+      $SelectorOptions.State = [Microsoft.Playwright.WaitForSelectorState]$FetchContext.WaitSelectorState
+      $null = Wait-PlaywrightTask -Task ($Page.WaitForSelectorAsync($FetchContext.WaitSelector, $SelectorOptions))
+      if ($FetchContext.NetworkIdle) {
+        $null = Wait-PlaywrightTask -Task ($Page.WaitForLoadStateAsync([Microsoft.Playwright.LoadState]::NetworkIdle))
+      }
+    }
+    if ($FetchContext.WaitMilliseconds -gt 0) {
+      $null = Wait-PlaywrightTask -Task ($Page.WaitForTimeoutAsync($FetchContext.WaitMilliseconds)) -TimeoutMilliseconds ($FetchContext.WaitMilliseconds + $FetchContext.OperationTimeoutMilliseconds)
+    }
+
+    $Content = [string](Wait-PlaywrightTask -Task $Page.ContentAsync())
+    $BodyText = ''
+    try { $BodyText = [string](Wait-PlaywrightTask -Task $Page.Locator('body').InnerTextAsync()) } catch {}
+    $Headers = Wait-PlaywrightTask -Task $Response.AllHeadersAsync()
+    $CapturedResponses = if ($ResponseCapture) {
+      @(Wait-PlaywrightTask -Task $ResponseCapture.CompleteAsync())
+    } else { @() }
+    return [pscustomobject]@{
+      Uri                       = [uri]$Page.Url
+      StatusCode                = $Response.Status
+      StatusDescription         = $Response.StatusText
+      IsSuccessStatusCode       = $Response.Ok
+      BrowserVersion            = $Browser.Version
+      Headers                   = [Collections.Generic.Dictionary[string, string]]$Headers
+      Content                   = $Content
+      Text                      = $BodyText
+      CloudflareChallenge       = $ChallengeDetected
+      CloudflareChallengeActive = Get-PlaywrightCloudflareChallengeType -Content $Content
+      CapturedResponses         = $CapturedResponses
+      AttemptCount              = $AttemptNumber
+    }
+  } finally {
+    if ($ResponseCapture) { $ResponseCapture.Dispose() }
+  }
 }
 
 function Invoke-PlaywrightFetch {
@@ -1261,6 +1496,13 @@ function Invoke-PlaywrightFetch {
   if ($CaptureXhr) {
     try { $null = [regex]::new($CaptureXhr) } catch { throw "CaptureXhr is not a valid regular expression: $($_.Exception.Message)" }
   }
+  if ($Cookie) {
+    foreach ($CookieItem in $Cookie) {
+      if (-not ($CookieItem.Keys -contains 'Name') -or -not ($CookieItem.Keys -contains 'Value')) {
+        throw 'Each Playwright cookie requires Name and Value.'
+      }
+    }
+  }
   $SessionParameters = Select-PlaywrightSessionParameter -BoundParameters $PSBoundParameters
   if (-not $SessionParameters.ContainsKey('Browser')) { $SessionParameters.Browser = $Browser }
   if (-not $SessionParameters.ContainsKey('BlockUrlPattern')) { $SessionParameters.BlockUrlPattern = $BlockUrlPattern }
@@ -1274,96 +1516,61 @@ function Invoke-PlaywrightFetch {
   }
   if ($GoogleSearch -and -not $HasReferer) { $Referer = 'https://www.google.com/' }
 
-  $ScopedParameters = $SessionParameters.Clone()
-  $ScopedParameters.Screenshot = $Screenshot
-  $CloudflareDetector = ${function:Get-PlaywrightCloudflareChallengeType}
-  $CloudflareHandler = ${function:Invoke-PlaywrightCloudflareChallenge}
-  $OperationTimeoutMilliseconds = Get-PlaywrightOperationTimeout
-  $ScopedParameters.ScriptBlock = {
-    param($Page, $Context, $Browser, $Session)
+  $FetchContext = @{
+    Uri                          = $Uri
+    Referer                      = $Referer
+    WaitUntil                    = $WaitUntil
+    NetworkIdle                  = $NetworkIdle.IsPresent
+    SolveCloudflare              = $SolveCloudflare.IsPresent
+    Cookie                       = $Cookie
+    PageSetup                    = $PageSetup
+    PageAction                   = $PageAction
+    CaptureXhr                   = $CaptureXhr
+    WaitSelector                 = $WaitSelector
+    WaitSelectorState            = $WaitSelectorState
+    WaitMilliseconds             = $WaitMilliseconds
+    OperationTimeoutMilliseconds = Get-PlaywrightOperationTimeout
+  }
+  $FinalResult = $null
+  $HasFinalResult = $false
+  $LastError = $null
 
-    if ($Cookie) {
-      $PlaywrightCookies = foreach ($CookieItem in $Cookie) {
-        if (-not ($CookieItem.Keys -contains 'Name') -or -not ($CookieItem.Keys -contains 'Value')) {
-          throw 'Each Playwright cookie requires Name and Value.'
-        }
-        $PlaywrightCookie = [Microsoft.Playwright.Cookie]::new()
-        foreach ($PropertyName in 'Name', 'Value', 'Url', 'Domain', 'Path', 'Expires', 'HttpOnly', 'Secure', 'PartitionKey') {
-          if ($CookieItem.Keys -contains $PropertyName) { $PlaywrightCookie.$PropertyName = $CookieItem[$PropertyName] }
-        }
-        if ($CookieItem.Keys -contains 'SameSite') {
-          $PlaywrightCookie.SameSite = [Microsoft.Playwright.SameSiteAttribute][string]$CookieItem.SameSite
-        }
-        $PlaywrightCookie
-      }
-      $null = Wait-PlaywrightTask -Task ($Context.AddCookiesAsync([Microsoft.Playwright.Cookie[]]$PlaywrightCookies))
+  for ($Attempt = 1; $Attempt -le $MaximumRetryCount; $Attempt++) {
+    $CurrentAttempt = $Attempt
+    $IsFinalAttempt = ($CurrentAttempt -ge $MaximumRetryCount)
+    $AttemptState = @{
+      Phase           = 'Acquire'
+      LeaseTerminated = $false
     }
-    if ($PageSetup) { $null = & $PageSetup $Page $Context }
-
-    $LastError = $null
-    for ($Attempt = 1; $Attempt -le $MaximumRetryCount; $Attempt++) {
-      $ResponseCapture = $null
-      try {
-        if ($CaptureXhr) { $ResponseCapture = $Session.BeginResponseCapture($CaptureXhr) }
-        $GotoOptions = [Microsoft.Playwright.PageGotoOptions]::new()
-        $GotoOptions.WaitUntil = [Microsoft.Playwright.WaitUntilState]$WaitUntil
-        if ($Referer) { $GotoOptions.Referer = $Referer }
-        $Response = Wait-PlaywrightTask -Task ($Page.GotoAsync($Uri.AbsoluteUri, $GotoOptions))
-        if (-not $Response) { throw "Navigation returned no HTTP response for '$($Uri.AbsoluteUri)'." }
-
-        if ($NetworkIdle) {
-          $null = Wait-PlaywrightTask -Task ($Page.WaitForLoadStateAsync([Microsoft.Playwright.LoadState]::NetworkIdle))
-        }
-        $ChallengeDetected = $null
-        if ($SolveCloudflare) {
-          $ChallengeDetected = & $CloudflareHandler -Page $Page -TimeoutMilliseconds ([Math]::Max(60000, $OperationTimeoutMilliseconds))
-        }
-        if ($PageAction) { $null = & $PageAction $Page $Context $Response }
-        if ($WaitSelector) {
-          $SelectorOptions = [Microsoft.Playwright.PageWaitForSelectorOptions]::new()
-          $SelectorOptions.State = [Microsoft.Playwright.WaitForSelectorState]$WaitSelectorState
-          $null = Wait-PlaywrightTask -Task ($Page.WaitForSelectorAsync($WaitSelector, $SelectorOptions))
-          if ($NetworkIdle) {
-            $null = Wait-PlaywrightTask -Task ($Page.WaitForLoadStateAsync([Microsoft.Playwright.LoadState]::NetworkIdle))
-          }
-        }
-        if ($WaitMilliseconds -gt 0) {
-          $null = Wait-PlaywrightTask -Task ($Page.WaitForTimeoutAsync($WaitMilliseconds)) -TimeoutMilliseconds ($WaitMilliseconds + $OperationTimeoutMilliseconds)
-        }
-
-        $Content = [string](Wait-PlaywrightTask -Task $Page.ContentAsync())
-        $BodyText = ''
-        try { $BodyText = [string](Wait-PlaywrightTask -Task $Page.Locator('body').InnerTextAsync()) } catch {}
-        $Headers = Wait-PlaywrightTask -Task $Response.AllHeadersAsync()
-        $CapturedResponses = if ($ResponseCapture) {
-          @(Wait-PlaywrightTask -Task $ResponseCapture.CompleteAsync())
-        } else { @() }
-        return [pscustomobject]@{
-          Uri                       = [uri]$Page.Url
-          StatusCode                = $Response.Status
-          StatusDescription         = $Response.StatusText
-          IsSuccessStatusCode       = $Response.Ok
-          BrowserVersion            = $Browser.Version
-          Headers                   = [Collections.Generic.Dictionary[string, string]]$Headers
-          Content                   = $Content
-          Text                      = $BodyText
-          CloudflareChallenge       = $ChallengeDetected
-          CloudflareChallengeActive = & $CloudflareDetector -Content $Content
-          CapturedResponses         = $CapturedResponses
-          AttemptCount              = $Attempt
-        }
-      } catch {
-        if ($ResponseCapture) { $ResponseCapture.Dispose() }
-        $LastError = $_
-        if ($Attempt -ge $MaximumRetryCount) { break }
-        try { $null = Wait-PlaywrightTask -Task ($Page.GotoAsync('about:blank')) } catch {}
-        if ($RetryIntervalSeconds -gt 0) { Start-Sleep -Seconds $RetryIntervalSeconds }
-      }
+    $AttemptBlock = {
+      param($Page, $Context, $Browser, $Session)
+      Invoke-PlaywrightFetchAttempt -Page $Page -Context $Context -Browser $Browser -Session $Session `
+        -FetchContext $FetchContext -AttemptState $AttemptState -AttemptNumber $CurrentAttempt
     }
-    throw "Patchright failed to fetch '$($Uri.AbsoluteUri)' after ${MaximumRetryCount} attempts: $($LastError.Exception.Message)"
-  }.GetNewClosure()
 
-  Use-PlaywrightPage @ScopedParameters
+    try {
+      $FinalResult = Invoke-PlaywrightPageScope -SessionParameters $SessionParameters `
+        -Screenshot:$Screenshot `
+        -ScreenshotOnSuccessOnly:(-not $IsFinalAttempt) `
+        -RecycleOnFailure:(-not $IsFinalAttempt) `
+        -ScopeState $AttemptState `
+        -ScriptBlock $AttemptBlock
+      $HasFinalResult = $true
+      break
+    } catch {
+      if ($AttemptState.LeaseTerminated -or
+        $AttemptState.Phase -ne 'Operation' -or
+        (Test-PlaywrightDisposedException -Exception $_.Exception -ObjectName 'WebDriverLeasePool')) {
+        throw
+      }
+      $LastError = $_
+      if ($IsFinalAttempt) { break }
+      if ($RetryIntervalSeconds -gt 0) { Start-Sleep -Seconds $RetryIntervalSeconds }
+    }
+  }
+
+  if ($HasFinalResult) { return $FinalResult }
+  throw "Patchright failed to fetch '$($Uri.AbsoluteUri)' after ${MaximumRetryCount} attempts: $($LastError.Exception.Message)"
 }
 
 function Stop-Playwright {
@@ -1392,9 +1599,11 @@ function Complete-DumplingsPlaywrightLease {
     [switch]$Failed
   )
 
-  $Pool = Get-PlaywrightLeasePool -ExistingOnly
+  $RecordedPool = $null
+  $HasRecordedPool = $Script:PlaywrightLeasePools.TryRemove($OwnerId, [ref]$RecordedPool)
+  $Pool = if ($HasRecordedPool -and $RecordedPool) { $RecordedPool } else { Get-PlaywrightLeasePool -ExistingOnly }
   if (-not $Pool) { return }
-  if ($Pool.GetActiveLease($OwnerId)) { $null = Exit-PlaywrightLease -OwnerId $OwnerId -Failed:$Failed }
+  if ($Pool.GetActiveLease($OwnerId)) { $null = Exit-PlaywrightLease -OwnerId $OwnerId -Failed:$Failed -Pool $Pool }
   $Removed = $null
   $null = $Script:PlaywrightLeases.TryRemove($OwnerId, [ref]$Removed)
   return ConvertTo-PlaywrightLeaseOutcome -Outcome ($Pool.TakeOutcome($OwnerId))
