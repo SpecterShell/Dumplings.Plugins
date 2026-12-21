@@ -201,7 +201,7 @@ function New-WinGetSubmissionPlan {
   $RemovalSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
   $CombinedRemovals = [Collections.Generic.List[string]]::new()
   foreach ($Candidate in (@($RemoveVersions) + @($HigherPublished))) {
-    if ([string]::IsNullOrWhiteSpace($Candidate) -or $Candidate -ceq $TargetVersion) { continue }
+    if ([string]::IsNullOrWhiteSpace($Candidate) -or (-not $IsIdentifierChange -and $Candidate -ceq $TargetVersion)) { continue }
     if ($PublishedSet.Count -gt 0 -and -not $PublishedSet.Contains($Candidate)) { continue }
     if ($RemovalSet.Add($Candidate)) { $CombinedRemovals.Add($Candidate) }
   }
@@ -634,9 +634,9 @@ function Get-WinGetPublicationRemoval {
     [Collections.IDictionary]$TaskConfig,
     [string]$ReferenceVersion
   )
-  $Plan = @{ Deletions = @(); Reason = $null; Inferred = $false; RemoveVersion = $null }
+  $Plan = @{ Deletions = @(); Reason = $null; Inferred = $false; RemoveVersion = $null; LookupStatus = $null }
   $TargetRemovalVersion = if (-not [string]::IsNullOrWhiteSpace($ReferenceVersion)) { $ReferenceVersion } elseif ($ReferenceManifest) { [string]$ReferenceManifest.PackageVersion } else { '' }
-  if ([string]::IsNullOrWhiteSpace($TargetRemovalVersion) -or $TargetRemovalVersion -ceq $UpdatedManifest.PackageVersion) { return $Plan }
+  if ([string]::IsNullOrWhiteSpace($TargetRemovalVersion) -or ($ReferenceIdentifier -ceq $Identifier -and $TargetRemovalVersion -ceq $UpdatedManifest.PackageVersion)) { return $Plan }
 
   $HasExplicit = $false
   $ExplicitValue = $false
@@ -656,6 +656,7 @@ function Get-WinGetPublicationRemoval {
   try {
     $Reader = if ($Publication.Config.Mode -ceq 'Commit') { $Publication.Writer } else { $Publication.PullRequest }
     $Read = $Reader.ReadManifestsAt($ReferenceIdentifier, $TargetRemovalVersion, $Revision)
+    $Plan.LookupStatus = [string]$Read.Status
     if ($Read.Status -cne 'Found') {
       if ($Plan.Inferred -and $Read.Status -cin 'PackageNotFound', 'VersionNotFound') { return $Plan }
       throw 'The published version selected for removal is unavailable.'

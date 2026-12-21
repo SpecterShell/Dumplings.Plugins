@@ -505,8 +505,11 @@ class WinGetGitHubRepositoryClient : IDisposable {
     foreach ($Path in ($Changes['Additions'] ?? @{}).get_Keys()) { $null = $Added.Add($Path) }
     foreach ($Path in $Changes['Deletions']) { $null = $Removed.Add($Path) }
     foreach ($File in $Comparison.files) {
+      $PrevPath = [string]([WinGetGitHubRepositoryClient]::GetErrorField($File, 'previous_filename') ?? '')
       if (!(($File.status -cin 'added', 'modified' -and $Added.Contains($File.filename)) -or
-        ($File.status -ceq 'removed' -and $Removed.Contains($File.filename)))) {
+        ($File.status -ceq 'removed' -and $Removed.Contains($File.filename)) -or
+        ($File.status -ceq 'renamed' -and $Added.Contains($File.filename) -and
+          -not [string]::IsNullOrWhiteSpace($PrevPath) -and $PrevPath -cne $File.filename -and $Removed.Contains($PrevPath)))) {
         throw "Branch '$Reference' contains a file change outside the plan."
       }
     }

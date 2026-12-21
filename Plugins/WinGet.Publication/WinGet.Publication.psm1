@@ -2400,6 +2400,64 @@ function Invoke-WinGetBranchPlanAction {
   return $Result
 }
 
+function Resolve-WinGetDestinationVersionRefresh {
+  param (
+    [Parameter(Mandatory)]$Destination,
+    [Parameter(Mandatory)][string]$BaseSha,
+    [Parameter(Mandatory)][string]$PublicationId,
+    [Parameter(Mandatory)][string]$Identifier,
+    [Parameter(Mandatory)][string]$Version,
+    [Parameter(Mandatory)][string[]]$FreshDestVersions,
+    [bool]$ReaderWasRollback,
+    [bool]$ExactFromDestBase,
+    [AllowNull()]$Reference,
+    [Parameter(Mandatory)]$Task,
+    [Parameter(Mandatory)][hashtable]$Options,
+    [bool]$SkipInstallerAnalysis,
+    [bool]$PreserveReleaseNotes,
+    [Parameter(Mandatory)][scriptblock]$Logger
+  )
+
+  $DestLatest = [string]($FreshDestVersions | Sort-Object { [WinGetVersion]$_ } -Stable | Select-Object -Last 1)
+  if (-not $ReaderWasRollback -and [WinGetVersion]$DestLatest -gt [WinGetVersion]$Version) {
+    throw "Refusing to publish '$Identifier/$Version': a newer version '$DestLatest' is already published at destination '$PublicationId'."
+  }
+  $Result = [ordered]@{
+    DestVersions           = $FreshDestVersions
+    DestLatest             = $DestLatest
+    RefreshedExact         = $false
+    ExactPublishedManifest = $null
+    RebuiltManifest        = $false
+    Updated                = $null
+    Content                = $null
+    ContentHash            = $null
+    Provenance             = $null
+  }
+  if ($FreshDestVersions -ccontains $Version -and -not $ExactFromDestBase) {
+    $DestExactRead = $Destination.ReadManifestsAt($Identifier, $Version, $BaseSha)
+    if ($null -eq $DestExactRead -or $DestExactRead.Status -cne 'Found') {
+      throw "The published target version '$Identifier/$Version' is unavailable at destination '$PublicationId'."
+    }
+    $ExactManifest = ConvertFrom-WinGetManifestYaml -Content $DestExactRead.Documents
+    $Result.RefreshedExact = $true
+    $Result.ExactPublishedManifest = $ExactManifest
+    if ($null -eq $Reference) {
+      $NewUpdated = New-WinGetPublicationManifest -Task $Task -Manifest (Copy-Object $ExactManifest) @Options -SkipInstallerAnalysis:$SkipInstallerAnalysis -PreserveReleaseNotes:$PreserveReleaseNotes -Logger $Logger
+      $NewValidation = Get-WinGetManifestValidationResult -Manifest $NewUpdated
+      if (!$NewValidation.IsValid) { throw "Manifest validation failed: $($NewValidation.Errors.Message -join '; ')" }
+      $NewContent = ConvertTo-WinGetManifestYaml -Manifest $NewUpdated
+      $Result.RebuiltManifest = $true
+      $Result.Updated = $NewUpdated
+      $Result.Content = $NewContent
+      $Result.ContentHash = Get-WinGetPublicationContentHash -Content $NewContent
+      if ((Test-WinGetPubKey $DestExactRead 'Provenance') -and $null -ne $DestExactRead['Provenance']) {
+        $Result.Provenance = $DestExactRead['Provenance']
+      }
+    }
+  }
+  return $Result
+}
+
 function Invoke-WinGetManifestPublication {
   <#
   .SYNOPSIS
@@ -2677,39 +2735,126 @@ function Invoke-WinGetManifestPublication {
     }
   }
 
-  $Removal = @{ Deletions = @(); Reason = $null; Inferred = $false; RemoveVersion = $null }
+  $Removal = @{ Deletions = @(); Reason = $null; Inferred = $false; RemoveVersion = $null; LookupStatus = $null }
   $Destination = $Publication.Config.Mode -ceq 'Commit' ? $Publication.Writer : $Publication.PullRequest
   $Base = $RecoveryVerifiedHead
+  $DestCheckedVersions = $RecoveryDestCheckedVersions
+  $EffectiveDestVersions = $RecoveryDestVersions
   $TaskHasRemoveLastVersion = Test-WinGetPubKey $TaskCfg 'RemoveLastVersion'
   $PubHasRemoveLastVersion = Test-WinGetPubKey $PubCfg 'RemoveLastVersion'
-  $NeedsRemovalCheck = (-not $IsHistorical) -and $PublishedManifest -and (
-    ($TaskHasRemoveLastVersion -and [bool]$TaskCfg['RemoveLastVersion']) -or
-    (-not $TaskHasRemoveLastVersion -and $PubHasRemoveLastVersion -and [bool]$PubCfg['RemoveLastVersion']) -or
-    (-not $TaskHasRemoveLastVersion -and -not $PubHasRemoveLastVersion -and $ReferenceId -ceq $Identifier -and $PublishedManifest.Installers.Count)
-  )
   if ($TaskHasRemoveLastVersion -and $TaskCfg['RemoveLastVersion'] -isnot [bool]) {
     throw 'Task RemoveLastVersion must be a boolean.'
   }
+  $IsExplicitRemoveLastVersion = (
+    ($TaskHasRemoveLastVersion -and [bool]$TaskCfg['RemoveLastVersion']) -or
+    (-not $TaskHasRemoveLastVersion -and $PubHasRemoveLastVersion -and [bool]$PubCfg['RemoveLastVersion'])
+  )
+  $NeedsRemovalCheck = (-not $IsHistorical) -and $PublishedManifest -and (
+    $IsExplicitRemoveLastVersion -or
+    (-not $TaskHasRemoveLastVersion -and -not $PubHasRemoveLastVersion -and $ReferenceId -ceq $Identifier -and $PublishedManifest.Installers.Count)
+  )
+  $ReaderWasRollback = ($ReferenceId -ceq $Identifier -and $null -ne $PublishedManifest -and ([WinGetVersion]$Version -lt [WinGetVersion]$PublishedManifest.PackageVersion))
+  $ExactFromDestBase = $false
   if ($NeedsRemovalCheck) {
     if (-not $Base) { $Base = $Destination.GetHead($BaseRef) }
-    $RemovalTargetVersion = if ($RecoveryDestCheckedVersions -and $ReferenceId -ceq $Identifier) {
+    $RemovalRefAlreadyChecked = $RecoveryDestCheckedVersions -and ($ReferenceId -ceq $Identifier)
+    $RemovalTargetVersion = if ($RemovalRefAlreadyChecked) {
       if ($RecoveryDestVersions.Count -gt 0) {
-        $RecoveryDestVersions | Sort-Object { [WinGetVersion]$_ } -Stable | Select-Object -Last 1
+        [string]($RecoveryDestVersions | Sort-Object { [WinGetVersion]$_ } -Stable | Select-Object -Last 1)
       } else { '' }
     } else {
       [string]$PublishedManifest.PackageVersion
     }
-    if (-not [string]::IsNullOrWhiteSpace($RemovalTargetVersion) -and $RemovalTargetVersion -cne $Updated.PackageVersion) {
+    if ($IsExplicitRemoveLastVersion -and -not $RemovalRefAlreadyChecked -and $Destination.PSObject.Methods['GetVersionsAt']) {
+      $DestVersionsResult = $Destination.GetVersionsAt($ReferenceId, $Base.Sha)
+      if ($null -ne $DestVersionsResult -and $DestVersionsResult.Status -ceq 'Found' -and $DestVersionsResult.Versions.Count -gt 0) {
+        $FreshDestVersions = [string[]]@($DestVersionsResult.Versions)
+        $RemovalTargetVersion = [string]($FreshDestVersions | Sort-Object { [WinGetVersion]$_ } -Stable | Select-Object -Last 1)
+        if ($ReferenceId -ceq $Identifier) {
+          $Refresh = Resolve-WinGetDestinationVersionRefresh `
+            -Destination $Destination -BaseSha $Base.Sha -PublicationId $Publication.Id `
+            -Identifier $Identifier -Version $Version -FreshDestVersions $FreshDestVersions `
+            -ReaderWasRollback $ReaderWasRollback -ExactFromDestBase $ExactFromDestBase `
+            -Reference $Reference -Task $Task -Options $Options `
+            -SkipInstallerAnalysis $SkipInstallerAnalysis -PreserveReleaseNotes $PreserveReleaseNotes -Logger $Logger
+          $DestCheckedVersions = $true
+          $EffectiveDestVersions = $Refresh.DestVersions
+          if ($Refresh.RefreshedExact) {
+            $ExactPublishedManifest = $Refresh.ExactPublishedManifest
+            $ExactFromDestBase = $true
+          }
+          if ($Refresh.RebuiltManifest) {
+            $Updated = $Refresh.Updated
+            $Content = $Refresh.Content
+            $ContentHash = $Refresh.ContentHash
+            $Receipt.Content = $Content
+            $Receipt.ContentHash = $ContentHash
+            if ($null -ne $Refresh.Provenance) { $Receipt.Baseline = $Refresh.Provenance }
+          }
+        }
+      } else {
+        throw 'The published version selected for removal is unavailable.'
+      }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($RemovalTargetVersion) -and ($ReferenceId -cne $Identifier -or $RemovalTargetVersion -cne $Updated.PackageVersion)) {
       $Removal = Get-WinGetPublicationRemoval -Publication $Publication -Identifier $Identifier -ReferenceIdentifier $ReferenceId -ReferenceManifest $PublishedManifest -UpdatedManifest $Updated -Revision $Base.Sha -Logger $Logger -TaskConfig $TaskCfg -ReferenceVersion $RemovalTargetVersion
+      if (-not $IsExplicitRemoveLastVersion -and -not $RemovalRefAlreadyChecked -and
+        ($Removal.LookupStatus -ceq 'VersionNotFound' -or $Removal.Deletions.Count -gt 0) -and
+        $Destination.PSObject.Methods['GetVersionsAt']) {
+        $FallbackDestVersions = $null
+        try {
+          $FallbackDestVersions = $Destination.GetVersionsAt($ReferenceId, $Base.Sha)
+        } catch {
+          $null = & $Logger "Could not refresh destination versions for '$ReferenceId': $_. Continuing without inferred removal." 'Warning'
+          $Removal = @{ Deletions = @(); Reason = $null; Inferred = $true; RemoveVersion = $null; LookupStatus = $Removal.LookupStatus }
+        }
+        if ($null -ne $FallbackDestVersions) {
+          if ($FallbackDestVersions.Status -ceq 'Found' -and $FallbackDestVersions.Versions.Count -gt 0) {
+            $FreshInferredVersions = [string[]]@($FallbackDestVersions.Versions)
+            $FreshRemovalVersion = [string]($FreshInferredVersions | Sort-Object { [WinGetVersion]$_ } -Stable | Select-Object -Last 1)
+            if ($ReferenceId -ceq $Identifier) {
+              $Refresh = Resolve-WinGetDestinationVersionRefresh `
+                -Destination $Destination -BaseSha $Base.Sha -PublicationId $Publication.Id `
+                -Identifier $Identifier -Version $Version -FreshDestVersions $FreshInferredVersions `
+                -ReaderWasRollback $ReaderWasRollback -ExactFromDestBase $ExactFromDestBase `
+                -Reference $Reference -Task $Task -Options $Options `
+                -SkipInstallerAnalysis $SkipInstallerAnalysis -PreserveReleaseNotes $PreserveReleaseNotes -Logger $Logger
+              $DestCheckedVersions = $true
+              $EffectiveDestVersions = $Refresh.DestVersions
+              if ($Refresh.RefreshedExact) {
+                $ExactPublishedManifest = $Refresh.ExactPublishedManifest
+                $ExactFromDestBase = $true
+              }
+              if ($Refresh.RebuiltManifest) {
+                $Updated = $Refresh.Updated
+                $Content = $Refresh.Content
+                $ContentHash = $Refresh.ContentHash
+                $Receipt.Content = $Content
+                $Receipt.ContentHash = $ContentHash
+                if ($null -ne $Refresh.Provenance) { $Receipt.Baseline = $Refresh.Provenance }
+              }
+            }
+            if ($FreshRemovalVersion -cne $RemovalTargetVersion) {
+              if (-not [string]::IsNullOrWhiteSpace($FreshRemovalVersion) -and ($ReferenceId -cne $Identifier -or $FreshRemovalVersion -cne $Updated.PackageVersion)) {
+                $Removal = Get-WinGetPublicationRemoval -Publication $Publication -Identifier $Identifier -ReferenceIdentifier $ReferenceId -ReferenceManifest $PublishedManifest -UpdatedManifest $Updated -Revision $Base.Sha -Logger $Logger -TaskConfig $TaskCfg -ReferenceVersion $FreshRemovalVersion
+              } else {
+                $Removal = @{ Deletions = @(); Reason = $null; Inferred = $true; RemoveVersion = $null; LookupStatus = $null }
+              }
+            }
+          } else {
+            $Removal = @{ Deletions = @(); Reason = $null; Inferred = $true; RemoveVersion = $null; LookupStatus = [string]$FallbackDestVersions.Status }
+          }
+        }
+      }
     }
   }
 
   $RequestedRemovals = [Collections.Generic.List[string]]::new()
   if ($Removal.RemoveVersion) { $RequestedRemovals.Add([string]$Removal.RemoveVersion) }
   $MaxRollbackRemovals = if (Test-WinGetPubKey $PubCfg 'MaxRollbackRemovalPullRequests') { [int]$PubCfg['MaxRollbackRemovalPullRequests'] } else { 2 }
-  $PlanPublishedVersions = if ($RecoveryDestCheckedVersions) { $RecoveryDestVersions } else { $PublishedVersions }
-  $PackageIsMissingAtTarget = ($null -eq $PublishedManifest) -or ($RecoveryDestCheckedVersions -and $PlanPublishedVersions.Count -eq 0)
-  $TitlePublishedVersion = if ($RecoveryDestCheckedVersions) {
+  $PlanPublishedVersions = if ($DestCheckedVersions) { $EffectiveDestVersions } else { $PublishedVersions }
+  $PackageIsMissingAtTarget = ($null -eq $PublishedManifest) -or ($DestCheckedVersions -and $PlanPublishedVersions.Count -eq 0)
+  $TitlePublishedVersion = if ($DestCheckedVersions) {
     if ($PlanPublishedVersions.Count -gt 0) {
       [string]($PlanPublishedVersions | Sort-Object { [WinGetVersion]$_ } -Stable | Select-Object -Last 1)
     } else { $null }

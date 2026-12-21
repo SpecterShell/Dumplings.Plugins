@@ -47,12 +47,22 @@ BeforeAll {
       param([string]$PkgId, [string]$Ver, [hashtable]$Info)
       $Prefix = Get-WinGetGitHubPackagePath -PackageIdentifier $PkgId -PackageVersion $Ver -RootPath $ManifestPath
       $NotesLine = if (-not [string]::IsNullOrWhiteSpace([string]$Info.ReleaseNotes)) { "ReleaseNotes: $($Info.ReleaseNotes)`n" } else { '' }
+      $Publisher = if (-not [string]::IsNullOrWhiteSpace([string]$Info['Publisher'])) { [string]$Info['Publisher'] } else { 'Example' }
+      $ShortDesc = if (-not [string]::IsNullOrWhiteSpace([string]$Info['ShortDescription'])) { [string]$Info['ShortDescription'] } else { 'Example' }
+      $LocaleMap = [ordered]@{
+        'en-US' = "PackageIdentifier: $PkgId`nPackageVersion: $Ver`nPackageLocale: en-US`nPublisher: $Publisher`nPackageName: Example`nLicense: MIT`nShortDescription: $ShortDesc`n${NotesLine}ManifestType: defaultLocale`nManifestVersion: 1.10.0`n"
+      }
+      if ($Info.Contains('ExtraLocales') -and $Info['ExtraLocales'] -is [Collections.IDictionary]) {
+        foreach ($LocEntry in $Info['ExtraLocales'].GetEnumerator()) {
+          $LocTag = [string]$LocEntry.Key
+          $LocNotes = if (-not [string]::IsNullOrWhiteSpace([string]$LocEntry.Value)) { [string]$LocEntry.Value } else { "Release notes $LocTag" }
+          $LocaleMap[$LocTag] = "PackageIdentifier: $PkgId`nPackageVersion: $Ver`nPackageLocale: $LocTag`nReleaseNotes: $LocNotes`nManifestType: locale`nManifestVersion: 1.10.0`n"
+        }
+      }
       @{
         Version   = "PackageIdentifier: $PkgId`nPackageVersion: $Ver`nDefaultLocale: en-US`nManifestType: version`nManifestVersion: 1.10.0`n"
         Installer = "PackageIdentifier: $PkgId`nPackageVersion: $Ver`nInstallers:`n- Architecture: x64`n  InstallerType: inno`n  InstallerUrl: $($Info.Url)`n  InstallerSha256: $('A' * 64)`nManifestType: installer`nManifestVersion: 1.10.0`n"
-        Locale    = @{
-          'en-US' = "PackageIdentifier: $PkgId`nPackageVersion: $Ver`nPackageLocale: en-US`nPublisher: Example`nPackageName: Example`nLicense: MIT`nShortDescription: Example`n${NotesLine}ManifestType: defaultLocale`nManifestVersion: 1.10.0`n"
-        }
+        Locale    = $LocaleMap
         Prefix    = $Prefix
       }
     }.GetNewClosure()
@@ -187,23 +197,64 @@ BeforeAll {
     }.GetNewClosure()
     $Target | Add-Member ScriptMethod GetVersionsAt {
       param($PkgId, $Rev)
-      $Vers = if ($State.Contains('DestVersions') -and $null -ne $State['DestVersions']) { [string[]]@($State['DestVersions']) } else { [string[]]@($State.VersionsMap.Keys) }
+      $State.Calls.Add("target.versions:$PkgId@$Rev")
+      $DestMap = if ($State.Contains('DestVersionsByPackage') -and $null -ne $State['DestVersionsByPackage'] -and $State['DestVersionsByPackage'].Contains($PkgId)) {
+        $State['DestVersionsByPackage'][$PkgId]
+      } elseif ($State.Contains('DestVersionsMap') -and $null -ne $State['DestVersionsMap']) {
+        $State['DestVersionsMap']
+      } else { $null }
+      $Vers = if ($null -ne $DestMap) {
+        [string[]]@($DestMap.Keys)
+      } elseif ($State.Contains('DestVersions') -and $null -ne $State['DestVersions']) {
+        [string[]]@($State['DestVersions'])
+      } else {
+        [string[]]@($State.VersionsMap.Keys)
+      }
       if ($Vers.Count -eq 0) { return @{ Status = 'PackageNotFound'; Versions = [string[]]@(); Provenance = $null } }
-      @{ Status = 'Found'; Versions = $Vers; Provenance = @{ Revision = $Rev } }
+      @{ Status = 'Found'; Versions = $Vers; Provenance = @{ Identity = $Target.GetIdentity(); PackageIdentifier = $PkgId; Revision = $Rev } }
     }.GetNewClosure()
     $Target | Add-Member ScriptMethod ReadManifestsAt {
       param($PkgId, $Ver, $Rev)
-      if ($State.VersionsMap.Contains($Ver)) {
-        $Docs = & $BuildDocs $PkgId $Ver $State.VersionsMap[$Ver]
-        return @{ Status = 'Found'; Documents = @{ Version = $Docs.Version; Installer = $Docs.Installer; Locale = $Docs.Locale } }
+      $DestMap = if ($State.Contains('DestVersionsByPackage') -and $null -ne $State['DestVersionsByPackage'] -and $State['DestVersionsByPackage'].Contains($PkgId)) {
+        $State['DestVersionsByPackage'][$PkgId]
+      } elseif ($State.Contains('DestVersionsMap') -and $null -ne $State['DestVersionsMap']) {
+        $State['DestVersionsMap']
+      } else {
+        $State.VersionsMap
       }
-      return @{ Status = 'VersionNotFound' }
+      if ($DestMap.Contains($Ver)) {
+        $Docs = & $BuildDocs $PkgId $Ver $DestMap[$Ver]
+        return @{
+          Status     = 'Found'
+          Documents  = @{ Version = $Docs.Version; Installer = $Docs.Installer; Locale = $Docs.Locale }
+          Provenance = @{ Identity = $Target.GetIdentity(); PackageIdentifier = $PkgId; Revision = $Rev }
+        }
+      }
+      $MissStatus = if ($DestMap.Count -gt 0) { 'VersionNotFound' } else { 'PackageNotFound' }
+      return @{ Status = $MissStatus; Documents = $null; Provenance = $null }
     }.GetNewClosure()
     $Target | Add-Member ScriptMethod ReadVersionFiles {
       param($PkgId, $Ver, $Rev)
+      $DestMap = if ($State.Contains('DestVersionsByPackage') -and $null -ne $State['DestVersionsByPackage'] -and $State['DestVersionsByPackage'].Contains($PkgId)) {
+        $State['DestVersionsByPackage'][$PkgId]
+      } elseif ($State.Contains('DestVersionsMap') -and $null -ne $State['DestVersionsMap']) {
+        $State['DestVersionsMap']
+      } else { $null }
+      $Pfx = Get-WinGetGitHubPackagePath -PackageIdentifier $PkgId -PackageVersion $Ver -RootPath $ManifestPath
+      if ($null -ne $DestMap) {
+        if (-not $DestMap.Contains($Ver)) { return @() }
+        $Paths = [Collections.Generic.List[string]]::new()
+        $Paths.Add("$Pfx/$PkgId.yaml")
+        $Paths.Add("$Pfx/$PkgId.installer.yaml")
+        $Paths.Add("$Pfx/$PkgId.locale.en-US.yaml")
+        $Info = $DestMap[$Ver]
+        if ($Info.Contains('ExtraLocales') -and $Info['ExtraLocales'] -is [Collections.IDictionary]) {
+          foreach ($LocTag in $Info['ExtraLocales'].Keys) { $Paths.Add("$Pfx/$PkgId.locale.$LocTag.yaml") }
+        }
+        return $Paths.ToArray()
+      }
       $DestSet = if ($State.Contains('DestVersions') -and $null -ne $State['DestVersions']) { [string[]]@($State['DestVersions']) } else { [string[]]@($State.VersionsMap.Keys) }
       if ($DestSet -cnotcontains $Ver) { return @() }
-      $Pfx = Get-WinGetGitHubPackagePath -PackageIdentifier $PkgId -PackageVersion $Ver -RootPath $ManifestPath
       return @("$Pfx/$PkgId.yaml", "$Pfx/$PkgId.installer.yaml", "$Pfx/$PkgId.locale.en-US.yaml")
     }.GetNewClosure()
     $Target | Add-Member ScriptMethod OpenPullRequest {
@@ -2085,6 +2136,282 @@ Describe 'Stage 7.1 — Pre-write Prepared recovery, guarded task:before hook, a
           $Data10b.Contains('PendingPublicationPlans') | Should -BeFalse
         } finally { $Task10b.ArtifactOwner.Dispose() }
       } finally { $Task10.ArtifactOwner.Dispose() }
+    } finally {
+      $Global:DumplingsPreference = $SavedPref
+      $Global:DumplingsSessionStorage = $SavedSession
+    }
+  }
+
+  It 'reconciles stale reader versions against destination head for explicit and inferred removal without accidental rollback' {
+    $SavedPref = $Global:DumplingsPreference
+    $SavedSession = $Global:DumplingsSessionStorage
+    try {
+      $Global:DumplingsPreference = @{ EnableWrite = $true; EnableSubmit = $true; Dry = $false }
+      $Global:DumplingsSessionStorage = @{ ClaimNamespaces = [Collections.Concurrent.ConcurrentDictionary[string, Collections.Concurrent.ConcurrentDictionary[string, string]]]::new([StringComparer]::Ordinal) }
+
+      # 1. Explicit RemoveLastVersion: stale reader has only 0.1.6976, upstream replaced it with 0.1.6988 -> removes 0.1.6988 cleanly
+      $Dir1 = Join-Path $TestDrive ("stale-rem-1-" + [guid]::NewGuid().ToString('N'))
+      $null = New-Item -Path $Dir1 -ItemType Directory -Force
+      Set-Content -LiteralPath (Join-Path $Dir1 'Script.ps1') 'param($Context)'
+      $Pub1 = New-FakePubService -Id 'pub-stale-1' -VersionsMap ([ordered]@{
+          '0.1.6976' = @{ Version = '0.1.6976'; Url = 'https://example.test/magpie-6976.exe' }
+        })
+      $Pub1.State['DestVersionsMap'] = [ordered]@{
+        '0.1.6988' = @{ Version = '0.1.6988'; Url = 'https://example.test/magpie-6988.exe' }
+      }
+      $Task1 = New-DumplingsPackageTaskContext -Properties @{
+        Name = 'yetone.Magpie.CLI'; Path = $Dir1; Services = @{ publish = @($Pub1) }
+        Config = [ordered]@{ Type = 'PackageTask'; WinGetIdentifier = 'yetone.Magpie.CLI'; RemoveLastVersion = $true; WinGetInstallerAcquisitionPolicy = 'CachedOnly' }
+      }
+      try {
+        $Task1.SnapshotId = 62L
+        $Task1.CurrentState = [ordered]@{ Version = '0.1.6994'; Installer = @([ordered]@{ Architecture = 'x64'; InstallerUrl = 'https://example.test/magpie-6994.exe'; InstallerSha256 = ('B' * 64) }); Locale = @() }
+        $Res1 = Invoke-WinGetManifestPublication -Publication $Pub1 -Task $Task1 -SkipInstallerAnalysis -Dry
+        $Res1.ActionShape | Should -BeExactly 'AddAndRemove'
+        $Pfx6988 = Get-WinGetGitHubPackagePath -PackageIdentifier 'yetone.Magpie.CLI' -PackageVersion '0.1.6988' -RootPath 'manifests'
+        $Res1.Deletions.Count | Should -Be 3
+        ($Res1.Deletions -join ',') | Should -Match ([regex]::Escape($Pfx6988))
+      } finally { $Task1.ArtifactOwner.Dispose() }
+
+      # 2. Explicit RemoveLastVersion: stale reader has 1.0.0, upstream has 1.0.0 and 2.0.0 -> removes true latest 2.0.0 (not 1.0.0)
+      $Dir2 = Join-Path $TestDrive ("stale-rem-2-" + [guid]::NewGuid().ToString('N'))
+      $null = New-Item -Path $Dir2 -ItemType Directory -Force
+      Set-Content -LiteralPath (Join-Path $Dir2 'Script.ps1') 'param($Context)'
+      $Pub2 = New-FakePubService -Id 'pub-stale-2' -VersionsMap ([ordered]@{
+          '1.0.0' = @{ Version = '1.0.0'; Url = 'https://example.test/app-1.exe' }
+        })
+      $Pub2.State['DestVersionsMap'] = [ordered]@{
+        '1.0.0' = @{ Version = '1.0.0'; Url = 'https://example.test/app-1.exe' }
+        '2.0.0' = @{ Version = '2.0.0'; Url = 'https://example.test/app-2.exe' }
+      }
+      $Task2 = New-DumplingsPackageTaskContext -Properties @{
+        Name = 'Contoso.StaleLatest'; Path = $Dir2; Services = @{ publish = @($Pub2) }
+        Config = [ordered]@{ Type = 'PackageTask'; WinGetIdentifier = 'Contoso.StaleLatest'; RemoveLastVersion = $true; WinGetInstallerAcquisitionPolicy = 'CachedOnly' }
+      }
+      try {
+        $Task2.SnapshotId = 2L
+        $Task2.CurrentState = [ordered]@{ Version = '3.0.0'; Installer = @([ordered]@{ Architecture = 'x64'; InstallerUrl = 'https://example.test/app-3.exe'; InstallerSha256 = ('C' * 64) }); Locale = @() }
+        $Res2 = Invoke-WinGetManifestPublication -Publication $Pub2 -Task $Task2 -SkipInstallerAnalysis -Dry
+        $Res2.ActionShape | Should -BeExactly 'AddAndRemove'
+        $Pfx20 = Get-WinGetGitHubPackagePath -PackageIdentifier 'Contoso.StaleLatest' -PackageVersion '2.0.0' -RootPath 'manifests'
+        $Pfx10 = Get-WinGetGitHubPackagePath -PackageIdentifier 'Contoso.StaleLatest' -PackageVersion '1.0.0' -RootPath 'manifests'
+        ($Res2.Deletions -join ',') | Should -Match ([regex]::Escape($Pfx20))
+        ($Res2.Deletions -join ',') | Should -Not -Match ([regex]::Escape($Pfx10))
+      } finally { $Task2.ArtifactOwner.Dispose() }
+
+      # 3. Explicit RemoveLastVersion: destination returns PackageNotFound -> fails closed immediately
+      $Dir3 = Join-Path $TestDrive ("stale-rem-3-" + [guid]::NewGuid().ToString('N'))
+      $null = New-Item -Path $Dir3 -ItemType Directory -Force
+      Set-Content -LiteralPath (Join-Path $Dir3 'Script.ps1') 'param($Context)'
+      $Pub3 = New-FakePubService -Id 'pub-stale-3' -VersionsMap ([ordered]@{
+          '1.0.0' = @{ Version = '1.0.0'; Url = 'https://example.test/app-1.exe' }
+        })
+      $Pub3.State['DestVersionsMap'] = [ordered]@{}
+      $Task3 = New-DumplingsPackageTaskContext -Properties @{
+        Name = 'Contoso.StaleGone'; Path = $Dir3; Services = @{ publish = @($Pub3) }
+        Config = [ordered]@{ Type = 'PackageTask'; WinGetIdentifier = 'Contoso.StaleGone'; RemoveLastVersion = $true; WinGetInstallerAcquisitionPolicy = 'CachedOnly' }
+      }
+      try {
+        $Task3.SnapshotId = 3L
+        $Task3.CurrentState = [ordered]@{ Version = '1.0.0'; Installer = @([ordered]@{ Architecture = 'x64'; InstallerUrl = 'https://example.test/app-1b.exe'; InstallerSha256 = ('D' * 64) }); Locale = @() }
+        { Invoke-WinGetManifestPublication -Publication $Pub3 -Task $Task3 -SkipInstallerAnalysis -Dry } | Should -Throw '*published version selected for removal is unavailable*'
+      } finally { $Task3.ArtifactOwner.Dispose() }
+
+      # 4. Explicit RemoveLastVersion: reader has 1.0.0, destination already has target 2.0.0 with destination-only metadata -> refreshes baseline from destination, preserves destination metadata, plans Update with no version removal
+      $Dir4 = Join-Path $TestDrive ("stale-rem-4-" + [guid]::NewGuid().ToString('N'))
+      $null = New-Item -Path $Dir4 -ItemType Directory -Force
+      Set-Content -LiteralPath (Join-Path $Dir4 'Script.ps1') 'param($Context)'
+      $Pub4 = New-FakePubService -Id 'pub-stale-4' -VersionsMap ([ordered]@{
+          '1.0.0' = @{ Version = '1.0.0'; Url = 'https://example.test/app-1.exe'; Publisher = 'Stale Fork Publisher' }
+        })
+      $Pub4.State['DestVersionsMap'] = [ordered]@{
+        '1.0.0' = @{ Version = '1.0.0'; Url = 'https://example.test/app-1.exe'; Publisher = 'Stale Fork Publisher' }
+        '2.0.0' = @{ Version = '2.0.0'; Url = 'https://example.test/app-2.exe'; Publisher = 'Upstream Authoritative Publisher'; ExtraLocales = [ordered]@{ 'fr-FR' = 'Description FR' } }
+      }
+      $Task4 = New-DumplingsPackageTaskContext -Properties @{
+        Name = 'Contoso.StaleExactNew'; Path = $Dir4; Services = @{ publish = @($Pub4) }
+        Config = [ordered]@{ Type = 'PackageTask'; WinGetIdentifier = 'Contoso.StaleExactNew'; RemoveLastVersion = $true; WinGetInstallerAcquisitionPolicy = 'CachedOnly' }
+      }
+      try {
+        $Task4.SnapshotId = 4L
+        $Task4.CurrentState = [ordered]@{ Version = '2.0.0'; Installer = @([ordered]@{ Architecture = 'x64'; InstallerUrl = 'https://example.test/app-2b.exe'; InstallerSha256 = ('E' * 64) }); Locale = @() }
+        $Res4 = Invoke-WinGetManifestPublication -Publication $Pub4 -Task $Task4 -SkipInstallerAnalysis -Dry
+        $Res4.ActionShape | Should -BeExactly 'Update'
+        $Res4.Content.Locale['en-US'] | Should -Match 'Upstream Authoritative Publisher'
+        $Res4.Content.Locale.Contains('fr-FR') | Should -BeTrue
+        $Res4.Baseline.Revision | Should -BeExactly $Pub4.State.BaseSha
+        $Res4.Deletions.Count | Should -Be 0
+      } finally { $Task4.ArtifactOwner.Dispose() }
+
+      # 5. Same-version different-content: both reader and destination list 2.0.0, but destination updated metadata -> still refreshes from destination BaseSha and updates provenance
+      $Dir5 = Join-Path $TestDrive ("stale-rem-5-" + [guid]::NewGuid().ToString('N'))
+      $null = New-Item -Path $Dir5 -ItemType Directory -Force
+      Set-Content -LiteralPath (Join-Path $Dir5 'Script.ps1') 'param($Context)'
+      $Pub5 = New-FakePubService -Id 'pub-stale-5' -VersionsMap ([ordered]@{
+          '2.0.0' = @{ Version = '2.0.0'; Url = 'https://example.test/app-2.exe'; Publisher = 'Old Fork Metadata' }
+        })
+      $Pub5.State['DestVersionsMap'] = [ordered]@{
+        '2.0.0' = @{ Version = '2.0.0'; Url = 'https://example.test/app-2.exe'; Publisher = 'Updated Upstream Metadata'; ExtraLocales = [ordered]@{ 'fr-FR' = 'Notes FR' } }
+      }
+      $Task5 = New-DumplingsPackageTaskContext -Properties @{
+        Name = 'Contoso.StaleSameVer'; Path = $Dir5; Services = @{ publish = @($Pub5) }
+        Config = [ordered]@{ Type = 'PackageTask'; WinGetIdentifier = 'Contoso.StaleSameVer'; RemoveLastVersion = $true; WinGetInstallerAcquisitionPolicy = 'CachedOnly' }
+      }
+      try {
+        $Task5.SnapshotId = 5L
+        $Task5.CurrentState = [ordered]@{ Version = '2.0.0'; Installer = @([ordered]@{ Architecture = 'x64'; InstallerUrl = 'https://example.test/app-2c.exe'; InstallerSha256 = ('F' * 64) }); Locale = @() }
+        $Res5 = Invoke-WinGetManifestPublication -Publication $Pub5 -Task $Task5 -SkipInstallerAnalysis -Dry
+        $Res5.ActionShape | Should -BeExactly 'Update'
+        $Res5.Content.Locale['en-US'] | Should -Match 'Updated Upstream Metadata'
+        $Res5.Baseline.Revision | Should -BeExactly $Pub5.State.BaseSha
+        $Res5.Baseline.Identity.RepositoryId | Should -Be 1001
+        $Res5.Deletions.Count | Should -Be 0
+      } finally { $Task5.ArtifactOwner.Dispose() }
+
+      # 6. Forward update refused when destination already has newer 3.0.0 (both explicit RemoveLastVersion and inferred removal fallback!)
+      foreach ($ExplicitMode in @($true, $false)) {
+        $Dir6 = Join-Path $TestDrive ("stale-rem-6-" + [guid]::NewGuid().ToString('N'))
+        $null = New-Item -Path $Dir6 -ItemType Directory -Force
+        Set-Content -LiteralPath (Join-Path $Dir6 'Script.ps1') 'param($Context)'
+        $Pub6 = New-FakePubService -Id "pub-stale-6-$ExplicitMode" -VersionsMap ([ordered]@{
+            '1.0.0' = @{ Version = '1.0.0'; Url = 'https://example.test/app-1.exe' }
+          })
+        $Pub6.State['DestVersionsMap'] = [ordered]@{
+          '3.0.0' = @{ Version = '3.0.0'; Url = 'https://example.test/app-3.exe' }
+        }
+        $Cfg6 = [ordered]@{ Type = 'PackageTask'; WinGetIdentifier = 'Contoso.StaleNewer'; WinGetInstallerAcquisitionPolicy = 'CachedOnly' }
+        if ($ExplicitMode) { $Cfg6['RemoveLastVersion'] = $true }
+        $Task6 = New-DumplingsPackageTaskContext -Properties @{
+          Name = 'Contoso.StaleNewer'; Path = $Dir6; Services = @{ publish = @($Pub6) }
+          Config = $Cfg6
+        }
+        try {
+          $Task6.SnapshotId = 6L
+          $Task6.CurrentState = [ordered]@{ Version = '2.0.0'; Installer = @([ordered]@{ Architecture = 'x64'; InstallerUrl = 'https://example.test/app-2.exe'; InstallerSha256 = ('1' * 64) }); Locale = @() }
+          { Invoke-WinGetManifestPublication -Publication $Pub6 -Task $Task6 -SkipInstallerAnalysis -Dry } | Should -Throw "*newer version '3.0.0' is already published*"
+        } finally { $Task6.ArtifactOwner.Dispose() }
+      }
+
+      # 7. Inferred removal: (a) reader has 1.0.0, upstream replaced with 2.0.0 reusing same URL, candidate 3.0.0 reuses same URL -> falls back to GetVersionsAt and removes 2.0.0
+      $Dir7 = Join-Path $TestDrive ("stale-rem-7-" + [guid]::NewGuid().ToString('N'))
+      $null = New-Item -Path $Dir7 -ItemType Directory -Force
+      Set-Content -LiteralPath (Join-Path $Dir7 'Script.ps1') 'param($Context)'
+      $Pub7 = New-FakePubService -Id 'pub-stale-7' -VersionsMap ([ordered]@{
+          '1.0.0' = @{ Version = '1.0.0'; Url = 'https://example.test/stable.exe' }
+        })
+      $Pub7.State['DestVersionsMap'] = [ordered]@{
+        '2.0.0' = @{ Version = '2.0.0'; Url = 'https://example.test/stable.exe' }
+      }
+      $Task7 = New-DumplingsPackageTaskContext -Properties @{
+        Name = 'Contoso.StaleInferred'; Path = $Dir7; Services = @{ publish = @($Pub7) }
+        Config = [ordered]@{ Type = 'PackageTask'; WinGetIdentifier = 'Contoso.StaleInferred'; WinGetInstallerAcquisitionPolicy = 'CachedOnly' }
+      }
+      try {
+        $Task7.SnapshotId = 7L
+        $Task7.CurrentState = [ordered]@{ Version = '3.0.0'; Installer = @([ordered]@{ Architecture = 'x64'; InstallerUrl = 'https://example.test/stable.exe'; InstallerSha256 = ('2' * 64) }); Locale = @() }
+        $Res7 = Invoke-WinGetManifestPublication -Publication $Pub7 -Task $Task7 -SkipInstallerAnalysis -Dry
+        $Res7.ActionShape | Should -BeExactly 'AddAndRemove'
+        $Pfx7 = Get-WinGetGitHubPackagePath -PackageIdentifier 'Contoso.StaleInferred' -PackageVersion '2.0.0' -RootPath 'manifests'
+        ($Res7.Deletions -join ',') | Should -Match ([regex]::Escape($Pfx7))
+      } finally { $Task7.ArtifactOwner.Dispose() }
+
+      # 7b. Inferred removal when stale reader 1.0.0 STILL exists alongside newer 2.0.0 on destination -> confirms latest at BaseSha and removes 2.0.0 (not 1.0.0)
+      $Dir7b = Join-Path $TestDrive ("stale-rem-7b-" + [guid]::NewGuid().ToString('N'))
+      $null = New-Item -Path $Dir7b -ItemType Directory -Force
+      Set-Content -LiteralPath (Join-Path $Dir7b 'Script.ps1') 'param($Context)'
+      $Pub7b = New-FakePubService -Id 'pub-stale-7b' -VersionsMap ([ordered]@{
+          '1.0.0' = @{ Version = '1.0.0'; Url = 'https://example.test/stable.exe' }
+        })
+      $Pub7b.State['DestVersionsMap'] = [ordered]@{
+        '1.0.0' = @{ Version = '1.0.0'; Url = 'https://example.test/stable.exe' }
+        '2.0.0' = @{ Version = '2.0.0'; Url = 'https://example.test/stable.exe' }
+      }
+      $Task7b = New-DumplingsPackageTaskContext -Properties @{
+        Name = 'Contoso.StaleInferredBoth'; Path = $Dir7b; Services = @{ publish = @($Pub7b) }
+        Config = [ordered]@{ Type = 'PackageTask'; WinGetIdentifier = 'Contoso.StaleInferredBoth'; WinGetInstallerAcquisitionPolicy = 'CachedOnly' }
+      }
+      try {
+        $Task7b.SnapshotId = 7L
+        $Task7b.CurrentState = [ordered]@{ Version = '3.0.0'; Installer = @([ordered]@{ Architecture = 'x64'; InstallerUrl = 'https://example.test/stable.exe'; InstallerSha256 = ('2' * 64) }); Locale = @() }
+        $Res7b = Invoke-WinGetManifestPublication -Publication $Pub7b -Task $Task7b -SkipInstallerAnalysis -Dry
+        $Res7b.ActionShape | Should -BeExactly 'AddAndRemove'
+        $Pfx7b2 = Get-WinGetGitHubPackagePath -PackageIdentifier 'Contoso.StaleInferredBoth' -PackageVersion '2.0.0' -RootPath 'manifests'
+        $Pfx7b1 = Get-WinGetGitHubPackagePath -PackageIdentifier 'Contoso.StaleInferredBoth' -PackageVersion '1.0.0' -RootPath 'manifests'
+        ($Res7b.Deletions -join ',') | Should -Match ([regex]::Escape($Pfx7b2))
+        ($Res7b.Deletions -join ',') | Should -Not -Match ([regex]::Escape($Pfx7b1))
+      } finally { $Task7b.ArtifactOwner.Dispose() }
+
+      # 8. Identifier rename + RemoveLastVersion (including same-version rename Old.Pkg/2.0.0 -> New.Pkg/2.0.0!): queries destination versions of ReferenceId (Old.Pkg), not Identifier (New.Pkg), even in recovery mode!
+      $Dir8 = Join-Path $TestDrive ("stale-rem-8-" + [guid]::NewGuid().ToString('N'))
+      $null = New-Item -Path $Dir8 -ItemType Directory -Force
+      Set-Content -LiteralPath (Join-Path $Dir8 'Script.ps1') 'param($Context)'
+      $Pub8 = New-FakePubService -Id 'pub-stale-8' -VersionsMap ([ordered]@{
+          '1.0.0' = @{ Version = '1.0.0'; Url = 'https://example.test/old-1.exe' }
+        })
+      $Pub8.State['DestVersionsByPackage'] = [ordered]@{
+        'Contoso.OldPkg' = [ordered]@{
+          '2.0.0' = @{ Version = '2.0.0'; Url = 'https://example.test/old-2.exe' }
+        }
+        'Contoso.NewPkg' = [ordered]@{}
+      }
+      $Task8 = New-DumplingsPackageTaskContext -Properties @{
+        Name = 'Contoso.OldPkg'; Path = $Dir8; Services = @{ publish = @($Pub8) }
+        Config = [ordered]@{ Type = 'PackageTask'; WinGetIdentifier = 'Contoso.OldPkg'; WinGetNewPackageIdentifier = 'Contoso.NewPkg'; RemoveLastVersion = $true; WinGetInstallerAcquisitionPolicy = 'CachedOnly' }
+      }
+      try {
+        $Task8.SnapshotId = 8L
+        $Task8.CurrentState = [ordered]@{ Version = '2.0.0'; Installer = @([ordered]@{ Architecture = 'x64'; InstallerUrl = 'https://example.test/new-2.exe'; InstallerSha256 = ('3' * 64) }); Locale = @() }
+        $Res8 = Invoke-WinGetManifestPublication -Publication $Pub8 -Task $Task8 -SkipInstallerAnalysis -IsRecovery -Dry
+        $Res8.PackageIdentifier | Should -BeExactly 'Contoso.NewPkg'
+        $Res8.ActionShape | Should -BeExactly 'AddAndRemove'
+        $PfxOld2 = Get-WinGetGitHubPackagePath -PackageIdentifier 'Contoso.OldPkg' -PackageVersion '2.0.0' -RootPath 'manifests'
+        ($Res8.Deletions -join ',') | Should -Match ([regex]::Escape($PfxOld2))
+      } finally { $Task8.ArtifactOwner.Dispose() }
+    } finally {
+      $Global:DumplingsPreference = $SavedPref
+      $Global:DumplingsSessionStorage = $SavedSession
+    }
+  }
+
+  It 'deletes stale destination locales when destination refresh supplies exact target Update baseline' {
+    $SavedPref = $Global:DumplingsPreference
+    $SavedSession = $Global:DumplingsSessionStorage
+    try {
+      $Global:DumplingsPreference = @{ EnableWrite = $true; EnableSubmit = $true; Dry = $false }
+      $Global:DumplingsSessionStorage = @{ ClaimNamespaces = [Collections.Concurrent.ConcurrentDictionary[string, Collections.Concurrent.ConcurrentDictionary[string, string]]]::new([StringComparer]::Ordinal) }
+
+      Mock -ModuleName WinGet.Publication New-WinGetPublicationManifest {
+        $Manifest.PackageVersion = [string]$Task.CurrentState.Version
+        $Manifest.Localizations = @()
+        return $Manifest
+      }
+
+      foreach ($ReaderVers in @(
+          ([ordered]@{ '1.0.0' = @{ Version = '1.0.0'; Url = 'https://example.test/app-1.exe'; Publisher = 'Old Fork' } }),
+          ([ordered]@{ '2.0.0' = @{ Version = '2.0.0'; Url = 'https://example.test/app-2.exe'; Publisher = 'Old Fork' } })
+        )) {
+        $DirLoc = Join-Path $TestDrive ("stale-loc-" + [guid]::NewGuid().ToString('N'))
+        $null = New-Item -Path $DirLoc -ItemType Directory -Force
+        Set-Content -LiteralPath (Join-Path $DirLoc 'Script.ps1') 'param($Context)'
+        $PubLoc = New-FakePubService -Id 'pub-stale-loc' -VersionsMap $ReaderVers
+        $PubLoc.State['DestVersionsMap'] = [ordered]@{
+          '2.0.0' = @{ Version = '2.0.0'; Url = 'https://example.test/app-2.exe'; Publisher = 'Upstream Authoritative'; ExtraLocales = [ordered]@{ 'fr-FR' = 'Stale FR' } }
+        }
+        $TaskLoc = New-DumplingsPackageTaskContext -Properties @{
+          Name = 'Contoso.StaleLocale'; Path = $DirLoc; Services = @{ publish = @($PubLoc) }
+          Config = [ordered]@{ Type = 'PackageTask'; WinGetIdentifier = 'Contoso.StaleLocale'; RemoveLastVersion = $true; WinGetInstallerAcquisitionPolicy = 'CachedOnly' }
+        }
+        try {
+          $TaskLoc.SnapshotId = 9L
+          $TaskLoc.CurrentState = [ordered]@{ Version = '2.0.0'; Installer = @([ordered]@{ Architecture = 'x64'; InstallerUrl = 'https://example.test/app-2.exe'; InstallerSha256 = ('A' * 64) }); Locale = @() }
+          $ResLoc = Invoke-WinGetManifestPublication -Publication $PubLoc -Task $TaskLoc -SkipInstallerAnalysis -Dry
+          $ResLoc.ActionShape | Should -BeExactly 'Update'
+          $ResLoc.Content.Locale['en-US'] | Should -Match 'Upstream Authoritative'
+          $ResLoc.Content.Locale.Contains('fr-FR') | Should -BeFalse
+          $PfxLoc = Get-WinGetGitHubPackagePath -PackageIdentifier 'Contoso.StaleLocale' -PackageVersion '2.0.0' -RootPath 'manifests'
+          $ResLoc.Deletions | Should -Be @("$PfxLoc/Contoso.StaleLocale.locale.fr-FR.yaml")
+        } finally { $TaskLoc.ArtifactOwner.Dispose() }
+      }
     } finally {
       $Global:DumplingsPreference = $SavedPref
       $Global:DumplingsSessionStorage = $SavedSession

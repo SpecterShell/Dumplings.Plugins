@@ -85,7 +85,7 @@ ManifestVersion: 1.12.0
       Truncated = $false; MissingPackage = $false; LongerOnly = $false; MissingManifestRoot = $false
       BadRef = $false; BadPackageTree = $false; PatchStatus = 0; PatchError = ''; PatchGitHubError = $null; PatchException = $null; Posts = 0
       MergeUpstreamResponse = $null; MergeUpstreamException = $null
-      BranchExists = $false; UnexpectedChange = $false; RefMoved = $false
+      BranchExists = $false; UnexpectedChange = $false; CompareFiles = $null; RefMoved = $false
       RefPostStatus = 0; RefPostError = ''; RefReadError = $false
       WriterMetadata = @{
         id = 7; full_name = 'catalog-owner/catalog'; fork = $true; default_branch = 'master'
@@ -145,8 +145,11 @@ ManifestVersion: 1.12.0
         return @{ ref = $Body.ref }
       }
       if ($Uri -like "$Prefix/compare/*") {
-        $File = $S.UnexpectedChange ? 'unapproved.yaml' : 'fonts/a/ABC/ABC/2.0/ABC.ABC.yaml'
-        return @{ status = 'ahead'; ahead_by = 1; behind_by = 0; files = @(@{ filename = $File; status = 'added' }) }
+        $Files = if ($null -ne $S.CompareFiles) { @($S.CompareFiles) } else {
+          $File = $S.UnexpectedChange ? 'unapproved.yaml' : 'fonts/a/ABC/ABC/2.0/ABC.ABC.yaml'
+          @(@{ filename = $File; status = 'added' })
+        }
+        return @{ status = 'ahead'; ahead_by = 1; behind_by = 0; files = @($Files) }
       }
       if ($Uri -ceq 'https://api.github.com/graphql') { return @{ data = @{ createCommitOnBranch = @{ commit = @{ oid = ('3' * 40) } } } } }
       if ($Uri -ceq "$Prefix/git/blobs/$Blob") {
@@ -591,6 +594,30 @@ ManifestVersion: 1.12.0
     $Changes.Additions[$Path] = 'Different content'
     { $Script:Writer.GetPlanCommit('topic', $Changes) } | Should -Throw '*does not contain the planned*'
     Should -Invoke Invoke-GitHubApi -Times 0 -Exactly -ParameterFilter { $Method -eq 'Post' }
+  }
+
+  It 'recovers an applied version-replacement plan when GitHub reports renamed files and rejects unplanned renames' {
+    $NewPath = 'fonts/a/ABC/ABC/2.0/ABC.ABC.yaml'
+    $OldPath = 'fonts/a/ABC/ABC/1.0/ABC.ABC.yaml'
+    $Changes = @{
+      BaseSha   = ('8' * 40)
+      Additions = @{ $NewPath = $Script:Server.RemoteDocuments }
+      Deletions = @($OldPath)
+    }
+    $Script:Server.CompareFiles = @(@{ filename = $NewPath; previous_filename = $OldPath; status = 'renamed' })
+    $Script:Writer.GetPlanCommit('topic', $Changes) | Should -Be ('1' * 40)
+
+    $Script:Server.CompareFiles = @(@{ filename = $NewPath; previous_filename = 'fonts/a/ABC/ABC/0.9/ABC.ABC.yaml'; status = 'renamed' })
+    { $Script:Writer.GetPlanCommit('topic', $Changes) } | Should -Throw '*outside the plan*'
+
+    $Script:Server.CompareFiles = @(@{ filename = 'fonts/a/ABC/ABC/3.0/ABC.ABC.yaml'; previous_filename = $OldPath; status = 'renamed' })
+    { $Script:Writer.GetPlanCommit('topic', $Changes) } | Should -Throw '*outside the plan*'
+
+    $Script:Server.CompareFiles = @(@{ filename = $NewPath; status = 'renamed' })
+    { $Script:Writer.GetPlanCommit('topic', $Changes) } | Should -Throw '*outside the plan*'
+
+    $Script:Server.CompareFiles = @(@{ filename = $NewPath; previous_filename = $NewPath; status = 'renamed' })
+    { $Script:Writer.GetPlanCommit('topic', $Changes) } | Should -Throw '*outside the plan*'
   }
 
   It 'skips only a ref-specific synchronization failure and shares the attempt across clients' {
