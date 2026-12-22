@@ -43,6 +43,66 @@ function ConvertTo-WinGetPositivePullRequestNumber {
   return 0
 }
 
+function Test-WinGetPublicationUnsetPullRequestNumber {
+  param ([AllowNull()]$Value)
+  if ($null -eq $Value) { return $true }
+  if ($Value -is [string] -and [string]::IsNullOrWhiteSpace($Value)) { return $true }
+  return $false
+}
+
+function Test-WinGetPublicationBranchNameValid {
+  param ([AllowNull()][string]$Branch)
+  if ([string]::IsNullOrWhiteSpace($Branch)) { return $false }
+  return ($Branch -notmatch '[\s\p{Cc}~^:?*\[\\]|\.\.|@\{|\A[-/.@]|//|[./]\z|(?:\A|/)\.|\.lock(?:/|\z)')
+}
+
+function Format-WinGetPublicationBranchSegment {
+  param (
+    [AllowNull()][string]$Value,
+    [Parameter(Mandatory)][string]$Fallback,
+    [ValidateRange(1, 256)][int]$MaxLength = 96
+  )
+  $Text = if ($null -eq $Value) { '' } else { [string]$Value }
+  if ($Text.Length -gt 0 -and $Text.Length -le $MaxLength -and
+    $Text -cmatch '\A[A-Za-z0-9._-]+\z' -and
+    $Text -notmatch '\.\.' -and
+    $Text -notmatch '\A[.-]|[.-]\z') {
+    return $Text
+  }
+  # Case-sensitive ASCII filter (-creplace) avoids Unicode case-folding leaks such as U+212A.
+  $Sanitized = $Text -creplace '[^A-Za-z0-9._-]+', '-'
+  $Sanitized = $Sanitized -creplace '\.{2,}', '.'
+  $Sanitized = $Sanitized -creplace '-{2,}', '-'
+  $Sanitized = $Sanitized.Trim('-', '.')
+  if ($Sanitized.Length -gt $MaxLength) {
+    $Sanitized = $Sanitized.Substring(0, $MaxLength).Trim('-', '.')
+  }
+  if ([string]::IsNullOrWhiteSpace($Sanitized)) { return $Fallback }
+  return $Sanitized
+}
+
+function New-WinGetPublicationBranchName {
+  param (
+    [Parameter(Mandatory)][string]$Identifier,
+    [Parameter(Mandatory)][string]$Version,
+    [Parameter(Mandatory)][string]$PlanHash,
+    [switch]$Remove
+  )
+  $HashText = [string]$PlanHash
+  if ($HashText -cnotmatch '\A[0-9a-f]{16,}\z') {
+    throw 'Publication branch naming requires a lowercase hexadecimal PlanHash of at least 16 characters.'
+  }
+  $SafeId = Format-WinGetPublicationBranchSegment -Value $Identifier -Fallback 'package' -MaxLength 128
+  $SafeVer = Format-WinGetPublicationBranchSegment -Value $Version -Fallback 'version' -MaxLength 64
+  $ShortHash = $HashText.Substring(0, 16)
+  $Prefix = if ($Remove) { 'dumplings/remove-' } else { 'dumplings/' }
+  $Branch = "${Prefix}${SafeId}-${SafeVer}-${ShortHash}"
+  if (-not (Test-WinGetPublicationBranchNameValid -Branch $Branch)) {
+    throw "Normalized publication branch name '$Branch' failed Git ref syntax validation."
+  }
+  return $Branch
+}
+
 function Test-WinGetActionAdditionsValid {
   param (
     [Parameter(Mandatory)][Collections.IDictionary]$Action,
@@ -3293,10 +3353,24 @@ function Invoke-WinGetManifestPublication {
   $SourceBase = if ($MatchedSelfPr) { [string]$MatchedSelfPr.base.sha }
   elseif ($Recoverable -and $Prior['BaseCommit']) { $Prior.BaseCommit }
   else { $Base.Sha }
-  $PrimaryBranch = if ($MatchedSelfPr) { [string]$MatchedSelfPr.head.ref }
-  elseif ($Publication.Config.Mode -ceq 'Commit') { $BaseRef }
-  elseif ($Recoverable -and $Prior['Branch']) { [string]$Prior.Branch }
-  else { "dumplings/$Identifier-$Version-" + $Receipt.PlanHash.Substring(0, 16) }
+  $PrimaryBranch = if ($MatchedSelfPr) {
+    [string]$MatchedSelfPr.head.ref
+  } elseif ($Publication.Config.Mode -ceq 'Commit') {
+    $BaseRef
+  } elseif ($Recoverable) {
+    $PriorBranch = [string](Get-WinGetPubField $Prior 'Branch')
+    if (Test-WinGetPublicationBranchNameValid -Branch $PriorBranch) {
+      $PriorBranch
+    } elseif ([string]::Equals([string]$Prior.Status, 'Prepared', [StringComparison]::Ordinal) -and
+      [string]::IsNullOrWhiteSpace([string](Get-WinGetPubField $Prior 'Commit')) -and
+      (Test-WinGetPublicationUnsetPullRequestNumber -Value (Get-WinGetPubField $Prior 'PullRequestNumber'))) {
+      New-WinGetPublicationBranchName -Identifier $Identifier -Version $Version -PlanHash $Receipt.PlanHash
+    } else {
+      throw "Prior publication receipt for '$Identifier/$Version' has missing or invalid Git branch name '$(Format-WinGetDiagnosticToken -Value $PriorBranch -MaxLength 128)' with status '$($Prior.Status)'."
+    }
+  } else {
+    New-WinGetPublicationBranchName -Identifier $Identifier -Version $Version -PlanHash $Receipt.PlanHash
+  }
 
   $PlanActions = [Collections.Generic.List[object]]::new()
   # Compose PR body only for newly prepared PR actions (never for Commit mode or an already-matched self PR).
@@ -3331,7 +3405,7 @@ function Invoke-WinGetManifestPublication {
     $RemFiles = [string[]]@($Destination.ReadVersionFiles($Identifier, $RemVer, $Base.Sha))
     if ($RemFiles.Count -lt 3) { throw "A complete manifest set for rollback removal '$Identifier/$RemVer' was not returned." }
     $RemPlanHash = Get-WinGetPublicationPlanHash -ContentHash '' -Deletions $RemFiles
-    $RemBranch = if ($Publication.Config.Mode -ceq 'Commit') { $BaseRef } else { "dumplings/remove-$Identifier-$RemVer-" + $RemPlanHash.Substring(0, 16) }
+    $RemBranch = if ($Publication.Config.Mode -ceq 'Commit') { $BaseRef } else { New-WinGetPublicationBranchName -Identifier $Identifier -Version $RemVer -PlanHash $RemPlanHash -Remove }
     $RemTitle = "Remove version: $Identifier version $RemVer"
     $RemActionRec = [ordered]@{
         ActionIndex   = $ActionIdx
@@ -3753,7 +3827,9 @@ function Resume-DumplingsTaskPublicationPlan {
     $PlanSuperseded = $false
     $LastCommittedSha = $null
     $PlanSnapId = Get-WinGetPositiveSnapshotId (Get-WinGetPubField $Plan 'SnapshotId')
-    foreach ($Act in @($Plan['Actions'])) {
+    $PlanActionList = @($Plan['Actions'])
+    for ($ActPos = 0; $ActPos -lt $PlanActionList.Count; $ActPos++) {
+      $Act = $PlanActionList[$ActPos]
       $RawActKind = Get-WinGetPubField $Act 'Kind'
       $RawActStatus = Get-WinGetPubField $Act 'Status'
       $ActKind = if ($RawActKind -is [string]) { $RawActKind } else { '' }
@@ -4044,6 +4120,59 @@ function Resume-DumplingsTaskPublicationPlan {
             throw 'Pending AwaitingPullRequest branch action is invalid for a Commit publication target.'
           }
           $RecVer = if ($Act['Shape'] -ceq 'Remove') { [string]$Act['RemoveVersion'] } else { [string]$Plan['PackageVersion'] }
+          if ($Publication.Config.Mode -ceq 'Commit') {
+            if (-not [string]::Equals([string]$Act['Branch'], $BaseRef, [StringComparison]::Ordinal)) {
+              throw "Pending Commit-mode branch action for '$Identifier/$RecVer' has unexpected branch '$(Format-WinGetDiagnosticToken -Value $Act['Branch'] -MaxLength 128)' (expected '$BaseRef')."
+            }
+          } elseif (-not (Test-WinGetPublicationBranchNameValid -Branch ([string]$Act['Branch']))) {
+            $OldBranch = [string]$Act['Branch']
+            $ActPlanHash = [string](Get-WinGetPubField $Act 'PlanHash')
+            $CanRepairAction = (
+              [string]::Equals($ActStatus, 'Prepared', [StringComparison]::Ordinal) -and
+              [string]::IsNullOrWhiteSpace([string](Get-WinGetPubField $Act 'Commit')) -and
+              (Test-WinGetPublicationUnsetPullRequestNumber -Value (Get-WinGetPubField $Act 'PullRequestNumber')) -and
+              ($ActPlanHash -cmatch '\A[0-9a-f]{16,}\z')
+            )
+            if (-not $CanRepairAction) {
+              throw "Pending branch action for '$Identifier/$RecVer' has invalid Git branch name '$(Format-WinGetDiagnosticToken -Value $OldBranch -MaxLength 128)' and cannot be safely normalized (status '$ActStatus')."
+            }
+            $RepairedBranch = New-WinGetPublicationBranchName -Identifier $Identifier -Version $RecVer -PlanHash $ActPlanHash -Remove:($Act['Shape'] -ceq 'Remove')
+            $LookupContentHash = if ($Act['Shape'] -ceq 'Remove') { '' } else { [string](Get-WinGetPubField $Act 'ContentHash') }
+            $LookupReceipt = [ordered]@{
+              Mode              = $Publication.Config.Mode
+              Writer            = $Writer
+              Destination       = $Target
+              BaseRef           = $BaseRef
+              PackageIdentifier = $Identifier
+              PackageVersion    = $RecVer
+              ContentHash       = $LookupContentHash
+              PlanHash          = $ActPlanHash
+              SnapshotId        = $Plan['SnapshotId']
+            }
+            $ExactReceipt = Get-WinGetPublicationReceipt -Task $Owner -Receipt $LookupReceipt
+            $UpdatedReceipt = $null
+            if ($null -ne $ExactReceipt) {
+              $RecStatus = [string](Get-WinGetPubField $ExactReceipt 'Status')
+              $RecBranch = [string](Get-WinGetPubField $ExactReceipt 'Branch')
+              $RecCommit = [string](Get-WinGetPubField $ExactReceipt 'Commit')
+              $RecPrUnset = Test-WinGetPublicationUnsetPullRequestNumber -Value (Get-WinGetPubField $ExactReceipt 'PullRequestNumber')
+              if (-not [string]::Equals($RecStatus, 'Prepared', [StringComparison]::Ordinal) -or
+                -not [string]::IsNullOrWhiteSpace($RecCommit) -or
+                -not $RecPrUnset -or
+                -not [string]::Equals($RecBranch, $OldBranch, [StringComparison]::Ordinal)) {
+                throw "Pending branch action for '$Identifier/$RecVer' with invalid branch '$(Format-WinGetDiagnosticToken -Value $OldBranch -MaxLength 128)' disagrees with its recorded publication receipt (status '$RecStatus', branch '$(Format-WinGetDiagnosticToken -Value $RecBranch -MaxLength 128)'); retaining pending plan."
+              }
+              $UpdatedReceipt = Copy-Object $ExactReceipt
+              $UpdatedReceipt['Branch'] = $RepairedBranch
+            }
+            $UpdatedPlan = Copy-Object $Plan
+            $UpdatedActions = @($UpdatedPlan['Actions'])
+            $UpdatedActions[$ActPos]['Branch'] = $RepairedBranch
+            $UpdatedPlan['Actions'] = $UpdatedActions
+            Save-WinGetPublicationStateAtomically -Task $Owner -Receipt $UpdatedReceipt -PlanKey $PlanKey -PendingPlan $UpdatedPlan
+            $Act['Branch'] = $RepairedBranch
+            $null = & $Logger "Normalized invalid pending branch name for '$Identifier' $RecVer from '$(Format-WinGetDiagnosticToken -Value $OldBranch -MaxLength 128)' to '$RepairedBranch'." 'Info'
+          }
           if ($Publication.Config.Mode -ceq 'Commit' -and -not [string]::IsNullOrWhiteSpace($LastCommittedSha) -and $Act['Status'] -ceq 'Prepared' -and [string]::IsNullOrWhiteSpace([string]$Act['Commit'])) {
             $Act['BaseSha'] = $LastCommittedSha
             Save-WinGetPendingPublicationPlan -Task $Owner -PlanKey $PlanKey -Plan $Plan
@@ -4606,7 +4735,7 @@ function ConvertTo-PublicationReceiptIdentity {
   foreach ($Key in 'Kind', 'RepositoryId', 'Owner', 'Repository', 'Ref', 'ManifestPath') {
     if (Test-WinGetPubKey $Identity $Key) { $Saved[$Key] = $Identity[$Key] }
   }
-  if ($Saved.Kind -ceq 'Local') {
+  if ($Saved.Kind -ceq 'Local' -and [string]$Saved.RepositoryId -cnotmatch '\Asha256:[0-9a-f]{64}\z') {
     # A local path identifies a reader in memory, but must not become a host path
     # in committed task data. Keep an opaque fingerprint alongside file hashes.
     $Saved.RepositoryId = 'sha256:' + [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes([string]$Saved.RepositoryId))).ToLowerInvariant()
