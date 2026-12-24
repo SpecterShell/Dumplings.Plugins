@@ -890,4 +890,838 @@ Describe 'NSIS command simulation' -Tag Unit {
     $Info.InstallerMode | Should -Be 'currentUser'
     $Info.Evidence | Should -Contain 'CompiledCurrentUserCall:FindProcessCurrentUser'
   }
+
+  It 'Should resolve legacy Tauri perMachine installers with highestAvailable and ignore prefixed switch literals' {
+    $Module = Get-DumplingsInProcessTestModule NSIS
+    $Result = & $Module {
+      function New-TauriState([string[]]$Literals, [string]$ExecLevel = 'highestAvailable', [string]$Scope = 'machine') {
+        $StringBytes = [System.Collections.Generic.List[byte]]::new()
+        $StringBytes.AddRange([byte[]](0, 0))
+        foreach ($Literal in $Literals) {
+          $StringBytes.AddRange([Text.Encoding]::Unicode.GetBytes($Literal + [char]0))
+        }
+        return [pscustomobject]@{
+          VersionInfo                     = [pscustomobject]@{ Unicode = $true }
+          StringsBlock                    = $StringBytes.ToArray()
+          TargetScope                     = ''
+          Diagnostics                     = [System.Collections.Generic.List[object]]::new()
+          InformationalDiagnosticMessages = [System.Collections.Generic.List[string]]::new()
+          RegistryWrites                  = [System.Collections.Generic.List[object]]::new()
+          IniWrites                       = [System.Collections.Generic.List[object]]::new()
+          CreatedShortcuts                = [System.Collections.Generic.List[object]]::new()
+          ExecutedPayloads                = [System.Collections.Generic.List[object]]::new()
+          Files                           = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+          LanguageTable                   = $null
+          LanguageTables                  = @()
+          Metadata                        = [ordered]@{
+            Scope                   = $Scope
+            SupportedScopes         = [string[]]@()
+            RequestedExecutionLevel = $ExecLevel
+            HasScopeRuntimeCheck    = $false
+            HasArchitectureRuntimeCheck = $false
+            IsPortable              = $false
+            DefaultInstallLocation  = '%ProgramFiles%\LegacyTauri'
+            DisplayName             = 'LegacyTauri'
+            DisplayVersion          = '1.0.0'
+            ProductCode             = 'LegacyTauri'
+            SystemComponent         = $null
+            RegistryValues          = @{}
+            WritesAppsAndFeaturesEntry = $true
+            Diagnostics             = @()
+          }
+        }
+      }
+
+      $LegacyPlain = New-TauriState @('nsis_tauri_utils.dll', 'MainBinaryName', 'placeholder\', 'FindProcess', 'KillProcess')
+      $LegacyPlainInfo = Get-NSISTauriInstallerInfo -State $LegacyPlain
+
+      $PrefixedSwitches = New-TauriState @('nsis_tauri_utils.dll', 'MainBinaryName', 'placeholder\', '/AllUsers', '/CurrentUser')
+      $PrefixedInfo = Get-NSISTauriInstallerInfo -State $PrefixedSwitches
+
+      $StandaloneBoth = New-TauriState @('nsis_tauri_utils.dll', 'MainBinaryName', 'placeholder\', 'AllUsers', 'CurrentUser')
+      $StandaloneInfo = Get-NSISTauriInstallerInfo -State $StandaloneBoth
+
+      # Late standalone match after >128 decoy prefixed strings in both UTF-16 and ANSI
+      $Decoys = @(1..150 | ForEach-Object { "/AllUsers$_" })
+      $LateUtf16 = New-TauriState (@('nsis_tauri_utils.dll', 'MainBinaryName', 'placeholder\') + $Decoys + @('AllUsers', 'CurrentUser'))
+      $LateUtf16Info = Get-NSISTauriInstallerInfo -State $LateUtf16
+
+      $AnsiBytes = [System.Collections.Generic.List[byte]]::new()
+      $AnsiBytes.Add(0)
+      foreach ($Lit in (@('nsis_tauri_utils.dll', 'MainBinaryName', 'placeholder\') + $Decoys + @('AllUsers', 'CurrentUser'))) {
+        $AnsiBytes.AddRange([Text.Encoding]::Default.GetBytes($Lit + [char]0))
+      }
+      $LateAnsi = New-TauriState @()
+      $LateAnsi.VersionInfo = [pscustomobject]@{ Unicode = $false }
+      $LateAnsi.StringsBlock = $AnsiBytes.ToArray()
+      $LateAnsiInfo = Get-NSISTauriInstallerInfo -State $LateAnsi
+
+      [pscustomobject]@{
+        LegacyMode     = $LegacyPlainInfo.InstallerMode
+        PrefixedMode   = $PrefixedInfo.InstallerMode
+        StandaloneMode = $StandaloneInfo.InstallerMode
+        LateUtf16Mode  = $LateUtf16Info.InstallerMode
+        LateAnsiMode   = $LateAnsiInfo.InstallerMode
+      }
+    }
+
+    $Result.LegacyMode | Should -Be 'perMachine'
+    $Result.PrefixedMode | Should -Be 'perMachine'
+    $Result.StandaloneMode | Should -BeNullOrEmpty
+    $Result.LateUtf16Mode | Should -BeNullOrEmpty
+    $Result.LateAnsiMode | Should -BeNullOrEmpty
+  }
+
+  It 'Should emulate UAC::_ 3s/2s/0 dispatch and track path-sensitive vs OR-merged shell context flags' {
+    $Module = Get-DumplingsInProcessTestModule NSIS
+    $Result = & $Module {
+      $StringBytes = [System.Collections.Generic.List[byte]]::new()
+      $StringBytes.AddRange([byte[]](0, 0))
+      function Add-Str([string]$Text) {
+        $Offset = [int]($StringBytes.Count / 2)
+        $StringBytes.AddRange([Text.Encoding]::Unicode.GetBytes($Text + [char]0))
+        return $Offset
+      }
+      function New-Op([int]$Opcode, [int[]]$Operands = @()) {
+        $Full = [int[]]@($Opcode) + $Operands
+        while ($Full.Count -lt 7) { $Full += 0 }
+        $Raw = [uint32[]]::new(7)
+        for ($k = 0; $k -lt 7; $k++) { $Raw[$k] = [BitConverter]::ToUInt32([BitConverter]::GetBytes($Full[$k]), 0) }
+        [pscustomobject]@{ Opcode = $Opcode; RawOpcode = $Opcode; LayoutOpcode = $Opcode; Raw = $Raw; Values = $Full }
+      }
+
+      $UacDll = Add-Str '$PLUGINSDIR\UAC.dll'
+      $FnDispatch = Add-Str '_'
+      $Arg3s = Add-Str '3s'
+      $Arg2s = Add-Str '2s'
+      $Arg0 = Add-Str '0'
+      $Zero = Add-Str '0'
+      $One = Add-Str '1'
+
+      $Entries = @(
+        New-Op $Script:NSIS_OPCODE_PUSH_POP @($Arg3s, 0, 0)
+        New-Op $Script:NSIS_OPCODE_REGISTER_DLL @($UacDll, $FnDispatch, 0)
+        New-Op $Script:NSIS_OPCODE_PUSH_POP @(0, 1, 0) # $0 = IsInnerInstance ("0")
+        New-Op $Script:NSIS_OPCODE_PUSH_POP @($Arg2s, 0, 0)
+        New-Op $Script:NSIS_OPCODE_REGISTER_DLL @($UacDll, $FnDispatch, 0)
+        New-Op $Script:NSIS_OPCODE_PUSH_POP @(1, 1, 0) # $1 = IsAdmin ("1" for target machine)
+        New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $One, 0)
+        New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $Zero, 0)
+        New-Op $Script:NSIS_OPCODE_PUSH_POP @($Arg0, 0, 0)
+        New-Op $Script:NSIS_OPCODE_REGISTER_DLL @($UacDll, $FnDispatch, 0)
+        New-Op $Script:NSIS_OPCODE_RETURN @()
+      )
+
+      $State = [pscustomobject]@{
+        Path                              = 'uac-unit.exe'
+        StringsBlock                      = $StringBytes.ToArray()
+        LanguageTable                     = $null
+        LanguageTables                    = @()
+        VersionInfo                       = [pscustomobject]@{ Unicode = $true; IsV3 = $true; Type = 'NSIS3'; VariableRoute = 'current' }
+        AnsiEncoding                      = [Text.Encoding]::Latin1
+        Entries                           = $Entries
+        Sections                          = @()
+        Variables                         = @{}
+        UnknownVariables                  = [System.Collections.Generic.HashSet[int]]::new()
+        Registry                          = @{}
+        RegistryWrites                    = [System.Collections.Generic.List[object]]::new()
+        IniFiles                          = @{}
+        IniWrites                         = [System.Collections.Generic.List[object]]::new()
+        CreatedShortcuts                  = [System.Collections.Generic.List[object]]::new()
+        ExecutedPayloads                  = [System.Collections.Generic.List[object]]::new()
+        ConditionalExtractedFiles         = [System.Collections.Generic.List[object]]::new()
+        Diagnostics                       = [System.Collections.Generic.List[object]]::new()
+        InformationalDiagnosticMessages   = [System.Collections.Generic.List[string]]::new()
+        Stack                             = [System.Collections.Generic.List[string]]::new()
+        SystemVariableStack               = [System.Collections.Generic.List[object]]::new()
+        Directories                       = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        Files                             = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        FileSystem                        = @{}
+        FileSystemComplete                = $false
+        UnknownFileSystemPredicates       = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        UnknownProcessPredicates          = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        FileHandles                       = @{}
+        NextFileHandle                    = 1
+        NextTempFile                      = 1
+        FindHandles                       = @{}
+        NextFindHandle                    = 1
+        ExecFlags                         = @{}
+        LastExecFlags                     = @{}
+        UnknownExecFlags                  = [System.Collections.Generic.HashSet[int]]::new()
+        CurrentInstallType                = 0
+        InstallTypeNames                  = @{}
+        StatusUpdateFlag                  = 0
+        ShellVarContext                   = $null
+        SawMachineToUserContextTransition = $false
+        SawUserToMachineContextTransition = $false
+        SawShellVarContextMachine         = $false
+        SawShellVarContextUser            = $false
+        SawUacElevateCall                 = $false
+        HasUnknownControlFlow             = $false
+        ConditionalReasons                = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        UnsupportedOpcodes                = [System.Collections.Generic.HashSet[int]]::new()
+        UnknownEnvironment                = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        BranchPredicates                  = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        ExploredBranchCount               = 0
+        TruncatedBranchCount              = 0
+        TargetArchitecture                = ''
+        TargetScope                       = 'machine'
+        RegistryPluginScopeVariables      = [int[]]@()
+        Environment                       = @{}
+        CommandLine                       = '"uac-unit.exe"'
+        Metadata                          = [ordered]@{ RequestedExecutionLevel = 'asInvoker' }
+      }
+      $null = Invoke-NSISCodeSegment -State $State -Position 0
+      [pscustomobject]@{
+        IsInner    = $State.Variables[0]
+        IsAdmin    = $State.Variables[1]
+        FinalCtx   = $State.ShellVarContext
+        M2U        = $State.SawMachineToUserContextTransition
+        U2M        = $State.SawUserToMachineContextTransition
+        SawMachine = $State.SawShellVarContextMachine
+        SawUser    = $State.SawShellVarContextUser
+        SawElev    = $State.SawUacElevateCall
+      }
+    }
+
+    $Result.IsInner | Should -Be '0'
+    $Result.IsAdmin | Should -Be '1'
+    $Result.FinalCtx | Should -Be 'HKCU'
+    $Result.M2U | Should -BeTrue
+    $Result.U2M | Should -BeFalse
+    $Result.SawMachine | Should -BeTrue
+    $Result.SawUser | Should -BeTrue
+    $Result.SawElev | Should -BeTrue
+  }
+
+  It 'Should detect overridden dual-scope .onInit only when no reachable page selector remains' {
+    $Module = Get-DumplingsInProcessTestModule NSIS
+    $Outcomes = & $Module {
+      function Build-SyntheticDualScopeFixture {
+        param(
+          [ValidateSet('GenuineDual', 'OverriddenMachineToUser', 'OverriddenUserToMachine', 'ReachablePageAfterOverride', 'PageSwitchesBeforeAbort', 'PageElevatesBeforeAbort', 'InteractiveOnlyDual', 'SharedShowTwoPages', 'AbortedOnInit', 'UnexecutedHelperAfterOnInit', 'GuardedSectionSetter', 'ReachableSectionSetter', 'TwoSectionsFirstSetsGuard', 'SharedHelperOnInitAndReachableLeave', 'AbortBeforeSectionSetter', 'GuardedSectionAbortAfterBypass')]
+          [string]$Scenario
+        )
+
+        $StringBytes = [System.Collections.Generic.List[byte]]::new()
+        $StringBytes.AddRange([byte[]](0, 0))
+        function Add-Str([string]$Text) {
+          $Offset = [int]($StringBytes.Count / 2)
+          $StringBytes.AddRange([Text.Encoding]::Unicode.GetBytes($Text + [char]0))
+          return $Offset
+        }
+        function Add-VarRef([int]$VarIdx) {
+          $Offset = [int]($StringBytes.Count / 2)
+          $StringBytes.AddRange([byte[]](3, 0, (0x80 -bor $VarIdx), 0x80, 0, 0))
+          return $Offset
+        }
+        function New-Op([int]$Opcode, [int[]]$Operands = @()) {
+          $Full = [int[]]@($Opcode) + $Operands
+          while ($Full.Count -lt 7) { $Full += 0 }
+          $Raw = [uint32[]]::new(7)
+          for ($k = 0; $k -lt 7; $k++) { $Raw[$k] = [BitConverter]::ToUInt32([BitConverter]::GetBytes($Full[$k]), 0) }
+          [pscustomobject]@{ Opcode = $Opcode; RawOpcode = $Opcode; LayoutOpcode = $Opcode; Raw = $Raw; Values = $Full }
+        }
+
+        $SAll = Add-Str 'all'
+        $SCurrentUser = Add-Str 'CurrentUser'
+        $SZero = Add-Str '0'
+        $SOne = Add-Str '1'
+        $SUserDir = Add-Str '%LocalAppData%\Programs\SynthApp'
+        $SMachineDir = Add-Str '%ProgramFiles%\SynthApp'
+        $SUacDll = Add-Str '$PLUGINSDIR\UAC.dll'
+        $SFnDispatch = Add-Str '_'
+        $S3s = Add-Str '3s'
+        $S0 = Add-Str '0'
+        $SCmdAll = Add-Str '"synth.exe" /S /AllUsers'
+        $SCmdUser = Add-Str '"synth.exe" /S /CurrentUser'
+        $VarCmdLineRef = Add-VarRef $Script:NSIS_PREDEFINED_VAR_CMDLINE
+        $Var0Ref = Add-VarRef 0
+        $SUninstKey = Add-Str 'Software\Microsoft\Windows\CurrentVersion\Uninstall\SynthApp'
+        $SDisplayNameKey = Add-Str 'DisplayName'
+        $SDisplayNameVal = Add-Str 'SynthApp'
+        $SDisplayVerKey = Add-Str 'DisplayVersion'
+        $SDisplayVerVal = Add-Str '1.0.0'
+        $SUninstStrKey = Add-Str 'UninstallString'
+        $SUninstStrVal = Add-Str '"%LocalAppData%\Programs\SynthApp\Uninstall.exe" /currentuser'
+        $null = Add-Str 'make this software available to all users'
+        $null = Add-Str 'app-64.7z'
+
+        $Entries = [System.Collections.Generic.List[object]]::new()
+        $PageDefs = [System.Collections.Generic.List[object]]::new()
+        $SectionBodyOps = [System.Collections.Generic.List[object]]::new()
+        $SecondSectionOps = [System.Collections.Generic.List[object]]::new()
+
+        # .onInit starts at 0
+        $CodeOnInit = 0
+        switch ($Scenario) {
+          'GenuineDual' {
+            # 0: if $CMDLINE == '"synth.exe" /S /AllUsers' -> 1 else -> 5
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_STR_CMP @($VarCmdLineRef, $SCmdAll, 0, 5)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(50, $SAll, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SOne, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @($Script:NSIS_PREDEFINED_VAR_INSTDIR, $SMachineDir, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_RETURN @()))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(50, $SCurrentUser, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SZero, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @($Script:NSIS_PREDEFINED_VAR_INSTDIR, $SUserDir, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_RETURN @()))
+          }
+          'OverriddenMachineToUser' {
+            # .onInit (0..8): if /S /AllUsers -> set HKLM + ProgramFiles, then unconditionally fall into override (5..8) -> HKCU + LocalAppData
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_STR_CMP @($VarCmdLineRef, $SCmdAll, 0, 5)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(50, $SAll, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SOne, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @($Script:NSIS_PREDEFINED_VAR_INSTDIR, $SMachineDir, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_JUMP @(6)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(50, $SCurrentUser, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SZero, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @($Script:NSIS_PREDEFINED_VAR_INSTDIR, $SUserDir, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_RETURN @()))
+            $PagePre = $Entries.Count
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_PUSH_POP @($S3s, 0, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_REGISTER_DLL @($SUacDll, $SFnDispatch, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_PUSH_POP @(0, 1, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_STR_CMP @($Var0Ref, $SZero, 17, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(50, $SAll, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SOne, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ABORT @()))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(50, $SCurrentUser, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SZero, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ABORT @()))
+            $PageDefs.Add([pscustomobject]@{ Pre = $PagePre; Show = -1; Leave = -1 })
+          }
+          'OverriddenUserToMachine' {
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_STR_CMP @($VarCmdLineRef, $SCmdUser, 0, 5)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(50, $SCurrentUser, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SZero, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @($Script:NSIS_PREDEFINED_VAR_INSTDIR, $SUserDir, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_JUMP @(6)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(50, $SAll, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SOne, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @($Script:NSIS_PREDEFINED_VAR_INSTDIR, $SMachineDir, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_RETURN @()))
+          }
+          'ReachablePageAfterOverride' {
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_STR_CMP @($VarCmdLineRef, $SCmdAll, 0, 5)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(50, $SAll, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SOne, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @($Script:NSIS_PREDEFINED_VAR_INSTDIR, $SMachineDir, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_JUMP @(6)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(50, $SCurrentUser, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SZero, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @($Script:NSIS_PREDEFINED_VAR_INSTDIR, $SUserDir, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_RETURN @()))
+            $PagePre = $Entries.Count
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(50, $SAll, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SOne, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_RETURN @()))
+            $PageDefs.Add([pscustomobject]@{ Pre = $PagePre; Show = -1; Leave = -1 })
+          }
+          'PageSwitchesBeforeAbort' {
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_STR_CMP @($VarCmdLineRef, $SCmdAll, 0, 5)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(50, $SAll, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SOne, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @($Script:NSIS_PREDEFINED_VAR_INSTDIR, $SMachineDir, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_JUMP @(6)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(50, $SCurrentUser, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SZero, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @($Script:NSIS_PREDEFINED_VAR_INSTDIR, $SUserDir, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_RETURN @()))
+            $PagePre = $Entries.Count
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(50, $SAll, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SOne, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SZero, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ABORT @()))
+            $PageDefs.Add([pscustomobject]@{ Pre = $PagePre; Show = -1; Leave = -1 })
+          }
+          'PageElevatesBeforeAbort' {
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_STR_CMP @($VarCmdLineRef, $SCmdAll, 0, 5)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(50, $SAll, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SOne, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @($Script:NSIS_PREDEFINED_VAR_INSTDIR, $SMachineDir, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_JUMP @(6)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(50, $SCurrentUser, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SZero, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @($Script:NSIS_PREDEFINED_VAR_INSTDIR, $SUserDir, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_RETURN @()))
+            $PagePre = $Entries.Count
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_PUSH_POP @($S0, 0, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_REGISTER_DLL @($SUacDll, $SFnDispatch, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ABORT @()))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(50, $SAll, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SOne, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_RETURN @()))
+            $PageDefs.Add([pscustomobject]@{ Pre = $PagePre; Show = -1; Leave = -1 })
+          }
+          'InteractiveOnlyDual' {
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(50, $SCurrentUser, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SZero, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @($Script:NSIS_PREDEFINED_VAR_INSTDIR, $SUserDir, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_RETURN @()))
+            $PagePre = $Entries.Count
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(50, $SAll, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SOne, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_RETURN @()))
+            $PageDefs.Add([pscustomobject]@{ Pre = $PagePre; Show = -1; Leave = -1 })
+          }
+          'SharedShowTwoPages' {
+            # Two pages share the same ShowFunc containing a machine setter: Page 0 Pre aborts, Page 1 Pre returns!
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_STR_CMP @($VarCmdLineRef, $SCmdAll, 0, 5)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(50, $SAll, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SOne, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @($Script:NSIS_PREDEFINED_VAR_INSTDIR, $SMachineDir, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_JUMP @(6)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(50, $SCurrentUser, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SZero, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @($Script:NSIS_PREDEFINED_VAR_INSTDIR, $SUserDir, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_RETURN @()))
+            $Pre0 = $Entries.Count; $Entries.Add((New-Op $Script:NSIS_OPCODE_ABORT @()))
+            $Pre1 = $Entries.Count; $Entries.Add((New-Op $Script:NSIS_OPCODE_RETURN @()))
+            $SharedShow = $Entries.Count
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(50, $SAll, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SOne, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_RETURN @()))
+            $PageDefs.Add([pscustomobject]@{ Pre = $Pre0; Show = $SharedShow; Leave = -1 })
+            $PageDefs.Add([pscustomobject]@{ Pre = $Pre1; Show = $SharedShow; Leave = -1 })
+          }
+          'AbortedOnInit' {
+            # .onInit sets HKLM -> HKCU then Aborts instead of returning -> must NOT suppress scope
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_STR_CMP @($VarCmdLineRef, $SCmdAll, 0, 5)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(50, $SAll, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SOne, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @($Script:NSIS_PREDEFINED_VAR_INSTDIR, $SMachineDir, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_JUMP @(6)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(50, $SCurrentUser, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SZero, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @($Script:NSIS_PREDEFINED_VAR_INSTDIR, $SUserDir, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ABORT @()))
+          }
+          'UnexecutedHelperAfterOnInit' {
+            # .onInit returns at 8, then an unexecuted helper sits at 9..11 before Section 0 -> must NOT be exempted as .onInit
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_STR_CMP @($VarCmdLineRef, $SCmdAll, 0, 5)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(50, $SAll, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SOne, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @($Script:NSIS_PREDEFINED_VAR_INSTDIR, $SMachineDir, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_JUMP @(6)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(50, $SCurrentUser, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SZero, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @($Script:NSIS_PREDEFINED_VAR_INSTDIR, $SUserDir, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_RETURN @()))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(50, $SAll, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SOne, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_RETURN @()))
+          }
+          'GuardedSectionSetter' {
+            # .onInit sets $0="0" and overrides HKLM -> HKCU; Section 0 guards a machine setter on $0=="1" (LibTV pattern)
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_STR_CMP @($VarCmdLineRef, $SCmdAll, 0, 5)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(50, $SAll, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SOne, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @($Script:NSIS_PREDEFINED_VAR_INSTDIR, $SMachineDir, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_JUMP @(6)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(0, $SZero, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(50, $SCurrentUser, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SZero, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @($Script:NSIS_PREDEFINED_VAR_INSTDIR, $SUserDir, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_RETURN @()))
+            $SecBase = $Entries.Count
+            $SectionBodyOps.Add((New-Op $Script:NSIS_OPCODE_STR_CMP @($Var0Ref, $SOne, 0, ($SecBase + 4)))) # 1-based skip past 2-op setter
+            $SectionBodyOps.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(50, $SAll, 0)))
+            $SectionBodyOps.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SOne, 0)))
+          }
+          'ReachableSectionSetter' {
+            # .onInit overrides HKLM -> HKCU, but Section 0 unconditionally switches back to HKLM -> must NOT suppress!
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_STR_CMP @($VarCmdLineRef, $SCmdAll, 0, 5)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(50, $SAll, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SOne, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @($Script:NSIS_PREDEFINED_VAR_INSTDIR, $SMachineDir, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_JUMP @(6)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(50, $SCurrentUser, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SZero, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @($Script:NSIS_PREDEFINED_VAR_INSTDIR, $SUserDir, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_RETURN @()))
+            $SectionBodyOps.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(50, $SAll, 0)))
+            $SectionBodyOps.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SOne, 0)))
+          }
+          'TwoSectionsFirstSetsGuard' {
+            # .onInit clears $0="0" and overrides HKLM -> HKCU; Section 0 sets $0="1"; Section 1 enters HKLM when $0=="1" -> must NOT suppress!
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_STR_CMP @($VarCmdLineRef, $SCmdAll, 0, 5)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(50, $SAll, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SOne, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @($Script:NSIS_PREDEFINED_VAR_INSTDIR, $SMachineDir, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_JUMP @(6)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(0, $SZero, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(50, $SCurrentUser, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SZero, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @($Script:NSIS_PREDEFINED_VAR_INSTDIR, $SUserDir, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_RETURN @()))
+            $SectionBodyOps.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(0, $SOne, 0)))
+            # Second section runs after Section 0 (which has 1 body op + 3 WriteReg + 1 Return = 5 ops)
+            $Sec1Base = $Entries.Count + 5
+            $SecondSectionOps.Add((New-Op $Script:NSIS_OPCODE_STR_CMP @($Var0Ref, $SOne, 0, ($Sec1Base + 4))))
+            $SecondSectionOps.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(50, $SAll, 0)))
+            $SecondSectionOps.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SOne, 0)))
+            $SecondSectionOps.Add((New-Op $Script:NSIS_OPCODE_RETURN @()))
+          }
+          'SharedHelperOnInitAndReachableLeave' {
+            # .onInit calls shared helper at 7..9 (which sets HKLM), then restores HKCU; reachable Page 0 Leave also calls helper 7 -> must NOT suppress!
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_STR_CMP @($VarCmdLineRef, $SCmdAll, 0, 3)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_CALL @(8))) # 1-based -> index 7
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @($Script:NSIS_PREDEFINED_VAR_INSTDIR, $SMachineDir, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(50, $SCurrentUser, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SZero, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @($Script:NSIS_PREDEFINED_VAR_INSTDIR, $SUserDir, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_RETURN @()))
+            # Helper (7..9)
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(50, $SAll, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SOne, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_RETURN @()))
+            # Reachable Page 0 Leave (10..11) calling helper 7
+            $LeaveStart = $Entries.Count
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_CALL @(8)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_RETURN @()))
+            $PageDefs.Add([pscustomobject]@{ Pre = -1; Show = -1; Leave = $LeaveStart })
+          }
+          'AbortBeforeSectionSetter' {
+            # Section 0 aborts BEFORE reaching the HKLM setter -> unsuccessful path must NOT prove override!
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_STR_CMP @($VarCmdLineRef, $SCmdAll, 0, 5)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(50, $SAll, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SOne, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @($Script:NSIS_PREDEFINED_VAR_INSTDIR, $SMachineDir, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_JUMP @(6)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(50, $SCurrentUser, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SZero, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @($Script:NSIS_PREDEFINED_VAR_INSTDIR, $SUserDir, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_RETURN @()))
+            $SectionBodyOps.Add((New-Op $Script:NSIS_OPCODE_ABORT @()))
+            $SectionBodyOps.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(50, $SAll, 0)))
+            $SectionBodyOps.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SOne, 0)))
+          }
+          'GuardedSectionAbortAfterBypass' {
+            # .onInit clears $0="0" and overrides HKLM -> HKCU; Section 0 cleanly jumps past the setter then Aborts later (LibTV pattern) -> MUST detect override!
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_STR_CMP @($VarCmdLineRef, $SCmdAll, 0, 5)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(50, $SAll, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SOne, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @($Script:NSIS_PREDEFINED_VAR_INSTDIR, $SMachineDir, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_JUMP @(6)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(0, $SZero, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(50, $SCurrentUser, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SZero, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @($Script:NSIS_PREDEFINED_VAR_INSTDIR, $SUserDir, 0)))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_RETURN @()))
+            $SecBase = $Entries.Count
+            $SectionBodyOps.Add((New-Op $Script:NSIS_OPCODE_STR_CMP @($Var0Ref, $SOne, 0, ($SecBase + 4)))) # 1-based -> skip past setter to Abort
+            $SectionBodyOps.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(50, $SAll, 0)))
+            $SectionBodyOps.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SOne, 0)))
+            $SectionBodyOps.Add((New-Op $Script:NSIS_OPCODE_ABORT @()))
+          }
+        }
+
+        # Section 0: optional preamble + ARP writes under SHCTX
+        $SectionStart = $Entries.Count
+        foreach ($OpItem in $SectionBodyOps) { $Entries.Add($OpItem) }
+        $Entries.Add((New-Op $Script:NSIS_OPCODE_WRITE_REG @(0, $SUninstKey, $SDisplayNameKey, $SDisplayNameVal, 1, 1)))
+        $Entries.Add((New-Op $Script:NSIS_OPCODE_WRITE_REG @(0, $SUninstKey, $SDisplayVerKey, $SDisplayVerVal, 1, 1)))
+        $Entries.Add((New-Op $Script:NSIS_OPCODE_WRITE_REG @(0, $SUninstKey, $SUninstStrKey, $SUninstStrVal, 1, 1)))
+        $Entries.Add((New-Op $Script:NSIS_OPCODE_RETURN @()))
+        $SectionSize = $Entries.Count - $SectionStart
+
+        $SectionList = [System.Collections.Generic.List[object]]::new()
+        $SectionList.Add([pscustomobject]@{ Index = 0; NameOffset = 0; InstallTypes = 0; Flags = 1; CodeOffset = $SectionStart; CodeSize = $SectionSize; SizeKb = 0 })
+        if ($SecondSectionOps.Count -gt 0) {
+          $Sec1Start = $Entries.Count
+          foreach ($OpItem in $SecondSectionOps) { $Entries.Add($OpItem) }
+          $SectionList.Add([pscustomobject]@{ Index = 1; NameOffset = 0; InstallTypes = 0; Flags = 1; CodeOffset = $Sec1Start; CodeSize = ($Entries.Count - $Sec1Start); SizeKb = 0 })
+        }
+
+        # Build minimal logical header + BlockHeaders with Pages block (index 0) and Strings block (index 3)
+        $PageBytesList = [System.Collections.Generic.List[byte]]::new()
+        foreach ($PDef in $PageDefs) {
+          $Buf = [byte[]]::new(20)
+          [BitConverter]::GetBytes([int]101).CopyTo($Buf, 0)
+          [BitConverter]::GetBytes([int]0).CopyTo($Buf, 4)
+          [BitConverter]::GetBytes([int]$PDef.Pre).CopyTo($Buf, 8)
+          [BitConverter]::GetBytes([int]$PDef.Show).CopyTo($Buf, 12)
+          [BitConverter]::GetBytes([int]$PDef.Leave).CopyTo($Buf, 16)
+          $PageBytesList.AddRange($Buf)
+        }
+        $PageBytes = $PageBytesList.ToArray()
+        $PagesCount = $PageDefs.Count
+        $StrBytesArr = $StringBytes.ToArray()
+        $HeaderBytes = [byte[]]::new($PageBytes.Length + $StrBytesArr.Length)
+        if ($PageBytes.Length -gt 0) { [Array]::Copy($PageBytes, 0, $HeaderBytes, 0, $PageBytes.Length) }
+        [Array]::Copy($StrBytesArr, 0, $HeaderBytes, $PageBytes.Length, $StrBytesArr.Length)
+
+        $BlockHeaders = @(
+          [pscustomobject]@{ Offset = 0; Count = $PagesCount }
+          [pscustomobject]@{ Offset = $PageBytes.Length; Count = 0 }
+          [pscustomobject]@{ Offset = $PageBytes.Length; Count = 0 }
+          [pscustomobject]@{ Offset = $PageBytes.Length; Count = $StrBytesArr.Length }
+        )
+
+        $Table = [Dumplings.InstallerParsers.NSIS.NsisCommandTable]::FromEntries([object[]]$Entries.ToArray(), $false)
+        $Layout = [pscustomobject]@{
+          CodeOnInit                 = $CodeOnInit
+          CodeOnInstSuccess          = -1
+          HeaderOffset               = 0
+          InstallDirectoryAutoAppend = $false
+          InstallDirectoryPointer    = 0
+          LanguageTableSize          = 0
+        }
+        $VersionInfo = [pscustomobject]@{
+          Unicode              = $true
+          IsV3                 = $true
+          IsNsisBi             = $false
+          Type                 = 'NSIS3'
+          StringRoute          = 'nsis3-unicode'
+          VariableRoute        = 'current'
+          CatalogProfileId     = 'nsis3-standard'
+          Profile              = [pscustomobject]@{ Supported = $true }
+          BadCommandCount      = 0
+          HasSemanticAmbiguity = $false
+        }
+        $FormatContext = [pscustomobject]@{
+          HeaderData              = [pscustomobject]@{
+            Path                    = 'synth.exe'
+            HeaderBytes             = $HeaderBytes
+            BlockHeaders            = $BlockHeaders
+            RequestedExecutionLevel = 'asInvoker'
+          }
+          HeaderBytes             = $HeaderBytes
+          BlockHeaders            = $BlockHeaders
+          HeaderLayout            = $Layout
+          Layout                  = $Layout
+          VersionInfo             = $VersionInfo
+          CatalogProfile          = [pscustomobject]@{ Id = 'nsis3-standard'; IsSupported = $true }
+          SelectionDiagnostics    = @()
+          CommandTable            = $Table
+          StringsBlock            = $StrBytesArr
+          LanguageTable           = $null
+          LanguageTables          = @()
+          Sections                = @($SectionList.ToArray())
+        }
+        return $FormatContext
+      }
+
+      function Invoke-SyntheticSim([pscustomobject]$FormatContext, [string]$Scope = '', [string]$Mode = 'Full') {
+        $InitArgs = @{ FormatContext = $FormatContext }
+        if ($Scope) { $InitArgs.Scope = $Scope }
+        $State = (Initialize-NSISState @InitArgs).State
+        $State.Sections = $FormatContext.Sections
+        $State.CommandTable = $FormatContext.CommandTable
+        $ScopeStarts = [ordered]@{
+          user    = Get-NSISScopeSelectionStart -State $State -Scope user
+          machine = Get-NSISScopeSelectionStart -State $State -Scope machine
+        }
+        return [pscustomobject]@{
+          FormatContext = $FormatContext
+          ScopeStarts   = $ScopeStarts
+          Override      = Test-NSISInitScopeOverride -FormatContext $FormatContext -Layout $FormatContext.Layout -BaseState $State
+        }
+      }
+
+      $Results = @{}
+      foreach ($Name in 'GenuineDual', 'OverriddenMachineToUser', 'OverriddenUserToMachine', 'ReachablePageAfterOverride', 'PageSwitchesBeforeAbort', 'PageElevatesBeforeAbort', 'InteractiveOnlyDual', 'SharedShowTwoPages', 'AbortedOnInit', 'UnexecutedHelperAfterOnInit', 'GuardedSectionSetter', 'ReachableSectionSetter', 'TwoSectionsFirstSetsGuard', 'SharedHelperOnInitAndReachableLeave', 'AbortBeforeSectionSetter', 'GuardedSectionAbortAfterBypass') {
+        $Ctx = Build-SyntheticDualScopeFixture -Scenario $Name
+        $Results[$Name] = Invoke-SyntheticSim -FormatContext $Ctx
+      }
+      return $Results
+    }
+
+    $Outcomes['GenuineDual'].Override | Should -BeNullOrEmpty
+    $Outcomes['OverriddenMachineToUser'].Override | Should -Not -BeNullOrEmpty
+    $Outcomes['OverriddenMachineToUser'].Override.OverriddenScope | Should -Be 'machine'
+    $Outcomes['OverriddenMachineToUser'].Override.EffectiveScope | Should -Be 'user'
+    $Outcomes['OverriddenUserToMachine'].Override | Should -Not -BeNullOrEmpty
+    $Outcomes['OverriddenUserToMachine'].Override.OverriddenScope | Should -Be 'user'
+    $Outcomes['OverriddenUserToMachine'].Override.EffectiveScope | Should -Be 'machine'
+    $Outcomes['ReachablePageAfterOverride'].Override | Should -BeNullOrEmpty
+    $Outcomes['PageSwitchesBeforeAbort'].Override | Should -BeNullOrEmpty
+    $Outcomes['PageElevatesBeforeAbort'].Override | Should -BeNullOrEmpty
+    $Outcomes['InteractiveOnlyDual'].Override | Should -BeNullOrEmpty
+    $Outcomes['SharedShowTwoPages'].Override | Should -BeNullOrEmpty
+    $Outcomes['AbortedOnInit'].Override | Should -BeNullOrEmpty
+    $Outcomes['UnexecutedHelperAfterOnInit'].Override | Should -BeNullOrEmpty
+    $Outcomes['GuardedSectionSetter'].Override | Should -Not -BeNullOrEmpty
+    $Outcomes['GuardedSectionSetter'].Override.OverriddenScope | Should -Be 'machine'
+    $Outcomes['GuardedSectionSetter'].Override.EffectiveScope | Should -Be 'user'
+    $Outcomes['ReachableSectionSetter'].Override | Should -BeNullOrEmpty
+    $Outcomes['TwoSectionsFirstSetsGuard'].Override | Should -BeNullOrEmpty
+    $Outcomes['SharedHelperOnInitAndReachableLeave'].Override | Should -BeNullOrEmpty
+    $Outcomes['AbortBeforeSectionSetter'].Override | Should -BeNullOrEmpty
+    $Outcomes['GuardedSectionAbortAfterBypass'].Override | Should -Not -BeNullOrEmpty
+    $Outcomes['GuardedSectionAbortAfterBypass'].Override.OverriddenScope | Should -Be 'machine'
+    $Outcomes['GuardedSectionAbortAfterBypass'].Override.EffectiveScope | Should -Be 'user'
+  }
+
+  It 'Should surface override and mismatch diagnostics properly across untargeted, targeted, Fast, and ElectronBuilder paths' {
+    $Module = Get-DumplingsInProcessTestModule NSIS
+    $SyntheticPath = Join-Path $TestDrive 'synth-override.exe'
+    [IO.File]::WriteAllBytes($SyntheticPath, [byte[]](0x4D, 0x5A))
+    $Summary = & $Module {
+      param([string]$SyntheticPath)
+      $StringBytes = [System.Collections.Generic.List[byte]]::new()
+      $StringBytes.AddRange([byte[]](0, 0))
+      function Add-Str([string]$Text) {
+        $Offset = [int]($StringBytes.Count / 2)
+        $StringBytes.AddRange([Text.Encoding]::Unicode.GetBytes($Text + [char]0))
+        return $Offset
+      }
+      function Add-VarRef([int]$VarIdx) {
+        $Offset = [int]($StringBytes.Count / 2)
+        $StringBytes.AddRange([byte[]](3, 0, (0x80 -bor $VarIdx), 0x80, 0, 0))
+        return $Offset
+      }
+      function New-Op([int]$Opcode, [int[]]$Operands = @()) {
+        $Full = [int[]]@($Opcode) + $Operands
+        while ($Full.Count -lt 7) { $Full += 0 }
+        $Raw = [uint32[]]::new(7)
+        for ($k = 0; $k -lt 7; $k++) { $Raw[$k] = [BitConverter]::ToUInt32([BitConverter]::GetBytes($Full[$k]), 0) }
+        [pscustomobject]@{ Opcode = $Opcode; RawOpcode = $Opcode; LayoutOpcode = $Opcode; Raw = $Raw; Values = $Full }
+      }
+
+      $SAll = Add-Str 'all'
+      $SCurrentUser = Add-Str 'CurrentUser'
+      $SZero = Add-Str '0'
+      $SOne = Add-Str '1'
+      $SUserDir = Add-Str '%LocalAppData%\Programs\SynthEB'
+      $SMachineDir = Add-Str '%ProgramFiles%\SynthEB'
+      $SUacDll = Add-Str '$PLUGINSDIR\UAC.dll'
+      $SFnDispatch = Add-Str '_'
+      $S3s = Add-Str '3s'
+      $SCmdAll = Add-Str "`"$SyntheticPath`" /S /AllUsers"
+      $VarCmdLineRef = Add-VarRef $Script:NSIS_PREDEFINED_VAR_CMDLINE
+      $Var0Ref = Add-VarRef 0
+      $SUninstKey = Add-Str 'Software\Microsoft\Windows\CurrentVersion\Uninstall\SynthEB'
+      $SDisplayNameKey = Add-Str 'DisplayName'
+      $SDisplayNameVal = Add-Str 'SynthEB'
+      $SDisplayVerKey = Add-Str 'DisplayVersion'
+      $SDisplayVerVal = Add-Str '2.0.0'
+      $SUninstStrKey = Add-Str 'UninstallString'
+      $SUninstStrVal = Add-Str '"%LocalAppData%\Programs\SynthEB\Uninstall.exe" /currentuser'
+      $null = Add-Str 'make this software available to all users'
+      $null = Add-Str 'app-64.7z'
+
+      $Entries = [System.Collections.Generic.List[object]]::new()
+      # .onInit (0..8)
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_STR_CMP @($VarCmdLineRef, $SCmdAll, 0, 5)))
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(50, $SAll, 0)))
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SOne, 0)))
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @($Script:NSIS_PREDEFINED_VAR_INSTDIR, $SMachineDir, 0)))
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_JUMP @(6)))
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(50, $SCurrentUser, 0)))
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SZero, 0)))
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @($Script:NSIS_PREDEFINED_VAR_INSTDIR, $SUserDir, 0)))
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_RETURN @()))
+      # Page 0 Pre (9..18)
+      $PagePre = $Entries.Count
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_PUSH_POP @($S3s, 0, 0)))
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_REGISTER_DLL @($SUacDll, $SFnDispatch, 0)))
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_PUSH_POP @(0, 1, 0)))
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_STR_CMP @($Var0Ref, $SZero, 17, 0)))
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(50, $SAll, 0)))
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SOne, 0)))
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_ABORT @()))
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(50, $SCurrentUser, 0)))
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SZero, 0)))
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_ABORT @()))
+      # Section 0
+      $SectionStart = $Entries.Count
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_WRITE_REG @(0, $SUninstKey, $SDisplayNameKey, $SDisplayNameVal, 1, 1)))
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_WRITE_REG @(0, $SUninstKey, $SDisplayVerKey, $SDisplayVerVal, 1, 1)))
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_WRITE_REG @(0, $SUninstKey, $SUninstStrKey, $SUninstStrVal, 1, 1)))
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_RETURN @()))
+
+      $PageBytes = [byte[]]::new(20)
+      [BitConverter]::GetBytes([int]101).CopyTo($PageBytes, 0)
+      [BitConverter]::GetBytes([int]0).CopyTo($PageBytes, 4)
+      [BitConverter]::GetBytes([int]$PagePre).CopyTo($PageBytes, 8)
+      [BitConverter]::GetBytes([int]-1).CopyTo($PageBytes, 12)
+      [BitConverter]::GetBytes([int]-1).CopyTo($PageBytes, 16)
+      $StrBytesArr = $StringBytes.ToArray()
+      $HeaderBytes = [byte[]]::new($PageBytes.Length + $StrBytesArr.Length)
+      [Array]::Copy($PageBytes, 0, $HeaderBytes, 0, $PageBytes.Length)
+      [Array]::Copy($StrBytesArr, 0, $HeaderBytes, $PageBytes.Length, $StrBytesArr.Length)
+      $BlockHeaders = @(
+        [pscustomobject]@{ Offset = 0; Count = 1 }
+        [pscustomobject]@{ Offset = $PageBytes.Length; Count = 0 }
+        [pscustomobject]@{ Offset = $PageBytes.Length; Count = 0 }
+        [pscustomobject]@{ Offset = $PageBytes.Length; Count = $StrBytesArr.Length }
+      )
+      $Table = [Dumplings.InstallerParsers.NSIS.NsisCommandTable]::FromEntries([object[]]$Entries.ToArray(), $false)
+      $FormatContext = [pscustomobject]@{
+        HeaderData = [pscustomobject]@{
+          Path                    = $SyntheticPath
+          HeaderBytes             = $HeaderBytes
+          BlockHeaders            = $BlockHeaders
+          RequestedExecutionLevel = 'asInvoker'
+        }
+        HeaderBytes          = $HeaderBytes
+        BlockHeaders         = $BlockHeaders
+        HeaderLayout         = [pscustomobject]@{ CodeOnInit = 0; CodeOnInstSuccess = -1; HeaderOffset = 0; InstallDirectoryAutoAppend = $false; InstallDirectoryPointer = 0; LanguageTableSize = 0 }
+        Layout               = [pscustomobject]@{ CodeOnInit = 0; CodeOnInstSuccess = -1; HeaderOffset = 0; InstallDirectoryAutoAppend = $false; InstallDirectoryPointer = 0; LanguageTableSize = 0 }
+        VersionInfo          = [pscustomobject]@{
+          Unicode              = $true
+          IsV3                 = $true
+          IsNsisBi             = $false
+          Type                 = 'NSIS3'
+          StringRoute          = 'nsis3-unicode'
+          VariableRoute        = 'current'
+          CatalogProfileId     = 'nsis3-standard'
+          Profile              = [pscustomobject]@{ Supported = $true }
+          BadCommandCount      = 0
+          HasSemanticAmbiguity = $false
+        }
+        CommandTable         = $Table
+        StringsBlock         = $StrBytesArr
+        LanguageTable        = $null
+        LanguageTables       = @()
+        Sections             = @([pscustomobject]@{ Index = 0; NameOffset = 0; InstallTypes = 0; Flags = 1; CodeOffset = $SectionStart; CodeSize = 4; SizeKb = 0 })
+      }
+      return $FormatContext
+    } $SyntheticPath
+
+    $SynthCtx = $Summary
+    Mock Get-NSISFormatContext -ModuleName NSISSimulation { $SynthCtx }
+    $Summary = & $Module {
+      param([string]$SyntheticPath)
+      $Untargeted = Invoke-NSISStaticSimulation -Path $SyntheticPath
+      $MachineTargeted = Invoke-NSISStaticSimulation -Path $SyntheticPath -Scope machine
+      $FastMode = Invoke-NSISStaticSimulation -Path $SyntheticPath -Scope machine -Mode Fast
+      $EbInfo = Get-ElectronBuilderNSISInfo -Path $SyntheticPath
+      return [pscustomobject]@{
+        Untargeted      = $Untargeted.Metadata
+        MachineTargeted = $MachineTargeted.Metadata
+        FastMode        = $FastMode
+        EbInfo          = $EbInfo
+      }
+    } $SyntheticPath
+
+    $Summary.Untargeted.Scope | Should -Be 'user'
+    $Summary.Untargeted.SupportedScopes | Should -Be @('user')
+    $Summary.Untargeted.HasScopeRuntimeCheck | Should -BeFalse
+    $Summary.Untargeted.MachineScopeSwitch | Should -BeNullOrEmpty
+    $Summary.Untargeted.UninstallString | Should -Be '"%LocalAppData%\Programs\SynthEB\Uninstall.exe" /currentuser'
+    @($Summary.Untargeted.RegistryWrites | Where-Object { $_.IsUninstallKey -and $_.Root -eq 'HKLM' }).Count | Should -Be 0
+    @($Summary.Untargeted.Diagnostics | Where-Object Id -EQ 'NSIS.Scope.OverriddenInInit').Count | Should -Be 1
+    @($Summary.Untargeted.Diagnostics | Where-Object { $_.Message -like '*did not resolve to matching uninstall registry evidence*' }).Count | Should -Be 0
+
+    $Summary.MachineTargeted.Scope | Should -Be 'user'
+    $Summary.MachineTargeted.UninstallString | Should -Be '"%LocalAppData%\Programs\SynthEB\Uninstall.exe" /currentuser'
+    @($Summary.MachineTargeted.RegistryWrites | Where-Object { $_.IsUninstallKey -and $_.Root -eq 'HKLM' }).Count | Should -Be 0
+    @($Summary.MachineTargeted.Diagnostics | Where-Object Id -EQ 'NSIS.Scope.OverriddenInInit').Count | Should -Be 1
+    @($Summary.MachineTargeted.Diagnostics | Where-Object { $_.Message -like "*requested 'machine' scope did not resolve*" }).Count | Should -Be 1
+
+    $Summary.FastMode.IsEarlyExit | Should -BeTrue
+    $Summary.FastMode.Metadata.Scope | Should -Be 'user'
+    $Summary.FastMode.Metadata.UninstallString | Should -Be '"%LocalAppData%\Programs\SynthEB\Uninstall.exe" /currentuser'
+    @($Summary.FastMode.Metadata.RegistryWrites | Where-Object { $_.IsUninstallKey -and $_.Root -eq 'HKLM' }).Count | Should -Be 0
+
+    $Summary.EbInfo.IsElectronBuilder | Should -BeTrue
+    $Summary.EbInfo.SupportedScopes | Should -Be @('user')
+    $Summary.EbInfo.SupportsDualScope | Should -BeFalse
+    $Summary.EbInfo.SupportsMachineScope | Should -BeFalse
+    $Summary.EbInfo.Evidence.HasDualScopeUi | Should -BeFalse
+    @($Summary.EbInfo.Diagnostics | Where-Object Id -EQ 'NSIS.Scope.OverriddenInInit').Count | Should -Be 1
+  }
 }

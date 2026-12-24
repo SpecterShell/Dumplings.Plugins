@@ -368,6 +368,12 @@ namespace Dumplings.InstallerParsers.NSIS
             public Dictionary<int, string> InstallTypeNames = new Dictionary<int, string>();
             public int? StatusUpdateFlag = 0;
             public string ShellVarContext;
+            public bool SawMachineToUserContextTransition;
+            public bool SawUserToMachineContextTransition;
+            public bool SawShellVarContextMachine;
+            public bool SawShellVarContextUser;
+            public bool SawUacElevateCall;
+            public HashSet<int> ExecutedShellVarContextIndices = new HashSet<int>();
             public bool HasUnknownControlFlow;
             public HashSet<string> ConditionalReasons = new HashSet<string>(StringComparer.Ordinal);
             public HashSet<int> UnsupportedOpcodes = new HashSet<int>();
@@ -391,6 +397,12 @@ namespace Dumplings.InstallerParsers.NSIS
                     CurrentInstallType = CurrentInstallType,
                     StatusUpdateFlag = StatusUpdateFlag,
                     ShellVarContext = ShellVarContext,
+                    SawMachineToUserContextTransition = SawMachineToUserContextTransition,
+                    SawUserToMachineContextTransition = SawUserToMachineContextTransition,
+                    SawShellVarContextMachine = SawShellVarContextMachine,
+                    SawShellVarContextUser = SawShellVarContextUser,
+                    SawUacElevateCall = SawUacElevateCall,
+                    ExecutedShellVarContextIndices = new HashSet<int>(ExecutedShellVarContextIndices),
                     HasUnknownControlFlow = HasUnknownControlFlow,
                     ExploredBranchCount = ExploredBranchCount,
                     TruncatedBranchCount = TruncatedBranchCount,
@@ -493,6 +505,80 @@ namespace Dumplings.InstallerParsers.NSIS
             return outcome;
         }
 
+        public static string ExecuteCodeSegmentUntil(
+            PSObject psState,
+            NsisCommandTable table,
+            int position,
+            int stopAtMinPosition,
+            int watchdogMultiplier,
+            int maxBranchPaths,
+            int maxBranchDepth,
+            int maxVirtualFileBytes)
+        {
+            var cfg = BuildStaticConfig(psState, table, watchdogMultiplier, maxBranchPaths, maxBranchDepth, maxVirtualFileBytes);
+            var vmState = ImportState(psState);
+            string outcome = RunCodeSegment(cfg, vmState, position, stopAtMinPosition);
+            ExportState(psState, vmState);
+            return outcome;
+        }
+
+        public static bool HasExternalControlFlowReference(
+            NsisCommandTable table,
+            int rangeStart,
+            int rangeEnd,
+            int excludeStart,
+            int excludeEnd)
+        {
+            if (table == null || rangeStart >= rangeEnd) return false;
+            int[] data = table.Data;
+            int[] opcodes = table.Opcodes;
+            int words = table.Words;
+            int count = table.Count;
+
+            for (int i = 0; i < count; i++)
+            {
+                if (i >= excludeStart && i < excludeEnd) continue;
+                int b = i * words;
+                switch (opcodes[i])
+                {
+                    case OpcodeJump:
+                    case OpcodeCall:
+                        if (TargetsRange(data[b + 1], rangeStart, rangeEnd)) return true;
+                        break;
+                    case OpcodeIfFileExists:
+                        if (TargetsRange(data[b + 2], rangeStart, rangeEnd) ||
+                            TargetsRange(data[b + 3], rangeStart, rangeEnd)) return true;
+                        break;
+                    case OpcodeIfFlag:
+                        if (TargetsRange(data[b + 1], rangeStart, rangeEnd) ||
+                            TargetsRange(data[b + 2], rangeStart, rangeEnd)) return true;
+                        break;
+                    case OpcodeMessageBox:
+                        if (TargetsRange(data[b + 4], rangeStart, rangeEnd) ||
+                            TargetsRange(data[b + 6], rangeStart, rangeEnd)) return true;
+                        break;
+                    case OpcodeStrCmp:
+                        if (TargetsRange(data[b + 3], rangeStart, rangeEnd) ||
+                            TargetsRange(data[b + 4], rangeStart, rangeEnd)) return true;
+                        break;
+                    case OpcodeIntCmp:
+                        if (TargetsRange(data[b + 3], rangeStart, rangeEnd) ||
+                            TargetsRange(data[b + 4], rangeStart, rangeEnd) ||
+                            TargetsRange(data[b + 5], rangeStart, rangeEnd)) return true;
+                        break;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool TargetsRange(int rawAddress, int rangeStart, int rangeEnd)
+        {
+            if (rawAddress <= 0) return false;
+            int target = rawAddress - 1;
+            return target >= rangeStart && target < rangeEnd;
+        }
+
         public static int FindArchitectureProbeStart(PSObject psState, NsisCommandTable table)
         {
             var cfg = BuildStaticConfig(psState, table, 2, 16, 8, 4194304);
@@ -525,6 +611,12 @@ namespace Dumplings.InstallerParsers.NSIS
 
         public static int FindScopeSelectionStart(PSObject psState, NsisCommandTable table, string scope)
         {
+            int[] matches = FindScopeSelectionStarts(psState, table, scope);
+            return matches.Length > 0 ? matches[0] : -1;
+        }
+
+        public static int[] FindScopeSelectionStarts(PSObject psState, NsisCommandTable table, string scope)
+        {
             var cfg = BuildStaticConfig(psState, table, 2, 16, 8, 4194304);
             var vmState = ImportState(psState);
             bool isMachine = string.Equals(scope, "machine", StringComparison.OrdinalIgnoreCase);
@@ -538,6 +630,8 @@ namespace Dumplings.InstallerParsers.NSIS
             int[] opcodes = table.Opcodes;
             int words = table.Words;
             int count = table.Count;
+            var results = new List<int>();
+            var seen = new HashSet<int>();
 
             for (int i = 0; i < count; i++)
             {
@@ -560,14 +654,15 @@ namespace Dumplings.InstallerParsers.NSIS
                 }
                 if (!foundContext) continue;
 
+                int startPos = i;
                 if (i >= 2 && opcodes[i - 1] == OpcodeReturn && opcodes[i - 2] == OpcodeStrCmp)
                 {
                     int cmpB = (i - 2) * words;
                     string left = GetString(cfg, vmState, data[cmpB + 1], 0);
                     string right = GetString(cfg, vmState, data[cmpB + 2], 0);
-                    if (MatchesMode(left) || MatchesMode(right)) return i - 2;
+                    if (MatchesMode(left) || MatchesMode(right)) startPos = i - 2;
                 }
-                return i;
+                if (seen.Add(startPos)) results.Add(startPos);
             }
 
             for (int i = 1; i < count; i++)
@@ -592,10 +687,13 @@ namespace Dumplings.InstallerParsers.NSIS
                 if (data[cmpB + 3] != 0) continue;
                 string left = GetString(cfg, vmState, data[cmpB + 1], 0);
                 string right = GetString(cfg, vmState, data[cmpB + 2], 0);
-                if (MatchesMode(left) || MatchesMode(right)) return i - 1;
+                if (MatchesMode(left) || MatchesMode(right))
+                {
+                    if (seen.Add(i - 1)) results.Add(i - 1);
+                }
             }
 
-            return -1;
+            return results.ToArray();
         }
 
         public static int[] FindRegistryPluginScopeVariables(PSObject psState, NsisCommandTable table)
@@ -717,7 +815,7 @@ namespace Dumplings.InstallerParsers.NSIS
 
         // --- Core segment execution loop ---
 
-        private static string RunCodeSegment(StaticConfig cfg, VmState state, int position)
+        private static string RunCodeSegment(StaticConfig cfg, VmState state, int position, int stopAtMinPosition = -1)
         {
             int entryCount = cfg.Table.Count;
             int watchdogLimit = Math.Max(entryCount * cfg.WatchdogMultiplier, 1);
@@ -743,6 +841,13 @@ namespace Dumplings.InstallerParsers.NSIS
 
                 while (pathPosition >= 0 && pathPosition < entryCount)
                 {
+                    if (stopAtMinPosition >= 0 && pathPosition >= stopAtMinPosition)
+                    {
+                        terminalPaths.Add(new TerminalPath { State = pathState, Outcome = "PassedTarget" });
+                        pathCompleted = true;
+                        break;
+                    }
+
                     var result = ExecuteEntry(cfg, pathState, pathPosition);
                     pathSteps++;
                     totalSteps++;
@@ -1090,7 +1195,20 @@ namespace Dumplings.InstallerParsers.NSIS
                         if (flagType == ExecFlagShellVarContext)
                         {
                             state.ExecFlags.TryGetValue(flagType, out int shellVal);
-                            state.ShellVarContext = shellVal == 0 ? "HKCU" : "HKLM";
+                            string prevCtx = state.ShellVarContext;
+                            string nextCtx = shellVal == 0 ? "HKCU" : "HKLM";
+                            if (string.Equals(prevCtx, "HKLM", StringComparison.Ordinal) && nextCtx == "HKCU")
+                            {
+                                state.SawMachineToUserContextTransition = true;
+                            }
+                            else if (string.Equals(prevCtx, "HKCU", StringComparison.Ordinal) && nextCtx == "HKLM")
+                            {
+                                state.SawUserToMachineContextTransition = true;
+                            }
+                            if (nextCtx == "HKLM") state.SawShellVarContextMachine = true;
+                            else state.SawShellVarContextUser = true;
+                            state.ExecutedShellVarContextIndices.Add(entryIndex);
+                            state.ShellVarContext = nextCtx;
                         }
                         return Continue();
                     }
@@ -1341,7 +1459,9 @@ namespace Dumplings.InstallerParsers.NSIS
 
                 case OpcodeRegisterDll:
                     {
-                        string lib = Path.GetFileName(GetString(cfg, state, data[b + 1], 0));
+                        string rawLib = GetString(cfg, state, data[b + 1], 0);
+                        int libSep = rawLib.LastIndexOfAny(new[] { '\\', '/' });
+                        string lib = libSep >= 0 ? rawLib.Substring(libSep + 1) : rawLib;
                         string fn = GetString(cfg, state, data[b + 2], 0);
                         if (string.Equals(lib, "System.dll", StringComparison.OrdinalIgnoreCase)) InvokeSystemPluginCall(cfg, state, fn);
                         else if (string.Equals(lib, "UserInfo.dll", StringComparison.OrdinalIgnoreCase)) InvokeUserInfoPluginCall(state, fn);
@@ -2715,11 +2835,32 @@ namespace Dumplings.InstallerParsers.NSIS
         {
             if (string.Equals(fn, "_Unload", StringComparison.OrdinalIgnoreCase)) return;
             if (string.Equals(fn, "GetOuterHwnd", StringComparison.OrdinalIgnoreCase)) { SetVariableValue(cfg, state, 0, "0"); return; }
-            if (!string.Equals(fn, "IsAdmin", StringComparison.OrdinalIgnoreCase)) return;
+            if (string.Equals(fn, "RunElevated", StringComparison.OrdinalIgnoreCase)) { state.SawUacElevateCall = true; return; }
             bool hasIndep = cfg.RegistryPluginScopeVariables != null && cfg.RegistryPluginScopeVariables.Length > 0;
             bool isAdmin = string.Equals(state.Metadata["RequestedExecutionLevel"] as string, "requireAdministrator", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(cfg.TargetScope, "machine", StringComparison.OrdinalIgnoreCase) ||
                 (string.Equals(cfg.TargetScope, "user", StringComparison.OrdinalIgnoreCase) && hasIndep);
+            if (string.Equals(fn, "_", StringComparison.Ordinal))
+            {
+                if (state.Stack.Count == 0) return;
+                string subCmd = state.Stack[state.Stack.Count - 1] ?? string.Empty;
+                if (string.Equals(subCmd, "3s", StringComparison.Ordinal))
+                {
+                    state.Stack.RemoveAt(state.Stack.Count - 1);
+                    state.Stack.Add("0");
+                }
+                else if (string.Equals(subCmd, "2s", StringComparison.Ordinal))
+                {
+                    state.Stack.RemoveAt(state.Stack.Count - 1);
+                    state.Stack.Add(isAdmin ? "1" : "0");
+                }
+                else if (subCmd.StartsWith("0", StringComparison.Ordinal))
+                {
+                    state.SawUacElevateCall = true;
+                }
+                return;
+            }
+            if (!string.Equals(fn, "IsAdmin", StringComparison.OrdinalIgnoreCase)) return;
             SetVariableValue(cfg, state, 0, isAdmin ? "1" : "0");
         }
 
@@ -3227,6 +3368,30 @@ namespace Dumplings.InstallerParsers.NSIS
             if (sameInstType) target.CurrentInstallType = states[0].CurrentInstallType; else { target.CurrentInstallType = null; hasDivergence = true; }
             if (sameStatusFlag) target.StatusUpdateFlag = states[0].StatusUpdateFlag; else { target.StatusUpdateFlag = null; hasDivergence = true; }
             if (sameShellCtx) target.ShellVarContext = states[0].ShellVarContext; else { target.ShellVarContext = null; hasDivergence = true; }
+
+            bool allMachineToUser = states[0].SawMachineToUserContextTransition;
+            bool allUserToMachine = states[0].SawUserToMachineContextTransition;
+            bool anyMachineCtx = states[0].SawShellVarContextMachine;
+            bool anyUserCtx = states[0].SawShellVarContextUser;
+            bool anyUacElevate = states[0].SawUacElevateCall;
+            for (int i = 1; i < states.Length; i++)
+            {
+                allMachineToUser &= states[i].SawMachineToUserContextTransition;
+                allUserToMachine &= states[i].SawUserToMachineContextTransition;
+                anyMachineCtx |= states[i].SawShellVarContextMachine;
+                anyUserCtx |= states[i].SawShellVarContextUser;
+                anyUacElevate |= states[i].SawUacElevateCall;
+            }
+            target.SawMachineToUserContextTransition = allMachineToUser;
+            target.SawUserToMachineContextTransition = allUserToMachine;
+            target.SawShellVarContextMachine = anyMachineCtx;
+            target.SawShellVarContextUser = anyUserCtx;
+            target.SawUacElevateCall = anyUacElevate;
+            target.ExecutedShellVarContextIndices.Clear();
+            for (int i = 0; i < states.Length; i++)
+            {
+                foreach (int idx in states[i].ExecutedShellVarContextIndices) target.ExecutedShellVarContextIndices.Add(idx);
+            }
 
             // Sections
             for (int idx = 0; idx < target.Sections.Count; idx++)
@@ -3816,6 +3981,12 @@ namespace Dumplings.InstallerParsers.NSIS
             var suf = ps.Properties["StatusUpdateFlag"]?.Value;
             s.StatusUpdateFlag = suf == null ? (int?)null : Convert.ToInt32(suf);
             s.ShellVarContext = ps.Properties["ShellVarContext"]?.Value?.ToString();
+            s.SawMachineToUserContextTransition = Convert.ToBoolean(ps.Properties["SawMachineToUserContextTransition"]?.Value ?? false);
+            s.SawUserToMachineContextTransition = Convert.ToBoolean(ps.Properties["SawUserToMachineContextTransition"]?.Value ?? false);
+            s.SawShellVarContextMachine = Convert.ToBoolean(ps.Properties["SawShellVarContextMachine"]?.Value ?? false);
+            s.SawShellVarContextUser = Convert.ToBoolean(ps.Properties["SawShellVarContextUser"]?.Value ?? false);
+            s.SawUacElevateCall = Convert.ToBoolean(ps.Properties["SawUacElevateCall"]?.Value ?? false);
+            if (ps.Properties["ExecutedShellVarContextIndices"]?.Value is IEnumerable esvc) foreach (var v in esvc) s.ExecutedShellVarContextIndices.Add(Convert.ToInt32(v));
             s.HasUnknownControlFlow = Convert.ToBoolean(ps.Properties["HasUnknownControlFlow"]?.Value ?? false);
             if (ps.Properties["ConditionalReasons"]?.Value is IEnumerable crs) foreach (var v in crs) if (v != null) s.ConditionalReasons.Add(v.ToString());
             if (ps.Properties["UnsupportedOpcodes"]?.Value is IEnumerable uo) foreach (var v in uo) s.UnsupportedOpcodes.Add(Convert.ToInt32(v));
@@ -3826,7 +3997,7 @@ namespace Dumplings.InstallerParsers.NSIS
             s.CommandLine = ps.Properties["CommandLine"]?.Value?.ToString() ?? string.Empty;
 
             object rawSections = ps.Properties["Sections"]?.Value;
-            if (rawSections != null)
+            if (rawSections != null && !ReferenceEquals(rawSections, System.Management.Automation.Internal.AutomationNull.Value))
             {
                 void AddSectionObj(object secObj)
                 {
@@ -4004,6 +4175,12 @@ namespace Dumplings.InstallerParsers.NSIS
 
             SetOrAddProperty(ps, "StatusUpdateFlag", s.StatusUpdateFlag);
             SetOrAddProperty(ps, "ShellVarContext", s.ShellVarContext);
+            SetOrAddProperty(ps, "SawMachineToUserContextTransition", s.SawMachineToUserContextTransition);
+            SetOrAddProperty(ps, "SawUserToMachineContextTransition", s.SawUserToMachineContextTransition);
+            SetOrAddProperty(ps, "SawShellVarContextMachine", s.SawShellVarContextMachine);
+            SetOrAddProperty(ps, "SawShellVarContextUser", s.SawShellVarContextUser);
+            SetOrAddProperty(ps, "SawUacElevateCall", s.SawUacElevateCall);
+            SetOrAddProperty(ps, "ExecutedShellVarContextIndices", s.ExecutedShellVarContextIndices);
             SetOrAddProperty(ps, "HasUnknownControlFlow", s.HasUnknownControlFlow);
             SetOrAddProperty(ps, "ConditionalReasons", s.ConditionalReasons);
             SetOrAddProperty(ps, "UnsupportedOpcodes", s.UnsupportedOpcodes);
@@ -4013,6 +4190,10 @@ namespace Dumplings.InstallerParsers.NSIS
             SetOrAddProperty(ps, "TruncatedBranchCount", s.TruncatedBranchCount);
 
             object exportedSections = ps.Properties["Sections"]?.Value;
+            if (exportedSections != null && ReferenceEquals(exportedSections, System.Management.Automation.Internal.AutomationNull.Value))
+            {
+                exportedSections = null;
+            }
             if (exportedSections is IList psSections && psSections.Count == s.Sections.Count)
             {
                 for (int i = 0; i < s.Sections.Count; i++)

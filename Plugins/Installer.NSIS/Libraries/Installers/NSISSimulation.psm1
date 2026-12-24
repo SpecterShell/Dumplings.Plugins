@@ -1348,6 +1348,28 @@ function Merge-NSISExecutionStates {
       $HasDivergence = $true
     }
   }
+  foreach ($Property in 'SawMachineToUserContextTransition', 'SawUserToMachineContextTransition') {
+    $AllTrue = $true
+    foreach ($BranchState in $State) {
+      if (-not ($BranchState.PSObject.Properties[$Property] -and [bool]$BranchState.$Property)) { $AllTrue = $false; break }
+    }
+    $Target.$Property = $AllTrue
+  }
+  foreach ($Property in 'SawShellVarContextMachine', 'SawShellVarContextUser', 'SawUacElevateCall') {
+    $AnyTrue = $false
+    foreach ($BranchState in $State) {
+      if ($BranchState.PSObject.Properties[$Property] -and [bool]$BranchState.$Property) { $AnyTrue = $true; break }
+    }
+    $Target.$Property = $AnyTrue
+  }
+  if ($Target.PSObject.Properties['ExecutedShellVarContextIndices'] -and $Target.ExecutedShellVarContextIndices -is [System.Collections.Generic.HashSet[int]]) {
+    $Target.ExecutedShellVarContextIndices.Clear()
+    foreach ($BranchState in $State) {
+      if ($BranchState.PSObject.Properties['ExecutedShellVarContextIndices'] -and $null -ne $BranchState.ExecutedShellVarContextIndices) {
+        foreach ($Idx in $BranchState.ExecutedShellVarContextIndices) { $null = $Target.ExecutedShellVarContextIndices.Add([int]$Idx) }
+      }
+    }
+  }
 
   for ($Index = 0; $Index -lt $Target.Sections.Count; $Index++) {
     $Flags = @($State | ForEach-Object { $_.Sections[$Index].Flags } | Select-Object -Unique)
@@ -1905,6 +1927,40 @@ function Get-NSISSections {
   return $Sections.ToArray()
 }
 
+function Get-NSISPageTable {
+  <#
+  .SYNOPSIS
+    Read compiled NSIS page callback records from BlockHeaders[0].
+  .PARAMETER HeaderBytes
+    Decompressed logical NSIS header.
+  .PARAMETER BlockHeaders
+    Validated logical block descriptors.
+  #>
+  [OutputType([pscustomobject[]])]
+  param (
+    [Parameter(Mandatory)][byte[]]$HeaderBytes,
+    [Parameter(Mandatory)][pscustomobject[]]$BlockHeaders
+  )
+
+  if ($BlockHeaders.Count -eq 0 -or $BlockHeaders[0].Count -le 0) { return [pscustomobject[]]@() }
+  $PageBlock = Get-NSISBlockBytes -HeaderBytes $HeaderBytes -BlockHeaders $BlockHeaders -Index 0
+  $RecordSize = [int]($PageBlock.Length / $BlockHeaders[0].Count)
+  if ($RecordSize -lt 20 -or $PageBlock.Length % $BlockHeaders[0].Count -ne 0) { return [pscustomobject[]]@() }
+  $Pages = [System.Collections.Generic.List[pscustomobject]]::new()
+  for ($Index = 0; $Index -lt $BlockHeaders[0].Count; $Index++) {
+    $Offset = $Index * $RecordSize
+    $Pages.Add([pscustomobject]@{
+        Index     = $Index
+        DlgId     = [BitConverter]::ToInt32($PageBlock, $Offset)
+        WndProcId = [BitConverter]::ToInt32($PageBlock, $Offset + 4)
+        PreFunc   = [BitConverter]::ToInt32($PageBlock, $Offset + 8)
+        ShowFunc  = [BitConverter]::ToInt32($PageBlock, $Offset + 12)
+        LeaveFunc = [BitConverter]::ToInt32($PageBlock, $Offset + 16)
+      })
+  }
+  return $Pages.ToArray()
+}
+
 function Test-NSISHasComponentPage {
   <#
   .SYNOPSIS
@@ -2016,7 +2072,8 @@ function Initialize-NSISState {
     Path                            = $HeaderData.Path
     CommandTable                    = $CommandTable
     _CustomEntries                  = $CustomEntries
-    Sections                        = Get-NSISSections -HeaderBytes $HeaderBytes -BlockHeaders $BlockHeaders
+    Sections                        = @(Get-NSISSections -HeaderBytes $HeaderBytes -BlockHeaders $BlockHeaders)
+    Pages                           = @(Get-NSISPageTable -HeaderBytes $HeaderBytes -BlockHeaders $BlockHeaders)
     HasComponentPage                = $HasComponentPage
     StringsBlock                    = $StringsBlock
     LanguageTable                   = $LanguageTable
@@ -2053,8 +2110,15 @@ function Initialize-NSISState {
     CurrentInstallType              = 0
     InstallTypeNames                = @{}
     StatusUpdateFlag                = 0
-    ShellVarContext                 = $null
-    HasUnknownControlFlow           = $false
+    ShellVarContext                   = $null
+    SawMachineToUserContextTransition = $false
+    SawUserToMachineContextTransition = $false
+    SawShellVarContextMachine         = $false
+    SawShellVarContextUser            = $false
+    SawUacElevateCall                 = $false
+    ExecutedShellVarContextIndices    = [System.Collections.Generic.HashSet[int]]::new()
+    ScopeOverrideInfo                 = $null
+    HasUnknownControlFlow             = $false
     ConditionalReasons              = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
     UnsupportedOpcodes              = [System.Collections.Generic.HashSet[int]]::new()
     UnknownEnvironment              = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
@@ -2859,12 +2923,31 @@ function Invoke-NSISUacPluginCall {
     Set-NSISVariableValue -State $State -Index 0 -Value '0'
     return $true
   }
-  if ($FunctionName -ine 'IsAdmin') { return $false }
+  if ($FunctionName -ieq 'RunElevated') {
+    if ($State.PSObject.Properties['SawUacElevateCall']) { $State.SawUacElevateCall = $true }
+    return $true
+  }
 
   $HasIndependentScopeSelector = @($State.RegistryPluginScopeVariables).Count -gt 0
   $IsAdmin = $State.Metadata.RequestedExecutionLevel -eq 'requireAdministrator' -or
   $State.TargetScope -eq 'machine' -or
   ($State.TargetScope -eq 'user' -and $HasIndependentScopeSelector)
+  if ($FunctionName -ceq '_') {
+    if ($State.Stack.Count -eq 0) { return $true }
+    $SubCommand = [string]$State.Stack[$State.Stack.Count - 1]
+    if ($SubCommand -ceq '3s') {
+      $State.Stack.RemoveAt($State.Stack.Count - 1)
+      $State.Stack.Add('0')
+    } elseif ($SubCommand -ceq '2s') {
+      $State.Stack.RemoveAt($State.Stack.Count - 1)
+      $State.Stack.Add($(if ($IsAdmin) { '1' } else { '0' }))
+    } elseif ($SubCommand.StartsWith('0', [StringComparison]::Ordinal)) {
+      if ($State.PSObject.Properties['SawUacElevateCall']) { $State.SawUacElevateCall = $true }
+    }
+    return $true
+  }
+  if ($FunctionName -ine 'IsAdmin') { return $false }
+
   Set-NSISVariableValue -State $State -Index 0 -Value $(if ($IsAdmin) { '1' } else { '0' })
   return $true
 }
@@ -2915,6 +2998,30 @@ function Get-NSISArchitectureProbeStart {
   Import-NSISManagedEngine
   $Table = Get-NSISStateCommandTable -State $State
   return [Dumplings.InstallerParsers.NSIS.NsisVm]::FindArchitectureProbeStart($State, $Table)
+}
+
+function Get-NSISScopeSelectionStartIndex {
+  <#
+  .SYNOPSIS
+    Locate all compiled NSIS positions that select one installation scope.
+  .PARAMETER State
+    The mutable NSIS execution state containing normalized command entries
+  .PARAMETER Scope
+    The scope whose compiled setters should be located
+  #>
+  [OutputType([int[]])]
+  param (
+    [Parameter(Mandatory, HelpMessage = 'The mutable NSIS execution state')]
+    [pscustomobject]$State,
+
+    [Parameter(Mandatory, HelpMessage = 'The installation scope whose compiled setters should be located')]
+    [ValidateSet('user', 'machine')]
+    [string]$Scope
+  )
+
+  Import-NSISManagedEngine
+  $Table = Get-NSISStateCommandTable -State $State
+  return [int[]]([Dumplings.InstallerParsers.NSIS.NsisVm]::FindScopeSelectionStarts($State, $Table, $Scope))
 }
 
 function Get-NSISScopeSelectionStart {
@@ -3823,7 +3930,19 @@ function Initialize-NSISOpcodeHandlers {
     $null = $State.UnknownExecFlags.Remove($FlagType)
     if ($FlagType -eq $Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT) {
       $ShellValue = if ($State.ExecFlags.ContainsKey($FlagType)) { $State.ExecFlags[$FlagType] } else { 0 }
-      $State.ShellVarContext = if ($ShellValue -eq 0) { 'HKCU' } else { 'HKLM' }
+      $PrevContext = [string]$State.ShellVarContext
+      $NextContext = if ($ShellValue -eq 0) { 'HKCU' } else { 'HKLM' }
+      if ($PrevContext -ceq 'HKLM' -and $NextContext -ceq 'HKCU' -and $State.PSObject.Properties['SawMachineToUserContextTransition']) {
+        $State.SawMachineToUserContextTransition = $true
+      } elseif ($PrevContext -ceq 'HKCU' -and $NextContext -ceq 'HKLM' -and $State.PSObject.Properties['SawUserToMachineContextTransition']) {
+        $State.SawUserToMachineContextTransition = $true
+      }
+      if ($NextContext -ceq 'HKLM' -and $State.PSObject.Properties['SawShellVarContextMachine']) {
+        $State.SawShellVarContextMachine = $true
+      } elseif ($NextContext -ceq 'HKCU' -and $State.PSObject.Properties['SawShellVarContextUser']) {
+        $State.SawShellVarContextUser = $true
+      }
+      $State.ShellVarContext = $NextContext
     }
     $Script:NSIS_CONTINUE_RESULT
   }
@@ -4745,6 +4864,53 @@ function Test-NSISStringBlockLiteral {
   return @(Find-BinaryPattern -Bytes $State.StringsBlock -Pattern $Pattern -Maximum 1).Count -gt 0
 }
 
+function Test-NSISExactStringLiteral {
+  <#
+  .SYNOPSIS
+    Test whether the decoded NSIS string block contains one standalone exact string entry
+  .PARAMETER State
+    The mutable NSIS execution state containing the decoded strings block
+  .PARAMETER Value
+    The exact standalone case-sensitive string to match (bounded by NUL terminators)
+  #>
+  [OutputType([bool])]
+  param (
+    [Parameter(Mandatory, HelpMessage = 'The mutable NSIS execution state')]
+    [pscustomobject]$State,
+
+    [Parameter(Mandatory, HelpMessage = 'The exact standalone string to locate')]
+    [string]$Value
+  )
+
+  $Block = [byte[]]$State.StringsBlock
+  if ($null -eq $Block -or $Block.Length -eq 0) { return $false }
+  $IsUnicode = [bool]$State.VersionInfo.Unicode
+  $Encoding = if ($IsUnicode) { [Text.Encoding]::Unicode } else { [Text.Encoding]::Default }
+  $Step = if ($IsUnicode) { 2 } else { 1 }
+  $Pattern = $Encoding.GetBytes($Value)
+  if ($Pattern.Length -eq 0) { return $false }
+
+  # Check exact entry starting at byte offset 0 (<Value>\0).
+  if ($Block.Length -ge ($Pattern.Length + $Step)) {
+    $StartMatches = $true
+    for ($i = 0; $i -lt $Pattern.Length; $i++) {
+      if ($Block[$i] -ne $Pattern[$i]) { $StartMatches = $false; break }
+    }
+    if ($StartMatches) {
+      $EndNull = if ($IsUnicode) { $Block[$Pattern.Length] -eq 0 -and $Block[$Pattern.Length + 1] -eq 0 } else { $Block[$Pattern.Length] -eq 0 }
+      if ($EndNull) { return $true }
+    }
+  }
+
+  # Search directly for the NUL-bounded standalone string (\0<Value>\0) with
+  # character-width alignment so arbitrary numbers of prefixed decoys (e.g.
+  # /AllUsers) cannot exhaust Find-BinaryPattern's match cap.
+  $Bounded = [byte[]]::new($Pattern.Length + (2 * $Step))
+  [Array]::Copy($Pattern, 0, $Bounded, $Step, $Pattern.Length)
+  if ($Block.Length -lt $Bounded.Length) { return $false }
+  return @(Find-BinaryPattern -Bytes $Block -Pattern $Bounded -Alignment $Step -Maximum 1).Count -gt 0
+}
+
 function Get-NSISTauriInstallerInfo {
   <#
   .SYNOPSIS
@@ -4782,11 +4948,18 @@ function Get-NSISTauriInstallerInfo {
       }
     }
     $RequestedExecutionLevel = if ($IsTauri) { $State.Metadata.RequestedExecutionLevel } else { $null }
+    $HasMultiUserModeLiterals = if ($IsTauri) {
+      (Test-NSISExactStringLiteral -State $State -Value 'AllUsers') -and
+      (Test-NSISExactStringLiteral -State $State -Value 'CurrentUser')
+    } else {
+      $false
+    }
     $State | Add-Member -NotePropertyName TauriTemplateEvidence -NotePropertyValue ([pscustomobject]@{
         IsTauri                   = $IsTauri
         Markers                   = [string[]]$Markers.ToArray()
         CurrentUserProcessMarkers = [string[]]$CurrentUserProcessMarkers.ToArray()
         RequestedExecutionLevel   = $RequestedExecutionLevel
+        HasMultiUserModeLiterals  = $HasMultiUserModeLiterals
       })
   }
 
@@ -4800,7 +4973,11 @@ function Get-NSISTauriInstallerInfo {
       $InstallerMode = 'currentUser'
     } elseif ($State.Metadata.Scope -eq 'user' -and $Template.RequestedExecutionLevel -eq 'asInvoker') {
       $InstallerMode = 'currentUser'
-    } elseif ($State.Metadata.Scope -eq 'machine' -and $Template.RequestedExecutionLevel -eq 'requireAdministrator') {
+    } elseif ($State.Metadata.Scope -eq 'machine' -and
+      $SupportedScopes -notcontains 'user' -and
+      $Template.CurrentUserProcessMarkers.Count -eq 0 -and
+      ($Template.RequestedExecutionLevel -eq 'requireAdministrator' -or
+        ($Template.RequestedExecutionLevel -eq 'highestAvailable' -and -not $Template.HasMultiUserModeLiterals))) {
       $InstallerMode = 'perMachine'
     }
   }
@@ -4997,7 +5174,16 @@ function Complete-NSISMetadata {
     $State.Diagnostics.Add('The installer contains runtime user and machine scope branches; pass -Scope user or machine to resolve scope-specific ARP metadata deterministically.')
   }
   if (-not $SkipLocalizedAppsAndFeaturesEntries -and
-    $State.Metadata.HasScopeRuntimeCheck -and
+    $State.PSObject.Properties['ScopeOverrideInfo'] -and
+    $null -ne $State.ScopeOverrideInfo) {
+    $Override = $State.ScopeOverrideInfo
+    $State.Diagnostics.Add((New-InstallerDiagnostic -Id 'NSIS.Scope.OverriddenInInit' -Source 'NSIS' -Message "Dual-scope template markers were detected, but .onInit unconditionally overrode '$($Override.OverriddenScope)' scope to '$($Override.EffectiveScope)' and no reachable scope page remains." -Kind Information -Areas Metadata, Installability -AffectedFields Scope -Evidence ([ordered]@{
+            OverriddenScope = $Override.OverriddenScope
+            EffectiveScope  = $Override.EffectiveScope
+          })))
+  }
+  if (-not $SkipLocalizedAppsAndFeaturesEntries -and
+    ($State.Metadata.HasScopeRuntimeCheck -or ($State.PSObject.Properties['ScopeOverrideInfo'] -and $null -ne $State.ScopeOverrideInfo)) -and
     -not [string]::IsNullOrWhiteSpace([string]$State.TargetScope) -and
     -not [string]::IsNullOrWhiteSpace([string]$State.Metadata.Scope) -and
     $State.TargetScope -ne $State.Metadata.Scope) {
@@ -5060,6 +5246,318 @@ function Complete-NSISMetadata {
   $State.Metadata.ParserVersionInfo = $State.VersionInfo
 
   return [pscustomobject]$State.Metadata
+}
+
+function Test-NSISInitScopeOverride {
+  <#
+  .SYNOPSIS
+    Verify whether a dual-scope NSIS template unconditionally overrides one scope in .onInit
+    and leaves no reachable interactive page callback for the overridden scope.
+  #>
+  [OutputType([pscustomobject])]
+  param (
+    [Parameter(Mandatory)][pscustomobject]$FormatContext,
+    [Parameter(Mandatory)][pscustomobject]$Layout,
+    [Parameter(Mandatory)][pscustomobject]$BaseState,
+    [hashtable]$FileSystem = @{},
+    [switch]$FileSystemComplete,
+    [string]$Architecture = '',
+    [int]$AnsiCodePage = 0,
+    [hashtable]$Environment = @{}
+  )
+
+  if ($Layout.CodeOnInit -lt 0) { return $null }
+
+  $NewProbeState = {
+    param([string]$ProbeScope, [string]$ProbeArgs, [bool]$Silent)
+    $ProbeInitArgs = @{ FormatContext = $FormatContext; FileSystem = $FileSystem }
+    if ($FileSystemComplete) { $ProbeInitArgs.FileSystemComplete = $true }
+    if (-not [string]::IsNullOrWhiteSpace($Architecture)) { $ProbeInitArgs.Architecture = $Architecture }
+    if (-not [string]::IsNullOrWhiteSpace($ProbeScope)) { $ProbeInitArgs.Scope = $ProbeScope }
+    if ($AnsiCodePage -gt 0) { $ProbeInitArgs.AnsiCodePage = $AnsiCodePage }
+    $Init = Initialize-NSISState @ProbeInitArgs
+    $St = $Init.State
+    $St.Environment = @{} + $Environment
+    $BaseExe = '"' + [string]$FormatContext.HeaderData.Path + '"'
+    $Cmd = if ([string]::IsNullOrWhiteSpace($ProbeArgs)) { $BaseExe } else { "$BaseExe $ProbeArgs" }
+    $St.CommandLine = $Cmd
+    Set-NSISVariableValue -State $St -Index $Script:NSIS_PREDEFINED_VAR_CMDLINE -Value $Cmd
+    $St.ExecFlags[$Script:NSIS_EXEC_FLAG_SILENT] = [int]$Silent
+    return $St
+  }
+
+  $RunOnInit = {
+    param([pscustomobject]$St)
+    try {
+      $Outcome = Invoke-NSISCodeSegment -State $St -Position $Layout.CodeOnInit
+      return [pscustomobject]@{
+        Completed = $true
+        Outcome   = $Outcome
+        InstDir   = [string](Get-NSISVariableValue -State $St -Index $Script:NSIS_PREDEFINED_VAR_INSTDIR)
+      }
+    } catch {
+      return [pscustomobject]@{ Completed = $false; Outcome = 'Error'; InstDir = '' }
+    }
+  }
+
+  $UserRootPattern = '^(?i:\$(?:LOCALAPPDATA|APPDATA)|%LocalAppData%|%AppData%)(?:\\|$)'
+  $MachineRootPattern = '^(?i:\$(?:PROGRAMFILES|PROGRAMFILES32|PROGRAMFILES64)|%ProgramFiles(?:\(x86\))?%)(?:\\|$)'
+
+  $MachineProbe = & $NewProbeState 'machine' '/S /AllUsers' $true
+  $MachineRun = & $RunOnInit $MachineProbe
+  if (-not $MachineRun.Completed -or $MachineRun.Outcome -cne 'Return' -or
+    $MachineProbe.TruncatedBranchCount -gt 0 -or $MachineProbe.HasUnknownControlFlow) { return $null }
+
+  $UserProbe = & $NewProbeState 'user' '/S /CurrentUser' $true
+  $UserRun = & $RunOnInit $UserProbe
+  if (-not $UserRun.Completed -or $UserRun.Outcome -cne 'Return' -or
+    $UserProbe.TruncatedBranchCount -gt 0 -or $UserProbe.HasUnknownControlFlow) { return $null }
+
+  $OverriddenScope = $null
+  $EffectiveScope = $null
+  $ExpectedEffectiveCtx = $null
+  $OverriddenSilentProbe = $null
+  if ($MachineProbe.SawMachineToUserContextTransition -and
+    $MachineProbe.ShellVarContext -ceq 'HKCU' -and
+    $MachineRun.InstDir -match $UserRootPattern -and
+    $UserProbe.ShellVarContext -ceq 'HKCU' -and
+    $UserRun.InstDir -match $UserRootPattern) {
+    $OverriddenScope = 'machine'
+    $EffectiveScope = 'user'
+    $ExpectedEffectiveCtx = 'HKCU'
+    $OverriddenSilentProbe = $MachineProbe
+  } elseif ($UserProbe.SawUserToMachineContextTransition -and
+    $UserProbe.ShellVarContext -ceq 'HKLM' -and
+    $UserRun.InstDir -match $MachineRootPattern -and
+    $MachineProbe.ShellVarContext -ceq 'HKLM' -and
+    $MachineRun.InstDir -match $MachineRootPattern) {
+    $OverriddenScope = 'user'
+    $EffectiveScope = 'machine'
+    $ExpectedEffectiveCtx = 'HKLM'
+    $OverriddenSilentProbe = $UserProbe
+  } else {
+    return $null
+  }
+
+  # Re-run initialization from a fresh non-silent outer-process state to verify
+  # interactive paths and check every compiled setter for the overridden scope.
+  $InteractiveProbe = & $NewProbeState $OverriddenScope '' $false
+  $InteractiveRun = & $RunOnInit $InteractiveProbe
+  if (-not $InteractiveRun.Completed -or
+    $InteractiveRun.Outcome -cne 'Return' -or
+    $InteractiveProbe.TruncatedBranchCount -gt 0 -or
+    $InteractiveProbe.HasUnknownControlFlow -or
+    $InteractiveProbe.ShellVarContext -cne $ExpectedEffectiveCtx -or
+    $InteractiveProbe.SawUacElevateCall) {
+    return $null
+  }
+
+  $Table = Get-NSISStateCommandTable -State $BaseState
+  $OverriddenStarts = @(Get-NSISScopeSelectionStartIndex -State $BaseState -Scope $OverriddenScope)
+  if ($OverriddenStarts.Count -eq 0) { return $null }
+
+  $Pages = if ($BaseState.PSObject.Properties['Pages'] -and $null -ne $BaseState.Pages) { @($BaseState.Pages) } else { @() }
+  $Sections = if ($BaseState.PSObject.Properties['Sections'] -and $null -ne $BaseState.Sections) { @($BaseState.Sections) } else { @() }
+  $Boundaries = [System.Collections.Generic.List[int]]::new()
+  if ($Layout.CodeOnInit -ge 0) { $Boundaries.Add([int]$Layout.CodeOnInit) }
+  if ($Layout.PSObject.Properties['CodeOnInstSuccess'] -and $null -ne $Layout.CodeOnInstSuccess -and [int]$Layout.CodeOnInstSuccess -ge 0) {
+    $Boundaries.Add([int]$Layout.CodeOnInstSuccess)
+  }
+  foreach ($Section in $Sections) {
+    if ($Section.CodeOffset -ge 0) { $Boundaries.Add([int]$Section.CodeOffset) }
+  }
+  foreach ($Page in $Pages) {
+    foreach ($FnName in 'PreFunc', 'ShowFunc', 'LeaveFunc') {
+      $Pos = [int]$Page.$FnName
+      if ($Pos -ge 0) { $Boundaries.Add($Pos) }
+    }
+  }
+  $Boundaries.Add([int]$Table.Count)
+  $SortedBoundaries = @($Boundaries | Sort-Object -Unique)
+
+  $GetEndBoundary = {
+    param([int]$Start)
+    foreach ($B in $SortedBoundaries) {
+      if ($B -gt $Start) { return $B }
+    }
+    return [int]$Table.Count
+  }
+
+  $PageRanges = [System.Collections.Generic.List[object]]::new()
+  foreach ($Page in $Pages) {
+    foreach ($FnName in 'PreFunc', 'ShowFunc', 'LeaveFunc') {
+      $FnStart = [int]$Page.$FnName
+      if ($FnStart -lt 0) { continue }
+      $PageRanges.Add([pscustomobject]@{
+          Page  = $Page
+          Start = $FnStart
+          End   = (& $GetEndBoundary $FnStart)
+        })
+    }
+  }
+
+  $OnInitStart = [int]$Layout.CodeOnInit
+  $OnInitEnd = (& $GetEndBoundary $OnInitStart)
+  $OnInitHasExternalRef = [Dumplings.InstallerParsers.NSIS.NsisVm]::HasExternalControlFlowReference($Table, $OnInitStart, $OnInitEnd, $OnInitStart, $OnInitEnd)
+
+  $ExecutedOnInitCtxIndices = [System.Collections.Generic.HashSet[int]]::new()
+  if ($OverriddenSilentProbe.PSObject.Properties['ExecutedShellVarContextIndices'] -and $null -ne $OverriddenSilentProbe.ExecutedShellVarContextIndices) {
+    foreach ($Idx in $OverriddenSilentProbe.ExecutedShellVarContextIndices) { $null = $ExecutedOnInitCtxIndices.Add([int]$Idx) }
+  }
+
+  $CheckedPreFuncs = @{}
+  $SectionMaxTargetStop = @{}
+  $MaxOwningSectionIdx = -1
+  $OverriddenCtxFlag = if ($OverriddenScope -eq 'machine') { 'SawShellVarContextMachine' } else { 'SawShellVarContextUser' }
+  foreach ($RawSetterPos in $OverriddenStarts) {
+    [int]$SetterPos = [int]$RawSetterPos
+
+    # 1. Setter directly inside .onInit's own body (with no external call/jump
+    #    targets into .onInit) that was actually executed during .onInit and
+    #    proven overwritten back to $EffectiveScope before returning. Shared
+    #    helpers outside .onInit or callable from outside .onInit are NOT exempted.
+    $ExecutedInOnInit = $false
+    if (-not $OnInitHasExternalRef -and $SetterPos -ge $OnInitStart -and $SetterPos -lt $OnInitEnd) {
+      for ($ProbeIdx = $SetterPos; $ProbeIdx -le ($SetterPos + 4); $ProbeIdx++) {
+        if ($ExecutedOnInitCtxIndices.Contains($ProbeIdx)) { $ExecutedInOnInit = $true; break }
+      }
+    }
+    if ($ExecutedInOnInit) { continue }
+
+    # 2. Setter inside an install Section (e.g., electron-builder Section 0's
+    #    silent UAC guard): record the section index and exact SetFlag end so
+    #    preceding and owning sections are replayed in order after page checks.
+    $OwningSectionIdx = -1
+    for ($SecIdx = 0; $SecIdx -lt $Sections.Count; $SecIdx++) {
+      $CandidateSec = $Sections[$SecIdx]
+      if ($CandidateSec.CodeOffset -ge 0 -and $CandidateSec.CodeSize -gt 0 -and
+        $SetterPos -ge $CandidateSec.CodeOffset -and $SetterPos -lt ($CandidateSec.CodeOffset + $CandidateSec.CodeSize)) {
+        $OwningSectionIdx = $SecIdx
+        break
+      }
+    }
+    if ($OwningSectionIdx -ge 0) {
+      $OwningSec = $Sections[$OwningSectionIdx]
+      if ($BaseState.HasComponentPage -and ($OwningSec.Flags -band $Script:NSIS_SECTION_FLAG_SELECTED) -eq 0) {
+        return $null
+      }
+      $SetterFlagIdx = $SetterPos
+      $MaxFlagSearch = [Math]::Min($SetterPos + 4, ([int]$OwningSec.CodeOffset + [int]$OwningSec.CodeSize - 1))
+      for ($ProbeIdx = $SetterPos; $ProbeIdx -le $MaxFlagSearch; $ProbeIdx++) {
+        if ($Table.Opcodes[$ProbeIdx] -eq $Script:NSIS_OPCODE_SET_FLAG -and
+          $Table.Data[$ProbeIdx * $Table.Words + 1] -eq $Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT) {
+          $SetterFlagIdx = $ProbeIdx
+          break
+        }
+      }
+      $TargetStop = $SetterFlagIdx + 1
+      if (-not $SectionMaxTargetStop.ContainsKey($OwningSectionIdx) -or $TargetStop -gt [int]$SectionMaxTargetStop[$OwningSectionIdx]) {
+        $SectionMaxTargetStop[$OwningSectionIdx] = $TargetStop
+      }
+      if ($OwningSectionIdx -gt $MaxOwningSectionIdx) { $MaxOwningSectionIdx = $OwningSectionIdx }
+      continue
+    }
+
+    # 3. Setter inside one or more page callbacks: require EVERY owning page to
+    #    have a Pre callback that aborts cleanly without unknown control flow,
+    #    without entering the overridden scope, and without UAC elevation.
+    $OwningRanges = @($PageRanges | Where-Object { $SetterPos -ge $_.Start -and $SetterPos -lt $_.End })
+    if ($OwningRanges.Count -eq 0) { return $null }
+    foreach ($Range in $OwningRanges) {
+      $PreFunc = [int]$Range.Page.PreFunc
+      if ($PreFunc -lt 0) { return $null }
+      if (-not $CheckedPreFuncs.ContainsKey($PreFunc)) {
+        $PreState = Copy-NSISExecutionState -State $InteractiveProbe
+        $PreState.SawShellVarContextMachine = $false
+        $PreState.SawShellVarContextUser = $false
+        $PreState.SawUacElevateCall = $false
+        try {
+          $PreOutcome = Invoke-NSISCodeSegment -State $PreState -Position $PreFunc
+        } catch {
+          return $null
+        }
+        $PreAbortedCleanly = ($PreOutcome -ceq 'Abort') -and
+          ($PreState.TruncatedBranchCount -eq 0) -and
+          (-not $PreState.HasUnknownControlFlow) -and
+          (-not [bool]$PreState.$OverriddenCtxFlag) -and
+          ($PreState.ShellVarContext -ceq $ExpectedEffectiveCtx) -and
+          (-not [bool]$PreState.SawUacElevateCall)
+        $CheckedPreFuncs[$PreFunc] = $PreAbortedCleanly
+      }
+      if (-not $CheckedPreFuncs[$PreFunc]) { return $null }
+    }
+  }
+
+  # Replay selected install sections in order up through the highest section
+  # containing an overridden setter on both silent and interactive post-.onInit
+  # states so preceding sections propagate state cleanly and no early Abort
+  # masks an unreached setter.
+  if ($MaxOwningSectionIdx -ge 0) {
+    foreach ($BaseProbe in @($OverriddenSilentProbe, $InteractiveProbe)) {
+      $SecState = Copy-NSISExecutionState -State $BaseProbe
+      $SecState.SawShellVarContextMachine = $false
+      $SecState.SawShellVarContextUser = $false
+      $SecState.SawUacElevateCall = $false
+      for ($SecIdx = 0; $SecIdx -le $MaxOwningSectionIdx; $SecIdx++) {
+        $LiveSections = if ($SecState.PSObject.Properties['Sections'] -and $null -ne $SecState.Sections) { @($SecState.Sections) } else { $Sections }
+        $Sec = if ($SecIdx -lt $LiveSections.Count) { $LiveSections[$SecIdx] } else { $Sections[$SecIdx] }
+        if ($Sec.CodeOffset -lt 0) { continue }
+        if ($BaseState.HasComponentPage -and ($Sec.Flags -band $Script:NSIS_SECTION_FLAG_SELECTED) -eq 0) {
+          if ($SectionMaxTargetStop.ContainsKey($SecIdx)) { return $null }
+          continue
+        }
+
+        if ($SecIdx -lt $MaxOwningSectionIdx) {
+          try {
+            $SecOutcome = Invoke-NSISCodeSegment -State $SecState -Position ([int]$Sec.CodeOffset)
+          } catch {
+            return $null
+          }
+          if ($SecOutcome -cne 'Return' -or
+            $SecState.TruncatedBranchCount -gt 0 -or
+            $SecState.HasUnknownControlFlow -or
+            [bool]$SecState.$OverriddenCtxFlag -or
+            $SecState.ShellVarContext -cne $ExpectedEffectiveCtx -or
+            [bool]$SecState.SawUacElevateCall) {
+            return $null
+          }
+        } else {
+          $TargetStop = [int]$SectionMaxTargetStop[$SecIdx]
+          try {
+            $SecOutcome = [Dumplings.InstallerParsers.NSIS.NsisVm]::ExecuteCodeSegmentUntil(
+              $SecState,
+              $Table,
+              [int]$Sec.CodeOffset,
+              $TargetStop,
+              $Script:NSIS_MAX_WATCHDOG_MULTIPLIER,
+              $Script:NSIS_MAX_BRANCH_PATHS,
+              $Script:NSIS_MAX_BRANCH_DEPTH,
+              $Script:NSIS_MAX_VIRTUAL_FILE_BYTES
+            )
+          } catch {
+            return $null
+          }
+          if (($SecOutcome -cne 'Return' -and $SecOutcome -cne 'PassedTarget') -or
+            $SecState.TruncatedBranchCount -gt 0 -or
+            $SecState.HasUnknownControlFlow -or
+            [bool]$SecState.$OverriddenCtxFlag -or
+            $SecState.ShellVarContext -cne $ExpectedEffectiveCtx -or
+            [bool]$SecState.SawUacElevateCall) {
+            return $null
+          }
+          if ($SecOutcome -ceq 'PassedTarget' -and
+            [Dumplings.InstallerParsers.NSIS.NsisVm]::HasExternalControlFlowReference($Table, [int]$Sec.CodeOffset, $TargetStop, [int]$Sec.CodeOffset, $TargetStop)) {
+            return $null
+          }
+        }
+      }
+    }
+  }
+
+  return [pscustomobject]@{
+    OverriddenScope = $OverriddenScope
+    EffectiveScope  = $EffectiveScope
+  }
 }
 
 function Invoke-NSISStaticSimulation {
@@ -5162,11 +5660,34 @@ function Invoke-NSISStaticSimulation {
     }
     $RegistryPluginScopeVariables = @(Get-NSISRegistryPluginScopeVariable -State $State)
     $State.RegistryPluginScopeVariables = [int[]]$RegistryPluginScopeVariables
-    $State.Metadata.SupportedScopes = [string[]]@(@(
-        @($ScopeSelectionStarts.Keys | Where-Object { $ScopeSelectionStarts[$_] -ge 0 })
-        if ($RegistryPluginScopeVariables.Count -gt 0) { 'user'; 'machine' }
-      ) | Select-Object -Unique)
-    $State.Metadata.HasScopeRuntimeCheck = $State.Metadata.SupportedScopes.Count -gt 0
+    $ScopeOverrideInfo = $null
+    if ($ScopeSelectionStarts['user'] -ge 0 -and $ScopeSelectionStarts['machine'] -ge 0 -and
+      $Layout.CodeOnInit -ge 0 -and $RegistryPluginScopeVariables.Count -eq 0) {
+      $OverrideProbeArgs = @{
+        FormatContext = $FormatContext
+        Layout        = $Layout
+        BaseState     = $State
+        FileSystem    = $FileSystem
+        Environment   = $Environment
+      }
+      if ($FileSystemComplete) { $OverrideProbeArgs.FileSystemComplete = $true }
+      if (-not [string]::IsNullOrWhiteSpace($Architecture)) { $OverrideProbeArgs.Architecture = $Architecture }
+      if ($AnsiCodePage -gt 0) { $OverrideProbeArgs.AnsiCodePage = $AnsiCodePage }
+      $ScopeOverrideInfo = Test-NSISInitScopeOverride @OverrideProbeArgs
+    }
+    if ($null -ne $ScopeOverrideInfo) {
+      $State.ScopeOverrideInfo = $ScopeOverrideInfo
+      $ScopeSelectionStarts['user'] = -1
+      $ScopeSelectionStarts['machine'] = -1
+      $State.Metadata.SupportedScopes = [string[]]@($ScopeOverrideInfo.EffectiveScope)
+      $State.Metadata.HasScopeRuntimeCheck = $false
+    } else {
+      $State.Metadata.SupportedScopes = [string[]]@(@(
+          @($ScopeSelectionStarts.Keys | Where-Object { $ScopeSelectionStarts[$_] -ge 0 })
+          if ($RegistryPluginScopeVariables.Count -gt 0) { 'user'; 'machine' }
+        ) | Select-Object -Unique)
+      $State.Metadata.HasScopeRuntimeCheck = $State.Metadata.SupportedScopes.Count -gt 0
+    }
     $ScopeSelectionStart = if (-not [string]::IsNullOrWhiteSpace($Scope)) { $ScopeSelectionStarts[$Scope] } else { -1 }
     $HasTargetArchitectureResolver = $ArchitectureProbeStart -ge 0 -and -not [string]::IsNullOrWhiteSpace($Architecture)
     $HasCompiledTargetScopeResolver = $ScopeSelectionStart -ge 0 -and -not [string]::IsNullOrWhiteSpace($Scope)
@@ -5175,9 +5696,10 @@ function Invoke-NSISStaticSimulation {
     $UseDirectRegistryFallback = -not ($HasTargetArchitectureResolver -or $HasTargetScopeResolver)
 
     # Prefer direct uninstall registry writes when they already expose a single deterministic ARP identity.
-    if ($UseDirectRegistryFallback) { Add-NSISDirectUninstallWrites -State $State }
+    # Defer when .onInit overrides a dual-scope template so concrete post-init SHCTX drives the scan.
+    if ($UseDirectRegistryFallback -and $null -eq $ScopeOverrideInfo) { Add-NSISDirectUninstallWrites -State $State }
     $Metadata = Complete-NSISMetadata -State $State -SkipLocalizedAppsAndFeaturesEntries
-    if ($Mode -eq 'Fast' -and -not [string]::IsNullOrWhiteSpace($Metadata.DisplayName) -and -not [string]::IsNullOrWhiteSpace($Metadata.DisplayVersion) -and -not [string]::IsNullOrWhiteSpace($Metadata.ProductCode)) {
+    if ($Mode -eq 'Fast' -and $null -eq $ScopeOverrideInfo -and -not [string]::IsNullOrWhiteSpace($Metadata.DisplayName) -and -not [string]::IsNullOrWhiteSpace($Metadata.DisplayVersion) -and -not [string]::IsNullOrWhiteSpace($Metadata.ProductCode)) {
       # Fast mode is an explicit optimization: direct uninstall writes must
       # already provide complete deterministic identity before callbacks are skipped.
       return [pscustomobject]@{
@@ -5248,6 +5770,18 @@ function Invoke-NSISStaticSimulation {
     # timeout. Keep Full as the normal behavior while bounding this path only
     # after deterministic ARP identity has been recovered.
     $InitializedMetadata = Complete-NSISMetadata -State $State -SkipLocalizedAppsAndFeaturesEntries
+    if ($Mode -eq 'Fast' -and $null -ne $ScopeOverrideInfo -and
+      -not [string]::IsNullOrWhiteSpace($InitializedMetadata.DisplayName) -and
+      -not [string]::IsNullOrWhiteSpace($InitializedMetadata.DisplayVersion) -and
+      -not [string]::IsNullOrWhiteSpace($InitializedMetadata.ProductCode)) {
+      return [pscustomobject]@{
+        State       = $State
+        Layout      = $Layout
+        HeaderData  = $HeaderData
+        Metadata    = Complete-NSISMetadata -State $State
+        IsEarlyExit = $true
+      }
+    }
     $EntryCount = (Get-NSISStateCommandTable -State $State).Count
     if ($EntryCount -gt $Script:NSIS_MAX_FULL_SIMULATION_ENTRY_COUNT -and
       -not [string]::IsNullOrWhiteSpace($InitializedMetadata.DisplayName) -and
@@ -5585,9 +6119,13 @@ function Get-ElectronBuilderNSISInfo {
     $Detection = Get-ElectronBuilderNSISDetection -State $State -Strings $Strings
     $Architectures = @($Detection.Architectures)
 
-    # Prefer explicit dual-scope UI evidence, otherwise retain the uninstall
-    # registry hive observed by the shared NSIS simulation.
-    $SupportedScopes = if ($Detection.HasDualScopeUi) {
+    # Prefer explicit dual-scope UI evidence unless .onInit proved the template
+    # overrides one scope and leaves no reachable dual-scope page.
+    $HasOverriddenScope = $State.PSObject.Properties['ScopeOverrideInfo'] -and $null -ne $State.ScopeOverrideInfo
+    $EffectiveHasDualScopeUi = if ($HasOverriddenScope) { $false } else { [bool]$Detection.HasDualScopeUi }
+    $SupportedScopes = if ($HasOverriddenScope) {
+      @($State.ScopeOverrideInfo.EffectiveScope)
+    } elseif ($EffectiveHasDualScopeUi) {
       @('user', 'machine')
     } elseif ($State.Metadata.Scope -eq 'machine') {
       @('machine')
@@ -5616,7 +6154,7 @@ function Get-ElectronBuilderNSISInfo {
       Evidence               = [pscustomobject]@{
         AppPackageFiles  = $Detection.AppPackageFiles
         HasUpdatedSwitch = $Detection.HasUpdatedSwitch
-        HasDualScopeUi   = $Detection.HasDualScopeUi
+        HasDualScopeUi   = $EffectiveHasDualScopeUi
         PortableEvidence = [string[]]$Detection.PortableEvidence
       }
     }
