@@ -345,6 +345,25 @@ Describe 'PE architecture helpers' {
     $Info.Diagnostics.Message | Should -Contain 'Related PE files contain multiple concrete architectures: x64, x86. Inspect package layout manually before authoring WinGet installers.'
   }
 
+  It 'Should return null without throwing when an EXE lacks version resources' {
+    $NoVersionPe = Get-PortableTestPEFixture -Name 'no-version-arm64.exe' -Machine 0xAA64 -PE32Plus
+    Read-ProductVersionFromExe -Path $NoVersionPe | Should -BeNullOrEmpty
+    Read-FileVersionFromExe -Path $NoVersionPe | Should -BeNullOrEmpty
+
+    if ($IsWindows) {
+      $HostExecutable = (Get-Process -Id $PID).Path
+      $ProductVersions = @($NoVersionPe, $HostExecutable | Read-ProductVersionFromExe)
+      $ProductVersions.Count | Should -Be 2
+      $ProductVersions[0] | Should -BeNullOrEmpty
+      $ProductVersions[1] | Should -Not -BeNullOrEmpty
+
+      $FileVersions = @($NoVersionPe, $HostExecutable | Read-FileVersionFromExe)
+      $FileVersions.Count | Should -Be 2
+      $FileVersions[0] | Should -BeNullOrEmpty
+      $FileVersions[1] | Should -Not -BeNullOrEmpty
+    }
+  }
+
   It 'Should not export superseded portable architecture wrapper names' {
     Get-Command Get-PortableExecutableArchitectureInfo -ErrorAction SilentlyContinue | Should -BeNullOrEmpty
     Get-Command Read-ArchitectureFromPortableExecutable -ErrorAction SilentlyContinue | Should -BeNullOrEmpty

@@ -109,5 +109,113 @@ Describe 'Migrated versionless task scripts' -Tag Unit -Skip:(-not (Test-Path (J
       Test-Path (Join-Path $Directory.FullName 'State.yaml') | Should -BeFalse
     } finally { $Task.ArtifactOwner.Dispose() }
   }
+  Context 'HHDSoftware Hex Editor Neo ARM64 config.xml fallback' -Skip:(-not (Test-Path (Join-Path $Root 'Tasks/HHDSoftware.FreeHexEditorNeo/Script.ps1'))) {
+    BeforeAll {
+      $Global:HhdArm64Build = '9631'
+      $Script:SavedSevenZipFunctions = @{}
+      foreach ($FnName in '7zz', '7z', '7z.exe') {
+        $Existing = Get-Item "Function:\$FnName" -ErrorAction SilentlyContinue
+        if ($Existing) { $Script:SavedSevenZipFunctions[$FnName] = $Existing.ScriptBlock }
+      }
+      function global:Invoke-HhdMockSevenZip {
+        param([object[]]$Arguments)
+        $Destination = @($Arguments | Where-Object { $_ -like '-o*' })[0].Substring(2)
+        $Xml = @"
+<?xml version="1.0" encoding="utf-8"?>
+<Setup><Configuration><MAJOR>8</MAJOR><MINOR>30</MINOR><REVISION>00</REVISION><BUILD>$($Global:HhdArm64Build)</BUILD></Configuration></Setup>
+"@
+        [IO.File]::WriteAllText((Join-Path $Destination 'config.xml'), $Xml)
+      }
+      function global:7zz { Invoke-HhdMockSevenZip -Arguments $args }
+      function global:7z { Invoke-HhdMockSevenZip -Arguments $args }
+      function global:7z.exe { Invoke-HhdMockSevenZip -Arguments $args }
+    }
+
+    BeforeEach {
+      $Global:HhdArm64Build = '9631'
+      Mock Invoke-WebRequest {
+        '<div class="p-vh-item"><div class="p-vh-item-header-title">8.30.00.9631 11/18/2026</div><div class="p-vh-item-main-title">Changes</div><p>Fixed an issue.</p></div>'
+      }
+      Mock Invoke-HttpInstallerDownload -ModuleName InstallerTracking {
+        param($Uri, $DestinationPath)
+        $Bytes = if ([string]$Uri -like '*-arm64.exe') { [Text.Encoding]::UTF8.GetBytes('hhd-arm64-no-rt-version') } else { [Text.Encoding]::UTF8.GetBytes('hhd-x64-with-rt-version') }
+        [IO.File]::WriteAllBytes($DestinationPath, $Bytes)
+        @{ DestinationPath = $DestinationPath; FinalUri = [string]$Uri; HttpStatusCode = 200; ResponseHeaders = "HTTP/1.1 200 OK`r`nLast-Modified: Wed, 18 Nov 2026 06:31:00 GMT`r`nContent-Length: $($Bytes.Length)`r`n"; Sha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Bytes)) }
+      }
+      Mock Invoke-HttpInstallerHeaderProbe -ModuleName InstallerTracking {
+        @{ StatusCode = 200; Headers = @{ 'Last-Modified' = 'Wed, 18 Nov 2026 06:31:00 GMT' } }
+      }
+      Mock Read-ProductVersionFromExe {
+        param($Path)
+        if ([IO.File]::ReadAllText($Path) -like 'hhd-arm64-*') { return $null }
+        return '8.30.00.9631'
+      }
+    }
+
+    It 'resolves <Name> version via PE for x64 and config.xml fallback for ARM64' -ForEach @(
+      @{ Name = 'HHDSoftware.FreeHexEditorNeo' }
+      @{ Name = 'HHDSoftware.HexEditorNeo' }
+    ) {
+      $Directory = New-Item (Join-Path $TestDrive "$Name-ok") -ItemType Directory -Force
+      $Source = Join-Path $Root "Tasks/$Name"
+      Copy-Item -LiteralPath "$Source/Script.ps1", "$Source/Config.yaml" -Destination $Directory.FullName
+      $Task = New-DumplingsPackageTaskContext -Properties @{ Name = $Name; Path = $Directory.FullName; Services = @{ publish = @() } }
+      try {
+        & $Task.ScriptPath -Context $Task
+        $Task.CurrentState.Version | Should -BeExactly '8.30.00.9631'
+        $Task.CurrentState.Installer.Count | Should -Be 2
+        $Task.CurrentState.InstallerTracking.Artifacts.Count | Should -Be 2
+        foreach ($Installer in $Task.CurrentState.Installer) { $Installer.InstallerSha256 | Should -Match '^[A-F0-9]{64}$' }
+        $Task.LastState = Copy-Object $Task.CurrentState
+        $Task.CurrentState = [ordered]@{ Version = $null; Installer = @(); Locale = @() }
+        $Task.Status.Clear()
+        & $Task.ScriptPath -Context $Task
+        Test-ObjectValueEqual $Task.LastState $Task.CurrentState | Should -BeTrue
+        Should -Invoke Invoke-HttpInstallerDownload -ModuleName InstallerTracking -Times 2 -Exactly
+      } finally { $Task.ArtifactOwner.Dispose() }
+    }
+
+    It 'rejects staggered ARM64 config.xml build mismatch for <Name> without replacing accepted state' -ForEach @(
+      @{ Name = 'HHDSoftware.FreeHexEditorNeo' }
+      @{ Name = 'HHDSoftware.HexEditorNeo' }
+    ) {
+      $Directory = New-Item (Join-Path $TestDrive "$Name-staggered") -ItemType Directory -Force
+      $Source = Join-Path $Root "Tasks/$Name"
+      Copy-Item -LiteralPath "$Source/Script.ps1", "$Source/Config.yaml" -Destination $Directory.FullName
+      $Task = New-DumplingsPackageTaskContext -Properties @{ Name = $Name; Path = $Directory.FullName; Services = @{ publish = @() } }
+      try {
+        & $Task.ScriptPath -Context $Task
+        $Accepted = Copy-Object $Task.CurrentState
+        $Task.LastState = Copy-Object $Accepted
+        $Task.CurrentState = [ordered]@{ Version = $null; Installer = @(); Locale = @() }
+        $Task.Status.Clear()
+        $Global:HhdArm64Build = '9632'
+        Mock Invoke-HttpInstallerHeaderProbe -ModuleName InstallerTracking {
+          @{ StatusCode = 200; Headers = @{ 'Last-Modified' = 'Thu, 19 Nov 2026 06:31:00 GMT' } }
+        }
+        Mock Invoke-HttpInstallerDownload -ModuleName InstallerTracking {
+          param($Uri, $DestinationPath)
+          $Bytes = if ([string]$Uri -like '*-arm64.exe') { [Text.Encoding]::UTF8.GetBytes('hhd-arm64-no-rt-version-9632') } else { [Text.Encoding]::UTF8.GetBytes('hhd-x64-with-rt-version') }
+          [IO.File]::WriteAllBytes($DestinationPath, $Bytes)
+          @{ DestinationPath = $DestinationPath; FinalUri = [string]$Uri; HttpStatusCode = 200; ResponseHeaders = "HTTP/1.1 200 OK`r`nLast-Modified: Thu, 19 Nov 2026 06:31:00 GMT`r`nContent-Length: $($Bytes.Length)`r`n"; Sha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Bytes)) }
+        }
+        { & $Task.ScriptPath -Context $Task } | Should -Throw '*inconsistent Version/RealVersion*'
+        Test-ObjectValueEqual $Task.LastState $Accepted | Should -BeTrue
+      } finally { $Task.ArtifactOwner.Dispose() }
+    }
+
+    AfterAll {
+      foreach ($FnName in '7zz', '7z', '7z.exe') {
+        if ($Script:SavedSevenZipFunctions.ContainsKey($FnName)) {
+          Set-Item -Path "Function:\global:$FnName" -Value $Script:SavedSevenZipFunctions[$FnName]
+        } else {
+          Remove-Item -Path "Function:\$FnName" -ErrorAction Ignore
+        }
+      }
+      Remove-Item Function:\Invoke-HhdMockSevenZip -ErrorAction Ignore
+      Remove-Variable -Scope Global -Name HhdArm64Build -ErrorAction Ignore
+    }
+  }
+
   AfterAll { Remove-Item Function:\Write-Log, Function:\7z.exe -ErrorAction Ignore }
 }

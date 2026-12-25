@@ -1736,10 +1736,11 @@ function Get-PackageTaskInstallerUpdate {
         if ($SameBytes -and $SameReader -and -not $Force) { $Version = [string]$Previous.Version; $RealVersion = [string]$Previous.RealVersion }
         else {
           $Resolved = & $Settings.ReadVersion $Path (Copy-Object $Candidate.Installer[$Record.InstallerIndex])
+          if ($null -eq $Resolved) { throw "ReadVersion returned an empty version for '$($Record.CanonicalUrl)'." }
           if ($Resolved -is [string]) { $Version = $Resolved; $RealVersion = '' }
           elseif ($Resolved -is [Collections.IDictionary] -or $Resolved -is [pscustomobject]) { $Version = [string](Get-InstallerTrackingValue $Resolved Version); $RealVersion = [string](Get-InstallerTrackingValue $Resolved RealVersion) }
           else { throw 'ReadVersion must return exactly one version string or a Version/RealVersion record.' }
-          if ([string]::IsNullOrWhiteSpace($Version)) { throw 'ReadVersion returned an empty version.' }
+          if ([string]::IsNullOrWhiteSpace($Version)) { throw "ReadVersion returned an empty version for '$($Record.CanonicalUrl)'." }
         }
         if ($File.Identity -cne (Get-InstallerTrackingFileIdentity $Path)) { throw 'ReadVersion modified its installer input.' }
         $EvToMerge = [ordered]@{ Identity = $File.Identity; Sha256 = $Sha256 }

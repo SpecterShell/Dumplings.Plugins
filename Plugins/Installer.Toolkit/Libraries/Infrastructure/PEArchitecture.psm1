@@ -79,7 +79,8 @@ function Read-ProductVersionFromExe {
     # Obtain the absolute path of the file
     $Path = (Get-Item -Path $Path -Force).FullName
 
-    [System.Diagnostics.FileVersionInfo]::GetVersionInfo($Path).ProductVersion.Trim()
+    $ProductVersion = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($Path).ProductVersion
+    if ($null -ne $ProductVersion) { $ProductVersion.Trim() } else { $null }
   }
 }
 
@@ -121,7 +122,8 @@ function Read-FileVersionFromExe {
     # Obtain the absolute path of the file
     $Path = (Get-Item -Path $Path -Force).FullName
 
-    [System.Diagnostics.FileVersionInfo]::GetVersionInfo($Path).FileVersion.Trim()
+    $FileVersion = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($Path).FileVersion
+    if ($null -ne $FileVersion) { $FileVersion.Trim() } else { $null }
   }
 }
 

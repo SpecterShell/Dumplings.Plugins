@@ -307,7 +307,9 @@ Describe 'Versionless installer tracking decisions' -Tag Unit {
     { Get-PackageTaskInstallerUpdate $Task $Options } | Should -Throw '*Unsupported*'
     $Task.LastState.Remove('InstallerTracking')
     $Options.ReadVersion = { '' }
-    { Get-PackageTaskInstallerUpdate $Task $Options } | Should -Throw '*empty version*'
+    { Get-PackageTaskInstallerUpdate $Task $Options } | Should -Throw '*empty version*https://example.test/*'
+    $Options.ReadVersion = { $null }
+    { Get-PackageTaskInstallerUpdate $Task $Options } | Should -Throw '*empty version*https://example.test/*'
   }
 
   It 'does not download a newer architecture when another tracked timestamp goes backwards' {
