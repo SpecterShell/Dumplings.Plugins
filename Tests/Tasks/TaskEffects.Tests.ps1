@@ -1105,6 +1105,159 @@ Describe 'Explicit task effects without class methods' -Tag Unit, Offline {
     }
   }
 
+  It 'routes follow-log submission notifications through NotificationOwner for -SubmissionOptions across Telegram and Matrix without splitting sessions' {
+    $Global:DumplingsPreference = @{ EnableWrite = $false; EnableSubmit = $true; EnableMessage = $true; Dry = $false }
+    $Global:DumplingsOutput = Join-Path $Directory.FullName 'output'
+    $TaskEffectsMod = Get-Module -Name TaskEffects
+    $PrevConfig = & $TaskEffectsMod { $Script:DumplingsPluginConfiguration }
+    $TestConfig = @{}
+    foreach ($K in $PrevConfig.Keys) { $TestConfig[$K] = $PrevConfig[$K] }
+    $TestConfig['Transports'] = @('Telegram', 'Matrix')
+
+    $TgSent = [Collections.Generic.List[object]]::new()
+    $MtSent = [Collections.Generic.List[object]]::new()
+    Mock Send-QueuedTelegramMessage -ModuleName TaskEffects {
+      param($Message, $QueueKey, $SessionKey, [switch]$AsMarkdown)
+      $Ticket = [pscustomobject]@{ State = 'Queued' }
+      $TgSent.Add([pscustomobject]@{ Message = $Message; QueueKey = $QueueKey; SessionKey = $SessionKey; Ticket = $Ticket })
+      return $Ticket
+    }
+    Mock Send-QueuedMatrixMessage -ModuleName TaskEffects {
+      param($Message, $QueueKey, $SessionKey, [switch]$AsMarkdown)
+      $Ticket = [pscustomobject]@{ State = 'Queued' }
+      $MtSent.Add([pscustomobject]@{ Message = $Message; QueueKey = $QueueKey; SessionKey = $SessionKey; Ticket = $Ticket })
+      return $Ticket
+    }
+    Mock ConvertTo-PackageTaskMessage -ModuleName TaskEffects {
+      param($Task, [switch]$Markdown)
+      "ID=$($Task.Config['WinGetIdentifier'])|LOGS=$($Task.Logs -join '; ')"
+    }
+
+    Mock Get-DumplingsTaskDeliveryProvider -ModuleName TaskEffects {
+      @{
+        InvokePublication = {
+          param($Publication, $ViewTask, [bool]$Dry, [string]$OutputPath, [bool]$SkipAnalysis, $Logger)
+          & $Logger 'Analysis warning from publication logger' 'Warning'
+          $SigMod = Get-Module -Name InstallerSignature
+          $SigLogger = & $SigMod { param($T) Get-InstallerSignatureLogger -Task $T } $ViewTask
+          & $SigLogger 'Signature warning via host adapter view' 'Warning'
+          $PkgId = [string]($ViewTask.Config['WinGetNewPackageIdentifier'] ?? $ViewTask.Config['WinGetIdentifier'])
+          [ordered]@{
+            Status            = 'Submitted'
+            TargetId          = $Publication.Id
+            PackageIdentifier = $PkgId
+            PackageVersion    = [string]$ViewTask.CurrentState.Version
+            PullRequestTitle  = "Update: $PkgId version $($ViewTask.CurrentState.Version)"
+            PullRequestUrl    = 'https://github.com/microsoft/winget-pkgs/pull/514177'
+          }
+        }
+        SaveReceipt = { param($ViewTask, $Receipt) }
+      }
+    }
+
+    & $TaskEffectsMod { param($Cfg) $Script:DumplingsPluginConfiguration = $Cfg } $TestConfig
+    try {
+      # 1. Start follow-log notification (same lifecycle as Complete-DumplingsTaskUpdate on Changed)
+      $Task.Logs.Add('Installer URLs changed')
+      Send-DumplingsTaskMessage -Context $Task -FollowLog
+      $TgSent.Count | Should -Be 1
+      $MtSent.Count | Should -Be 1
+      $InitTgKey = $TgSent[0].SessionKey
+      $InitTgQueue = $TgSent[0].QueueKey
+      $InitMtKey = $MtSent[0].SessionKey
+      $InitMtQueue = $MtSent[0].QueueKey
+      $InitTgKey | Should -BeExactly 'PackageState:Example.Effects:0'
+      $InitMtKey | Should -BeExactly 'PackageState:Example.Effects:0'
+
+      # 2. Submit with non-empty -SubmissionOptions (IgnorePRCheck): logger warning, adapter warning, and receipt all refresh in place
+      Submit-DumplingsTaskManifest -Context $Task -SubmissionOptions @{ IgnorePRCheck = $true }
+      $Task.Config.ContainsKey('IgnorePRCheck') | Should -BeFalse
+      $TgSent.Count | Should -Be 4
+      $MtSent.Count | Should -Be 4
+      $TgSent[1].Message | Should -Match 'Analysis warning from publication logger'
+      $TgSent[2].Message | Should -Match 'Signature warning via host adapter view'
+      $TgSent[3].Message | Should -Match 'Pull request submitted: "Update: Example\.Effects version 1\.1" - https://github\.com/microsoft/winget-pkgs/pull/514177'
+      $MtSent[3].Message | Should -Match 'Pull request submitted: "Update: Example\.Effects version 1\.1" - https://github\.com/microsoft/winget-pkgs/pull/514177'
+      foreach ($Item in $TgSent) {
+        $Item.SessionKey | Should -BeExactly $InitTgKey
+        $Item.QueueKey | Should -BeExactly $InitTgQueue
+      }
+      foreach ($Item in $MtSent) {
+        $Item.SessionKey | Should -BeExactly $InitMtKey
+        $Item.QueueKey | Should -BeExactly $InitMtQueue
+      }
+
+      # 3. Overridden WinGetIdentifier / WinGetNewPackageIdentifier keeps original SessionKey and QueueKey across both transports
+      Submit-DumplingsTaskManifest -Context $Task -SubmissionOptions @{ WinGetIdentifier = 'Other.Pkg'; WinGetNewPackageIdentifier = 'Other.Pkg.V2' }
+      $Task.Config['WinGetIdentifier'] | Should -BeExactly 'Example.Effects'
+      $Task.Config.ContainsKey('WinGetNewPackageIdentifier') | Should -BeFalse
+      $TgSent.Count | Should -Be 7
+      $MtSent.Count | Should -Be 7
+      $TgSent[6].Message | Should -Match 'ID=Example\.Effects'
+      $TgSent[6].Message | Should -Match 'Update: Other\.Pkg\.V2 version 1\.1'
+      $MtSent[6].Message | Should -Match 'Update: Other\.Pkg\.V2 version 1\.1'
+      $TgSent[6].SessionKey | Should -BeExactly $InitTgKey
+      $TgSent[6].QueueKey | Should -BeExactly $InitTgQueue
+      $MtSent[6].SessionKey | Should -BeExactly $InitMtKey
+      $MtSent[6].QueueKey | Should -BeExactly $InitMtQueue
+
+      # 4. Failure path with -SubmissionOptions queues failure warning under the same SessionKey and still throws AggregateException
+      Mock Get-DumplingsTaskDeliveryProvider -ModuleName TaskEffects {
+        @{
+          InvokePublication = { param($Publication, $ViewTask, [bool]$Dry, [string]$OutputPath, [bool]$SkipAnalysis, $Logger) throw 'Simulated publication failure' }
+          SaveReceipt       = { param($ViewTask, $Receipt) }
+        }
+      }
+      { Submit-DumplingsTaskManifest -Context $Task -SubmissionOptions @{ IgnorePRCheck = $true } } | Should -Throw -ExpectedMessage '*One or more manifest publications failed*' -ExceptionType ([AggregateException])
+      $TgSent.Count | Should -Be 8
+      $MtSent.Count | Should -Be 8
+      $TgSent[7].Message | Should -Match 'Publication failed: Simulated publication failure'
+      $MtSent[7].Message | Should -Match 'Publication failed: Simulated publication failure'
+      $TgSent[7].SessionKey | Should -BeExactly $InitTgKey
+      $MtSent[7].SessionKey | Should -BeExactly $InitMtKey
+    } finally {
+      & $TaskEffectsMod { param($Cfg) $Script:DumplingsPluginConfiguration = $Cfg } $PrevConfig
+    }
+  }
+
+  It 'keeps detached snapshot overrides (and nested views) silent even with MessageEnabled and -SubmissionOptions, and respects MessageEnabled = false' {
+    $Global:DumplingsPreference = @{ EnableSubmit = $true; EnableMessage = $true; Dry = $true }
+    $Global:DumplingsOutput = Join-Path $Directory.FullName 'output'
+    $TaskEffectsMod = Get-Module -Name TaskEffects
+    $Task.MessageEnabled = $true
+    $CapturedView = $null
+
+    Mock Get-DumplingsTaskDeliveryProvider -ModuleName TaskEffects {
+      @{
+        InvokePublication = {
+          param($Publication, $ViewTask, [bool]$Dry, [string]$OutputPath, [bool]$SkipAnalysis, $Logger)
+          $Script:CapturedView = $ViewTask
+          & $Logger 'Detached warning' 'Warning'
+          [ordered]@{ Status = 'Planned'; TargetId = $Publication.Id; PackageIdentifier = 'Example.Effects'; PackageVersion = [string]$ViewTask.CurrentState.Version }
+        }
+        SaveReceipt = { param($ViewTask, $Receipt) }
+      }
+    }
+    Mock Send-QueuedTelegramMessage -ModuleName TaskEffects { throw 'unexpected message' }
+
+    # 1. Mixed detached snapshot + -SubmissionOptions on followed parent stays strictly silent
+    Submit-DumplingsTaskManifest -Context $Task -CurrentState $Candidate -InstallerFiles $Files -LastState $null -SubmissionOptions @{ IgnorePRCheck = $true }
+    $Script:CapturedView.NotificationOwner | Should -BeNullOrEmpty
+    $Task.Logs | Should -Contain 'Planned (dry run)'
+    Should -Invoke Send-QueuedTelegramMessage -ModuleName TaskEffects -Times 0 -Exactly
+
+    # 2. A nested submission-options view built from a detached view stays strictly silent
+    $NestedView = & $TaskEffectsMod { param($Ctx) Get-TaskEffectView $Ctx @{ SubmissionOptions = @{ IgnorePRCheck = $true } } } $Script:CapturedView
+    $NestedView.NotificationOwner | Should -BeNullOrEmpty
+    Write-DumplingsTaskLog -Context $NestedView -Message 'Nested detached log' -Level Info
+    Should -Invoke Send-QueuedTelegramMessage -ModuleName TaskEffects -Times 0 -Exactly
+
+    # 3. Non-followed parent (MessageEnabled = $false) with -SubmissionOptions stays silent
+    $Task.MessageEnabled = $false
+    Submit-DumplingsTaskManifest -Context $Task -SubmissionOptions @{ IgnorePRCheck = $true }
+    Should -Invoke Send-QueuedTelegramMessage -ModuleName TaskEffects -Times 0 -Exactly
+  }
+
   AfterAll {
     Remove-Item -Path Function:\Write-Log -ErrorAction Ignore
   }

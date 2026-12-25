@@ -323,8 +323,9 @@ function Register-DumplingsInstallerVerification {
 function Get-TaskEffectView {
   param ($Context, [Collections.IDictionary]$Arguments)
 
+  $HasDetachedSnapshotOverrides = $Arguments.ContainsKey('CurrentState') -or $Arguments.ContainsKey('LastState') -or $Arguments.ContainsKey('InstallerFiles') -or $Arguments.ContainsKey('InstallerVerifications')
   $HasSubmissionOverrides = $Arguments.ContainsKey('SubmissionOptions') -and $null -ne $Arguments['SubmissionOptions'] -and $Arguments['SubmissionOptions'].psbase.Count -gt 0
-  if (-not ($Arguments.ContainsKey('CurrentState') -or $Arguments.ContainsKey('LastState') -or $Arguments.ContainsKey('InstallerFiles') -or $Arguments.ContainsKey('InstallerVerifications') -or $HasSubmissionOverrides)) {
+  if (-not ($HasDetachedSnapshotOverrides -or $HasSubmissionOverrides)) {
     # The adopted release owns late signer observations, its saved log, and verified file evidence.
     return $Context
   }
@@ -357,6 +358,8 @@ function Get-TaskEffectView {
   }
   $HasExplicitStateOwner = (Test-TaskEffectKey $Context 'StateOwner') -or ($null -ne $Context.PSObject.Properties['StateOwner'])
   $ResolvedStateOwner = if ($HasExplicitStateOwner) { Get-TaskEffectField $Context StateOwner } else { $Context }
+  $HasExplicitNotificationOwner = (Test-TaskEffectKey $Context 'NotificationOwner') -or ($null -ne $Context.PSObject.Properties['NotificationOwner'])
+  $ResolvedNotificationOwner = if ($HasExplicitNotificationOwner) { Get-TaskEffectField $Context NotificationOwner } else { $Context }
   $ContextScriptText = [string](Get-TaskEffectField $ResolvedStateOwner ScriptText)
   $ContextScriptPath = [string](Get-TaskEffectField $ResolvedStateOwner ScriptPath)
   $ContextPath = [string](Get-TaskEffectField $Context Path)
@@ -390,6 +393,7 @@ function Get-TaskEffectView {
     WrittenStatePath       = $null
     Logs                   = Get-TaskEffectField $Context Logs
     MessageEnabled         = $false
+    NotificationOwner      = if (-not $HasDetachedSnapshotOverrides) { $ResolvedNotificationOwner } else { $null }
   }
   return $View
 }
@@ -447,7 +451,14 @@ function Write-DumplingsTaskLog {
     if ($null -ne $Logs) {
       $Prefix = $Level -eq 'Error' ? "`u{274C} " : ($Level -eq 'Warning' ? "`u{26A0}`u{FE0F} " : '')
       $null = $Logs.Add("${Prefix}${Message}")
-      if (-not $NoNotify -and (Get-TaskEffectField $Context MessageEnabled)) { Send-DumplingsTaskMessage -Context $Context }
+      if (-not $NoNotify) {
+        $NotifyContext = if ((Test-TaskEffectKey $Context 'NotificationOwner') -or ($null -ne $Context.PSObject.Properties['NotificationOwner'])) {
+          Get-TaskEffectField $Context NotificationOwner
+        } else {
+          $Context
+        }
+        if ($null -ne $NotifyContext -and (Get-TaskEffectField $NotifyContext MessageEnabled)) { Send-DumplingsTaskMessage -Context $NotifyContext }
+      }
     }
   }
 
