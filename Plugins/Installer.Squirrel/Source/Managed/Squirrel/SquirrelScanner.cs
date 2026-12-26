@@ -24,6 +24,7 @@ namespace Dumplings.Squirrel
         public bool Supported { get; set; }
         public bool MultipleNuspecs { get; set; }
         public bool ExceededEntryLimit { get; set; }
+        public bool ExceededStreamLimit { get; set; }
         public string FullName { get; set; }
         public byte[] Bytes { get; set; }
     }
@@ -215,14 +216,20 @@ namespace Dumplings.Squirrel
             }
         }
 
-        public static NuspecStreamReadResult TryReadNuspecFromNupkgStream(Stream entryStream, int maximumNuspecBytes, int maximumEntries)
+        public static NuspecStreamReadResult TryReadNuspecFromNupkgStream(Stream entryStream, int maximumNuspecBytes, int maximumEntries) =>
+            TryReadNuspecFromNupkgStream(entryStream, maximumNuspecBytes, maximumEntries, 1073741824L);
+
+        public static NuspecStreamReadResult TryReadNuspecFromNupkgStream(Stream entryStream, int maximumNuspecBytes, int maximumEntries, long maximumStreamBytes)
         {
             if (entryStream is null) throw new ArgumentNullException(nameof(entryStream));
+            if (maximumStreamBytes < 0) throw new ArgumentOutOfRangeException(nameof(maximumStreamBytes));
 
             var unsupported = new NuspecStreamReadResult { Supported = false };
+            var streamLimitExceeded = new NuspecStreamReadResult { Supported = true, ExceededStreamLimit = true };
             byte[] skipBuffer = ArrayPool<byte>.Shared.Rent(ChunkSize);
             Span<byte> header = stackalloc byte[30];
             int entryCount = 0;
+            long totalStreamBytes = 0;
             string foundName = null;
             byte[] foundBytes = null;
 
@@ -230,7 +237,9 @@ namespace Dumplings.Squirrel
             {
                 while (true)
                 {
+                    if (4L > maximumStreamBytes - totalStreamBytes) return streamLimitExceeded;
                     int sigRead = ReadExact(entryStream, header.Slice(0, 4));
+                    totalStreamBytes += sigRead;
                     if (sigRead == 0)
                     {
                         // Clean EOF without central directory: fallback to verify ZIP validity.
@@ -251,7 +260,10 @@ namespace Dumplings.Squirrel
                     }
                     if (sig != 0x04034B50u) return unsupported;
 
-                    if (ReadExact(entryStream, header.Slice(4, 26)) < 26) return unsupported;
+                    if (26L > maximumStreamBytes - totalStreamBytes) return streamLimitExceeded;
+                    int hdrRead = ReadExact(entryStream, header.Slice(4, 26));
+                    totalStreamBytes += hdrRead;
+                    if (hdrRead < 26) return unsupported;
 
                     ushort flags = BinaryPrimitives.ReadUInt16LittleEndian(header.Slice(6, 2));
                     ushort method = BinaryPrimitives.ReadUInt16LittleEndian(header.Slice(8, 2));
@@ -266,11 +278,19 @@ namespace Dumplings.Squirrel
                     if (compSize == 0xFFFFFFFFu || uncompSize == 0xFFFFFFFFu) return unsupported;
                     if (nameLen == 0) return unsupported;
 
+                    if (nameLen > maximumStreamBytes - totalStreamBytes) return streamLimitExceeded;
                     byte[] nameBuf = nameLen <= skipBuffer.Length ? skipBuffer : new byte[nameLen];
-                    if (ReadExact(entryStream, nameBuf.AsSpan(0, nameLen)) < nameLen) return unsupported;
+                    int nameRead = ReadExact(entryStream, nameBuf.AsSpan(0, nameLen));
+                    totalStreamBytes += nameRead;
+                    if (nameRead < nameLen) return unsupported;
                     string rawName = Encoding.UTF8.GetString(nameBuf, 0, nameLen);
 
-                    if (extraLen > 0 && !SkipExact(entryStream, extraLen, skipBuffer)) return unsupported;
+                    if (extraLen > 0)
+                    {
+                        if (extraLen > maximumStreamBytes - totalStreamBytes) return streamLimitExceeded;
+                        if (!SkipExact(entryStream, extraLen, skipBuffer)) return unsupported;
+                        totalStreamBytes += extraLen;
+                    }
 
                     string normalized = rawName.Replace('\\', '/').TrimStart('/');
                     while (normalized.StartsWith("./", StringComparison.Ordinal)) normalized = normalized.Substring(2);
@@ -298,9 +318,15 @@ namespace Dumplings.Squirrel
                         {
                             return unsupported;
                         }
+                        if (compSize > maximumStreamBytes - totalStreamBytes) return streamLimitExceeded;
 
                         byte[] compData = new byte[compSize];
-                        if (compSize > 0 && ReadExact(entryStream, compData) < (int)compSize) return unsupported;
+                        if (compSize > 0)
+                        {
+                            int compRead = ReadExact(entryStream, compData);
+                            totalStreamBytes += compRead;
+                            if (compRead < (int)compSize) return unsupported;
+                        }
 
                         if (method == 0)
                         {
@@ -325,7 +351,12 @@ namespace Dumplings.Squirrel
                     }
                     else
                     {
-                        if (compSize > 0 && !SkipExact(entryStream, compSize, skipBuffer)) return unsupported;
+                        if (compSize > 0)
+                        {
+                            if (compSize > maximumStreamBytes - totalStreamBytes) return streamLimitExceeded;
+                            if (!SkipExact(entryStream, compSize, skipBuffer)) return unsupported;
+                            totalStreamBytes += compSize;
+                        }
                     }
                 }
             }

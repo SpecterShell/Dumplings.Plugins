@@ -166,4 +166,47 @@ Describe 'PE resource directory bounds' -Tag Unit {
       ([Dumplings.InstallerInfrastructure.PeResourceLimitException]) '*directory entry traversal limit*'
     } finally { $Stream.Dispose() }
   }
+
+  It 'reuses aliased resource names by offset and enforces the cumulative decoded-name budget' {
+    # 1. 2,000 named entries all aliasing the same 8,000-char UTF-16 name (16M logical chars, 8K unique) succeed via offset cache.
+    $AliasCount = 2000
+    $AliasNameChars = 8000
+    $EmptyChild = 16 + 8 * $AliasCount
+    $NameOffset = $EmptyChild + 16
+    $AliasBuf = [byte[]]::new($NameOffset + 2 + $AliasNameChars * 2)
+    Set-ResourceUInt16 $AliasBuf 12 $AliasCount
+    for ($i = 0; $i -lt $AliasCount; $i++) {
+      Set-ResourceUInt32 $AliasBuf (16 + $i * 8) (0x80000000u -bor [uint32]$NameOffset)
+      Set-ResourceUInt32 $AliasBuf (20 + $i * 8) (0x80000000u -bor [uint32]$EmptyChild)
+    }
+    Set-ResourceUInt16 $AliasBuf $NameOffset $AliasNameChars
+    [Text.Encoding]::Unicode.GetBytes('A' * $AliasNameChars).CopyTo($AliasBuf, $NameOffset + 2)
+    $AliasLayout = New-ResourceLayout 0 $AliasBuf.Length
+    $AliasStream = [IO.MemoryStream]::new($AliasBuf, $false)
+    try {
+      $Res = [Dumplings.InstallerInfrastructure.PEImageReader]::ReadResources($AliasStream, $AliasLayout, 10000, $true)
+      $Res | Should -HaveCount 0
+    } finally { $AliasStream.Dispose() }
+
+    # 2. 40 distinct 30,000-char UTF-16 names (1.2M unique chars > 1M budget) fail with decoded name budget error.
+    $DistinctCount = 40
+    $DistinctChars = 30000
+    $EntryStride = 2 + $DistinctChars * 2
+    $EmptyChild2 = 16 + 8 * $DistinctCount
+    $NamesBase = $EmptyChild2 + 16
+    $DistinctBuf = [byte[]]::new($NamesBase + $DistinctCount * $EntryStride)
+    Set-ResourceUInt16 $DistinctBuf 12 $DistinctCount
+    for ($i = 0; $i -lt $DistinctCount; $i++) {
+      $ThisNameOff = $NamesBase + $i * $EntryStride
+      Set-ResourceUInt32 $DistinctBuf (16 + $i * 8) (0x80000000u -bor [uint32]$ThisNameOff)
+      Set-ResourceUInt32 $DistinctBuf (20 + $i * 8) (0x80000000u -bor [uint32]$EmptyChild2)
+      Set-ResourceUInt16 $DistinctBuf $ThisNameOff $DistinctChars
+    }
+    $DistinctLayout = New-ResourceLayout 0 $DistinctBuf.Length
+    $DistinctStream = [IO.MemoryStream]::new($DistinctBuf, $false)
+    try {
+      Assert-ResourceError { [Dumplings.InstallerInfrastructure.PEImageReader]::ReadResources($DistinctStream, $DistinctLayout, 10000, $true) } `
+      ([Dumplings.InstallerInfrastructure.PeResourceLimitException]) '*decoded name budget*'
+    } finally { $DistinctStream.Dispose() }
+  }
 }

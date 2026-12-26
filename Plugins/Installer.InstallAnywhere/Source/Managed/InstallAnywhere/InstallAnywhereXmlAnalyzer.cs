@@ -159,38 +159,68 @@ namespace Dumplings.Installers.InstallAnywhere
 
         private static void CollectNestedStringsRecursive(XmlNode node, List<string> list)
         {
-            for (XmlNode child = node.FirstChild; child != null; child = child.NextSibling)
+            var pending = new Stack<XmlNode>();
+            XmlNode current = node.FirstChild;
+            while (current != null || pending.Count > 0)
             {
-                if (child.NodeType != XmlNodeType.Element) continue;
-                if (child.Name == "string")
+                if (current == null)
                 {
-                    string s = child.InnerText.Trim();
-                    if (!string.IsNullOrEmpty(s)) list.Add(s);
+                    current = pending.Pop();
+                    continue;
                 }
-                else
+                XmlNode next = current.NextSibling;
+                if (current.NodeType == XmlNodeType.Element)
                 {
-                    CollectNestedStringsRecursive(child, list);
+                    if (current.Name == "string")
+                    {
+                        string s = current.InnerText.Trim();
+                        if (!string.IsNullOrEmpty(s)) list.Add(s);
+                        current = next;
+                        continue;
+                    }
+                    if (current.FirstChild != null)
+                    {
+                        if (next != null) pending.Push(next);
+                        current = current.FirstChild;
+                        continue;
+                    }
                 }
+                current = next;
             }
         }
 
         private static void CollectLaxProperties(XmlNode node, OrderedDictionary laxProperties)
         {
-            for (XmlNode child = node.FirstChild; child != null; child = child.NextSibling)
+            var pending = new Stack<XmlNode>();
+            XmlNode current = node.FirstChild;
+            while (current != null || pending.Count > 0)
             {
-                if (child.NodeType != XmlNodeType.Element) continue;
-                var el = (XmlElement)child;
-                if (el.Name == "object" && el.GetAttribute("class") == "com.zerog.ia.installer.util.LAXPropertyData")
+                if (current == null)
                 {
-                    object nameObj = GetDirectPropertyValue(el, "propertyName");
-                    string name = nameObj as string;
-                    if (!string.IsNullOrEmpty(name))
-                        laxProperties[name] = GetDirectPropertyValue(el, "propertyValue");
+                    current = pending.Pop();
+                    continue;
                 }
-                else
+                XmlNode next = current.NextSibling;
+                if (current.NodeType == XmlNodeType.Element)
                 {
-                    CollectLaxProperties(el, laxProperties);
+                    var el = (XmlElement)current;
+                    if (el.Name == "object" && el.GetAttribute("class") == "com.zerog.ia.installer.util.LAXPropertyData")
+                    {
+                        object nameObj = GetDirectPropertyValue(el, "propertyName");
+                        string name = nameObj as string;
+                        if (!string.IsNullOrEmpty(name))
+                            laxProperties[name] = GetDirectPropertyValue(el, "propertyValue");
+                        current = next;
+                        continue;
+                    }
+                    if (el.FirstChild != null)
+                    {
+                        if (next != null) pending.Push(next);
+                        current = el.FirstChild;
+                        continue;
+                    }
                 }
+                current = next;
             }
         }
 
@@ -200,27 +230,42 @@ namespace Dumplings.Installers.InstallAnywhere
             List<XmlElement> actions,
             List<XmlElement> rules)
         {
-            for (XmlNode child = node.FirstChild; child != null; child = child.NextSibling)
+            var pending = new Stack<XmlNode>();
+            XmlNode current = node.FirstChild;
+            while (current != null || pending.Count > 0)
             {
-                if (child.NodeType != XmlNodeType.Element) continue;
-                var el = (XmlElement)child;
-                if (el.Name == "object")
+                if (current == null)
                 {
-                    string objId = el.GetAttribute("objectID");
-                    if (!string.IsNullOrEmpty(objId) && !byObjectId.ContainsKey(objId))
-                        byObjectId[objId] = el;
-
-                    string cls = el.GetAttribute("class");
-                    if (!string.IsNullOrEmpty(cls))
+                    current = pending.Pop();
+                    continue;
+                }
+                XmlNode next = current.NextSibling;
+                if (current.NodeType == XmlNodeType.Element)
+                {
+                    var el = (XmlElement)current;
+                    if (el.Name == "object")
                     {
-                        if (cls.StartsWith("com.zerog.ia.installer.actions.", StringComparison.Ordinal))
-                            actions.Add(el);
-                        if (cls.Contains(".installer.rules.", StringComparison.Ordinal))
-                            rules.Add(el);
+                        string objId = el.GetAttribute("objectID");
+                        if (!string.IsNullOrEmpty(objId) && !byObjectId.ContainsKey(objId))
+                            byObjectId[objId] = el;
+
+                        string cls = el.GetAttribute("class");
+                        if (!string.IsNullOrEmpty(cls))
+                        {
+                            if (cls.StartsWith("com.zerog.ia.installer.actions.", StringComparison.Ordinal))
+                                actions.Add(el);
+                            if (cls.Contains(".installer.rules.", StringComparison.Ordinal))
+                                rules.Add(el);
+                        }
+                    }
+                    if (el.FirstChild != null)
+                    {
+                        if (next != null) pending.Push(next);
+                        current = el.FirstChild;
+                        continue;
                     }
                 }
-                if (el.HasChildNodes)
-                    IndexObjects(el, byObjectId, actions, rules);
+                current = next;
             }
         }
 

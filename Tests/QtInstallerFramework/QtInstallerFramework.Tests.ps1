@@ -959,4 +959,74 @@ function Controller() {
       $Pool.Dispose()
     }
   }
+
+  It 'rejects cyclic RCC directories, signed-int payload overflow, and deep nested RCC while preserving flat maxResourceCount' {
+    InModuleScope QtInstallerFramework { Import-QtInstallerFrameworkManaged }
+    function ConvertTo-Be32([uint32]$V) { $b = [BitConverter]::GetBytes($V); [Array]::Reverse($b); , $b }
+    function ConvertTo-Be16([uint16]$V) { $b = [BitConverter]::GetBytes($V); [Array]::Reverse($b); , $b }
+
+    function New-SingleLeafRcc {
+      param([string]$LeafName, [byte[]]$LeafPayload, [uint32]$OverrideDataLength = [uint32]$LeafPayload.Length)
+      $NameUtf16 = [Text.Encoding]::BigEndianUnicode.GetBytes($LeafName)
+      $NamesBuf = [Collections.Generic.List[byte]]::new()
+      $NamesBuf.AddRange([byte[]](ConvertTo-Be16 ([uint16]$LeafName.Length)))
+      $NamesBuf.AddRange([byte[]](ConvertTo-Be32 0))
+      $NamesBuf.AddRange($NameUtf16)
+
+      # Header (20) + 2 tree nodes (28) + data (4 + payload) + names
+      $TreeOffset = 20
+      $DataOffset = $TreeOffset + 28
+      $NamesOffset = $DataOffset + 4 + $LeafPayload.Length
+      $Buf = [Collections.Generic.List[byte]]::new()
+      $Buf.AddRange([Text.Encoding]::ASCII.GetBytes('qres'))
+      $Buf.AddRange([byte[]](ConvertTo-Be32 1))
+      $Buf.AddRange([byte[]](ConvertTo-Be32 $TreeOffset))
+      $Buf.AddRange([byte[]](ConvertTo-Be32 $DataOffset))
+      $Buf.AddRange([byte[]](ConvertTo-Be32 $NamesOffset))
+      # Node 0: root dir (flags=2, childCount=1, childOffset=1)
+      $Buf.AddRange([byte[]](ConvertTo-Be32 0)); $Buf.AddRange([byte[]](ConvertTo-Be16 2))
+      $Buf.AddRange([byte[]](ConvertTo-Be32 1)); $Buf.AddRange([byte[]](ConvertTo-Be32 1))
+      # Node 1: leaf (nameOffset=0, flags=0, locale=0, blobOffset=0)
+      $Buf.AddRange([byte[]](ConvertTo-Be32 0)); $Buf.AddRange([byte[]](ConvertTo-Be16 0))
+      $Buf.AddRange([byte[]](ConvertTo-Be32 0)); $Buf.AddRange([byte[]](ConvertTo-Be32 0))
+      # Data blob
+      $Buf.AddRange([byte[]](ConvertTo-Be32 $OverrideDataLength))
+      $Buf.AddRange($LeafPayload)
+      # Names
+      $Buf.AddRange($NamesBuf.ToArray())
+      return , $Buf.ToArray()
+    }
+
+    # 1. Flat RCC with exact maxResourceCount = 1 succeeds cleanly.
+    $ValidLeaf = New-SingleLeafRcc -LeafName 'info.xml' -LeafPayload ([Text.Encoding]::UTF8.GetBytes('<Installer><Name>FlatOk</Name></Installer>'))
+    $FlatParsed = [Dumplings.InstallerParsers.QtInstallerFramework.QtIfwRccReader]::ParseRcc($ValidLeaf, 1, 65536)
+    $FlatParsed | Should -HaveCount 1
+    $FlatParsed[0].Path | Should -BeExactly ':/info.xml'
+
+    # 2. Cyclic RCC directory (node 0 -> child 0) fails fast in both ParseRcc and TryWalkRccPooled.
+    $Cyclic = [byte[]]$ValidLeaf.Clone()
+    # Node 0 childOffset is at offset 20 + 10 = 30; set to 0 so root points to itself.
+    [byte[]](ConvertTo-Be32 0) | ForEach-Object -Begin { $k = 30 } -Process { $Cyclic[$k++] = $_ }
+    { [Dumplings.InstallerParsers.QtInstallerFramework.QtIfwRccReader]::ParseRcc($Cyclic, 64, 65536) } | Should -Throw '*Cyclic or duplicate*'
+    $ScanCyclic = [Dumplings.InstallerParsers.QtInstallerFramework.QtIfwMetadataScanner]::ScanXmlBytes($Cyclic, 'cyclic', 64, 65536, 1MB)
+    @($ScanCyclic | Where-Object Source -CEQ ':/info.xml').Count | Should -Be 0
+
+    # 3. Signed-int-wrapping dataLength (0x7FFFFFFF) fails cleanly without attempting a 2 GiB allocation.
+    $OverflowRcc = New-SingleLeafRcc -LeafName 'bad.bin' -LeafPayload ([byte[]](1, 2, 3, 4)) -OverrideDataLength ([uint32]0x7FFFFFFFu)
+    { [Dumplings.InstallerParsers.QtInstallerFramework.QtIfwRccReader]::ParseRcc($OverflowRcc, 64, 65536) } | Should -Throw '*payload is truncated*'
+    $ScanOverflow = [Dumplings.InstallerParsers.QtInstallerFramework.QtIfwMetadataScanner]::ScanXmlBytes($OverflowRcc, 'overflow', 64, 65536, 1MB)
+    $ScanOverflow | Should -HaveCount 0
+
+    # 4. Nested RCC depth: 16 nested wrappers reach the leaf with source ':/leaf.xml'; 17 nested wrappers stop before descending into the 17th RCC.
+    $InnerXml = [Text.Encoding]::UTF8.GetBytes('<Installer><Name>Nested16</Name></Installer>')
+    $Nested16 = New-SingleLeafRcc -LeafName 'leaf.xml' -LeafPayload $InnerXml
+    for ($d = 1; $d -lt 16; $d++) { $Nested16 = New-SingleLeafRcc -LeafName "wrap$d.rcc" -LeafPayload $Nested16 }
+    $Res16 = [Dumplings.InstallerParsers.QtInstallerFramework.QtIfwMetadataScanner]::ScanXmlBytes($Nested16, 'root', 64, 65536, 1MB)
+    @($Res16 | Where-Object Source -CEQ ':/leaf.xml').Count | Should -Be 1
+
+    $Nested17 = New-SingleLeafRcc -LeafName 'wrap16.rcc' -LeafPayload $Nested16
+    $Res17 = [Dumplings.InstallerParsers.QtInstallerFramework.QtIfwMetadataScanner]::ScanXmlBytes($Nested17, 'root', 64, 65536, 1MB)
+    @($Res17 | Where-Object Source -CEQ ':/leaf.xml').Count | Should -Be 0
+    @($Res17 | Where-Object Source -CEQ ':/wrap1.rcc').Count | Should -Be 1
+  }
 }

@@ -1,4 +1,4 @@
-. (Join-Path $PSScriptRoot '..\Support\TestBootstrap.ps1')
+﻿. (Join-Path $PSScriptRoot '..\Support\TestBootstrap.ps1')
 
 BeforeAll {
   $Script:DumplingsTestRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
@@ -955,5 +955,72 @@ Describe 'Squirrel parser' {
     $Info.PayloadArchitectureInfo.RelativePath | Should -Be 'lib/app/TestApp.exe'
     $Info.InstallerSwitches.InstallLocation | Should -Be '--installto "<INSTALLPATH>"'
     $Info.InstallerSwitches.Log | Should -Be '--log "<LOGPATH>"'
+  }
+}
+
+Describe 'Squirrel streaming nupkg scan budget' -Tag Unit {
+  It 'enforces the cumulative scan budget in SquirrelScanner and terminates without fallback in Read-SquirrelNuspecFromNupkgEntry' {
+    InModuleScope Squirrel {
+      Import-SquirrelManagedType
+
+      function New-LocalZipHeaderBytes {
+        param([string]$EntryName, [uint32]$CompSize, [byte[]]$Payload = @())
+        $NameBytes = [Text.Encoding]::UTF8.GetBytes($EntryName)
+        $Buf = [byte[]]::new(30 + $NameBytes.Length + $Payload.Length)
+        [BitConverter]::GetBytes([uint32]0x04034B50u).CopyTo($Buf, 0)
+        [BitConverter]::GetBytes([uint16]20).CopyTo($Buf, 4)
+        [BitConverter]::GetBytes([uint16]0).CopyTo($Buf, 6)
+        [BitConverter]::GetBytes([uint16]0).CopyTo($Buf, 8)
+        [BitConverter]::GetBytes($CompSize).CopyTo($Buf, 18)
+        [BitConverter]::GetBytes($CompSize).CopyTo($Buf, 22)
+        [BitConverter]::GetBytes([uint16]$NameBytes.Length).CopyTo($Buf, 26)
+        [BitConverter]::GetBytes([uint16]0).CopyTo($Buf, 28)
+        $NameBytes.CopyTo($Buf, 30)
+        if ($Payload.Length -gt 0) { $Payload.CopyTo($Buf, 30 + $NameBytes.Length) }
+        return , $Buf
+      }
+
+      # 1. Cumulative managed budget: two entries each < 256 bytes (184 bytes each) cross 256 cumulatively;
+      # exact-budget scan ending at central-directory signature (184 + 4 = 188 bytes) succeeds without exceeding limit.
+      $EntryA = New-LocalZipHeaderBytes -EntryName 'lib/net8/a.bin' -CompSize 140 -Payload ([byte[]]::new(140))
+      $EntryB = New-LocalZipHeaderBytes -EntryName 'lib/net8/b.bin' -CompSize 140 -Payload ([byte[]]::new(140))
+      $CdSig = [byte[]](0x50, 0x4B, 0x01, 0x02)
+      $TwoEntryZip = [byte[]]($EntryA + $EntryB + $CdSig)
+      $Ms1 = [IO.MemoryStream]::new($TwoEntryZip, $false)
+      try {
+        $Res = [Dumplings.Squirrel.SquirrelScanner]::TryReadNuspecFromNupkgStream($Ms1, 2097152, 65536, 256L)
+        $Res.Supported | Should -BeTrue
+        $Res.ExceededStreamLimit | Should -BeTrue
+        $Res.Bytes | Should -BeNullOrEmpty
+      } finally { $Ms1.Dispose() }
+
+      $OneEntryCdZip = [byte[]]($EntryA + $CdSig)
+      $ExactBudget = [long]$OneEntryCdZip.Length # 184 + 4 = 188
+      $MsExact = [IO.MemoryStream]::new($OneEntryCdZip, $false)
+      try {
+        $ExactRes = [Dumplings.Squirrel.SquirrelScanner]::TryReadNuspecFromNupkgStream($MsExact, 2097152, 65536, $ExactBudget)
+        $ExactRes.Supported | Should -BeTrue
+        $ExactRes.ExceededStreamLimit | Should -BeFalse
+        $ExactRes.Bytes | Should -BeNullOrEmpty
+      } finally { $MsExact.Dispose() }
+
+      $MsShort = [IO.MemoryStream]::new($OneEntryCdZip, $false)
+      try {
+        $ShortRes = [Dumplings.Squirrel.SquirrelScanner]::TryReadNuspecFromNupkgStream($MsShort, 2097152, 65536, $ExactBudget - 1L)
+        $ShortRes.Supported | Should -BeTrue
+        $ShortRes.ExceededStreamLimit | Should -BeTrue
+      } finally { $MsShort.Dispose() }
+
+      # 2. Production 1 GiB wrapper test: declared skipped entry > 1 GiB fails fast with zero GiB allocation and no fallback.
+      $HugeHeaderOnly = New-LocalZipHeaderBytes -EntryName 'lib/net8/huge.bin' -CompSize ([uint32](1073741824 + 64))
+      $Script:OpenCount = 0
+      Mock Open-InstallerArchiveEntry {
+        $Script:OpenCount++
+        [IO.MemoryStream]::new($HugeHeaderOnly, $false)
+      }
+      { Read-SquirrelNuspecFromNupkgEntry -Entry ([pscustomobject]@{ FullName = 'app.nupkg' }) } |
+        Should -Throw '*1073741824-byte scan limit*'
+      $Script:OpenCount | Should -Be 1
+    }
   }
 }

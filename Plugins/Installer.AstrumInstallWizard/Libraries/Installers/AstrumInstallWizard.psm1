@@ -1800,18 +1800,27 @@ function Get-AstrumInstallWizardInfo {
           $RemainingAnalysisBytes = $Script:AstrumMaximumAnalysisBytes
           for ($Index = 0; $Index -lt $AnalysisRecords.Count; $Index++) {
             $Record = $AnalysisRecords[$Index]
+            if ($RemainingAnalysisBytes -le 0) { break }
+            if ($Record.ExpectedSize -gt $RemainingAnalysisBytes) { continue }
             $TemporaryPath = Join-Path $TemporaryDirectory ('{0:D3}-{1}' -f $Index, [IO.Path]::GetFileName($Record.Path))
-            $null = Export-AstrumFileRecord -Stream $Context.Stream -Record $Record -DestinationPath $TemporaryPath -MaximumBytes $RemainingAnalysisBytes
+            try {
+              $ExportedFile = Export-AstrumFileRecord -Stream $Context.Stream -Record $Record -DestinationPath $TemporaryPath -MaximumBytes $RemainingAnalysisBytes
+            } catch [InvalidOperationException] {
+              if ($_.Exception.Message -like '*output limit*') { break }
+              throw
+            }
             $MaterializedPaths.Add($TemporaryPath)
-            $RemainingAnalysisBytes -= $Record.ExpectedSize
+            $RemainingAnalysisBytes -= [long]$ExportedFile.Length
           }
-          $ArchitectureResults = [Collections.Generic.List[object]]::new()
-          foreach ($MaterializedPath in $MaterializedPaths) {
-            try { $ArchitectureResults.Add((Get-PEArchitectureInfo -Path $MaterializedPath)) } catch { $Diagnostics.Add((New-InstallerDiagnostic -Id 'Astrum.Payload.ArchitectureUnavailable' -Source 'Astrum InstallWizard' -Message "Payload architecture analysis failed for '$([IO.Path]::GetFileName($MaterializedPath))': $($_.Exception.Message)" -Kind Incomplete -Areas Metadata -AffectedFields Architecture)) }
+          if ($MaterializedPaths.Count) {
+            $ArchitectureResults = [Collections.Generic.List[object]]::new()
+            foreach ($MaterializedPath in $MaterializedPaths) {
+              try { $ArchitectureResults.Add((Get-PEArchitectureInfo -Path $MaterializedPath)) } catch { $Diagnostics.Add((New-InstallerDiagnostic -Id 'Astrum.Payload.ArchitectureUnavailable' -Source 'Astrum InstallWizard' -Message "Payload architecture analysis failed for '$([IO.Path]::GetFileName($MaterializedPath))': $($_.Exception.Message)" -Kind Incomplete -Areas Metadata -AffectedFields Architecture)) }
+            }
+            $PayloadArchitectureInfo = @($ArchitectureResults)
+            $PayloadArchitectures = @($ArchitectureResults.RecommendedWinGetArchitectures | Where-Object { $_ -in 'x86', 'x64', 'arm64' } | Sort-Object -Unique)
+            try { $PayloadDependencyInfo = Get-PEDependencyInfo -Path $MaterializedPaths[0] -RelatedFile @($MaterializedPaths | Select-Object -Skip 1) } catch { $Diagnostics.Add((New-InstallerDiagnostic -Id 'Astrum.Payload.DependenciesUnavailable' -Source 'Astrum InstallWizard' -Message "Payload dependency analysis failed: $($_.Exception.Message)" -Kind Incomplete -Areas Metadata -AffectedFields Dependencies)) }
           }
-          $PayloadArchitectureInfo = @($ArchitectureResults)
-          $PayloadArchitectures = @($ArchitectureResults.RecommendedWinGetArchitectures | Where-Object { $_ -in 'x86', 'x64', 'arm64' } | Sort-Object -Unique)
-          try { $PayloadDependencyInfo = Get-PEDependencyInfo -Path $MaterializedPaths[0] -RelatedFile @($MaterializedPaths | Select-Object -Skip 1) } catch { $Diagnostics.Add((New-InstallerDiagnostic -Id 'Astrum.Payload.DependenciesUnavailable' -Source 'Astrum InstallWizard' -Message "Payload dependency analysis failed: $($_.Exception.Message)" -Kind Incomplete -Areas Metadata -AffectedFields Dependencies)) }
         } finally { Remove-Item -LiteralPath $TemporaryDirectory -Recurse -Force -ErrorAction SilentlyContinue }
       }
 

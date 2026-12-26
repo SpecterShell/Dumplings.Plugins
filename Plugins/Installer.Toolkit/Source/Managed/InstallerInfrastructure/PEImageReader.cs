@@ -777,10 +777,13 @@ namespace Dumplings.InstallerInfrastructure
         private sealed class ResourceDirectoryReader
         {
             private const int MaximumTableEntries = 65535;
+            private const int MaximumDecodedNameChars = 1024 * 1024;
             private readonly Stream stream;
             private readonly long resourceBase;
             private readonly long resourceLength;
+            private readonly Dictionary<uint, string> nameCache = new Dictionary<uint, string>();
             private long remainingEntries;
+            private int remainingNameChars = MaximumDecodedNameChars;
 
             public ResourceDirectoryReader(Stream stream, PeLayoutData layout, int maximumResources)
             {
@@ -845,19 +848,28 @@ namespace Dumplings.InstallerInfrastructure
 
             private string ReadName(uint offset)
             {
+                if (nameCache.TryGetValue(offset, out string cached)) return cached;
                 Span<byte> lengthBytes = stackalloc byte[2];
                 ReadMetadataInto(offset, lengthBytes, "name length");
                 ushort length = BinaryPrimitives.ReadUInt16LittleEndian(lengthBytes);
                 int byteLength = length * 2;
                 long charactersOffset = GetMetadataOffset(offset + 2L, byteLength, "name characters");
                 if (length > 32768) throw new PeResourceLimitException("The PE resource name is too long.");
-                if (byteLength == 0) return string.Empty;
+                if (length > remainingNameChars) throw new PeResourceLimitException("The PE resource directory exceeds the decoded name budget.");
+                remainingNameChars -= length;
+                if (byteLength == 0)
+                {
+                    nameCache[offset] = string.Empty;
+                    return string.Empty;
+                }
                 byte[] rented = byteLength > 256 ? ArrayPool<byte>.Shared.Rent(byteLength) : null;
                 try
                 {
                     Span<byte> charSpan = rented != null ? rented.AsSpan(0, byteLength) : stackalloc byte[byteLength];
                     BinaryIO.ReadExactlyInto(stream, charactersOffset, charSpan, false);
-                    return Encoding.Unicode.GetString(charSpan);
+                    string decoded = Encoding.Unicode.GetString(charSpan);
+                    nameCache[offset] = decoded;
+                    return decoded;
                 }
                 finally
                 {

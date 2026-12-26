@@ -448,8 +448,9 @@ function Read-SquirrelNuspecFromNupkgEntry {
   Import-SquirrelManagedType
   $EntryStream = Open-InstallerArchiveEntry -Entry $Entry
   try {
-    $StreamResult = [Dumplings.Squirrel.SquirrelScanner]::TryReadNuspecFromNupkgStream($EntryStream, 2097152, 65536)
+    $StreamResult = [Dumplings.Squirrel.SquirrelScanner]::TryReadNuspecFromNupkgStream($EntryStream, 2097152, 65536, 1073741824L)
     if ($StreamResult.Supported) {
+      if ($StreamResult.ExceededStreamLimit) { throw 'The nested nupkg stream exceeds the 1073741824-byte scan limit.' }
       if ($StreamResult.ExceededEntryLimit) { throw 'The package archive exceeds the 65536-entry limit.' }
       if ($StreamResult.MultipleNuspecs) { throw 'The package archive contains multiple top-level nuspec files.' }
       if ($null -eq $StreamResult.Bytes) { return $null }

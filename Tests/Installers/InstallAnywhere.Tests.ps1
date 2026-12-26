@@ -168,4 +168,54 @@ Describe 'InstallAnywhere static parser' {
     $Info.Rules.Type | Should -Contain 'PlatformChk'
     $Info.Diagnostics.Message | Should -Contain 'InstallAnywhere chooses the built-in uninstall entry hive at runtime and can fall back from HKLM to HKCU. Validate scope in a VM.'
   }
+
+  It 'iteratively traverses deeply nested XML without stack overflow while preserving order and pruning' {
+    InModuleScope InstallAnywhere { Import-InstallAnywhereXmlAnalyzer }
+    $Depth = 2500
+    $Open = ('<void>' * $Depth)
+    $Close = ('</void>' * $Depth)
+    $XmlText = @"
+<InstallAnywhereProject>
+  <object class="com.zerog.ia.installer.actions.MakeExecutable" objectID="launcher1">
+    <property name="destinationName"><string>DeepApp</string></property>
+    <property name="propertyList">
+      $Open
+        <object class="com.zerog.ia.installer.util.LAXPropertyData">
+          <property name="propertyName"><string>lax.dup</string></property>
+          <property name="propertyValue"><string>first</string></property>
+          <object class="com.zerog.ia.installer.util.LAXPropertyData">
+            <property name="propertyName"><string>lax.pruned</string></property>
+            <property name="propertyValue"><string>should-not-descend</string></property>
+          </object>
+        </object>
+        <object class="com.zerog.ia.installer.util.LAXPropertyData">
+          <property name="propertyName"><string>lax.dup</string></property>
+          <property name="propertyValue"><string>second</string></property>
+        </object>
+      $Close
+    </property>
+  </object>
+  $Open
+    <object class="com.zerog.ia.installer.rules.PlatformChk" objectID="rule1">
+      <property name="installOnPlatformList">
+        $Open
+          <string>^Windows 10$</string>
+          <string>^Windows 11$</string>
+        $Close
+      </property>
+    </object>
+  $Close
+</InstallAnywhereProject>
+"@
+    $Doc = [xml]::new()
+    $Doc.XmlResolver = $null
+    $Doc.LoadXml($XmlText)
+    $Summary = [Dumplings.Installers.InstallAnywhere.InstallAnywhereXmlAnalyzer]::Analyze($Doc)
+
+    $Summary.Launchers | Should -HaveCount 1
+    $Summary.Launchers[0].LaxProperties['lax.dup'] | Should -BeExactly 'second'
+    $Summary.Launchers[0].LaxProperties.Contains('lax.pruned') | Should -BeFalse
+    $Summary.Rules | Should -HaveCount 1
+    @($Summary.Rules[0].Properties['installOnPlatformList']) | Should -BeExactly @('^Windows 10$', '^Windows 11$')
+  }
 }

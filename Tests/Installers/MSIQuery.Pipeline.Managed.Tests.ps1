@@ -116,4 +116,48 @@ Describe 'MSI query plan pipeline commands' {
     } finally { $Stream.Dispose() }
     (Get-FileHash -LiteralPath $Path).Hash | Should -BeExactly $Hash
   }
+
+  It 'allows 62-character and rejects 63-character logical binary stream names in MsiQueryReader projection' {
+    function New-BinaryQueryMsi ([string]$KeyValue) {
+      # Table 'Blob' (4) + '.' (1) + KeyValue + '.' (1) + NULL nullable key part -> 6 + KeyValue.Length chars.
+      $Columns = @(
+        @('Blob', 1, 'KeyA', 0x2D40),
+        @('Blob', 2, 'KeyB', 0x3D40), # nullable string primary key (0x1000 | 0x2000)
+        @('Blob', 3, 'Data', 0x1900)
+      )
+      $Catalog = New-TestMsiTableDataCatalog -Names @('Blob') -ColumnRows $Columns -Width 2 -Strings @('Blob', 'KeyA', 'KeyB', 'Data', $KeyValue)
+      # Column-major table data for 1 row: KeyA (2B), KeyB=NULL (0, 2B), Data=1 (2B)
+      $TableData = [byte[]]::new(6)
+      Set-TestMsiTableDataUInt $TableData 0 $Catalog.Ids[$KeyValue] 2
+      Set-TestMsiTableDataUInt $TableData 2 0 2
+      Set-TestMsiTableDataUInt $TableData 4 1 2
+      (New-TestMsiTableDataCompoundMember -Entries @(
+        @{ Name = 'Root Entry'; Start = 5; Size = 1024 }
+        @{ Name = '_StringPool'; Start = 0; Data = $Catalog.Pool }
+        @{ Name = '_StringData'; Start = 1; Data = $Catalog.StringData }
+        @{ Name = '_Tables'; Start = 4; Data = $Catalog.Tables }
+        @{ Name = '_Columns'; Start = 5; Data = $Catalog.Columns }
+        @{ Name = 'Blob'; Start = 6; Data = $TableData }
+      )).Bytes
+    }
+
+    # Exact 62 chars: 'Blob.' (5) + 56 + '.' (1) + '' (0) = 62 -> passes and preserves trailing empty nullable segment.
+    $OkBytes = New-BinaryQueryMsi ('Q' * 56)
+    $OkStream = [IO.MemoryStream]::new($OkBytes, $false)
+    try {
+      $Res = (New-MsiTableQuery -Table Blob | Select-MsiColumn Data).Read($OkStream)
+      $Res.Status | Should -BeExactly 'Complete' -Because $Res.Diagnostic
+      $Res.Tables[0].GetValue(0, 'Data').StreamName | Should -BeExactly ('Blob.' + ('Q' * 56) + '.')
+    } finally { $OkStream.Dispose() }
+
+    # 63 chars: 'Blob.' (5) + 57 + '.' (1) = 63 -> rejected as Malformed.
+    $BadBytes = New-BinaryQueryMsi ('Q' * 57)
+    $BadStream = [IO.MemoryStream]::new($BadBytes, $false)
+    try {
+      $BadRes = (New-MsiTableQuery -Table Blob | Select-MsiColumn Data).Read($BadStream)
+      $BadRes.Status | Should -BeExactly 'Incomplete'
+      $BadRes.Reason | Should -BeExactly 'Malformed'
+      $BadRes.Diagnostic | Should -BeLike '*62-character logical limit*'
+    } finally { $BadStream.Dispose() }
+  }
 }

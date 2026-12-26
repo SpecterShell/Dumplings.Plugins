@@ -1138,6 +1138,22 @@ function ConvertTo-AKInstallerMsiSwitchSet {
   return $InstallerSwitches
 }
 
+function ConvertFrom-AKInstallerMsiFileCount {
+  param ([AllowNull()]$Value)
+
+  if ($null -eq $Value) { return 0 }
+  $Text = ([string]$Value).Trim()
+  if ([string]::IsNullOrEmpty($Text)) { return 0 }
+  [long]$Parsed = 0
+  if (-not [long]::TryParse($Text, [Globalization.NumberStyles]::Integer, [Globalization.CultureInfo]::InvariantCulture, [ref]$Parsed)) {
+    throw "AKInstallerMSI Config.ini declares a non-integer FileCount '$Text'."
+  }
+  if ($Parsed -lt 0 -or $Parsed -gt $Script:AKInstallerMaximumEntries) {
+    throw "AKInstallerMSI Config.ini declares a FileCount ($Parsed) exceeding the configured entry limit ($($Script:AKInstallerMaximumEntries))."
+  }
+  return [int]$Parsed
+}
+
 function Get-AKInstallerMsiBootstrapperInfo {
   param ([Parameter(Mandatory)]$Context)
 
@@ -1154,7 +1170,7 @@ function Get-AKInstallerMsiBootstrapperInfo {
   $ExternalPayloads = [Collections.Generic.List[object]]::new()
   $TemporaryDirectory = New-TempFolder
   try {
-    $FileCount = 0; [void][int]::TryParse([string]$Main['FileCount'], [ref]$FileCount)
+    $FileCount = ConvertFrom-AKInstallerMsiFileCount -Value $Main['FileCount']
     for ($Index = 1; $Index -le $FileCount; $Index++) {
       $Section = $Config["File$Index"]
       if (-not $Section) { continue }
@@ -1517,7 +1533,7 @@ function Expand-AKInstaller {
           $ConfigEntry = $Context.Entries | Where-Object Key -CEQ 'Config.ini_' | Select-Object -First 1
           $Config = ConvertFrom-Ini -Content (Read-AKInstallerArchiveEntryText -Context $Context -Entry $ConfigEntry -MaximumBytes 4194304 -Encoding ([Text.Encoding]::Default)) -DuplicateKeyAction Last -IgnoreComments
           $Catalog = @()
-          $Count = 0; [void][int]::TryParse([string]$Config.Main.FileCount, [ref]$Count)
+          $Count = ConvertFrom-AKInstallerMsiFileCount -Value $Config.Main.FileCount
           for ($Index = 1; $Index -le $Count; $Index++) {
             $LogicalName = [string]$Config["File$Index"].Path
             $Entry = $Context.Entries | Where-Object { $_.Key -ceq "File${Index}${LogicalName}_" -or $_.Key -ceq "File${Index}$([IO.Path]::GetFileName($LogicalName))_" } | Select-Object -First 1

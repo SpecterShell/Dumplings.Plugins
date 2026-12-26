@@ -198,6 +198,11 @@ namespace Dumplings.Installers.AKInstaller
                     stream.Dispose();
                     return null;
                 }
+                if (cdSize == 0 || cdSize > MaxCentralDirectoryBytes || (long)entryCount * 46L > cdSize)
+                {
+                    stream.Dispose();
+                    return null;
+                }
 
                 long baseOffset = (cdAbsStart - offset) - cdOffset;
                 if (baseOffset < 0)
@@ -313,6 +318,11 @@ namespace Dumplings.Installers.AKInstaller
                     return null;
                 }
 
+                if (cdSize > MaxCentralDirectoryBytes)
+                    throw new InvalidDataException("The AKInstallerMSI historical central directory exceeds the supported size limit.");
+                if ((long)entryCount * 46L > cdSize)
+                    throw new InvalidDataException("The AKInstallerMSI historical central-directory record is truncated.");
+
                 AKZipEntry[] entries = ParseCentralDirectory(
                     stream,
                     cdAbsStart,
@@ -330,6 +340,8 @@ namespace Dumplings.Installers.AKInstaller
                 throw;
             }
         }
+
+        private const uint MaxCentralDirectoryBytes = 16u * 1024u * 1024u;
 
         private static AKZipEntry[] ParseCentralDirectory(
             FileStream stream,

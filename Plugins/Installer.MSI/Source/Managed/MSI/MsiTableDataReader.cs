@@ -342,8 +342,20 @@ namespace Dumplings.WindowsInstaller.Partial
             finally { ArrayPool<byte>.Shared.Return(rented); }
         }
 
+        internal const int MaxLogicalBinaryStreamNameLength = 62;
+
+        internal static void AppendBoundedBinaryStreamSegment(StringBuilder name, string segment)
+        {
+            string part = segment ?? string.Empty;
+            if (part.Length > MaxLogicalBinaryStreamNameLength - 1 - name.Length)
+                throw Malformed("An MSI binary stream name exceeds the 62-character logical limit.");
+            name.Append('.').Append(part);
+        }
+
         internal static string BinaryStreamName(string table, MsiCatalogColumn[] columns, object[] row)
         {
+            if (string.IsNullOrEmpty(table) || table.Length > MaxLogicalBinaryStreamNameLength)
+                throw Malformed("An MSI binary stream name exceeds the 62-character logical limit.");
             var name = new StringBuilder(table);
             bool key = false;
             for (int k = 0; k < columns.Length; k++)
@@ -353,7 +365,7 @@ namespace Dumplings.WindowsInstaller.Partial
                         throw Malformed("An MSI binary stream has an invalid row key.");
                     // Native Windows Installer retains an empty segment for a nullable
                     // key part: (NULL, 1) in Blob addresses the stream Blob..1.
-                    name.Append('.').Append(Convert.ToString(row[k], CultureInfo.InvariantCulture));
+                    AppendBoundedBinaryStreamSegment(name, Convert.ToString(row[k], CultureInfo.InvariantCulture));
                     key = true;
                 }
             if (!key) throw Malformed("An MSI binary stream has no row key.");

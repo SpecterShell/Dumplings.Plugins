@@ -333,4 +333,51 @@ Describe 'Managed MST row evidence and MSP metadata' {
       $Stream.CanRead | Should -BeTrue
     } finally { $Stream.Dispose() }
   }
+
+  It 'allows 62-character logical binary stream names and rejects 63-character names in MST rows' {
+    function New-BinaryKeyTransform ([string]$KeyValue) {
+      # Table 'Blob' (4 chars) + '.' (1) + KeyValue -> 5 + KeyValue.Length total logical chars.
+      $Columns = @(@('Blob', 1, 'Name', 0x2D40), @('Blob', 2, 'Data', 0x1900))
+      $Catalog = New-TestMsiTableDataCatalog -Names @('Blob') -ColumnRows $Columns -Width 2 -Strings @('Blob', 'Name', 'Data', $KeyValue)
+      $Base = New-TestMsiTableDataCompoundMember -Entries @(
+        @{ Name = 'Root Entry'; Start = 5; Size = 1024 }
+        @{ Name = '_StringPool'; Start = 0; Data = $Catalog.Pool }
+        @{ Name = '_StringData'; Start = 1; Data = $Catalog.StringData }
+        @{ Name = '_Tables'; Start = 4; Data = $Catalog.Tables }
+        @{ Name = '_Columns'; Start = 5; Data = $Catalog.Columns }
+      )
+      $Rows = [byte[]]::new(6)
+      Set-TestMsiTableDataUInt $Rows 0 0x0201 2
+      Set-TestMsiTableDataUInt $Rows 2 $Catalog.Ids[$KeyValue] 2
+      Set-TestMsiTableDataUInt $Rows 4 1 2
+      $Mst = New-TestMsiTableDataCompoundMember -Entries @(
+        @{ Name = 'Root Entry'; Start = 5; Size = 1024 }
+        @{ Name = '_StringPool'; Start = 0; Data = $Catalog.Pool }
+        @{ Name = '_StringData'; Start = 1; Data = $Catalog.StringData }
+        @{ Name = 'Blob'; Start = 4; Data = $Rows }
+      )
+      $MstClsid = [guid]'000c1082-0000-0000-c000-000000000046'
+      [Array]::Copy($MstClsid.ToByteArray(), 0, $Mst.Bytes, $Mst.RootClsidOffset, 16)
+      @{ Schema = (Get-TestTransformSchema $Base.Bytes); Mst = $Mst.Bytes }
+    }
+
+    # Exact 62 chars ('Blob.' = 5 + 57 = 62) succeeds.
+    $Ok = New-BinaryKeyTransform ('K' * 57)
+    $OkStream = [IO.MemoryStream]::new($Ok.Mst, $false)
+    try {
+      $OkRes = Get-MsiTransformData -Stream $OkStream -BaseSchema $Ok.Schema
+      $OkRes.Status | Should -BeExactly 'Complete' -Because $OkRes.Diagnostic
+      $OkRes.Tables[0].Rows[0].Values[1].StreamName | Should -BeExactly ('Blob.' + ('K' * 57))
+    } finally { $OkStream.Dispose() }
+
+    # 63 chars ('Blob.' = 5 + 58 = 63) is rejected as Malformed before retaining an oversized stream name.
+    $TooLong = New-BinaryKeyTransform ('K' * 58)
+    $BadStream = [IO.MemoryStream]::new($TooLong.Mst, $false)
+    try {
+      $BadRes = Get-MsiTransformData -Stream $BadStream -BaseSchema $TooLong.Schema
+      $BadRes.Status | Should -BeExactly 'Incomplete'
+      $BadRes.Reason | Should -BeExactly 'Malformed'
+      $BadRes.Diagnostic | Should -BeLike '*62-character logical limit*'
+    } finally { $BadStream.Dispose() }
+  }
 }

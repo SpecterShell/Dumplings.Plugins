@@ -302,6 +302,8 @@ namespace Dumplings.WindowsInstaller.Partial
             ReadOnlySpan<byte> bytes, MsiCatalogTable schema, MsiStringPool pool,
             int[] widths, int[] starts, int row, Func<int, string> decodeString)
         {
+            if (string.IsNullOrEmpty(schema.Name) || schema.Name.Length > MsiTableCatalogReader.MaxLogicalBinaryStreamNameLength)
+                throw Malformed("An MSI binary stream name exceeds the 62-character logical limit.");
             var name = new StringBuilder(schema.Name);
             bool key = false;
             for (int k = 0; k < schema.Columns.Length; k++)
@@ -312,7 +314,7 @@ namespace Dumplings.WindowsInstaller.Partial
                 object val = ReadCell(bytes, pool, kind, starts[k], widths[k], row, decodeString);
                 if (val == null && (schema.Columns[k].RawType & 0x1000) == 0)
                     throw Malformed("An MSI binary stream has an invalid row key.");
-                name.Append('.').Append(Convert.ToString(val, CultureInfo.InvariantCulture));
+                MsiTableCatalogReader.AppendBoundedBinaryStreamSegment(name, Convert.ToString(val, CultureInfo.InvariantCulture));
                 key = true;
             }
             if (!key) throw Malformed("An MSI binary stream has no row key.");

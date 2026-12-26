@@ -336,7 +336,9 @@ namespace Dumplings.InstallerParsers.QtInstallerFramework
                 throw new InvalidDataException("The Qt RCC section offsets are invalid");
             }
 
+            long maxTreeNodes = (bytes.Length - treeOffset) / NodeSize;
             var resources = new List<QtIfwRccEntry>();
+            var visited = new HashSet<int> { 0 };
             var queue = new Queue<(int Index, string Path)>();
             queue.Enqueue((0, ":"));
 
@@ -364,9 +366,22 @@ namespace Dumplings.InstallerParsers.QtInstallerFramework
                     {
                         throw new InvalidDataException($"Invalid Qt RCC child count: {childCount}");
                     }
+                    if (childOffset < 0 || (long)childOffset + childCount > maxTreeNodes)
+                    {
+                        throw new InvalidDataException("The Qt RCC child range exceeds the node table");
+                    }
                     for (int i = 0; i < childCount; i++)
                     {
-                        queue.Enqueue((childOffset + i, path));
+                        int childIndex = childOffset + i;
+                        if (!visited.Add(childIndex))
+                        {
+                            throw new InvalidDataException($"Cyclic or duplicate Qt RCC node index: {childIndex}");
+                        }
+                        if (visited.Count - 1 > maxResourceCount)
+                        {
+                            throw new InvalidDataException($"Qt RCC node count exceeds the limit: {maxResourceCount}");
+                        }
+                        queue.Enqueue((childIndex, path));
                     }
                 }
                 else
@@ -379,7 +394,7 @@ namespace Dumplings.InstallerParsers.QtInstallerFramework
                     int blobOffset = (int)blobOffsetLong;
                     int dataLength = (int)BinaryPrimitives.ReadUInt32BigEndian(bytes.Slice(blobOffset, 4));
                     int payloadOffset = blobOffset + 4;
-                    if (dataLength < 0 || payloadOffset + dataLength > bytes.Length)
+                    if (dataLength < 0 || dataLength > bytes.Length - payloadOffset)
                     {
                         throw new InvalidDataException("The Qt RCC payload is truncated");
                     }
@@ -424,7 +439,9 @@ namespace Dumplings.InstallerParsers.QtInstallerFramework
                 return false;
             }
 
+            long maxTreeNodes = (bytes.Length - treeOffset) / NodeSize;
             var leaves = new List<(string Path, int PayloadOffset, int DataLength, bool Compressed)>();
+            var visited = new HashSet<int> { 0 };
             var queue = new Queue<(int Index, string Path)>();
             queue.Enqueue((0, ":"));
 
@@ -448,9 +465,12 @@ namespace Dumplings.InstallerParsers.QtInstallerFramework
                         int childCount = (int)BinaryPrimitives.ReadUInt32BigEndian(bytes.Slice(nodeOffset + 6, 4));
                         int childOffset = (int)BinaryPrimitives.ReadUInt32BigEndian(bytes.Slice(nodeOffset + 10, 4));
                         if (childCount < 0 || childCount > maxResourceCount) return false;
+                        if (childOffset < 0 || (long)childOffset + childCount > maxTreeNodes) return false;
                         for (int i = 0; i < childCount; i++)
                         {
-                            queue.Enqueue((childOffset + i, path));
+                            int childIndex = childOffset + i;
+                            if (!visited.Add(childIndex) || visited.Count - 1 > maxResourceCount) return false;
+                            queue.Enqueue((childIndex, path));
                         }
                     }
                     else
@@ -460,7 +480,7 @@ namespace Dumplings.InstallerParsers.QtInstallerFramework
                         int blobOffset = (int)blobOffsetLong;
                         int dataLength = (int)BinaryPrimitives.ReadUInt32BigEndian(bytes.Slice(blobOffset, 4));
                         int payloadOffset = blobOffset + 4;
-                        if (dataLength < 0 || payloadOffset + dataLength > bytes.Length) return false;
+                        if (dataLength < 0 || dataLength > bytes.Length - payloadOffset) return false;
                         leaves.Add((path, payloadOffset, dataLength, (flags & FlagCompressed) != 0));
                     }
                 }
@@ -665,6 +685,8 @@ namespace Dumplings.InstallerParsers.QtInstallerFramework
             }
         }
 
+        private const int MaxRccNestingDepth = 16;
+
         private static void ScanBufferCombined(
             ReadOnlySpan<byte> bytes,
             string source,
@@ -675,7 +697,8 @@ namespace Dumplings.InstallerParsers.QtInstallerFramework
             int maxXmlScanBytes,
             int maxTextEvidenceBytes,
             List<QtIfwXmlMatch> xmlOutput,
-            List<QtIfwTextEvidence> textOutput)
+            List<QtIfwTextEvidence> textOutput,
+            int rccDepth = 0)
         {
             bool allowXml = collectXml && bytes.Length <= maxXmlScanBytes;
             bool allowText = collectText && bytes.Length <= maxTextEvidenceBytes;
@@ -683,7 +706,7 @@ namespace Dumplings.InstallerParsers.QtInstallerFramework
 
             int rccLeafCount = 0;
             bool parsedRcc = false;
-            if (QtIfwRccReader.HasRccMagic(bytes))
+            if (rccDepth < MaxRccNestingDepth && QtIfwRccReader.HasRccMagic(bytes))
             {
                 int xmlMark = xmlOutput.Count;
                 int textMark = textOutput.Count;
@@ -703,7 +726,8 @@ namespace Dumplings.InstallerParsers.QtInstallerFramework
                             maxXmlScanBytes,
                             maxTextEvidenceBytes,
                             xmlOutput,
-                            textOutput);
+                            textOutput,
+                            rccDepth + 1);
                     },
                     out rccLeafCount);
                 if (!parsedRcc)

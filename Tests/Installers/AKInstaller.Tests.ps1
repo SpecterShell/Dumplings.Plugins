@@ -670,3 +670,58 @@ Describe 'AKInstaller extraction and analysis integration' {
     }
   }
 }
+
+Describe 'AKInstaller central directory and FileCount bounds' {
+  It 'rejects oversized historical AKI central directory after signature check and bounds Config.ini FileCount' {
+    InModuleScope AKInstaller {
+      Import-AKInstallerManagedHelper
+
+      # 1. FileCount validation helper: missing/blank -> 0; valid -> int; cap breach, Int32 overflow, negative, non-int -> throw.
+      ConvertFrom-AKInstallerMsiFileCount -Value $null | Should -Be 0
+      ConvertFrom-AKInstallerMsiFileCount -Value '' | Should -Be 0
+      ConvertFrom-AKInstallerMsiFileCount -Value '42' | Should -Be 42
+      { ConvertFrom-AKInstallerMsiFileCount -Value '999999999' } | Should -Throw '*exceeding the configured entry limit*'
+      { ConvertFrom-AKInstallerMsiFileCount -Value '999999999999' } | Should -Throw '*exceeding the configured entry limit*'
+      { ConvertFrom-AKInstallerMsiFileCount -Value '-1' } | Should -Throw '*exceeding the configured entry limit*'
+      { ConvertFrom-AKInstallerMsiFileCount -Value 'abc' } | Should -Throw '*non-integer FileCount*'
+
+      # 1b. Production callers (Get-AKInstallerMsiBootstrapperInfo and Expand-AKInstaller) reject smallest over-limit FileCount.
+      $OverLimit = $Script:AKInstallerMaximumEntries + 1
+      $DummyExe = Join-Path $TestDrive 'ak-overlimit.exe'
+      [IO.File]::WriteAllBytes($DummyExe, [byte[]](0x4D, 0x5A))
+      $FakeCtx = [pscustomobject]@{
+        File    = Get-Item -LiteralPath $DummyExe -Force
+        Route   = 'AKInstallerMSI/Wrapper'
+        Entries = @([pscustomobject]@{ Key = 'Config.ini_' })
+      }
+      Mock Get-PEArchitectureInfo { [pscustomobject]@{ NativeArchitecture = 'x86' } }
+      Mock Read-AKInstallerArchiveEntryText { "[Main]`r`nFileCount=$OverLimit`r`n" }
+      Mock Get-AKInstallerArchiveContext { $FakeCtx }
+      Mock Close-AKInstallerContext { }
+
+      { Get-AKInstallerMsiBootstrapperInfo -Context $FakeCtx } | Should -Throw '*exceeding the configured entry limit*'
+      { Expand-AKInstaller -Path $DummyExe -DestinationPath (Join-Path $TestDrive 'ak-out') } | Should -Throw '*exceeding the configured entry limit*'
+
+      # 2. Historical AKI central directory > 16 MiB must pass LegacyAkiCentralSignature (0x02494B41 = 'AKI\x02') and fail before renting.
+      $CdSize = [uint32](16 * 1024 * 1024 + 64)
+      $AkiFile = Join-Path $TestDrive 'oversized-cd.aki'
+      $Fs = [IO.File]::Open($AkiFile, 'Create', 'Write', 'None')
+      try {
+        $Fs.SetLength([long]$CdSize + 22L)
+        $Fs.Position = 0
+        $Fs.Write([byte[]](0x41, 0x4B, 0x49, 0x02), 0, 4)
+        $Eocd = [byte[]]::new(22)
+        [BitConverter]::GetBytes([uint32]0x06054B50u).CopyTo($Eocd, 0)
+        [BitConverter]::GetBytes([uint16]1).CopyTo($Eocd, 8)
+        [BitConverter]::GetBytes([uint16]1).CopyTo($Eocd, 10)
+        [BitConverter]::GetBytes($CdSize).CopyTo($Eocd, 12)
+        [BitConverter]::GetBytes([uint32]0).CopyTo($Eocd, 16)
+        $Fs.Position = [long]$CdSize
+        $Fs.Write($Eocd, 0, 22)
+      } finally { $Fs.Dispose() }
+
+      { [Dumplings.Installers.AKInstaller.AKZipArchive]::OpenLegacyAki($AkiFile, [long]$CdSize + 22L, $null, 65536, 64MB) } |
+        Should -Throw '*central directory exceeds the supported size limit*'
+    }
+  }
+}

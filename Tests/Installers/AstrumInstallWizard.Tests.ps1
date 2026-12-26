@@ -581,3 +581,89 @@ Describe 'Astrum installer analyzer and WinGet projection' {
     $WinGet.SuggestedManifestFields.PSObject.Properties.Name | Should -Not -Contain 'InstallerSuccessCodes'
   }
 }
+
+Describe 'Astrum concatenated gzip analysis byte accounting' {
+  It 'charges actual written bytes across consecutive payloads and preserves earlier materialized results on limit hit' {
+    InModuleScope AstrumInstallWizard {
+      Import-AstrumCodec
+
+      function New-GzipBytes([byte[]]$Raw) {
+        $Ms = [IO.MemoryStream]::new()
+        try {
+          $Gz = [IO.Compression.GZipStream]::new($Ms, [IO.Compression.CompressionLevel]::SmallestSize, $true)
+          try { $Gz.Write($Raw, 0, $Raw.Length) } finally { $Gz.Dispose() }
+          return , $Ms.ToArray()
+        } finally { $Ms.Dispose() }
+      }
+
+      # Member 1: 1500 zero bytes; Member 2: 16 bytes -> concatenated gzip ISIZE trailer reports 16, actual decoded = 1516 bytes.
+      $ConcatGz = [byte[]]((New-GzipBytes ([byte[]]::new(1500))) + (New-GzipBytes ([byte[]]::new(16))))
+      $SecondPayload = [byte[]]::new(200)
+      $Mem = [IO.MemoryStream]::new([byte[]]($ConcatGz + $SecondPayload), $false)
+      $DummyPath = Join-Path $TestDrive 'synthetic-astrum.exe'
+      [IO.File]::WriteAllBytes($DummyPath, [byte[]](0x4D, 0x5A, 0x00, 0x00))
+      $SavedMax = $Script:AstrumMaximumAnalysisBytes
+      try {
+        # Budget = 1600 bytes: first concatenated gzip writes 1516 actual bytes (leaving 84 bytes < 200),
+        # so the second record must be skipped instead of reusing 1600 - 16 = 1584 bytes.
+        $Script:AstrumMaximumAnalysisBytes = 1600L
+        $FakeContext = [pscustomobject]@{
+          File              = Get-Item -LiteralPath $DummyPath -Force
+          Stream            = $Mem
+          Trailer           = [pscustomobject]@{
+            FormatId = 'Modern2'; FormatGeneration = '2.x'
+            Profile  = [pscustomobject]@{ InstallerSuccessCodes = @(0) }
+          }
+          Footer            = [pscustomobject]@{}
+          Configuration     = [pscustomobject]@{
+            ApplicationName = 'ConcatGzipApp'; ApplicationVersion = '1.0.0'; CompanyName = 'Contoso'
+            InstallPath = '$PROGRAMFILES\ConcatGzipApp'; X64ComplianceMode = $false; RequireAdmin = $false
+            UserInformationBlocksSilent = $false; ProhibitSilentInstallation = $false; SilentRoute = 'Documented2'
+            SilentInstallationDefault = $false; NoUninstallation = $false; ConfigurationProfile = 'Modern2'
+            ConfigurationProfileObservedVersionRange = '2.29'; RuntimeFormat = 'Modern2'; UserInformationEvidence = $null
+            InteractiveOperations = @(); TextOperations = @(); FileOperations = @(); PostInteractiveRecords = @()
+            Variables = @(); Shortcuts = @(); IniOperations = @(); Requirements = $null
+          }
+          Files             = @(
+            [pscustomobject]@{ Index = 0; Path = 'app1.exe'; DataOffset = 0L; CompressedSize = [long]$ConcatGz.Length; ExpectedSize = 16L; Compression = 'GZip'; IsConditional = $false; IsResourceFile = $false }
+            [pscustomobject]@{ Index = 1; Path = 'app2.exe'; DataOffset = [long]$ConcatGz.Length; CompressedSize = [long]$SecondPayload.Length; ExpectedSize = [long]$SecondPayload.Length; Compression = 'Stored'; IsConditional = $false; IsResourceFile = $false }
+          )
+          InstallationItems = @()
+        }
+        $FakeContainer = [pscustomobject]@{ Context = $FakeContext; ContainerRoute = 'Direct'; AnalysisPath = $DummyPath; TinyWrapper = $null; SpannedMedia = $null; OwnedResource = $null }
+        $Script:PeCalls = [Collections.Generic.List[string]]::new()
+        $Script:DummyOuterPath = $DummyPath
+        Mock Open-AstrumInstallWizardContainer { $FakeContainer }
+        Mock Close-AstrumInstallWizardContainer { }
+        Mock Get-PERequestedExecutionLevel { 'asInvoker' }
+        Mock Get-PEArchitectureInfo {
+          param($Path)
+          if ($Path -ne $Script:DummyOuterPath) { $Script:PeCalls.Add([IO.Path]::GetFileName($Path)) }
+          [pscustomobject]@{ NativeArchitecture = 'x86'; RecommendedWinGetArchitectures = @('x64') }
+        }
+        Mock Get-PEDependencyInfo { $null }
+        Mock ConvertTo-AstrumManifestPath { '%ProgramFiles%\ConcatGzipApp' }
+        Mock ConvertTo-AstrumRegistryWrites { @() }
+        Mock Get-AstrumArpEntries { @() }
+        Mock Test-AstrumCompiledDialog { $false }
+        Mock Get-AstrumRuntimeCommandLineEvidence { [pscustomobject]@{ SupportsSilent = $false; Switches = @{} } }
+        Mock Get-InstallerRegistryAssociationInfo { [pscustomobject]@{ Protocols = @(); FileExtensions = @(); ProtocolAssociations = @(); FileExtensionAssociations = @(); Diagnostics = @() } }
+
+        $Info = Get-AstrumInstallWizardInfo -Path $DummyPath
+        $Script:PeCalls | Should -BeExactly @('000-app1.exe')
+        $Info.PayloadArchitectures | Should -Be @('x64')
+
+        # Second check: budget = 1000 bytes -> first record's actual decode (1516) hits limit mid-decode;
+        # optional analysis stops cleanly without throwing out of Get-AstrumInstallWizardInfo.
+        $Script:AstrumMaximumAnalysisBytes = 1000L
+        $Script:PeCalls.Clear()
+        $Info2 = Get-AstrumInstallWizardInfo -Path $DummyPath
+        $Script:PeCalls | Should -HaveCount 0
+        $Info2.DisplayName | Should -BeExactly 'ConcatGzipApp'
+      } finally {
+        $Script:AstrumMaximumAnalysisBytes = $SavedMax
+        $Mem.Dispose()
+      }
+    }
+  }
+}
