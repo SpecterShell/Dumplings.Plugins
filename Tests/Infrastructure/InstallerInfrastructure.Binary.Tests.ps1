@@ -345,4 +345,40 @@ Describe 'Hardware-accelerated SIMD and CRC-32 parity' {
       { Read-InstallerXmlDocument -Stream $BigStream -MaximumBytes 64 } | Should -Throw '*size limit*'
     } finally { $BigStream.Dispose() }
   }
+
+  It 'locates multiple patterns in a single pass across chunk boundaries and restores stream position via Find-FirstBinaryPattern' {
+    Import-InstallerInfrastructure
+    $Raw = [byte[]]::new(10000)
+    for ($i = 0; $i -lt $Raw.Length; $i++) { $Raw[$i] = [byte](($i % 199) + 1) }
+    $P1 = [Text.Encoding]::ASCII.GetBytes('!IN' + [char]0)
+    $P2 = [Text.Encoding]::ASCII.GetBytes('!INS')
+    $P3 = [Text.Encoding]::ASCII.GetBytes('CROSS_CHUNK_MARKER')
+    $Missing = [Text.Encoding]::ASCII.GetBytes('NOT_PRESENT_ANYWHERE')
+    [Array]::Copy($P1, 0, $Raw, 500, $P1.Length)
+    [Array]::Copy($P2, 0, $Raw, 4094, $P2.Length)
+    [Array]::Copy($P3, 0, $Raw, 8185, $P3.Length)
+
+    $PrevChunk = [Dumplings.InstallerInfrastructure.PatternSearch]::DefaultChunkSize
+    $Stream = [IO.MemoryStream]::new($Raw, $false)
+    $Stream.Position = 13
+    try {
+      [Dumplings.InstallerInfrastructure.PatternSearch]::DefaultChunkSize = 4096
+      $Hits = Find-FirstBinaryPattern -Stream $Stream -Pattern ([byte[][]]@($P1, $P2, $P3, $Missing))
+      $Hits.Length | Should -Be 4
+      $Hits[0] | Should -Be 500
+      $Hits[1] | Should -Be 4094
+      $Hits[2] | Should -Be 8185
+      $Hits[3] | Should -Be -1
+      $Stream.Position | Should -Be 13
+
+      $Bounded = Find-FirstBinaryPattern -Stream $Stream -Pattern ([byte[][]]@($P1, $P2, $P3)) -StartOffset 1000 -Length 3500
+      $Bounded[0] | Should -Be -1
+      $Bounded[1] | Should -Be 4094
+      $Bounded[2] | Should -Be -1
+      $Stream.Position | Should -Be 13
+    } finally {
+      [Dumplings.InstallerInfrastructure.PatternSearch]::DefaultChunkSize = $PrevChunk
+      $Stream.Dispose()
+    }
+  }
 }

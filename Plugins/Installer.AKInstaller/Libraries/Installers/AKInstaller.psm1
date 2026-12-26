@@ -1471,20 +1471,62 @@ function Test-AKInstaller {
     Test whether a PE contains a structurally valid AKInstaller route.
   .PARAMETER Path
     Candidate installer path.
+  .PARAMETER Stream
+    Optional caller-owned readable, seekable stream to reuse for the single-pass marker prefilter.
+  .PARAMETER Layout
+    Optional pre-parsed PE layout to avoid re-reading PE headers.
   #>
   [OutputType([bool])]
-  param ([Parameter(Position = 0, ValueFromPipeline, Mandatory)][string]$Path)
+  param (
+    [Parameter(Position = 0, ValueFromPipeline, Mandatory)][string]$Path,
+    [IO.Stream]$Stream,
+    [psobject]$Layout
+  )
   process {
     $Context = $null
+    $OwnedStream = $null
     try {
       $ResolvedPath = Resolve-InstallerFileSystemPath -Path $Path -PathType Leaf
-      $Context = Get-AKInstallerArchiveContext -Path $ResolvedPath
-      if ($Context) { return $true }
-      return $null -ne (Get-AKInstallerDirectMsiContext -Path $ResolvedPath)
+      $ProbeStream = if ($null -ne $Stream) {
+        $Stream
+      } else {
+        $OwnedStream = [IO.File]::Open($ResolvedPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+        $OwnedStream
+      }
+      $EffectiveLayout = if ($null -ne $Layout) { $Layout } else { Get-PELayout -Stream $ProbeStream -ErrorAction SilentlyContinue }
+      if (-not $EffectiveLayout) { return $false }
+
+      # Single-pass SIMD prefilter over all four AKInstaller route markers so
+      # non-AKInstaller PEs avoid four separate full-file scans. Commas keep
+      # each byte[] intact inside byte[][] instead of flattening individual bytes.
+      $Markers = [byte[][]]@(
+        $Script:AKInstallerNativeMarker,
+        $Script:AKInstallerLegacyNativeMarker,
+        $Script:AKInstallerMsiMarker,
+        $Script:AKInstallerCfbMarker
+      )
+      $Hits = Find-FirstBinaryPattern -Stream $ProbeStream -Pattern $Markers
+      $HasFooterMarker = ($Hits[0] -ge 0) -or ($Hits[1] -ge 0) -or ($Hits[2] -ge 0)
+      $HasCfbMarker = ($Hits[3] -ge 0)
+      if (-not $HasFooterMarker -and -not $HasCfbMarker) { return $false }
+
+      if ($HasFooterMarker) {
+        try {
+          $Context = Get-AKInstallerArchiveContext -Path $ResolvedPath
+          if ($Context) { return $true }
+        } catch {
+          if (-not $HasCfbMarker) { return $false }
+        }
+      }
+      if ($HasCfbMarker) {
+        return $null -ne (Get-AKInstallerDirectMsiContext -Path $ResolvedPath)
+      }
+      return $false
     } catch {
       return $false
     } finally {
       Close-AKInstallerContext -Context $Context
+      if ($OwnedStream) { $OwnedStream.Dispose() }
     }
   }
 }

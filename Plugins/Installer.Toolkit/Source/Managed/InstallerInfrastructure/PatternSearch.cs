@@ -149,22 +149,6 @@ namespace Dumplings.InstallerInfrastructure
             int chunkSize = (int)Math.Min(defaultChunkSize, boundedLength);
             byte[] buffer = ArrayPool<byte>.Shared.Rent(chunkSize + maxPatternLength - 1);
 
-            // When scanning for multiple patterns whose first bytes avoid 0x00/0xFF, use .NET 8
-            // SearchValues<byte> to scan each chunk once instead of N separate full-chunk passes.
-            SearchValues<byte> firstByteFilter = null;
-            if (patterns.Length >= 2)
-            {
-                byte[] firstBytes = new byte[patterns.Length];
-                bool usable = true;
-                for (int i = 0; i < patterns.Length; i++)
-                {
-                    byte b = patterns[i][0];
-                    if (b == 0 || b == 0xFF) { usable = false; break; }
-                    firstBytes[i] = b;
-                }
-                if (usable) firstByteFilter = SearchValues.Create(firstBytes);
-            }
-
             try
             {
                 int carryLength = 0;
@@ -177,36 +161,89 @@ namespace Dumplings.InstallerInfrastructure
                     if (read <= 0) break;
                     int windowLength = carryLength + read;
                     ReadOnlySpan<byte> window = buffer.AsSpan(0, windowLength);
-                    if (firstByteFilter != null)
+                    // Each chunk is already hot in L2 cache; calling Span.IndexOf per pattern
+                    // leverages .NET's vectorized two-byte SIMD search without 1-in-256 scalar stalls.
+                    for (int i = 0; i < patterns.Length; i++)
                     {
-                        int cursor = 0;
-                        while (cursor < window.Length)
-                        {
-                            int rel = window.Slice(cursor).IndexOfAny(firstByteFilter);
-                            if (rel < 0) break;
-                            int pos = cursor + rel;
-                            byte lead = window[pos];
-                            ReadOnlySpan<byte> tail = window.Slice(pos);
-                            for (int i = 0; i < patterns.Length; i++)
-                            {
-                                byte[] p = patterns[i];
-                                if (p[0] == lead && tail.StartsWith(p)) return true;
-                            }
-                            cursor = pos + 1;
-                        }
-                    }
-                    else
-                    {
-                        for (int i = 0; i < patterns.Length; i++)
-                        {
-                            if (window.IndexOf(patterns[i]) >= 0) return true;
-                        }
+                        if (window.IndexOf(patterns[i]) >= 0) return true;
                     }
                     carryLength = Math.Min(maxPatternLength - 1, windowLength);
                     if (carryLength > 0) Buffer.BlockCopy(buffer, windowLength - carryLength, buffer, 0, carryLength);
                     consumed += read;
                 }
                 return false;
+            }
+            finally
+            {
+                if (restorePosition && stream.Position != original) stream.Position = original;
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+        }
+
+        /// <summary>
+        /// Scan a seekable stream in a single pass and return the earliest offset of each supplied
+        /// non-empty pattern (-1 if absent). Exits early once every pattern has been located.
+        /// </summary>
+        public static long[] FindFirstAnyStream(Stream stream, byte[][] patterns, long start, long length, bool restorePosition)
+        {
+            if (stream == null) throw new ArgumentNullException(nameof(stream));
+            if (!stream.CanRead || !stream.CanSeek) throw new ArgumentException("The stream must be readable and seekable.", nameof(stream));
+            if (patterns == null || patterns.Length == 0) return Array.Empty<long>();
+
+            long[] firstOffsets = new long[patterns.Length];
+            int maxPatternLength = 0;
+            for (int i = 0; i < patterns.Length; i++)
+            {
+                if (patterns[i] == null || patterns[i].Length == 0) throw new ArgumentException("Patterns must not be empty.", nameof(patterns));
+                firstOffsets[i] = -1L;
+                if (patterns[i].Length > maxPatternLength) maxPatternLength = patterns[i].Length;
+            }
+            if (start < 0 || start > stream.Length) throw new ArgumentOutOfRangeException(nameof(start));
+            long available = stream.Length - start;
+            long boundedLength = length <= 0 ? available : Math.Min(length, available);
+            if (boundedLength == 0) return firstOffsets;
+
+            long limitEnd = start + boundedLength;
+            long original = stream.Position;
+            int chunkSize = (int)Math.Min(defaultChunkSize, boundedLength);
+            byte[] buffer = ArrayPool<byte>.Shared.Rent(chunkSize + maxPatternLength - 1);
+
+            try
+            {
+                int remaining = patterns.Length;
+                int carryLength = 0;
+                long consumed = 0;
+                stream.Position = start;
+                while (consumed < boundedLength && remaining > 0)
+                {
+                    int requested = (int)Math.Min(chunkSize, boundedLength - consumed);
+                    int read = stream.Read(buffer, carryLength, requested);
+                    if (read <= 0) break;
+                    int windowLength = carryLength + read;
+                    long baseOffset = start + consumed - carryLength;
+                    ReadOnlySpan<byte> window = buffer.AsSpan(0, windowLength);
+                    // Read each chunk from disk once, then scan it in L2 cache with .NET's
+                    // vectorized two-byte Span.IndexOf per still-unmatched pattern.
+                    for (int i = 0; i < patterns.Length; i++)
+                    {
+                        if (firstOffsets[i] >= 0) continue;
+                        byte[] p = patterns[i];
+                        int pos = window.IndexOf(p);
+                        if (pos >= 0)
+                        {
+                            long offset = baseOffset + pos;
+                            if (offset >= start && offset + p.Length <= limitEnd)
+                            {
+                                firstOffsets[i] = offset;
+                                remaining--;
+                            }
+                        }
+                    }
+                    carryLength = Math.Min(maxPatternLength - 1, windowLength);
+                    if (carryLength > 0) Buffer.BlockCopy(buffer, windowLength - carryLength, buffer, 0, carryLength);
+                    consumed += read;
+                }
+                return firstOffsets;
             }
             finally
             {

@@ -1060,6 +1060,83 @@ Describe 'WinGet installer analyzer content detection' {
       $SignedAnalysis.AuthenticodeEvidence.TimeStamperCertificate.Subject | Should -BeExactly 'CN=Contoso Timestamp'
     }
   }
+
+  It 'Should short-circuit Tier 2 full-file scans on validated outer containers without letting raw NSIS markers suppress other families' {
+    function New-Phase2SyntheticPe {
+      param([string]$Path, [string]$ExtraSection = '', [byte[]]$ExtraSectionData = $null, [byte[]]$Overlay = $null)
+      $SecCount = [string]::IsNullOrEmpty($ExtraSection) ? 1 : 2
+      $Header = [byte[]]::new(0x600)
+      $Header[0] = 0x4D; $Header[1] = 0x5A
+      [BitConverter]::GetBytes([uint32]0x80).CopyTo($Header, 0x3C)
+      $Header[0x80] = 0x50; $Header[0x81] = 0x45
+      [BitConverter]::GetBytes([uint16]0x8664).CopyTo($Header, 0x84)
+      [BitConverter]::GetBytes([uint16]$SecCount).CopyTo($Header, 0x86)
+      [BitConverter]::GetBytes([uint16]0xF0).CopyTo($Header, 0x94)
+      [BitConverter]::GetBytes([uint16]0x0022).CopyTo($Header, 0x96)
+      [BitConverter]::GetBytes([uint16]0x020B).CopyTo($Header, 0x98)
+      [BitConverter]::GetBytes([uint32]16).CopyTo($Header, 0x98 + 0x6C)
+      $Sec0 = 0x98 + 0xF0
+      [Text.Encoding]::ASCII.GetBytes('.text').CopyTo($Header, $Sec0)
+      [BitConverter]::GetBytes([uint32]0x200).CopyTo($Header, $Sec0 + 8)
+      [BitConverter]::GetBytes([uint32]0x1000).CopyTo($Header, $Sec0 + 12)
+      [BitConverter]::GetBytes([uint32]0x200).CopyTo($Header, $Sec0 + 16)
+      [BitConverter]::GetBytes([uint32]0x400).CopyTo($Header, $Sec0 + 20)
+      if ($SecCount -eq 2) {
+        $Sec1 = $Sec0 + 40
+        [Text.Encoding]::ASCII.GetBytes($ExtraSection).CopyTo($Header, $Sec1)
+        [BitConverter]::GetBytes([uint32]0x200).CopyTo($Header, $Sec1 + 8)
+        [BitConverter]::GetBytes([uint32]0x2000).CopyTo($Header, $Sec1 + 12)
+        [BitConverter]::GetBytes([uint32]0x200).CopyTo($Header, $Sec1 + 16)
+        [BitConverter]::GetBytes([uint32]0x400).CopyTo($Header, $Sec1 + 20)
+        if ($ExtraSectionData) { [Array]::Copy($ExtraSectionData, 0, $Header, 0x400, [Math]::Min(0x200, $ExtraSectionData.Length)) }
+      }
+      $Stream = [IO.File]::Create($Path)
+      try {
+        $Stream.Write($Header, 0, $Header.Length)
+        if ($Overlay) { $Stream.Write($Overlay, 0, $Overlay.Length) }
+      } finally { $Stream.Dispose() }
+    }
+
+    # 1) New-InstallerProbeContext caches PE layout/overlay/CLR and releases its handle on Dispose.
+    $BurnPath = Join-Path $TestDrive 'phase2-burn-shortcircuit.exe'
+    $BurnV2Header = [byte[]](0x00, 0x43, 0xF1, 0x00, 0x02, 0x00, 0x00, 0x00)
+    $NsisSig = [byte[]](0xEF, 0xBE, 0xAD, 0xDE) + [Text.Encoding]::ASCII.GetBytes('NullsoftInst')
+    $ProjectMarker = [Text.Encoding]::ASCII.GetBytes('project.xml')
+    New-Phase2SyntheticPe -Path $BurnPath -ExtraSection '.wixburn' -ExtraSectionData $BurnV2Header -Overlay ($NsisSig + $ProjectMarker)
+
+    $Probe = New-InstallerProbeContext -Path $BurnPath
+    try {
+      $Probe.GetLayout().Sections.Name | Should -Contain '.wixburn'
+      $Probe.GetOverlayOffset() | Should -Be 0x600L
+      $Probe.HasClrHeader() | Should -BeFalse
+    } finally {
+      $Probe.Dispose()
+      $Probe.Dispose() # Idempotent
+    }
+
+    # Validated Burn v2 outer container skips Tier 2 scans (NSIS/project.xml markers inside Burn are ignored).
+    $BurnCandidates = & (Get-Module InstallerAnalyzer) { param($F) @(Get-InstallerStructuralExeFamilyCandidate -File $F -ParserContexts @{}) } (Get-Item -LiteralPath $BurnPath)
+    $BurnCandidates.Family | Should -Contain 'Burn'
+    $BurnCandidates.Family | Should -Not -Contain 'NSIS/Nullsoft'
+    $BurnCandidates.Family | Should -Not -Contain 'InstallBuilder'
+    Remove-Item -LiteralPath $BurnPath -Force
+    Test-Path -LiteralPath $BurnPath | Should -BeFalse
+
+    # Unvalidated .wixburn section (zero magic) must NOT suppress Tier 2 candidates.
+    $BadBurnPath = Join-Path $TestDrive 'phase2-bad-burn.exe'
+    New-Phase2SyntheticPe -Path $BadBurnPath -ExtraSection '.wixburn' -Overlay ($NsisSig + $ProjectMarker)
+    $BadBurnCandidates = & (Get-Module InstallerAnalyzer) { param($F) @(Get-InstallerStructuralExeFamilyCandidate -File $F -ParserContexts @{}) } (Get-Item -LiteralPath $BadBurnPath)
+    $BadBurnCandidates.Family | Should -Contain 'Burn'
+    $BadBurnCandidates.Family | Should -Contain 'NSIS/Nullsoft'
+    $BadBurnCandidates.Family | Should -Contain 'InstallBuilder'
+
+    # 2) Raw NSIS signature MUST NOT suppress InstallBuilder or other Tier 2 candidates in the same PE.
+    $MixedPath = Join-Path $TestDrive 'phase2-nsis-plus-ib.exe'
+    New-Phase2SyntheticPe -Path $MixedPath -Overlay ($NsisSig + [byte[]]::new(64) + $ProjectMarker)
+    $MixedCandidates = & (Get-Module InstallerAnalyzer) { param($F) @(Get-InstallerStructuralExeFamilyCandidate -File $F -ParserContexts @{}) } (Get-Item -LiteralPath $MixedPath)
+    $MixedCandidates.Family | Should -Contain 'NSIS/Nullsoft'
+    $MixedCandidates.Family | Should -Contain 'InstallBuilder'
+  }
 }
 
 AfterAll {

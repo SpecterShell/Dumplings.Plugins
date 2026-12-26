@@ -617,4 +617,41 @@ function ConvertFrom-InstallerXml {
   }
 }
 
-Export-ModuleMember -Function New-BoundedReadStream, New-InstallerSeekableStream, Read-BinaryBytes, Read-BinaryInteger, Read-BinarySequentialInteger, Find-BinaryPattern, Copy-BoundedStream, Copy-BinaryStreamRange, Copy-BinaryXorStream, Get-BinaryCrc32, Test-BinarySequence, Read-InstallerCollisionAction, Resolve-InstallerExtractionTarget, Test-ExtractionPattern, Resolve-UniqueInstallerFile, Read-InstallerXmlDocument, ConvertFrom-InstallerXml
+function Find-FirstBinaryPattern {
+  <#
+  .SYNOPSIS
+    Scan a file or seekable stream once and return the earliest offset of each pattern (-1 if absent).
+  .PARAMETER Path
+    Local file path. Opened read-only with ReadWrite sharing for the duration of the scan.
+  .PARAMETER Stream
+    Caller-owned readable, seekable stream. Its position is restored on return.
+  .PARAMETER Pattern
+    One or more non-empty byte patterns to locate in a single pass.
+  .PARAMETER StartOffset
+    Zero-based byte offset where scanning begins.
+  .PARAMETER Length
+    Maximum bytes to scan from StartOffset. Zero scans through the end of the stream.
+  #>
+  [CmdletBinding(DefaultParameterSetName = 'Stream')]
+  [OutputType([long[]])]
+  param (
+    [Parameter(Mandatory, ParameterSetName = 'File')][string]$Path,
+    [Parameter(Mandatory, ParameterSetName = 'Stream')][System.IO.Stream]$Stream,
+    [Parameter(Mandatory)][ValidateNotNullOrEmpty()][byte[][]]$Pattern,
+    [ValidateRange(0, [long]::MaxValue)][long]$StartOffset = 0,
+    [ValidateRange(0, [long]::MaxValue)][long]$Length = 0
+  )
+  Assert-InstallerInfrastructureLoaded
+  if ($PSCmdlet.ParameterSetName -eq 'File') {
+    $ResolvedPath = (Get-Item -LiteralPath $Path -Force -ErrorAction Stop).FullName
+    $FileStream = [System.IO.File]::Open($ResolvedPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+    try {
+      return , ([Dumplings.InstallerInfrastructure.PatternSearch]::FindFirstAnyStream($FileStream, $Pattern, $StartOffset, $Length, $false))
+    } finally {
+      $FileStream.Dispose()
+    }
+  }
+  return , ([Dumplings.InstallerInfrastructure.PatternSearch]::FindFirstAnyStream($Stream, $Pattern, $StartOffset, $Length, $true))
+}
+
+Export-ModuleMember -Function New-BoundedReadStream, New-InstallerSeekableStream, Read-BinaryBytes, Read-BinaryInteger, Read-BinarySequentialInteger, Find-BinaryPattern, Find-FirstBinaryPattern, Copy-BoundedStream, Copy-BinaryStreamRange, Copy-BinaryXorStream, Get-BinaryCrc32, Test-BinarySequence, Read-InstallerCollisionAction, Resolve-InstallerExtractionTarget, Test-ExtractionPattern, Resolve-UniqueInstallerFile, Read-InstallerXmlDocument, ConvertFrom-InstallerXml

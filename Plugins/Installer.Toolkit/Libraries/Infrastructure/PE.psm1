@@ -868,4 +868,92 @@ function Get-InstallerPortableAuthenticodeMetadata {
   }
 }
 
-Export-ModuleMember -Function Read-PEFileBytes, Read-PEUInt16, Read-PEUInt32, Read-PEUInt64, Convert-PEVirtualAddressToFileOffset, Get-PEMachineName, Get-PESubsystemName, Get-PELayout, Get-PESubsystemInfo, Get-PERequestedExecutionLevel, Get-PEOverlayOffset, Get-PEResourceInfo, Get-PEManagedResourceInfo, Read-PEResourceData, Get-PEVersionStringTable, Export-PEResourceData, Get-PEDataDirectory, Get-PEImportedDll, Get-PEDelayImportedDll, Get-PEClrHeader, Get-PEManagedTargetFramework, Get-PEPartialInfo, Get-InstallerPortableAuthenticodeMetadata
+function New-InstallerProbeContext {
+  <#
+  .SYNOPSIS
+    Create a disposable read-only PE probe context sharing one FileStream and lazy-cached PE metadata.
+  .PARAMETER Path
+    Path to the candidate PE file. Call Dispose() in a finally block when finished.
+  #>
+  [OutputType([pscustomobject])]
+  param ([Parameter(Mandatory)][string]$Path)
+
+  $File = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+  $Stream = [System.IO.File]::Open($File.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+  $State = @{
+    LayoutLoaded    = $false
+    Layout          = $null
+    OverlayLoaded   = $false
+    OverlayOffset   = 0L
+    ResourcesLoaded = $false
+    ResourcesMax    = 0
+    Resources       = @()
+    Disposed        = $false
+  }
+  $Context = [pscustomobject]@{
+    Path   = $File.FullName
+    File   = $File
+    Length = [long]$File.Length
+    Stream = $Stream
+    _State = $State
+  }
+  $Context | Add-Member -MemberType ScriptMethod -Name GetLayout -Value {
+    if (-not $this._State.LayoutLoaded) {
+      $this._State.Layout = try { Get-PELayout -Stream $this.Stream } catch { $null }
+      $this._State.LayoutLoaded = $true
+    }
+    return $this._State.Layout
+  }
+  $Context | Add-Member -MemberType ScriptMethod -Name GetOverlayOffset -Value {
+    if (-not $this._State.OverlayLoaded) {
+      $Layout = $this.GetLayout()
+      [long]$End = 0L
+      if ($Layout) {
+        foreach ($Section in $Layout.Sections) {
+          $End = [Math]::Max($End, [long]$Section.RawOffset + [long]$Section.RawSize)
+        }
+      }
+      $this._State.OverlayOffset = $End
+      $this._State.OverlayLoaded = $true
+    }
+    return $this._State.OverlayOffset
+  }
+  $Context | Add-Member -MemberType ScriptMethod -Name HasClrHeader -Value {
+    $Layout = $this.GetLayout()
+    if (-not $Layout -or -not $Layout.DataDirectories) { return $false }
+    $Clr = $Layout.DataDirectories['ClrRuntimeHeader']
+    return ($null -ne $Clr -and [uint32]$Clr.Size -gt 0 -and [uint32]$Clr.Rva -gt 0)
+  }
+  $Context | Add-Member -MemberType ScriptMethod -Name GetCertificateOffset -Value {
+    $Layout = $this.GetLayout()
+    if (-not $Layout -or -not $Layout.DataDirectories) { return 0L }
+    $Cert = $Layout.DataDirectories['Certificate']
+    if ($null -ne $Cert -and [long]$Cert.Offset -gt 0 -and [long]$Cert.Offset -lt $this.Length) {
+      return [long]$Cert.Offset
+    }
+    return 0L
+  }
+  $Context | Add-Member -MemberType ScriptMethod -Name GetResources -Value {
+    param ([int]$MaximumResources = 16384)
+    if (-not $this._State.ResourcesLoaded -or $this._State.ResourcesMax -ne $MaximumResources) {
+      $Layout = $this.GetLayout()
+      $this._State.Resources = if ($Layout -and $Layout.ResourceOffset -ge 0) {
+        try { @(Get-PEResourceInfo -Stream $this.Stream -Layout $Layout -MaximumResources $MaximumResources -ErrorAction SilentlyContinue) } catch { @() }
+      } else {
+        @()
+      }
+      $this._State.ResourcesMax = $MaximumResources
+      $this._State.ResourcesLoaded = $true
+    }
+    return , $this._State.Resources
+  }
+  $Context | Add-Member -MemberType ScriptMethod -Name Dispose -Value {
+    if (-not $this._State.Disposed) {
+      $this._State.Disposed = $true
+      if ($this.Stream) { $this.Stream.Dispose() }
+    }
+  }
+  return $Context
+}
+
+Export-ModuleMember -Function Read-PEFileBytes, Read-PEUInt16, Read-PEUInt32, Read-PEUInt64, Convert-PEVirtualAddressToFileOffset, Get-PEMachineName, Get-PESubsystemName, Get-PELayout, Get-PESubsystemInfo, Get-PERequestedExecutionLevel, Get-PEOverlayOffset, Get-PEResourceInfo, Get-PEManagedResourceInfo, Read-PEResourceData, Get-PEVersionStringTable, Export-PEResourceData, Get-PEDataDirectory, Get-PEImportedDll, Get-PEDelayImportedDll, Get-PEClrHeader, Get-PEManagedTargetFramework, Get-PEPartialInfo, Get-InstallerPortableAuthenticodeMetadata, New-InstallerProbeContext

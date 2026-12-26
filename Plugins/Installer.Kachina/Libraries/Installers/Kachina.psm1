@@ -218,8 +218,15 @@ function Find-KachinaRecordSequence {
   $Candidates = [Collections.Generic.SortedSet[long]]::new()
   $SearchLength = [Math]::Min($Script:KachinaMaximumRecordSearchBytes, $Stream.Length - $OverlayOffset)
   if ($SearchLength -gt 0) {
-    foreach ($Magic in @($Script:KachinaCurrentMagic, $Script:KachinaLegacyMagic)) {
-      foreach ($Offset in Find-BinaryPattern -Stream $Stream -Pattern $Magic -StartOffset $OverlayOffset -Length $SearchLength -Maximum 32) {
+    # Single-pass SIMD prefilter over current and legacy Kachina magics avoids
+    # scanning the full overlay twice on non-Kachina PEs.
+    $Magics = [byte[][]]@($Script:KachinaCurrentMagic, $Script:KachinaLegacyMagic)
+    $FirstHits = Find-FirstBinaryPattern -Stream $Stream -Pattern $Magics -StartOffset $OverlayOffset -Length $SearchLength
+    for ($MagicIndex = 0; $MagicIndex -lt $Magics.Length; $MagicIndex++) {
+      $FirstOffset = [long]$FirstHits[$MagicIndex]
+      if ($FirstOffset -lt 0) { continue }
+      $RemainingLength = ($OverlayOffset + $SearchLength) - $FirstOffset
+      foreach ($Offset in Find-BinaryPattern -Stream $Stream -Pattern $Magics[$MagicIndex] -StartOffset $FirstOffset -Length $RemainingLength -Maximum 32) {
         if ([long]$Offset -ne $OverlayOffset) { $null = $Candidates.Add([long]$Offset) }
       }
     }
@@ -275,13 +282,17 @@ function Get-KachinaAnalysisContext {
   [OutputType([pscustomobject])]
   param (
     [Parameter(Mandatory)][IO.FileInfo]$File,
-    [Parameter(Mandatory)][IO.Stream]$Stream
+    [Parameter(Mandatory)][IO.Stream]$Stream,
+    [psobject]$Layout
   )
 
   $Warnings = [Collections.Generic.List[string]]::new()
-  $Layout = Get-PELayout -Stream $Stream
-  if (-not $Layout) { throw 'The file is not a valid PE image.' }
-  $OverlayOffset = Get-PEOverlayOffset -Stream $Stream
+  $EffectiveLayout = if ($null -ne $Layout) { $Layout } else { Get-PELayout -Stream $Stream }
+  if (-not $EffectiveLayout) { throw 'The file is not a valid PE image.' }
+  [long]$OverlayOffset = 0L
+  foreach ($Section in $EffectiveLayout.Sections) {
+    $OverlayOffset = [Math]::Max($OverlayOffset, [long]$Section.RawOffset + [long]$Section.RawSize)
+  }
   if ($OverlayOffset -le 0 -or $OverlayOffset -ge $Stream.Length) { throw 'The PE has no appended Kachina data.' }
   $Sequence = Find-KachinaRecordSequence -Stream $Stream -OverlayOffset $OverlayOffset
   $Records = @($Sequence.Records)
@@ -906,16 +917,35 @@ function Test-KachinaInstaller {
     Test whether a PE contains a structurally valid Kachina configuration and record stream.
   .PARAMETER Path
     Candidate installer path.
+  .PARAMETER Stream
+    Optional caller-owned readable, seekable stream to reuse.
+  .PARAMETER Layout
+    Optional pre-parsed PE layout.
   #>
   [OutputType([bool])]
-  param ([Parameter(Position = 0, ValueFromPipeline, Mandatory)][string]$Path)
+  param (
+    [Parameter(Position = 0, ValueFromPipeline, Mandatory)][string]$Path,
+    [IO.Stream]$Stream,
+    [psobject]$Layout
+  )
 
   process {
+    $OwnedStream = $null
     try {
       $File = Get-Item -LiteralPath (Resolve-InstallerFileSystemPath -Path $Path -PathType Leaf) -Force -ErrorAction Stop
-      $Stream = [IO.File]::Open($File.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
-      try { $null = Get-KachinaAnalysisContext -File $File -Stream $Stream; return $true } finally { $Stream.Dispose() }
-    } catch { return $false }
+      $ProbeStream = if ($null -ne $Stream) {
+        $Stream
+      } else {
+        $OwnedStream = [IO.File]::Open($File.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+        $OwnedStream
+      }
+      $null = Get-KachinaAnalysisContext -File $File -Stream $ProbeStream -Layout $Layout
+      return $true
+    } catch {
+      return $false
+    } finally {
+      if ($OwnedStream) { $OwnedStream.Dispose() }
+    }
   }
 }
 

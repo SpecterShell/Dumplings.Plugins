@@ -799,150 +799,269 @@ function Get-InstallerStructuralExeFamilyCandidate {
   .PARAMETER ParserContexts
     Optional caller-owned dictionary for validated container contexts. The
     caller releases their ArchiveContext after parsing, including failures.
+  .PARAMETER ProbeContext
+    Optional caller-owned PE probe context sharing a FileStream and cached PE metadata.
+  .PARAMETER VersionInfo
+    Optional previously extracted FileVersionInfo evidence to avoid re-reading version resources.
   #>
   [OutputType([pscustomobject[]])]
-  param ([Parameter(Mandatory)][IO.FileInfo]$File, [Collections.IDictionary]$ParserContexts)
+  param (
+    [Parameter(Mandatory)][IO.FileInfo]$File,
+    [Collections.IDictionary]$ParserContexts,
+    [psobject]$ProbeContext,
+    [psobject]$VersionInfo
+  )
 
-  $Seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-  $Layout = Get-PELayout -Path $File.FullName -ErrorAction SilentlyContinue
-  if ($Layout -and @($Layout.Sections.Name) -contains '.wixburn' -and $Seen.Add('Burn')) {
-    [pscustomobject]@{ Family = 'Burn'; Confidence = 'high'; MatchedMarkers = @('.wixburn PE section') }
+  $OwnsProbeContext = $null -eq $ProbeContext
+  if ($OwnsProbeContext) {
+    $ProbeContext = New-InstallerProbeContext -Path $File.FullName
   }
+  try {
+    $Seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $HasConfirmedOuterContainer = $false
+    $Layout = $ProbeContext.GetLayout()
+    $Stream = $ProbeContext.Stream
+    $HasClrHeader = $ProbeContext.HasClrHeader()
 
-  # InstallShield 3 distributed a reusable setup32 engine without an embedded
-  # package overlay. Exact version-resource identity is structural runtime
-  # evidence and is narrower than an InstallShield text marker.
-  $VersionInfo = Get-InstallerFileVersionEvidence -File $File
-  if ($VersionInfo.ProductName -ieq 'InstallShield' -and
-    $VersionInfo.FileDescription -ieq 'InstallShield Engine EXE' -and
-    $VersionInfo.CompanyName -match '(?i)^InstallShield Corporation' -and
-    $VersionInfo.ProductVersion -match '^3(?:\.|$)' -and
-    $Seen.Add('InstallShield')) {
-    [pscustomobject]@{ Family = 'InstallShield'; Confidence = 'high'; MatchedMarkers = @('InstallShield 3 setup32 PE version identity') }
-  }
+    $WixBurnSection = if ($Layout) { $Layout.Sections | Where-Object { $_.Name -ceq '.wixburn' } | Select-Object -First 1 } else { $null }
+    if ($WixBurnSection -and $Seen.Add('Burn')) {
+      # Short-circuit Tier 2 only when the .wixburn section meets the minimum
+      # 52-byte header size and starts with Burn v2 magic (0x00F14300) and version (2).
+      if ([long]$WixBurnSection.RawSize -ge 52 -and [long]$WixBurnSection.RawOffset + 52 -le $File.Length) {
+        $BurnHeader = Read-BinaryBytes -Stream $Stream -Offset ([long]$WixBurnSection.RawOffset) -Count 8
+        if ([BitConverter]::ToUInt32($BurnHeader, 0) -eq 0x00F14300u -and [BitConverter]::ToUInt32($BurnHeader, 4) -eq 2u) {
+          $HasConfirmedOuterContainer = $true
+        }
+      }
+      [pscustomobject]@{ Family = 'Burn'; Confidence = 'high'; MatchedMarkers = @('.wixburn PE section') }
+    }
 
-  $Resources = @(Get-PEResourceInfo -Path $File.FullName -MaximumResources 16384 -ErrorAction SilentlyContinue)
+    # InstallShield 3 distributed a reusable setup32 engine without an embedded
+    # package overlay. Exact version-resource identity is structural runtime
+    # evidence and is narrower than an InstallShield text marker.
+    $EffectiveVersionInfo = if ($null -ne $VersionInfo) { $VersionInfo } else { Get-InstallerFileVersionEvidence -File $File }
+    if ($EffectiveVersionInfo.ProductName -ieq 'InstallShield' -and
+      $EffectiveVersionInfo.FileDescription -ieq 'InstallShield Engine EXE' -and
+      $EffectiveVersionInfo.CompanyName -match '(?i)^InstallShield Corporation' -and
+      $EffectiveVersionInfo.ProductVersion -match '^3(?:\.|$)' -and
+      $Seen.Add('InstallShield')) {
+      [pscustomobject]@{ Family = 'InstallShield'; Confidence = 'high'; MatchedMarkers = @('InstallShield 3 setup32 PE version identity') }
+    }
 
-  $Pipeline = Get-ActiveAnalysisPipeline
-  if ($null -ne $Pipeline) {
-    foreach ($Entry in $Pipeline.GetDescriptors($null)) {
-      if ($Entry.PSObject.Properties['StructuralProbe'] -and $Entry.StructuralProbe -is [scriptblock]) {
-        $ProbeHit = & $Entry.StructuralProbe $File $Resources $Layout $ParserContexts
-        foreach ($Candidate in @($ProbeHit)) {
-          if ($null -ne $Candidate -and $Candidate.Family -and $Seen.Add([string]$Candidate.Family)) {
-            $Candidate
+    $Resources = $ProbeContext.GetResources(16384)
+
+    $InnoOffsetTableResource = $Resources | Where-Object { $_.TypeId -eq 10 -and $_.Id -eq 11111 } | Select-Object -First 1
+    if ($InnoOffsetTableResource -and $Seen.Add('Inno Setup')) {
+      # Short-circuit Tier 2 only when RCDATA/11111 starts with the documented
+      # 12-byte Inno Setup loader offset-table identifier and a supported v1/v2 size.
+      if ([long]$InnoOffsetTableResource.Size -ge 44 -and [long]$InnoOffsetTableResource.Offset + 16 -le $File.Length) {
+        $InnoHeader = Read-BinaryBytes -Stream $Stream -Offset ([long]$InnoOffsetTableResource.Offset) -Count 16
+        $InnoId = [byte[]]::new(12)
+        [Array]::Copy($InnoHeader, 0, $InnoId, 0, 12)
+        $InnoVersion = [BitConverter]::ToUInt32($InnoHeader, 12)
+        $ExpectedInnoId = [byte[]](0x72, 0x44, 0x6C, 0x50, 0x74, 0x53, 0xCD, 0xE6, 0xD7, 0x7B, 0x0B, 0x2A)
+        $HasValidSize = ($InnoVersion -eq 1u -and [long]$InnoOffsetTableResource.Size -ge 44) -or ($InnoVersion -eq 2u -and [long]$InnoOffsetTableResource.Size -ge 64)
+        if ($HasValidSize -and (Test-BinarySequence -Left $InnoId -Right $ExpectedInnoId)) {
+          $HasConfirmedOuterContainer = $true
+        }
+      }
+      [pscustomobject]@{ Family = 'Inno Setup'; Confidence = 'high'; MatchedMarkers = @('RCDATA/11111 loader offset table') }
+    }
+
+    $PipelineProbedAdvancedInstaller = $false
+    $Pipeline = Get-ActiveAnalysisPipeline
+    if (-not $HasConfirmedOuterContainer -and $null -ne $Pipeline) {
+      foreach ($Entry in $Pipeline.GetDescriptors($null)) {
+        if ($Entry.PSObject.Properties['StructuralProbe'] -and $Entry.StructuralProbe -is [scriptblock]) {
+          if ($Entry.PSObject.Properties['DetectorName'] -and $Entry.DetectorName -ceq 'Advanced Installer') {
+            $PipelineProbedAdvancedInstaller = $true
+          }
+          $ProbeHit = & $Entry.StructuralProbe $File $Resources $Layout $ParserContexts
+          foreach ($Candidate in @($ProbeHit)) {
+            if ($null -ne $Candidate -and $Candidate.Family) {
+              if ($Candidate.Family -ceq 'Advanced Installer' -and
+                $Candidate.PSObject.Properties['FormatInfo'] -and
+                $Candidate.FormatInfo -and
+                $Candidate.FormatInfo.IsAdvancedInstaller -and
+                $Candidate.FormatInfo.IsSupported) {
+                $HasConfirmedOuterContainer = $true
+              }
+              if ($Seen.Add([string]$Candidate.Family)) {
+                $Candidate
+              }
+            }
+          }
+          if ($HasConfirmedOuterContainer) { break }
+        }
+      }
+    }
+
+    # Zero Install and MicaSetup are managed .NET executables. Native PEs without
+    # a CLR runtime header cannot belong to either family, so skip managed metadata reads.
+    if (-not $HasConfirmedOuterContainer -and $HasClrHeader) {
+      $ManagedConfig = try { Get-PEManagedResourceInfo -Stream $Stream -Layout $Layout -Name @('ZeroInstall.EmbeddedConfig.txt', 'ZeroInstall.config.ini', 'ZeroInstall.BootstrapConfig.ini') -MaximumResources 16384 -MaximumResourceBytes 1048576 -ErrorAction SilentlyContinue | Select-Object -First 1 } catch { $null }
+      if ($ManagedConfig -and $Seen.Add('Zero Install')) {
+        $HasConfirmedOuterContainer = $true
+        [pscustomobject]@{ Family = 'Zero Install'; Confidence = 'high'; MatchedMarkers = @("CLR ManifestResource $($ManagedConfig.Name)") }
+      } elseif ((Get-Command -Name Test-ZeroInstallInstaller -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-ZeroInstallInstaller' -Arguments @{ Path = $File.FullName }) -and $Seen.Add('Zero Install')) {
+        # The 2.11.0-2.11.5 bootstrapper predates customizable resources. Its
+        # exact CLR type identity is the structural record used by the family probe.
+        $HasConfirmedOuterContainer = $true
+        [pscustomobject]@{ Family = 'Zero Install'; Confidence = 'high'; MatchedMarkers = @('CLR type ZeroInstall.Bootstrap.BootstrapProcess') }
+      }
+
+      # MicaSetup detection requires both its managed host model and the WPF payload
+      # stream. This rejects ordinary WPF applications and native Kachina installers.
+      if (-not $HasConfirmedOuterContainer -and (Get-Command -Name Test-MicaSetupInstaller -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-MicaSetupInstaller' -Arguments @{ Path = $File.FullName }) -and $Seen.Add('MicaSetup')) {
+        $HasConfirmedOuterContainer = $true
+        [pscustomobject]@{ Family = 'MicaSetup'; Confidence = 'high'; MatchedMarkers = @('CLR MicaSetup configuration host + WPF resources/setups/publish.7z') }
+      }
+    }
+
+    # dotNetInstaller requires exactly one bounded CUSTOM/RES_CONFIGURATION
+    # resource whose XML root is configurations. The focused probe does not stage
+    # cabinets, so this remains cheap and rejects marker-only application files.
+    if (-not $HasConfirmedOuterContainer -and (Get-Command -Name Test-DotNetInstaller -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-DotNetInstaller' -Arguments @{ Path = $File.FullName; Resource = $Resources }) -and $Seen.Add('dotNetInstaller')) {
+      $HasConfirmedOuterContainer = $true
+      [pscustomobject]@{ Family = 'dotNetInstaller'; Confidence = 'high'; MatchedMarkers = @('CUSTOM/RES_CONFIGURATION + configurations XML root') }
+    }
+
+    $DellDetected = if ($HasConfirmedOuterContainer -or -not (Get-Command -Name Test-DellUpdatePackage -ErrorAction Ignore)) {
+      $false
+    } elseif ($null -ne $ParserContexts) {
+      # Keep the complete validated container alive through the parser call. No
+      # stream or mutable catalog is added to public family evidence or JSON.
+      $DellContext = Invoke-AnalyzerFamilyCommand -Name 'Test-DellUpdatePackage' -Arguments @{ Path = $File.FullName; PassThru = $true }
+      if ($DellContext) { $ParserContexts['Dell Update Package'] = $DellContext }
+      $null -ne $DellContext
+    } else { Invoke-AnalyzerFamilyCommand -Name 'Test-DellUpdatePackage' -Arguments @{ Path = $File.FullName } }
+    if ($DellDetected -and $Seen.Add('Dell Update Package')) {
+      $HasConfirmedOuterContainer = $true
+      [pscustomobject]@{ Family = 'Dell Update Package'; Confidence = 'high'; MatchedMarkers = @('DUPFramework PE identity + bounded ZIP/7z overlay + MUPDefinition') }
+    }
+
+    # Astrum detection validates a generation-specific footer, source-backed legacy runtime identity,
+    # protected configuration, and complete payload catalog rather than relying on marker strings.
+    if (-not $HasConfirmedOuterContainer -and (Get-Command -Name Test-AstrumInstallWizard -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-AstrumInstallWizard' -Arguments @{ Path = $File.FullName }) -and $Seen.Add('Astrum InstallWizard')) {
+      $HasConfirmedOuterContainer = $true
+      [pscustomobject]@{ Family = 'Astrum InstallWizard'; Confidence = 'high'; MatchedMarkers = @('Astrum 1.x/2.x footer + protected configuration + bounded payload catalog') }
+    }
+
+    # TigerSetup has a CRC-protected footer and hashed, schema-aware metadata.
+    if (-not $HasConfirmedOuterContainer -and (Get-Command -Name Test-TigerSetupInstaller -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-TigerSetupInstaller' -Arguments @{ Path = $File.FullName }) -and $Seen.Add('TigerSetup')) {
+      $HasConfirmedOuterContainer = $true
+      [pscustomobject]@{ Family = 'TigerSetup'; Confidence = 'high'; MatchedMarkers = @('PE + TigerSetup generation-specific footer/layout + hashed metadata') }
+    }
+
+    # CreateInstall projects may contain no GEA payload and may omit all product-name
+    # markers. The compiled GE4 program and referenced MAINVAR table are the authoritative structure,
+    # so run the bounded Boolean probe rather than relying on the heuristic text scan.
+    if (-not $HasConfirmedOuterContainer -and (Get-Command -Name Test-CreateInstall -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-CreateInstall' -Arguments @{ Path = $File.FullName }) -and $Seen.Add('CreateInstall')) {
+      $HasConfirmedOuterContainer = $true
+      [pscustomobject]@{ Family = 'CreateInstall'; Confidence = 'high'; MatchedMarkers = @('.gentee GE4 program + referenced MAINVAR table') }
+    }
+
+    $QtCookie = [byte[]](0xF8, 0x68, 0xD6, 0x99, 0x1C, 0x0A, 0x63, 0xC2)
+    $TailLength = [Math]::Min($File.Length, 1048576L)
+    if (-not $HasConfirmedOuterContainer -and $TailLength -gt 0 -and @(Find-BinaryPattern -Stream $Stream -Pattern $QtCookie -StartOffset ($File.Length - $TailLength) -Length $TailLength -Maximum 1 -Reverse).Count -gt 0 -and $Seen.Add('Qt Installer Framework')) {
+      [pscustomobject]@{ Family = 'Qt Installer Framework'; Confidence = 'high'; MatchedMarkers = @('Qt IFW magic cookie') }
+    }
+
+    # Fast terminal check for Advanced Installer footers (unsigned EOF window or
+    # window immediately preceding a large Authenticode certificate table).
+    $AdvancedInstallerEnabled = (Get-EnabledInstallerFamilyRegistry).ByName.ContainsKey('Advanced Installer') -and (Get-Command -Name Get-AdvancedInstallerFormatInfo -ErrorAction Ignore)
+    $AdvancedInstallerMagic = [Text.Encoding]::ASCII.GetBytes('ADVINSTSFX')
+    $AdvancedInstallerTailHit = $false
+    if (-not $HasConfirmedOuterContainer -and -not $PipelineProbedAdvancedInstaller -and $AdvancedInstallerEnabled -and $TailLength -gt 0) {
+      $CertOffset = $ProbeContext.GetCertificateOffset()
+      $TailStart = $File.Length - $TailLength
+      if (@(Find-BinaryPattern -Stream $Stream -Pattern $AdvancedInstallerMagic -StartOffset $TailStart -Length $TailLength -Maximum 1 -Reverse).Count -gt 0) {
+        $AdvancedInstallerTailHit = $true
+      } elseif ($CertOffset -gt 0) {
+        $CertWindowStart = [Math]::Max(0L, $CertOffset - 1048576L)
+        if ($CertWindowStart -lt $TailStart) {
+          $CertWindowEnd = [Math]::Min($File.Length, $CertOffset + $AdvancedInstallerMagic.Length - 1L)
+          $CertWindowLength = $CertWindowEnd - $CertWindowStart
+          if ($CertWindowLength -ge $AdvancedInstallerMagic.Length -and
+            @(Find-BinaryPattern -Stream $Stream -Pattern $AdvancedInstallerMagic -StartOffset $CertWindowStart -Length $CertWindowLength -Maximum 1 -Reverse).Count -gt 0) {
+            $AdvancedInstallerTailHit = $true
+          }
+        }
+      }
+      if ($AdvancedInstallerTailHit) {
+        $FormatInfo = Invoke-AnalyzerFamilyCommand -Name 'Get-AdvancedInstallerFormatInfo' -Arguments @{ Path = $File.FullName; ErrorAction = 'SilentlyContinue' }
+        if ($FormatInfo -and $FormatInfo.IsAdvancedInstaller -and $FormatInfo.IsSupported) {
+          $HasConfirmedOuterContainer = $true
+          if ($Seen.Add('Advanced Installer')) {
+            [pscustomobject]@{
+              Family         = 'Advanced Installer'
+              Confidence     = 'high'
+              MatchedMarkers = @("$($FormatInfo.FormatProfileId): $($FormatInfo.FooterRoute) + $($FormatInfo.CatalogRoute)")
+              FormatInfo     = $FormatInfo
+            }
           }
         }
       }
     }
-  }
 
-  if ($Resources | Where-Object { $_.TypeId -eq 10 -and $_.Id -eq 11111 } | Select-Object -First 1) {
-    if ($Seen.Add('Inno Setup')) {
-      [pscustomobject]@{ Family = 'Inno Setup'; Confidence = 'high'; MatchedMarkers = @('RCDATA/11111 loader offset table') }
-    }
-  }
+    # Only run heavy full-file/overlay scans when no validated exclusive outer
+    # container was already established in Tier 1. Raw byte markers such as NSIS,
+    # Qt cookie, or InstallBuilder project.xml never set HasConfirmedOuterContainer.
+    if (-not $HasConfirmedOuterContainer) {
+      # AKInstaller validates either the classic GZip catalog or the later footer,
+      # protected password/configuration, bounded archive, and compiled catalog.
+      # The direct-MSI route additionally requires AKInstallerMSI Summary
+      # Information from the nested database.
+      if ((Get-Command -Name Test-AKInstaller -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-AKInstaller' -Arguments @{ Path = $File.FullName; Stream = $Stream; Layout = $Layout }) -and $Seen.Add('AKInstaller')) {
+        $HasConfirmedOuterContainer = $true
+        [pscustomobject]@{ Family = 'AKInstaller'; Confidence = 'high'; MatchedMarkers = @('AKInstaller classic/legacy/modern footer and catalog or AKInstallerMSI nested database identity') }
+      }
 
-  # Zero Install launchers are managed PEs with a named embedded bootstrap
-  # configuration. Requiring the CLR ManifestResource row avoids classifying
-  # unrelated .NET applications that merely mention Zero Install in strings.
-  $ManagedConfig = try { Get-PEManagedResourceInfo -Path $File.FullName -Name @('ZeroInstall.EmbeddedConfig.txt', 'ZeroInstall.config.ini', 'ZeroInstall.BootstrapConfig.ini') -MaximumResources 16384 -MaximumResourceBytes 1048576 -ErrorAction SilentlyContinue | Select-Object -First 1 } catch { $null }
-  if ($ManagedConfig -and $Seen.Add('Zero Install')) {
-    [pscustomobject]@{ Family = 'Zero Install'; Confidence = 'high'; MatchedMarkers = @("CLR ManifestResource $($ManagedConfig.Name)") }
-  } elseif ((Get-Command -Name Test-ZeroInstallInstaller -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-ZeroInstallInstaller' -Arguments @{ Path = $File.FullName }) -and $Seen.Add('Zero Install')) {
-    # The 2.11.0-2.11.5 bootstrapper predates customizable resources. Its
-    # exact CLR type identity is the structural record used by the family probe.
-    [pscustomobject]@{ Family = 'Zero Install'; Confidence = 'high'; MatchedMarkers = @('CLR type ZeroInstall.Bootstrap.BootstrapProcess') }
-  }
+      # Kachina is a native Tauri executable with a validated JSON-bearing TLV
+      # stream. Route it before generic heuristics.
+      if (-not $HasConfirmedOuterContainer -and (Get-Command -Name Test-KachinaInstaller -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-KachinaInstaller' -Arguments @{ Path = $File.FullName; Stream = $Stream; Layout = $Layout }) -and $Seen.Add('Kachina')) {
+        $HasConfirmedOuterContainer = $true
+        [pscustomobject]@{ Family = 'Kachina'; Confidence = 'high'; MatchedMarkers = @('PE overlay Kachina TLV stream + compiled configuration') }
+      }
 
-  # dotNetInstaller requires exactly one bounded CUSTOM/RES_CONFIGURATION
-  # resource whose XML root is configurations. The focused probe does not stage
-  # cabinets, so this remains cheap and rejects marker-only application files.
-  if ((Get-Command -Name Test-DotNetInstaller -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-DotNetInstaller' -Arguments @{ Path = $File.FullName; Resource = $Resources }) -and $Seen.Add('dotNetInstaller')) {
-    [pscustomobject]@{ Family = 'dotNetInstaller'; Confidence = 'high'; MatchedMarkers = @('CUSTOM/RES_CONFIGURATION + configurations XML root') }
-  }
+      if (-not $HasConfirmedOuterContainer) {
+        # Combine the remaining marker scans (NSIS <= 64 MiB, fallback ADVINSTSFX,
+        # and InstallBuilder project.xml) into one single-pass SIMD stream scan.
+        $NsisSignature = [byte[]](0xEF, 0xBE, 0xAD, 0xDE) + [Text.Encoding]::ASCII.GetBytes('NullsoftInst')
+        $InstallBuilderProjectMarker = [Text.Encoding]::ASCII.GetBytes('project.xml')
+        $CheckAiFallback = $AdvancedInstallerEnabled -and -not $AdvancedInstallerTailHit
+        $ScanPatterns = if ($CheckAiFallback) {
+          [byte[][]]@($NsisSignature, $InstallBuilderProjectMarker, $AdvancedInstallerMagic)
+        } else {
+          [byte[][]]@($NsisSignature, $InstallBuilderProjectMarker)
+        }
+        $PatternHits = Find-FirstBinaryPattern -Stream $Stream -Pattern $ScanPatterns
 
-  $DellDetected = if (-not (Get-Command -Name Test-DellUpdatePackage -ErrorAction Ignore)) {
-    $false
-  } elseif ($null -ne $ParserContexts) {
-    # Keep the complete validated container alive through the parser call. No
-    # stream or mutable catalog is added to public family evidence or JSON.
-    $DellContext = Invoke-AnalyzerFamilyCommand -Name 'Test-DellUpdatePackage' -Arguments @{ Path = $File.FullName; PassThru = $true }
-    if ($DellContext) { $ParserContexts['Dell Update Package'] = $DellContext }
-    $null -ne $DellContext
-  } else { Invoke-AnalyzerFamilyCommand -Name 'Test-DellUpdatePackage' -Arguments @{ Path = $File.FullName } }
-  if ($DellDetected -and $Seen.Add('Dell Update Package')) {
-    [pscustomobject]@{ Family = 'Dell Update Package'; Confidence = 'high'; MatchedMarkers = @('DUPFramework PE identity + bounded ZIP/7z overlay + MUPDefinition') }
-  }
+        if ($PatternHits[0] -ge 0 -and $PatternHits[0] -le (67108864L - $NsisSignature.Length) -and $Seen.Add('NSIS/Nullsoft')) {
+          [pscustomobject]@{ Family = 'NSIS/Nullsoft'; Confidence = 'high'; MatchedMarkers = @('DEADBEEF + NullsoftInst') }
+        }
 
-  # Astrum detection validates a generation-specific footer, source-backed legacy runtime identity,
-  # protected configuration, and complete payload catalog rather than relying on marker strings.
-  if ((Get-Command -Name Test-AstrumInstallWizard -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-AstrumInstallWizard' -Arguments @{ Path = $File.FullName }) -and $Seen.Add('Astrum InstallWizard')) {
-    [pscustomobject]@{ Family = 'Astrum InstallWizard'; Confidence = 'high'; MatchedMarkers = @('Astrum 1.x/2.x footer + protected configuration + bounded payload catalog') }
-  }
+        if ($CheckAiFallback -and $PatternHits[2] -ge 0) {
+          # ADVINSTSFX can occur in unrelated payload bytes. Classification requires the GPL parser to
+          # validate the complete footer, catalog records, payload ranges, and selected format profile.
+          $FormatInfo = Invoke-AnalyzerFamilyCommand -Name 'Get-AdvancedInstallerFormatInfo' -Arguments @{ Path = $File.FullName; ErrorAction = 'SilentlyContinue' }
+          if ($FormatInfo -and $FormatInfo.IsAdvancedInstaller -and $FormatInfo.IsSupported -and $Seen.Add('Advanced Installer')) {
+            [pscustomobject]@{
+              Family         = 'Advanced Installer'
+              Confidence     = 'high'
+              MatchedMarkers = @("$($FormatInfo.FormatProfileId): $($FormatInfo.FooterRoute) + $($FormatInfo.CatalogRoute)")
+              FormatInfo     = $FormatInfo
+            }
+          }
+        }
 
-  # AKInstaller validates either the classic GZip catalog or the later footer,
-  # protected password/configuration, bounded archive, and compiled catalog.
-  # The direct-MSI route additionally requires AKInstallerMSI Summary
-  # Information from the nested database.
-  if ((Get-Command -Name Test-AKInstaller -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-AKInstaller' -Arguments @{ Path = $File.FullName }) -and $Seen.Add('AKInstaller')) {
-    [pscustomobject]@{ Family = 'AKInstaller'; Confidence = 'high'; MatchedMarkers = @('AKInstaller classic/legacy/modern footer and catalog or AKInstallerMSI nested database identity') }
-  }
-
-  # TigerSetup has a CRC-protected footer and hashed, schema-aware metadata.
-  if ((Get-Command -Name Test-TigerSetupInstaller -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-TigerSetupInstaller' -Arguments @{ Path = $File.FullName }) -and $Seen.Add('TigerSetup')) {
-    [pscustomobject]@{ Family = 'TigerSetup'; Confidence = 'high'; MatchedMarkers = @('PE + TigerSetup generation-specific footer/layout + hashed metadata') }
-  }
-
-  # Kachina is a native Tauri executable with a validated JSON-bearing TLV
-  # stream. Route it before managed MicaSetup and generic Tauri evidence.
-  if ((Get-Command -Name Test-KachinaInstaller -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-KachinaInstaller' -Arguments @{ Path = $File.FullName }) -and $Seen.Add('Kachina')) {
-    [pscustomobject]@{ Family = 'Kachina'; Confidence = 'high'; MatchedMarkers = @('PE overlay Kachina TLV stream + compiled configuration') }
-  }
-
-  # MicaSetup detection requires both its managed host model and the WPF payload
-  # stream. This rejects ordinary WPF applications and native Kachina installers.
-  if ((Get-Command -Name Test-MicaSetupInstaller -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-MicaSetupInstaller' -Arguments @{ Path = $File.FullName }) -and $Seen.Add('MicaSetup')) {
-    [pscustomobject]@{ Family = 'MicaSetup'; Confidence = 'high'; MatchedMarkers = @('CLR MicaSetup configuration host + WPF resources/setups/publish.7z') }
-  }
-
-  # CreateInstall projects may contain no GEA payload and may omit all product-name
-  # markers. The compiled GE4 program and referenced MAINVAR table are the authoritative structure,
-  # so run the bounded Boolean probe rather than relying on the heuristic text scan.
-  if ((Get-Command -Name Test-CreateInstall -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-CreateInstall' -Arguments @{ Path = $File.FullName }) -and $Seen.Add('CreateInstall')) {
-    [pscustomobject]@{ Family = 'CreateInstall'; Confidence = 'high'; MatchedMarkers = @('.gentee GE4 program + referenced MAINVAR table') }
-  }
-
-  $NsisSignature = [byte[]](0xEF, 0xBE, 0xAD, 0xDE) + [Text.Encoding]::ASCII.GetBytes('NullsoftInst')
-  $SignatureScanLength = [Math]::Min($File.Length, 67108864L)
-  if (@(Find-BinaryPattern -Path $File.FullName -Pattern $NsisSignature -Length $SignatureScanLength -Maximum 1).Count -gt 0 -and $Seen.Add('NSIS/Nullsoft')) {
-    [pscustomobject]@{ Family = 'NSIS/Nullsoft'; Confidence = 'high'; MatchedMarkers = @('DEADBEEF + NullsoftInst') }
-  }
-
-  $QtCookie = [byte[]](0xF8, 0x68, 0xD6, 0x99, 0x1C, 0x0A, 0x63, 0xC2)
-  $TailLength = [Math]::Min($File.Length, 1048576L)
-  if (@(Find-BinaryPattern -Path $File.FullName -Pattern $QtCookie -StartOffset ($File.Length - $TailLength) -Length $TailLength -Maximum 1 -Reverse).Count -gt 0 -and $Seen.Add('Qt Installer Framework')) {
-    [pscustomobject]@{ Family = 'Qt Installer Framework'; Confidence = 'high'; MatchedMarkers = @('Qt IFW magic cookie') }
-  }
-
-  $AdvancedInstallerMagic = [Text.Encoding]::ASCII.GetBytes('ADVINSTSFX')
-  if ((Get-EnabledInstallerFamilyRegistry).ByName.ContainsKey('Advanced Installer') -and (Get-Command -Name Get-AdvancedInstallerFormatInfo -ErrorAction Ignore) -and @(Find-BinaryPattern -Path $File.FullName -Pattern $AdvancedInstallerMagic -Maximum 1 -Reverse).Count -gt 0) {
-    # ADVINSTSFX can occur in unrelated payload bytes. Classification requires the GPL parser to
-    # validate the complete footer, catalog records, payload ranges, and selected format profile.
-    $FormatInfo = Invoke-AnalyzerFamilyCommand -Name 'Get-AdvancedInstallerFormatInfo' -Arguments @{ Path = $File.FullName; ErrorAction = 'SilentlyContinue' }
-    if ($FormatInfo -and $FormatInfo.IsAdvancedInstaller -and $FormatInfo.IsSupported -and $Seen.Add('Advanced Installer')) {
-      [pscustomobject]@{
-        Family         = 'Advanced Installer'
-        Confidence     = 'high'
-        MatchedMarkers = @("$($FormatInfo.FormatProfileId): $($FormatInfo.FooterRoute) + $($FormatInfo.CatalogRoute)")
-        FormatInfo     = $FormatInfo
+        if ($PatternHits[1] -ge 0 -and $Seen.Add('InstallBuilder')) {
+          [pscustomobject]@{ Family = 'InstallBuilder'; Confidence = 'medium'; MatchedMarkers = @('embedded project.xml record') }
+        }
       }
     }
-  }
-
-  $InstallBuilderProjectMarker = [Text.Encoding]::ASCII.GetBytes('project.xml')
-  if (@(Find-BinaryPattern -Path $File.FullName -Pattern $InstallBuilderProjectMarker -Maximum 1).Count -gt 0 -and $Seen.Add('InstallBuilder')) {
-    [pscustomobject]@{ Family = 'InstallBuilder'; Confidence = 'medium'; MatchedMarkers = @('embedded project.xml record') }
+  } finally {
+    if ($OwnsProbeContext -and $ProbeContext) { $ProbeContext.Dispose() }
   }
 }
 
@@ -2446,9 +2565,10 @@ function Invoke-InstallerAnalysisCore {
       }
       'PE' {
         $ParserContexts = @{}
+        $ProbeContext = New-InstallerProbeContext -Path $Installer.FullName
         try {
           $ScanText = Read-InstallerStringWindows -File $Installer -Budget $ScanBytes
-          $StructuralCandidates = @(Get-InstallerStructuralExeFamilyCandidate -File $Installer -ParserContexts $ParserContexts | ForEach-Object {
+          $StructuralCandidates = @(Get-InstallerStructuralExeFamilyCandidate -File $Installer -ParserContexts $ParserContexts -ProbeContext $ProbeContext -VersionInfo $Analysis.VersionInfo | ForEach-Object {
               # These structures identify the outer container by format. The raw
               # NSIS signature and InstallBuilder project marker remain routes until
               # their parsers validate surrounding offsets and records.
@@ -2490,6 +2610,7 @@ function Invoke-InstallerAnalysisCore {
           $Analysis.SuggestedNextSteps += 'Use high-confidence parser results first. Use heuristic candidates only to choose which family-specific static or VM validation to run next.'
           $Analysis.SuggestedNextSteps += 'For generic EXE families, confirm silent switches and visible ARP entries in a VM unless publisher docs or existing manifest evidence is exact.'
         } finally {
+          if ($ProbeContext) { $ProbeContext.Dispose() }
           foreach ($Context in $ParserContexts.Values) { Close-InstallerArchiveRange -Context $Context.ArchiveContext }
         }
       }
