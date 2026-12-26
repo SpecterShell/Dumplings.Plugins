@@ -604,6 +604,7 @@ function Get-WinGetKnownInstallerManifestInfo {
       'inno' {
         $Arguments = @{ Path = $Path }
         if ($Architecture -in @('x86', 'x64', 'arm64')) { $Arguments.Architecture = $Architecture }
+        if ($Scope -in @('user', 'machine')) { $Arguments.Scope = $Scope }
         $Info = Invoke-UpdateFamilyCommand -Name 'Get-InnoInfo' -Arguments $Arguments
         return [pscustomobject]@{ ParserName = 'Inno Setup'; DetectedInstallerType = (& $InstallerTypeFor $Info); InputObject = @($Info); Diagnostics = (& $DiagnosticsFor $Info) }
       }
@@ -793,6 +794,71 @@ function Get-WinGetDeclaredInstallerFormatEvidence {
   return [pscustomobject]@{ Status = 'Indeterminate'; DetectedInstallerType = $null; Evidence = $Evidence }
 }
 
+function Get-AdvancedInstallerCommandLineLanguageId {
+  <#
+  .SYNOPSIS
+    Extract a standalone Advanced Installer /exelang <langId> numeric LCID from a command line.
+  .PARAMETER CommandLine
+    Combined silent/custom command-line switches for an installer entry.
+  #>
+  [OutputType([pscustomobject])]
+  param ([AllowNull()][AllowEmptyString()][string]$CommandLine)
+
+  if ([string]::IsNullOrWhiteSpace($CommandLine)) {
+    return [pscustomobject]@{ Found = $false; Lcid = $null; Conflict = $false }
+  }
+  # Tokenize outside double quotes so quoted arguments or property values containing
+  # "/exelang" are not misread as bootstrapper switches.
+  $Tokens = [Collections.Generic.List[object]]::new()
+  $Current = [Text.StringBuilder]::new()
+  $InQuotes = $false
+  $WasQuoted = $false
+  for ($Index = 0; $Index -lt $CommandLine.Length; $Index++) {
+    $Ch = $CommandLine[$Index]
+    if ($Ch -eq '"') {
+      $InQuotes = -not $InQuotes
+      $WasQuoted = $true
+      continue
+    }
+    if (-not $InQuotes -and [char]::IsWhiteSpace($Ch)) {
+      if ($Current.Length -gt 0 -or $WasQuoted) {
+        $Tokens.Add([pscustomobject]@{ Text = $Current.ToString(); Quoted = $WasQuoted })
+        $null = $Current.Clear()
+        $WasQuoted = $false
+      }
+      continue
+    }
+    $null = $Current.Append($Ch)
+  }
+  if ($Current.Length -gt 0 -or $WasQuoted) {
+    $Tokens.Add([pscustomobject]@{ Text = $Current.ToString(); Quoted = $WasQuoted })
+  }
+
+  $Lcids = [Collections.Generic.HashSet[int]]::new()
+  $HasMalformed = $false
+  for ($Index = 0; $Index -lt $Tokens.Count; $Index++) {
+    $Token = $Tokens[$Index]
+    if ($Token.Quoted -or $Token.Text -ine '/exelang') { continue }
+    if ($Index + 1 -ge $Tokens.Count) { $HasMalformed = $true; continue }
+    $Next = $Tokens[$Index + 1]
+    [int]$ParsedLcid = 0
+    if ($Next.Text -match '^\d+$' -and [int]::TryParse($Next.Text, [Globalization.NumberStyles]::Integer, [Globalization.CultureInfo]::InvariantCulture, [ref]$ParsedLcid) -and $ParsedLcid -gt 0) {
+      $null = $Lcids.Add($ParsedLcid)
+      $Index++
+    } else {
+      $HasMalformed = $true
+    }
+  }
+
+  if ($Lcids.Count -gt 1 -or ($HasMalformed -and $Lcids.Count -gt 0)) {
+    return [pscustomobject]@{ Found = $true; Lcid = $null; Conflict = $true }
+  }
+  if ($Lcids.Count -eq 1) {
+    foreach ($SingleLcid in $Lcids) { return [pscustomobject]@{ Found = $true; Lcid = [string]$SingleLcid; Conflict = $false } }
+  }
+  return [pscustomobject]@{ Found = $false; Lcid = $null; Conflict = $HasMalformed }
+}
+
 function Get-WinGetGenericInstallerManifestInfo {
   <#
   .SYNOPSIS
@@ -892,6 +958,14 @@ function Get-WinGetGenericInstallerManifestInfo {
       }
       $MsiInfoArguments = @{ Installer = $Metadata }
       if ($Architecture -cin @('x86', 'x64', 'arm64')) { $MsiInfoArguments.Architecture = $Architecture }
+      $CommandLineLanguage = Get-AdvancedInstallerCommandLineLanguageId -CommandLine $CommandLine
+      if ($CommandLineLanguage.Conflict) {
+        $Diagnostics.Add((New-InstallerDiagnostic -Id 'AdvancedInstaller.Localization.ConflictingCommandLineLanguage' -Source 'Advanced Installer' -Message 'Conflicting or malformed /exelang switches were found in the installer command line; ProductCode remains unresolved.' -Kind Ambiguous -Areas Metadata -AffectedFields ProductCode, AppsAndFeaturesEntries))
+      } elseif ($CommandLineLanguage.Found -and -not [string]::IsNullOrWhiteSpace($CommandLineLanguage.Lcid)) {
+        $MsiInfoArguments.Locale = $CommandLineLanguage.Lcid
+      } elseif (-not [string]::IsNullOrWhiteSpace($InstallerLocale)) {
+        $MsiInfoArguments.Locale = $InstallerLocale
+      }
       $MsiInfo = Invoke-UpdateFamilyCommand -Name 'Get-AdvancedInstallerMsiInfo' -Arguments $MsiInfoArguments
     } elseif ($SuccessfulParser.Name -ceq 'dotNetInstaller') {
       if (-not $Metadata) {
@@ -1128,6 +1202,16 @@ function Set-WinGetInstallerManifestMetadata {
       ($OldInstaller['ProductCode'] -and $_['ProductCode'] -and $OldInstaller.ProductCode -ceq $_.ProductCode) -or
       ($Installer.AppsAndFeaturesEntries.Count -eq 1)
     })
+  if ($MatchingEntries.Count -gt 1 -and $OldInstaller['ProductCode']) {
+    $ByProductCode = @($MatchingEntries | Where-Object { $_['ProductCode'] -and $OldInstaller.ProductCode -ceq $_.ProductCode })
+    if ($ByProductCode.Count -eq 1) { $MatchingEntries = $ByProductCode }
+  }
+  $DistinctMatchedProductCodes = @($MatchingEntries | Where-Object { $_['ProductCode'] } | ForEach-Object { [string]$_['ProductCode'] } | Select-Object -Unique)
+  if ($MatchingEntries.Count -gt 1 -and $DistinctMatchedProductCodes.Count -gt 1) {
+    $Diagnostic = New-InstallerDiagnostic -Id "$($ParserName -replace '[^A-Za-z0-9]+', '.').AppsAndFeaturesEntries.MultipleMatches" -Source $ParserName -Message "$ParserName metadata matched $($MatchingEntries.Count) AppsAndFeaturesEntries items with distinct ProductCodes; preserving existing per-entry ARP metadata to avoid collapsing distinct entries." -Kind Ambiguous -Areas Metadata -AffectedFields AppsAndFeaturesEntries
+    Add-WinGetManifestUpdateDiagnostic -Collection $DiagnosticCollection -Diagnostic @($Diagnostic) -Installer $Installer -InstallerEntry $InstallerEntry -ConfirmedFamily:$ConfirmedFamily
+    return
+  }
   if ($MatchingEntries.Count -eq 0) {
     $Message = "$ParserName metadata did not match any existing AppsAndFeaturesEntries item"
     $Diagnostic = New-InstallerDiagnostic -Id "$($ParserName -replace '[^A-Za-z0-9]+', '.').AppsAndFeaturesEntryUnmatched" -Source $ParserName -Message $Message -Kind Mismatch -Areas Metadata -AffectedFields AppsAndFeaturesEntries

@@ -272,6 +272,9 @@ function Get-InnoPascalScriptStaticReturnInfo {
     Current direct-call depth; recursive or excessively deep paths remain unresolved.
   .PARAMETER ExecutionBudget
     Shared remaining instruction budget across the startup call tree and branch alternatives.
+  .PARAMETER Scope
+    Optional deterministic Inno install mode ('user' or 'machine') used to statically evaluate
+    zero-argument internal IsAdminInstallMode calls.
   #>
   [OutputType([pscustomobject])]
   param (
@@ -279,7 +282,8 @@ function Get-InnoPascalScriptStaticReturnInfo {
     [switch]$CheckRegistryArchitecture,
     [object[]]$Arguments = @(),
     [int]$CallDepth = 0,
-    [pscustomobject]$ExecutionBudget = [pscustomobject]@{ Remaining = $INNO_MAX_PASCAL_SCRIPT_STARTUP_INSTRUCTIONS }
+    [pscustomobject]$ExecutionBudget = [pscustomobject]@{ Remaining = $INNO_MAX_PASCAL_SCRIPT_STARTUP_INSTRUCTIONS },
+    [ValidateSet('', 'user', 'machine')][string]$Scope = ''
   )
 
   if ($Function.GetType().FullName -cne 'IFPSLib.Emit.ScriptFunction' -or
@@ -535,7 +539,7 @@ function Get-InnoPascalScriptStaticReturnInfo {
           }
         }
         { $_ -in @('Push', 'PushVar', 'PushType', 'Pop') } {
-          if (-not $CheckRegistryArchitecture) { break }
+          if (-not $CheckRegistryArchitecture -and [string]::IsNullOrEmpty($Scope)) { break }
           if ($Code -eq 'Pop') {
             if ($Path.Stack.Count -eq 0) {
               $PathTerminated = $true
@@ -566,6 +570,25 @@ function Get-InnoPascalScriptStaticReturnInfo {
         'Nop' { }
         'Call' {
           if (-not $CheckRegistryArchitecture) {
+            # Narrow whitelist for normal constant evaluation: only zero-argument internal
+            # IsAdminInstallMode() when the install mode is deterministically known.
+            # IFPSLib deserializes external return types as UnknownType.Instance, so we check
+            # non-null ReturnArgument and rely on Inno's documented Boolean signature.
+            $Target = $Instruction.Operands.Count -gt 0 ? $Instruction.Operands[0].Immediate : $null
+            $IsAllowedScopeIntrinsic = -not [string]::IsNullOrEmpty($Scope) -and
+              $null -ne $Target -and
+              $null -ne $Target.Declaration -and
+              $Target.Declaration.GetType().FullName -ceq 'IFPSLib.Emit.FDecl.Internal' -and
+              [string]$Target.Name -ieq 'ISADMININSTALLMODE' -and
+              $Target.Arguments.Count -eq 0 -and
+              $null -ne $Target.ReturnArgument
+            if ($IsAllowedScopeIntrinsic -and $Path.Stack.Count -ge 1) {
+              $ResultKey = Get-InnoPascalScriptVariableKey -Operand $Path.Stack[$Path.Stack.Count - 1] -References $Path.References
+              if ($ResultKey) {
+                $Path.State[$ResultKey] = $Scope.Equals('machine', [StringComparison]::OrdinalIgnoreCase)
+                break
+              }
+            }
             $PathTerminated = $true
             $TerminalPaths.Add([pscustomobject]@{ Resolved = $false; Value = $null; Reason = 'Unsupported opcode: Call'; Truncated = $false; Predicates = [string[]]$Path.Predicates.ToArray() })
             break
@@ -946,12 +969,16 @@ function ConvertTo-InnoPascalScriptInfo {
     Include IFPSLib's textual instruction disassembly in the result.
   .PARAMETER MaximumDisassemblyCharacters
     Maximum characters retained from the optional disassembly.
+  .PARAMETER Scope
+    Optional deterministic Inno install mode ('user' or 'machine') passed to static
+    return-value evaluation for IsAdminInstallMode checks.
   #>
   [OutputType([pscustomobject])]
   param (
     [Parameter(Mandatory)][AllowEmptyCollection()][byte[]]$Bytes,
     [switch]$IncludeDisassembly,
-    [ValidateRange(1024, 16777216)][int]$MaximumDisassemblyCharacters = $INNO_DEFAULT_MAX_DISASSEMBLY_CHARACTERS
+    [ValidateRange(1024, 16777216)][int]$MaximumDisassemblyCharacters = $INNO_DEFAULT_MAX_DISASSEMBLY_CHARACTERS,
+    [ValidateSet('', 'user', 'machine')][string]$Scope = ''
   )
 
   $Header = Read-InnoPascalScriptHeader -Bytes $Bytes
@@ -1027,7 +1054,7 @@ function ConvertTo-InnoPascalScriptInfo {
       $ScriptFunctions.Add([string]$Function.Name)
       $FunctionInstructionCount = $Function.Instructions.Count
       $InstructionCount += $FunctionInstructionCount
-      $StaticReturnInfo = Get-InnoPascalScriptStaticReturnInfo -Function $Function
+      $StaticReturnInfo = Get-InnoPascalScriptStaticReturnInfo -Function $Function -Scope $Scope
       $StaticReturnExploredPathCount += $StaticReturnInfo.ExploredPathCount
       $StaticReturnForkCount += $StaticReturnInfo.ForkCount
       $StaticReturnTruncatedPathCount += $StaticReturnInfo.TruncatedPathCount

@@ -1041,6 +1041,51 @@ function Get-WinGetParserResultSuggestion {
     }
   }
 
+  $InnoRequestedScope = $null
+  $InnoDualScope = $false
+  if ($Family -ceq 'Inno Setup' -and $Metadata) {
+    $InnoDualScope = [bool](Get-WinGetSuggestionPropertyValue -InputObject $Metadata -Name SupportsDualScope)
+    $InnoRequestedScope = [string](Get-WinGetSuggestionPropertyValue -InputObject $Metadata -Name RequestedScope)
+    if ($InnoDualScope -and [string]::IsNullOrWhiteSpace($InnoRequestedScope)) {
+      $NextSteps.Add('This Inno Setup installer supports both user and machine scopes; re-run Get-WinGetInstallerAnalysis with -Scope user and -Scope machine to inspect each scope branch statically.')
+      # Only retain common DefaultInstallLocation / ProductCode when both scopes
+      # resolve identically; otherwise emit per-variant values so an unresolved
+      # user branch never inherits machine defaults.
+      $InnoLocations = Get-WinGetSuggestionPropertyValue -InputObject $Metadata -Name InstallLocations
+      $UserLocation = [string](Get-WinGetSuggestionPropertyValue -InputObject $InnoLocations -Name user)
+      $MachineLocation = [string](Get-WinGetSuggestionPropertyValue -InputObject $InnoLocations -Name machine)
+      if (-not (-not [string]::IsNullOrWhiteSpace($UserLocation) -and -not [string]::IsNullOrWhiteSpace($MachineLocation) -and $UserLocation -ceq $MachineLocation)) {
+        if ($Fields.Contains('InstallationMetadata') -and $Fields['InstallationMetadata'] -is [System.Collections.IDictionary]) {
+          $Fields['InstallationMetadata'].Remove('DefaultInstallLocation')
+          if ($Fields['InstallationMetadata'].Count -eq 0) { $Fields.Remove('InstallationMetadata') }
+        }
+      }
+      $InnoScopeCodes = Get-WinGetSuggestionPropertyValue -InputObject $Metadata -Name ScopeProductCodes
+      $UserCode = [string](Get-WinGetSuggestionPropertyValue -InputObject $InnoScopeCodes -Name user)
+      $MachineCode = [string](Get-WinGetSuggestionPropertyValue -InputObject $InnoScopeCodes -Name machine)
+      if (-not (-not [string]::IsNullOrWhiteSpace($UserCode) -and -not [string]::IsNullOrWhiteSpace($MachineCode) -and $UserCode -ceq $MachineCode)) {
+        $Fields.Remove('ProductCode')
+      }
+    }
+  }
+
+  if ($Family -ceq 'Advanced Installer' -and $Metadata) {
+    $MsiSource = Get-WinGetSuggestionPropertyValue -InputObject $Result -Name MsiInfo
+    $MsiUnresolvedValue = Get-WinGetSuggestionPropertyValue -InputObject $MsiSource -Name UnresolvedFields
+    $MsiUnresolved = @($MsiUnresolvedValue)
+    if ($MsiUnresolved -icontains 'ProductCode') {
+      $Fields.Remove('ProductCode')
+    }
+    if ([bool](Get-WinGetSuggestionPropertyValue -InputObject $Metadata -Name HasMultipleProductCodes)) {
+      $LocEntriesValue = Get-WinGetSuggestionPropertyValue -InputObject $Metadata -Name LocalizedProductCodeEntries
+      $LocEntries = @($LocEntriesValue)
+      $MapSummary = @(foreach ($Entry in $LocEntries) {
+          if ($Entry.CultureName) { "$($Entry.Lcid) ($($Entry.CultureName)): $($Entry.ProductCode)" } else { "$($Entry.Lcid): $($Entry.ProductCode)" }
+        }) -join '; '
+      $NextSteps.Add("This Advanced Installer bootstrapper registers different ProductCodes per language ($MapSummary). Lock one language with /exelang <LCID> (when the EXE language dialog is enabled) or author per-InstallerLocale entries and validate installed ARP ProductCodes.")
+    }
+  }
+
   $ScopeSwitches = if ($Metadata) { Get-WinGetSuggestionPropertyValue -InputObject $Metadata -Name ScopeSwitches } else { $null }
   if (-not $ScopeSwitches -and $Metadata -and [bool](Get-WinGetSuggestionPropertyValue -InputObject $Metadata -Name SupportsDualScope)) {
     $ScopeSwitches = [pscustomobject]@{
@@ -1056,6 +1101,7 @@ function Get-WinGetParserResultSuggestion {
   if ($ScopeSwitches) {
     $Variants.Clear()
     foreach ($Scope in @('user', 'machine')) {
+      if ($Family -ceq 'Inno Setup' -and -not [string]::IsNullOrWhiteSpace($InnoRequestedScope) -and $Scope -ine $InnoRequestedScope) { continue }
       $CustomSwitch = Get-WinGetSuggestionPropertyValue -InputObject $ScopeSwitches -Name ($Scope -eq 'user' ? 'User' : 'Machine')
       $SupportedScopeValue = Get-WinGetSuggestionPropertyValue -InputObject $Metadata -Name SupportedScopes
       $SupportedScopes = @($SupportedScopeValue)
@@ -1067,6 +1113,18 @@ function Get-WinGetParserResultSuggestion {
         $Locations = Get-WinGetSuggestionPropertyValue -InputObject $Metadata -Name InstallLocations
         $Location = Get-WinGetSuggestionPropertyValue -InputObject $Locations -Name $Scope
         if ($Location) { $Override['InstallationMetadata'] = [ordered]@{ DefaultInstallLocation = $Location } }
+      }
+      if ($Family -ceq 'Inno Setup' -and $InnoDualScope -and [string]::IsNullOrWhiteSpace($InnoRequestedScope)) {
+        $Locations = Get-WinGetSuggestionPropertyValue -InputObject $Metadata -Name InstallLocations
+        $Location = [string](Get-WinGetSuggestionPropertyValue -InputObject $Locations -Name $Scope)
+        if (-not [string]::IsNullOrWhiteSpace($Location) -and -not $Fields.Contains('InstallationMetadata')) {
+          $Override['InstallationMetadata'] = [ordered]@{ DefaultInstallLocation = $Location }
+        }
+        $ScopeCodes = Get-WinGetSuggestionPropertyValue -InputObject $Metadata -Name ScopeProductCodes
+        $ScopeCode = [string](Get-WinGetSuggestionPropertyValue -InputObject $ScopeCodes -Name $Scope)
+        if (-not [string]::IsNullOrWhiteSpace($ScopeCode) -and -not $Fields.Contains('ProductCode')) {
+          $Override['ProductCode'] = $ScopeCode
+        }
       }
       if (-not [string]::IsNullOrWhiteSpace([string]$CustomSwitch)) {
         $Switches = [ordered]@{}

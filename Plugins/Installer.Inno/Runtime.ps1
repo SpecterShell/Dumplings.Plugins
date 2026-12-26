@@ -7,7 +7,12 @@ New-InstallerPipelinePluginDefinition -ManifestPath (Join-Path $PSScriptRoot 'In
   CandidateNames = @('Inno Setup', 'InnoSetup', 'inno')
   Analyze        = {
     param($AnalysisContext)
-    $Info = Get-InnoInfo -Path $AnalysisContext.InstallerPath
+    $InnoArguments = @{ Path = $AnalysisContext.InstallerPath }
+    $ScopeProperty = $AnalysisContext.PSObject.Properties['Scope']
+    if ($null -ne $ScopeProperty -and -not [string]::IsNullOrWhiteSpace([string]$ScopeProperty.Value)) {
+      $InnoArguments.Scope = [string]$ScopeProperty.Value
+    }
+    $Info = Get-InnoInfo @InnoArguments
     [pscustomobject]@{
       Family         = 'Inno Setup'
       Confidence     = 'high'
@@ -17,6 +22,7 @@ New-InstallerPipelinePluginDefinition -ManifestPath (Join-Path $PSScriptRoot 'In
       ProductName    = $Info.DisplayName
       Publisher      = $Info.Publisher
       ProductCode    = $Info.ProductCode
+      Scope          = $Info.Scope
     }
   }
 }

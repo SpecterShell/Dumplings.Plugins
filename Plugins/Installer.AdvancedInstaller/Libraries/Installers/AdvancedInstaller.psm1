@@ -895,6 +895,151 @@ function Test-AdvancedInstallerPayloadSelector {
   return $Selector.Count -eq 2 -and [int]$Entry.SelectorType -eq [int]$Selector[0] -and [int]$Entry.SelectorGroup -eq [int]$Selector[1]
 }
 
+function Get-AdvancedInstallerLocalizedProductCodeInfo {
+  <#
+  .SYNOPSIS
+    Parse per-LCID ProductCode mappings from Advanced Installer GeneralOptions INI metadata.
+  .PARAMETER GeneralOptions
+    Parsed GeneralOptions section from the embedded bootstrapper INI.
+  #>
+  [OutputType([pscustomobject])]
+  param ([AllowNull()][psobject]$GeneralOptions)
+
+  $GuidPattern = '^\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}$'
+  $RawProductCode = [string](Get-AdvancedInstallerSettingValue -Section $GeneralOptions -Name 'ProductCode')
+  $RawDefaultProdCode = [string](Get-AdvancedInstallerSettingValue -Section $GeneralOptions -Name 'DefaultProdCode')
+  $DefaultProductCode = ($RawDefaultProdCode -match $GuidPattern) ? $RawDefaultProdCode : $null
+  $LocalizedMap = [ordered]@{}
+  $Entries = [Collections.Generic.List[object]]::new()
+  $DistinctSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+  $ParseWarnings = [Collections.Generic.List[string]]::new()
+  $IsConsistent = $true
+
+  if (-not [string]::IsNullOrWhiteSpace($RawProductCode)) {
+    $Trimmed = $RawProductCode.Trim()
+    if ($Trimmed -match $GuidPattern) {
+      # A single bare GUID carries no LCID selector evidence; record it only as default fallback.
+      if (-not $DefaultProductCode) { $DefaultProductCode = $Trimmed }
+      elseif ($DefaultProductCode -ine $Trimmed) {
+        $IsConsistent = $false
+        $ParseWarnings.Add("GeneralOptions ProductCode '$Trimmed' conflicts with DefaultProdCode '$DefaultProductCode'.")
+      }
+      $null = $DistinctSet.Add($Trimmed)
+    } else {
+      $Tokens = @($Trimmed -split '\s+' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+      foreach ($Token in $Tokens) {
+        if ($Token -notmatch '^(?<Lcid>\d+):(?<Guid>\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\})$') {
+          $IsConsistent = $false
+          $ParseWarnings.Add("Unrecognized Advanced Installer ProductCode token '$Token' in GeneralOptions.")
+          continue
+        }
+        [int]$Lcid = 0
+        if (-not [int]::TryParse($Matches.Lcid, [Globalization.NumberStyles]::Integer, [Globalization.CultureInfo]::InvariantCulture, [ref]$Lcid) -or $Lcid -le 0) {
+          $IsConsistent = $false
+          $ParseWarnings.Add("Invalid LCID '$($Matches.Lcid)' in Advanced Installer GeneralOptions ProductCode.")
+          continue
+        }
+        $Guid = $Matches.Guid
+        $Key = [string]$Lcid
+        if ($LocalizedMap.Contains($Key)) {
+          if ($LocalizedMap[$Key] -ine $Guid) {
+            $IsConsistent = $false
+            $ParseWarnings.Add("Conflicting ProductCode values for LCID $Key in Advanced Installer GeneralOptions.")
+          }
+          continue
+        }
+        $CultureName = $null
+        try {
+          $Culture = [Globalization.CultureInfo]::GetCultureInfo($Lcid)
+          if ($Culture -and -not [string]::IsNullOrWhiteSpace($Culture.Name)) { $CultureName = $Culture.Name }
+        } catch { $null = $_ }
+        $LocalizedMap[$Key] = $Guid
+        $Entries.Add([pscustomobject][ordered]@{
+            Lcid        = $Lcid
+            CultureName = $CultureName
+            ProductCode = $Guid
+          })
+        $null = $DistinctSet.Add($Guid)
+      }
+    }
+  }
+
+  if ($DefaultProductCode -and $LocalizedMap.Count -gt 0 -and -not $DistinctSet.Contains($DefaultProductCode)) {
+    $IsConsistent = $false
+    $ParseWarnings.Add("DefaultProdCode '$DefaultProductCode' does not appear in the GeneralOptions ProductCode language map.")
+  }
+  if (-not $DefaultProductCode -and $DistinctSet.Count -eq 1) {
+    foreach ($SingleGuid in $DistinctSet) { $DefaultProductCode = $SingleGuid; break }
+  }
+
+  return [pscustomobject][ordered]@{
+    RawProductCode           = [string]::IsNullOrWhiteSpace($RawProductCode) ? $null : $RawProductCode
+    DefaultProductCode       = $DefaultProductCode
+    LocalizedProductCodes    = $LocalizedMap
+    Entries                  = [object[]]$Entries.ToArray()
+    DistinctProductCodes     = [string[]]@($DistinctSet)
+    HasLocalizedProductCodes = $Entries.Count -gt 0
+    HasMultipleProductCodes  = $DistinctSet.Count -gt 1
+    IsConsistent             = $IsConsistent
+    ParseWarnings            = [string[]]$ParseWarnings.ToArray()
+  }
+}
+
+function Resolve-AdvancedInstallerLocaleProductCode {
+  <#
+  .SYNOPSIS
+    Match a requested BCP-47 locale or decimal LCID against parsed Advanced Installer ProductCode entries.
+  .PARAMETER LocalizationInfo
+    Parsed result from Get-AdvancedInstallerLocalizedProductCodeInfo.
+  .PARAMETER Locale
+    Requested BCP-47 locale tag (for example en-US, de-DE) or decimal LCID string (for example 1033, 1031).
+  #>
+  [OutputType([pscustomobject])]
+  param (
+    [Parameter(Mandatory)][psobject]$LocalizationInfo,
+    [Parameter(Mandatory)][string]$Locale
+  )
+
+  $Trimmed = $Locale.Trim()
+  $Entries = @($LocalizationInfo.Entries)
+  if ([string]::IsNullOrWhiteSpace($Trimmed) -or $Entries.Count -eq 0) {
+    return [pscustomobject]@{ Matched = $false; Entry = $null; Reason = 'NoLocalizedEntries' }
+  }
+
+  # 1. Exact decimal LCID match (works even for custom/unknown LCIDs without CultureInfo entries).
+  [int]$RequestedLcid = 0
+  if ($Trimmed -match '^\d+$' -and [int]::TryParse($Trimmed, [Globalization.NumberStyles]::Integer, [Globalization.CultureInfo]::InvariantCulture, [ref]$RequestedLcid) -and $RequestedLcid -gt 0) {
+    $ExactLcid = @($Entries | Where-Object { $_.Lcid -eq $RequestedLcid })
+    if ($ExactLcid.Count -eq 1) { return [pscustomobject]@{ Matched = $true; Entry = $ExactLcid[0]; Reason = 'ExactLcid' } }
+    return [pscustomobject]@{ Matched = $false; Entry = $null; Reason = 'LocaleNotFound' }
+  }
+
+  # 2. Exact BCP-47 culture name or CultureInfo LCID match.
+  $ExactCulture = @($Entries | Where-Object { $_.CultureName -and $_.CultureName.Equals($Trimmed, [StringComparison]::OrdinalIgnoreCase) })
+  if ($ExactCulture.Count -eq 1) { return [pscustomobject]@{ Matched = $true; Entry = $ExactCulture[0]; Reason = 'ExactCultureName' } }
+
+  $RequestedCulture = $null
+  try { $RequestedCulture = [Globalization.CultureInfo]::GetCultureInfo($Trimmed) } catch { $RequestedCulture = $null }
+  if ($RequestedCulture -and $RequestedCulture.LCID -gt 0 -and -not $RequestedCulture.IsNeutralCulture) {
+    $ByLcid = @($Entries | Where-Object { $_.Lcid -eq $RequestedCulture.LCID })
+    if ($ByLcid.Count -eq 1) { return [pscustomobject]@{ Matched = $true; Entry = $ByLcid[0]; Reason = 'CultureLcid' } }
+    return [pscustomobject]@{ Matched = $false; Entry = $null; Reason = 'LocaleNotFound' }
+  }
+
+  # 3. Bare neutral language tag (for example "de" or "fr"): match only when unambiguous.
+  if ($RequestedCulture -and $RequestedCulture.IsNeutralCulture -and $Trimmed -notmatch '[-_]') {
+    $BaseLang = $RequestedCulture.TwoLetterISOLanguageName
+    $SameBase = @($Entries | Where-Object {
+        if (-not $_.CultureName) { return $false }
+        try { ([Globalization.CultureInfo]::GetCultureInfo($_.CultureName)).TwoLetterISOLanguageName.Equals($BaseLang, [StringComparison]::OrdinalIgnoreCase) } catch { $false }
+      })
+    if ($SameBase.Count -eq 1) { return [pscustomobject]@{ Matched = $true; Entry = $SameBase[0]; Reason = 'SoleNeutralLanguageMatch' } }
+    if ($SameBase.Count -gt 1) { return [pscustomobject]@{ Matched = $false; Entry = $null; Reason = 'AmbiguousNeutralLocale' } }
+  }
+
+  return [pscustomobject]@{ Matched = $false; Entry = $null; Reason = 'LocaleNotFound' }
+}
+
 function Get-AdvancedInstallerMsiPayloadSelection {
   <#
   .SYNOPSIS
@@ -1625,6 +1770,7 @@ function Get-AdvancedInstallerAnalysisContext {
 
     $GeneralOptionsProperty = $null -eq $Configuration ? $null : $Configuration.PSObject.Properties['GeneralOptions']
     $GeneralOptions = $null -eq $GeneralOptionsProperty ? $null : $GeneralOptionsProperty.Value
+    $LocalizedProductCodeInfo = Get-AdvancedInstallerLocalizedProductCodeInfo -GeneralOptions $GeneralOptions
     $VersionInfo = Get-AdvancedInstallerExplicitVersionInfo -GeneralOptions $GeneralOptions
     $CharacterMode = $CatalogResult.CharacterMode
     $SelectedFormatProfile = Resolve-AdvancedInstallerFormatProfile -StructureVersion $Footer.StructureVersion -CharacterMode $CharacterMode -CatalogRoute $CatalogResult.RouteId -BuilderVersion $VersionInfo.BuilderVersion
@@ -1646,6 +1792,13 @@ function Get-AdvancedInstallerAnalysisContext {
     if ($PlatformPayloadSelection -and $PlatformPayloadSelection.LegacyMsiSelection) {
       $Warnings.Add((New-InstallerDiagnostic -Id 'AdvancedInstaller.Payload.PlatformConditionalTypes' -Source 'AdvancedInstaller' -Message 'Advanced Installer selects an MSIX/AppX package on supported Windows versions and an MSI on older systems; analyze both nested packages before updating installed-state metadata.' -Kind Ambiguous -Areas Metadata, Installability -AffectedFields InstallerType, NestedInstallerType, Architecture))
     }
+    if (-not $LocalizedProductCodeInfo.IsConsistent) {
+      foreach ($ParseWarning in $LocalizedProductCodeInfo.ParseWarnings) {
+        $Warnings.Add((New-InstallerDiagnostic -Id 'AdvancedInstaller.Localization.ProductCodeMapInvalid' -Source 'AdvancedInstaller' -Message $ParseWarning -Kind Incomplete -Areas Metadata -AffectedFields ProductCode, AppsAndFeaturesEntries -Evidence ([ordered]@{ RawProductCode = $LocalizedProductCodeInfo.RawProductCode; DefaultProductCode = $LocalizedProductCodeInfo.DefaultProductCode })))
+      }
+    } elseif ($LocalizedProductCodeInfo.HasMultipleProductCodes) {
+      $Warnings.Add((New-InstallerDiagnostic -Id 'AdvancedInstaller.Localization.LocalizedProductCodesDetected' -Source 'AdvancedInstaller' -Message "Advanced Installer defines $($LocalizedProductCodeInfo.DistinctProductCodes.Count) distinct ProductCode values across languages in GeneralOptions; specify -Locale or lock the runtime language with /exelang <LCID> to resolve one exact ProductCode." -Kind Information -Areas Metadata -AffectedFields ProductCode, AppsAndFeaturesEntries -Evidence ([ordered]@{ DefaultProductCode = $LocalizedProductCodeInfo.DefaultProductCode; LocalizedProductCodes = $LocalizedProductCodeInfo.LocalizedProductCodes })))
+    }
 
     [pscustomobject][ordered]@{
       Path                     = $InstallerPath
@@ -1657,6 +1810,7 @@ function Get-AdvancedInstallerAnalysisContext {
       ConfigurationEntry       = $ConfigurationEntry
       Configuration            = $Configuration
       GeneralOptions           = $GeneralOptions
+      LocalizedProductCodeInfo = $LocalizedProductCodeInfo
       CharacterMode            = $CharacterMode
       Profile                  = $SelectedFormatProfile
       VersionInfo              = $VersionInfo
@@ -2088,6 +2242,12 @@ function ConvertTo-AdvancedInstallerInfo {
       ConfigurationEntry            = $null -eq $Context.ConfigurationEntry ? $null : $Context.ConfigurationEntry.Name
       Configuration                 = $Context.Configuration
       GeneralOptions                = $Context.GeneralOptions
+      LocalizedProductCodes         = $Context.LocalizedProductCodeInfo.LocalizedProductCodes
+      LocalizedProductCodeEntries   = $Context.LocalizedProductCodeInfo.Entries
+      DefaultProductCode            = $Context.LocalizedProductCodeInfo.DefaultProductCode
+      HasLocalizedProductCodes      = $Context.LocalizedProductCodeInfo.HasLocalizedProductCodes
+      HasMultipleProductCodes       = $Context.LocalizedProductCodeInfo.HasMultipleProductCodes
+      LocalizedProductCodeInfo      = $Context.LocalizedProductCodeInfo
       MsiPayloadSelection           = $Context.MsiPayloadSelection
       PlatformPayloadSelection      = $Context.PlatformPayloadSelection
       IsSupported                   = $FormatInfo.IsSupported
@@ -2356,6 +2516,9 @@ function Get-AdvancedInstallerMsiInfo {
     The MSI file name or wildcard pattern to locate after extraction
   .PARAMETER Architecture
     The target host architecture used to reproduce the bootstrapper's MSI path selection
+  .PARAMETER Locale
+    Optional BCP-47 locale tag or decimal LCID used to resolve a language-specific ProductCode
+    from Advanced Installer GeneralOptions when the bootstrapper defines distinct ProductCodes per language.
   #>
   [OutputType([pscustomobject])]
   param (
@@ -2370,11 +2533,17 @@ function Get-AdvancedInstallerMsiInfo {
 
     [Parameter(HelpMessage = "The target host architecture used to reproduce the bootstrapper's MSI path selection")]
     [ValidateSet('x86', 'x64', 'arm64')]
-    [string]$Architecture
+    [string]$Architecture,
+
+    [Parameter(HelpMessage = 'Optional BCP-47 locale tag or decimal LCID for multi-language ProductCode selection')]
+    [AllowNull()]
+    [AllowEmptyString()]
+    [string]$Locale
   )
 
   process {
     $NameWasSpecified = $PSBoundParameters.ContainsKey('Name')
+    $LocaleWasSpecified = -not [string]::IsNullOrWhiteSpace($Locale)
     $Installer = switch ($PSCmdlet.ParameterSetName) {
       'Path' { Get-AdvancedInstallerInfo -Path $Path }
       'Installer' { $Installer }
@@ -2403,10 +2572,77 @@ function Get-AdvancedInstallerMsiInfo {
       $SelectionMethod = $null -eq $SelectionProperty ? $null : $SelectionProperty.Value.SelectionMethod
       $ArchitectureSelectionMode = $null -eq $SelectionProperty ? $null : $SelectionProperty.Value.ArchitectureSelectionMode
 
+      $LocInfoProperty = $Installer.PSObject.Properties['LocalizedProductCodeInfo']
+      $LocInfo = if ($null -ne $LocInfoProperty -and $null -ne $LocInfoProperty.Value) {
+        $LocInfoProperty.Value
+      } else {
+        $GenOptProp = $Installer.PSObject.Properties['GeneralOptions']
+        Get-AdvancedInstallerLocalizedProductCodeInfo -GeneralOptions ($null -eq $GenOptProp ? $null : $GenOptProp.Value)
+      }
+
+      $EffectiveProductCode = $MsiInfo.ProductCode
+      $EffectiveArpProductCode = $MsiInfo.AppsAndFeaturesProductCode
+      $SelectedLocale = $null
+      $SelectedLcid = $null
+      $ExtraDiagnostics = [Collections.Generic.List[object]]::new()
+      $UnresolvedList = [Collections.Generic.List[string]]::new()
+      foreach ($Field in @($MsiInfo.UnresolvedFields)) {
+        if (-not [string]::IsNullOrWhiteSpace([string]$Field)) { $UnresolvedList.Add([string]$Field) }
+      }
+
+      $MsiMatchesIniMap = -not [string]::IsNullOrWhiteSpace([string]$MsiInfo.ProductCode) -and (
+        ($LocInfo.DistinctProductCodes -icontains [string]$MsiInfo.ProductCode) -or
+        ($LocInfo.DefaultProductCode -and $LocInfo.DefaultProductCode.Equals([string]$MsiInfo.ProductCode, [StringComparison]::OrdinalIgnoreCase))
+      )
+      $CanApplyIniLanguageMap = -not $NameWasSpecified -and $LocInfo.IsConsistent -and $MsiMatchesIniMap
+
+      if ($LocInfo.HasMultipleProductCodes -or -not $LocInfo.IsConsistent) {
+        if (-not $CanApplyIniLanguageMap) {
+          $Reason = if ($NameWasSpecified) {
+            'explicit -Name selection bypassed primary bootstrapper payload mapping'
+          } elseif (-not $LocInfo.IsConsistent) {
+            'the GeneralOptions ProductCode language map contains conflicting or malformed entries'
+          } else {
+            "the selected MSI ProductCode '$($MsiInfo.ProductCode)' does not match the bootstrapper GeneralOptions language map (for example an alternate architecture payload)"
+          }
+          $ExtraDiagnostics.Add((New-InstallerDiagnostic -Id 'AdvancedInstaller.Localization.LanguageMapNotApplicable' -Source 'AdvancedInstaller' -Message "Advanced Installer defines localized ProductCode metadata, but the INI language map could not be safely applied because $Reason; preserving base MSI metadata and marking ProductCode unresolved." -Kind Ambiguous -Areas Metadata -AffectedFields ProductCode, AppsAndFeaturesEntries -Evidence ([ordered]@{ MsiProductCode = $MsiInfo.ProductCode; DefaultProductCode = $LocInfo.DefaultProductCode; LocalizedProductCodes = $LocInfo.LocalizedProductCodes })))
+          if (-not $UnresolvedList.Contains('ProductCode')) { $UnresolvedList.Add('ProductCode') }
+          if (-not $UnresolvedList.Contains('AppsAndFeaturesEntries.ProductCode')) { $UnresolvedList.Add('AppsAndFeaturesEntries.ProductCode') }
+        } elseif ($LocaleWasSpecified) {
+          $MatchResult = Resolve-AdvancedInstallerLocaleProductCode -LocalizationInfo $LocInfo -Locale $Locale
+          if ($MatchResult.Matched) {
+            $SelectedEntry = $MatchResult.Entry
+            $SelectedLcid = [int]$SelectedEntry.Lcid
+            $SelectedLocale = $SelectedEntry.CultureName ?? ([string]$SelectedLcid)
+            $EffectiveProductCode = [string]$SelectedEntry.ProductCode
+            if ($MsiInfo.AppsAndFeaturesProductCode -and $MsiInfo.ProductCode -and
+              $MsiInfo.AppsAndFeaturesProductCode.Equals($MsiInfo.ProductCode, [StringComparison]::OrdinalIgnoreCase)) {
+              $EffectiveArpProductCode = $EffectiveProductCode
+            }
+          } else {
+            $ExtraDiagnostics.Add((New-InstallerDiagnostic -Id 'AdvancedInstaller.Localization.LocaleNotFound' -Source 'AdvancedInstaller' -Message "Requested locale '$Locale' did not uniquely match any LCID in Advanced Installer GeneralOptions ($($MatchResult.Reason)). Available LCIDs: $(@($LocInfo.Entries | ForEach-Object { if ($_.CultureName) { "$($_.Lcid) ($($_.CultureName))" } else { "$($_.Lcid)" } }) -join ', ')." -Kind Mismatch -Areas Metadata -AffectedFields ProductCode, AppsAndFeaturesEntries -Evidence ([ordered]@{ RequestedLocale = $Locale; Reason = $MatchResult.Reason; LocalizedProductCodes = $LocInfo.LocalizedProductCodes })))
+            if (-not $UnresolvedList.Contains('ProductCode')) { $UnresolvedList.Add('ProductCode') }
+            if (-not $UnresolvedList.Contains('AppsAndFeaturesEntries.ProductCode')) { $UnresolvedList.Add('AppsAndFeaturesEntries.ProductCode') }
+          }
+        } else {
+          $ExtraDiagnostics.Add((New-InstallerDiagnostic -Id 'AdvancedInstaller.Localization.MultipleProductCodes' -Source 'AdvancedInstaller' -Message "Advanced Installer uses $($LocInfo.DistinctProductCodes.Count) distinct ProductCodes depending on installation language. Specify -Locale (or lock the EXE language with /exelang <LCID>) to select a deterministic ProductCode." -Kind Ambiguous -Areas Metadata -AffectedFields ProductCode, AppsAndFeaturesEntries -Evidence ([ordered]@{ DefaultProductCode = $LocInfo.DefaultProductCode; LocalizedProductCodes = $LocInfo.LocalizedProductCodes })))
+          if (-not $UnresolvedList.Contains('ProductCode')) { $UnresolvedList.Add('ProductCode') }
+          if (-not $UnresolvedList.Contains('AppsAndFeaturesEntries.ProductCode')) { $UnresolvedList.Add('AppsAndFeaturesEntries.ProductCode') }
+        }
+      } elseif ($LocaleWasSpecified -and $LocInfo.HasLocalizedProductCodes -and $CanApplyIniLanguageMap) {
+        $MatchResult = Resolve-AdvancedInstallerLocaleProductCode -LocalizationInfo $LocInfo -Locale $Locale
+        if ($MatchResult.Matched) {
+          $SelectedLcid = [int]$MatchResult.Entry.Lcid
+          $SelectedLocale = $MatchResult.Entry.CultureName ?? ([string]$SelectedLcid)
+        }
+      }
+
+      $CombinedDiagnostics = @(Merge-InstallerDiagnostics -Diagnostic (@(ConvertTo-InstallerDiagnostic -InputObject @([object[]]@($MsiInfo.Diagnostics)) -Source 'AdvancedInstaller' -Kind Incomplete -Areas Metadata) + @($ExtraDiagnostics.ToArray())))
+
       return [pscustomobject][ordered]@{
         Path                          = $MsiFile.FullName
         InstallerType                 = $MsiInfo.InstallerType
-        ProductCode                   = $MsiInfo.ProductCode
+        ProductCode                   = $EffectiveProductCode
         UpgradeCode                   = $MsiInfo.UpgradeCode
         DisplayName                   = $MsiInfo.DisplayName
         DisplayVersion                = $MsiInfo.DisplayVersion
@@ -2414,10 +2650,10 @@ function Get-AdvancedInstallerMsiInfo {
         Scope                         = $MsiInfo.Scope
         DefaultInstallLocation        = $MsiInfo.DefaultInstallLocation
         WritesAppsAndFeaturesEntry    = $MsiInfo.WritesAppsAndFeaturesEntry
-        AppsAndFeaturesProductCode    = $MsiInfo.AppsAndFeaturesProductCode
+        AppsAndFeaturesProductCode    = $EffectiveArpProductCode
         AppsAndFeaturesInstallerType  = $MsiInfo.AppsAndFeaturesInstallerType
-        Diagnostics                   = @(ConvertTo-InstallerDiagnostic -InputObject @([object[]]@($MsiInfo.Diagnostics)) -Source 'AdvancedInstaller' -Kind Incomplete -Areas Metadata)
-        UnresolvedFields              = [string[]]@($MsiInfo.UnresolvedFields)
+        Diagnostics                   = $CombinedDiagnostics
+        UnresolvedFields              = [string[]]@($UnresolvedList | Select-Object -Unique)
         Name                          = $MsiFile.Name
         PackageArchitecture           = $MsiInfo.PackageArchitecture
         Template                      = $MsiInfo.Template
@@ -2432,6 +2668,13 @@ function Get-AdvancedInstallerMsiInfo {
         SelectionMethod               = $SelectionMethod
         ArchitectureSelectionMode     = $ArchitectureSelectionMode
         SelectedMsiPath               = [System.IO.Path]::GetRelativePath($ExpandedPath, $MsiFile.FullName)
+        LocalizedProductCodes         = $LocInfo.LocalizedProductCodes
+        LocalizedProductCodeEntries   = $LocInfo.Entries
+        DefaultProductCode            = $LocInfo.DefaultProductCode
+        HasLocalizedProductCodes      = $LocInfo.HasLocalizedProductCodes
+        HasMultipleProductCodes       = $LocInfo.HasMultipleProductCodes
+        SelectedLocale                = $SelectedLocale
+        SelectedLcid                  = $SelectedLcid
       }
     } finally {
       Remove-Item -Path $ExpandedPath -Recurse -Force -ErrorAction 'Continue' -ProgressAction 'SilentlyContinue'
@@ -2485,6 +2728,8 @@ function Read-ProductCodeFromAdvancedInstaller {
     The MSI file name or wildcard pattern to locate after extraction
   .PARAMETER Architecture
     The target host architecture used to reproduce the bootstrapper's MSI path selection
+  .PARAMETER Locale
+    Optional BCP-47 locale tag or decimal LCID for multi-language ProductCode selection
   #>
   [OutputType([string])]
   param (
@@ -2499,7 +2744,12 @@ function Read-ProductCodeFromAdvancedInstaller {
 
     [Parameter(HelpMessage = "The target host architecture used to reproduce the bootstrapper's MSI path selection")]
     [ValidateSet('x86', 'x64', 'arm64')]
-    [string]$Architecture
+    [string]$Architecture,
+
+    [Parameter(HelpMessage = 'Optional BCP-47 locale tag or decimal LCID for multi-language ProductCode selection')]
+    [AllowNull()]
+    [AllowEmptyString()]
+    [string]$Locale
   )
 
   process {

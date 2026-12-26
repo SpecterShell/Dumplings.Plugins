@@ -2319,7 +2319,9 @@ function Invoke-InstallerExeParser {
 
   if (Test-InstallerCandidateFamily -Family 'Inno Setup' -CommandName Get-InnoInfo) {
     $KnownResult = Invoke-InstallerDetector -Name 'Inno' -ScriptBlock {
-      $Info = Invoke-AnalyzerFamilyCommand -Name 'Get-InnoInfo' -Arguments @{ Path = $AnalyzerInstallerPath }
+      $InnoArguments = @{ Path = $AnalyzerInstallerPath }
+      if (-not [string]::IsNullOrWhiteSpace($Scope)) { $InnoArguments.Scope = $Scope }
+      $Info = Invoke-AnalyzerFamilyCommand -Name 'Get-InnoInfo' -Arguments $InnoArguments
       [pscustomobject]@{
         Family         = 'Inno Setup'
         Confidence     = 'high'
@@ -2329,6 +2331,7 @@ function Invoke-InstallerExeParser {
         ProductName    = $Info.DisplayName
         Publisher      = $Info.Publisher
         ProductCode    = $Info.ProductCode
+        Scope          = $Info.Scope
       }
     }
     $KnownResult

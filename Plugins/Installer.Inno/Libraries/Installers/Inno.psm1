@@ -166,6 +166,9 @@ function Get-InnoInfo {
   .PARAMETER Architecture
     Architecture of the installer entry being analyzed. Suppress the required
     64-bit constant diagnostic for x64 entries while retaining compatibility evidence.
+  .PARAMETER Scope
+    Optional installation scope ('user' or 'machine') to evaluate for dual-scope
+    Inno Setup installers (expands auto* constants and IsAdminInstallMode for that mode).
   #>
   [OutputType([pscustomobject])]
   param (
@@ -176,7 +179,10 @@ function Get-InnoInfo {
     [ValidateRange(1024, 16777216)][int]$MaximumDisassemblyCharacters = $INNO_DEFAULT_MAX_DISASSEMBLY_CHARACTERS,
     [Parameter(HelpMessage = 'Architecture of the installer entry used to avoid redundant compatibility diagnostics')]
     [ValidateSet('x86', 'x64', 'arm64')]
-    [string]$Architecture
+    [string]$Architecture,
+    [Parameter(HelpMessage = 'Optional installation scope (user or machine) for scope-sensitive constant and Pascal Script evaluation')]
+    [ValidateSet('user', 'machine')]
+    [string]$Scope
   )
 
   process {
@@ -199,6 +205,30 @@ function Get-InnoInfo {
     $HeaderArchitectureData = Get-InnoHeaderArchitectureData -HeaderValues $HeaderValues -PEInfo $PEInfo -HeaderFixedData $HeaderFixedData -Layout $Layout
     $Warnings = [System.Collections.Generic.List[object]]::new()
     foreach ($Warning in $HeaderArchitectureData.Diagnostics) { $Warnings.Add($Warning) }
+
+    # Determine compiled and requested installation scopes before Pascal Script
+    # evaluation so IsAdminInstallMode and {auto*} constants share one mode.
+    $DefaultScope = Convert-InnoPrivilegeToScope -PrivilegesRequired $HeaderFixedData.PrivilegesRequired
+    # PrivilegesRequiredOverridesAllowed exposes explicit command-line scope
+    # selection; without it only the compiled default scope is supported.
+    [string[]]$SupportedScopes = @()
+    if ($HeaderFixedData.SupportsCommandLineScopeOverride -and $DefaultScope) {
+      $SupportedScopes = [string[]]@('user', 'machine')
+    } elseif ($DefaultScope) {
+      $SupportedScopes = [string[]]@($DefaultScope)
+    }
+    $RequestedScope = $PSBoundParameters.ContainsKey('Scope') ? $Scope.ToLowerInvariant() : $null
+    $HasUnsupportedRequestedScope = $null -ne $RequestedScope -and ($SupportedScopes.Count -eq 0 -or $RequestedScope -notin $SupportedScopes)
+    $HasValidRequestedScope = $null -ne $RequestedScope -and -not $HasUnsupportedRequestedScope
+    $EffectiveScope = $HasValidRequestedScope ? $RequestedScope : $DefaultScope
+    # Only pass a deterministic install mode to Pascal Script when the installer
+    # has a single compiled scope or the caller selected a valid scope.
+    $DeterministicScriptScope = if ($HasValidRequestedScope) { $RequestedScope } elseif ($SupportedScopes.Count -eq 1) { [string]$DefaultScope } else { '' }
+    if ($HasUnsupportedRequestedScope) {
+      $SupportedText = $SupportedScopes.Count -gt 0 ? ($SupportedScopes -join ', ') : 'unknown'
+      $Warnings.Add((New-InstallerDiagnostic -Id 'Inno.Scope.UnsupportedRequestedScope' -Source 'Inno' -Message "Requested Inno Setup scope '$RequestedScope' is not supported by this installer (supported scopes: $SupportedText; PrivilegesRequiredOverridesAllowed does not permit command-line override)." -Kind Mismatch -Areas Metadata, Installability -AffectedFields Scope, DefaultInstallLocation, ProductCode, AppsAndFeaturesEntries -Evidence ([ordered]@{ RequestedScope = $RequestedScope; DefaultScope = $DefaultScope; SupportedScopes = $SupportedScopes; PrivilegesRequiredOverridesAllowed = $HeaderFixedData.PrivilegesRequiredOverridesAllowed })))
+    }
+
     $PascalScriptInfo = $null
     $RegistryArchitectureRequirement = $null
     $HeaderFields = $Layout.HeaderFields
@@ -219,7 +249,7 @@ function Get-InnoInfo {
     try {
       if ($RequiresDetailedPascalAnalysis) {
         $PascalScriptInfo = ConvertTo-InnoPascalScriptInfo -Bytes $ParsedLayout.CompiledCodeBytes `
-          -IncludeDisassembly:$IncludeDisassembly -MaximumDisassemblyCharacters $MaximumDisassemblyCharacters
+          -IncludeDisassembly:$IncludeDisassembly -MaximumDisassemblyCharacters $MaximumDisassemblyCharacters -Scope $DeterministicScriptScope
         if ($null -ne $PascalScriptInfo.PSObject.Properties['ArchitectureRequirement']) {
           $RegistryArchitectureRequirement = $PascalScriptInfo.ArchitectureRequirement
         }
@@ -281,20 +311,9 @@ function Get-InnoInfo {
     $DefaultDirName = $HeaderValues[$HeaderFields.DefaultDirName]
     $UninstallDisplayNameInfo = Get-InnoStaticStringInfo -Value $HeaderValues[$HeaderFields.UninstallDisplayName] -ConstantMap $PascalScriptConstantMap
 
-    $DefaultScope = Convert-InnoPrivilegeToScope -PrivilegesRequired $HeaderFixedData.PrivilegesRequired
-
-    # PrivilegesRequiredOverridesAllowed exposes explicit command-line scope
-    # selection; without it only the compiled default scope is supported.
-    $SupportedScopes = if ($HeaderFixedData.SupportsCommandLineScopeOverride -and $DefaultScope) {
-      @('user', 'machine')
-    } elseif ($DefaultScope) {
-      @($DefaultScope)
-    } else {
-      @()
-    }
     $InstallIn64BitMode = $HeaderArchitectureData.InstallIn64BitMode
 
-    $DefaultDirectoryConstantMap = Get-InnoDefaultDirectoryConstantMap -DefaultScope $DefaultScope -InstallIn64BitMode $InstallIn64BitMode
+    $DefaultDirectoryConstantMap = Get-InnoDefaultDirectoryConstantMap -DefaultScope $EffectiveScope -InstallIn64BitMode $InstallIn64BitMode
     foreach ($Constant in $PascalScriptConstantMap.GetEnumerator()) {
       $DefaultDirectoryConstantMap[$Constant.Key] = $Constant.Value
     }
@@ -312,8 +331,9 @@ function Get-InnoInfo {
       # constant. Inspect that recovered value as a second expansion stage.
       $RequiredArchitectureValues['ResolvedDefaultDirName'] = $DefaultDirInfo.DecodedValue
     }
+    $ArchitectureScopeOverride = $HasValidRequestedScope ? $false : [bool]$HeaderFixedData.SupportsCommandLineScopeOverride
     $ArchitectureConstantRequirement = Get-InnoArchitectureConstantRequirement -Values $RequiredArchitectureValues `
-      -DefaultScope $DefaultScope -SupportsScopeOverride:$HeaderFixedData.SupportsCommandLineScopeOverride
+      -DefaultScope $EffectiveScope -SupportsScopeOverride:$ArchitectureScopeOverride
     $RegistryUnsupportedArchitectures = $null -ne $RegistryArchitectureRequirement ? $RegistryArchitectureRequirement.UnsupportedArchitectures : [string[]]@()
     $RegistryArchitectureEvidence = $null -ne $RegistryArchitectureRequirement ? $RegistryArchitectureRequirement.Evidence : [object[]]@()
     $ConditionalRegistryArchitectureEvidence = $null -ne $RegistryArchitectureRequirement ? $RegistryArchitectureRequirement.ConditionalEvidence : [object[]]@()
@@ -342,14 +362,64 @@ function Get-InnoInfo {
       $Warnings.Add((New-InstallerDiagnostic -Id 'Inno.Architecture.Conditional64BitRegistry' -Source 'Inno' -Message 'Inno pre-install code can access a 64-bit registry view on 32-bit Windows. The path depends on runtime state or opaque calls; x86 compatibility requires VM validation and has not been excluded automatically.' -Kind ManualValidation -Areas Installability -AffectedFields SupportedArchitectures -Evidence $ConditionalRegistryArchitectureEvidence))
     }
 
-    # A resolved root token is stronger scope evidence than the launcher PE
-    # architecture. Dynamic {code:...} paths remain unresolved and do not guess.
-    $Scope = if ($ResolvedDefaultDirName -and $ResolvedDefaultDirName -match '^(?i)%(?:ProgramFiles(?:\(x86\))?|ProgramData|SystemRoot|SystemDrive)%') {
+    # When the caller explicitly selected a supported scope, that runtime mode
+    # governs Scope even if DefaultDirName is unresolved or points to a drive
+    # root. Otherwise retain the historical path-root scope inference.
+    $ResolvedScope = if ($HasValidRequestedScope) {
+      $EffectiveScope
+    } elseif ($ResolvedDefaultDirName -and $ResolvedDefaultDirName -match '^(?i)%(?:ProgramFiles(?:\(x86\))?|ProgramData|SystemRoot|SystemDrive)%') {
       'machine'
     } elseif ($ResolvedDefaultDirName -and $ResolvedDefaultDirName -match '^(?i)%(?:LocalAppData|AppData|UserProfile)%') {
       'user'
     } else {
       $null
+    }
+
+    # For dual-scope installers, compute per-scope install locations and ARP
+    # ProductCodes so manifest analyzers can populate user/machine variants
+    # without leaking one scope's default path or AppId onto the other.
+    $InstallLocations = $null
+    $ScopeProductCodes = $null
+    if ($SupportedScopes.Count -gt 1) {
+      $UsesScopeScriptEffects = ($HasCodeConstant -or $HasDynamicDirectiveCheck) -and $null -ne $PascalScriptInfo -and $PascalScriptInfo.Present -and
+        @($PascalScriptInfo.RuntimeEffects | Where-Object { $_.Category -ceq 'ScopeOrElevation' }).Count -gt 0
+      $LocationsMap = [ordered]@{}
+      $ProductCodesMap = [ordered]@{}
+      foreach ($CandidateScope in @('user', 'machine')) {
+        $BranchConstantMap = $PascalScriptConstantMap
+        $BranchArpInfo = $AppsAndFeaturesEntryInfo
+        if ($UsesScopeScriptEffects) {
+          if ($DeterministicScriptScope -ceq $CandidateScope) {
+            $BranchConstantMap = $PascalScriptConstantMap
+            $BranchArpInfo = $AppsAndFeaturesEntryInfo
+          } else {
+            try {
+              $BranchScriptInfo = ConvertTo-InnoPascalScriptInfo -Bytes $ParsedLayout.CompiledCodeBytes -Scope $CandidateScope
+              $BranchReturnMap = Get-InnoPascalScriptReturnMap -PascalScriptInfo $BranchScriptInfo
+              $BranchConstantMap = Get-InnoPascalScriptConstantMap -PascalScriptInfo $BranchScriptInfo -Values $HeaderValues
+              $BranchArpInfo = Get-InnoAppsAndFeaturesEntryInfo -HeaderValues $HeaderValues -Layout $Layout `
+                -HeaderFixedData $HeaderFixedData -StaticReturnValues $BranchReturnMap
+            } catch {
+              $BranchConstantMap = [ordered]@{}
+              $BranchArpInfo = [pscustomobject]@{ WritesAppsAndFeaturesEntry = $null }
+            }
+          }
+        }
+        $BranchDirMap = Get-InnoDefaultDirectoryConstantMap -DefaultScope $CandidateScope -InstallIn64BitMode $InstallIn64BitMode
+        foreach ($Constant in $BranchConstantMap.GetEnumerator()) { $BranchDirMap[$Constant.Key] = $Constant.Value }
+        $BranchDirInfo = Get-InnoStaticStringInfo -Value $DefaultDirName -ConstantMap $BranchDirMap
+        $LocationsMap[$CandidateScope] = $BranchDirInfo.Value
+
+        $BranchAppIdInfo = Get-InnoStaticStringInfo -Value $RawAppId -ConstantMap $BranchConstantMap
+        $BranchProductCode = if ($BranchArpInfo.WritesAppsAndFeaturesEntry -eq $true -and $BranchAppIdInfo.IsResolved -and -not [string]::IsNullOrWhiteSpace($BranchAppIdInfo.Value)) {
+          "$(Get-InnoUninstallRegKeyBaseName -AppId $BranchAppIdInfo.Value)_is1"
+        } else {
+          $null
+        }
+        $ProductCodesMap[$CandidateScope] = $BranchProductCode
+      }
+      $InstallLocations = [pscustomobject]$LocationsMap
+      $ScopeProductCodes = [pscustomobject]$ProductCodesMap
     }
 
     $DisplayNameInfo = if (-not [string]::IsNullOrWhiteSpace($HeaderValues[$HeaderFields.UninstallDisplayName])) {
@@ -390,10 +460,11 @@ function Get-InnoInfo {
       if (-not $FieldInfo.Value.IsResolved) { $UnresolvedConstants[$FieldInfo.Key] = $FieldInfo.Value.UnresolvedConstants }
     }
     $UnresolvedFields = @(
-      if (-not $AppIdInfo.IsResolved -or $null -eq $AppsAndFeaturesEntryInfo.WritesAppsAndFeaturesEntry) { 'ProductCode' }
+      if (-not $AppIdInfo.IsResolved -or $null -eq $AppsAndFeaturesEntryInfo.WritesAppsAndFeaturesEntry -or $HasUnsupportedRequestedScope) { 'ProductCode' }
+      if ($HasUnsupportedRequestedScope) { 'Scope'; 'AppsAndFeaturesEntries.ProductCode' }
       if (-not $AppPublisherInfo.IsResolved) { 'Publisher' }
       if (-not $AppVersionInfo.IsResolved) { 'DisplayVersion' }
-      if (-not $DefaultDirInfo.IsResolved) { 'DefaultInstallLocation' }
+      if (-not $DefaultDirInfo.IsResolved -or $HasUnsupportedRequestedScope) { 'DefaultInstallLocation' }
       if (-not $DisplayNameInfo.IsResolved) { 'DisplayName' }
     )
 
@@ -407,7 +478,7 @@ function Get-InnoInfo {
       DisplayName                                = $DisplayName
       DisplayVersion                             = $AppVersionInfo.Value
       Publisher                                  = $AppPublisherInfo.Value
-      Scope                                      = $Scope
+      Scope                                      = $ResolvedScope
       DefaultInstallLocation                     = $ResolvedDefaultDirName
       WritesAppsAndFeaturesEntry                 = $AppsAndFeaturesEntryInfo.WritesAppsAndFeaturesEntry
       AppsAndFeaturesProductCode                 = $AppsAndFeaturesEntryInfo.WritesAppsAndFeaturesEntry -eq $true ? $ProductCode : $null
@@ -485,6 +556,10 @@ function Get-InnoInfo {
       PascalScriptInfo                           = $PascalScriptInfo
       UsesExternalDiskSlices                     = $OffsetTable.Offset1 -eq 0
       SlicesPerDisk                              = $HeaderFixedData.SlicesPerDisk
+      RequestedScope                             = $RequestedScope
+      EffectiveScope                             = $EffectiveScope
+      InstallLocations                           = $InstallLocations
+      ScopeProductCodes                          = $ScopeProductCodes
       ParserVersionInfo                          = [pscustomobject]@{
         CatalogVersion                = $Context.CatalogVersion
         CatalogFormatId               = $Layout.Id
