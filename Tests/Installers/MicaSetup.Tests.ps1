@@ -657,3 +657,96 @@ Describe 'MicaSetup analyzer integration' {
     $Suggestion.Suggestions.FamilyDefaults.InstallerType | Should -Be 'exe'
   }
 }
+
+Describe 'MicaSetup 7z SubStreamsInfo header limits' {
+  BeforeAll {
+    function New-SyntheticSevenZipBytes {
+      param([Parameter(Mandatory)][byte[]]$HeaderBody)
+      $BodyCrc = [Dumplings.InstallerInfrastructure.BinaryIO]::ComputeCrc32($HeaderBody)
+      $StartPayload = [byte[]]::new(20)
+      [BitConverter]::GetBytes([uint64]0).CopyTo($StartPayload, 0)
+      [BitConverter]::GetBytes([uint64]$HeaderBody.Length).CopyTo($StartPayload, 8)
+      [BitConverter]::GetBytes([uint32]$BodyCrc).CopyTo($StartPayload, 16)
+      $StartCrc = [Dumplings.InstallerInfrastructure.BinaryIO]::ComputeCrc32($StartPayload)
+
+      $Full = [byte[]]::new(32 + $HeaderBody.Length)
+      $Magic = [byte[]](0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C, 0x00, 0x04)
+      $Magic.CopyTo($Full, 0)
+      [BitConverter]::GetBytes([uint32]$StartCrc).CopyTo($Full, 8)
+      $StartPayload.CopyTo($Full, 12)
+      $HeaderBody.CopyTo($Full, 32)
+      return $Full
+    }
+
+    function New-SingleCopyFolderUnpackInfo {
+      param([int]$FolderCount = 1)
+      $Buf = [Collections.Generic.List[byte]]::new()
+      $Buf.Add(0x07) # PropUnpackInfo
+      $Buf.Add(0x0B) # PropFolder
+      $Buf.Add([byte]$FolderCount)
+      $Buf.Add(0x00) # External = 0
+      for ($f = 0; $f -lt $FolderCount; $f++) {
+        $Buf.Add(0x01) # NumCoders = 1
+        $Buf.Add(0x01) # Copy codec id len = 1, simple
+        $Buf.Add(0x00) # MethodCopy = 0x00
+      }
+      $Buf.Add(0x0C) # PropCodersUnpackSize
+      for ($f = 0; $f -lt $FolderCount; $f++) { $Buf.Add(0x10) } # 16 bytes each
+      $Buf.Add(0x00) # PropEnd UnpackInfo
+      return $Buf.ToArray()
+    }
+  }
+
+  It 'rejects oversized PropNumUnpackStream before PropCrc array allocation' {
+    $Body = [Collections.Generic.List[byte]]::new()
+    $Body.Add(0x01) # PropHeader
+    $Body.Add(0x04) # PropMainStreamsInfo
+    $Body.AddRange([byte[]](New-SingleCopyFolderUnpackInfo -FolderCount 1))
+    $Body.Add(0x08) # PropSubStreamsInfo
+    $Body.Add(0x0D) # PropNumUnpackStream
+    # 7z varint for 10,000,000 (0x00989680): 4-byte marker 0xE0 + 3 LE bytes 0x80, 0x96, 0x98
+    $Body.AddRange([byte[]](0xE0, 0x80, 0x96, 0x98))
+    $Body.Add(0x0A) # PropCrc
+    $Body.Add(0x01) # AllAreDefined = 1
+    $Body.Add(0x00) # PropEnd SubStreamsInfo
+    $Body.Add(0x00) # PropEnd MainStreamsInfo
+    $Body.Add(0x00) # PropEnd Header
+
+    $ArchiveBytes = New-SyntheticSevenZipBytes -HeaderBody $Body.ToArray()
+    $Stream = [IO.MemoryStream]::new($ArchiveBytes)
+    try {
+      { [Dumplings.MicaSetup.MicaSetupSevenZipArchive]::TryOpen($Stream, 0, $ArchiveBytes.Length, 64) } |
+        Should -Throw '*SubStreamsInfo unpack stream count exceeds the configured entry limit*'
+    } finally { $Stream.Dispose() }
+  }
+
+  It 'rejects duplicate PropSize sections and implicit default folder counts exceeding maximumEntries' {
+    # Duplicate PropSize section inside one PropSubStreamsInfo
+    $DupBody = [Collections.Generic.List[byte]]::new()
+    $DupBody.Add(0x01); $DupBody.Add(0x04)
+    $DupBody.AddRange([byte[]](New-SingleCopyFolderUnpackInfo -FolderCount 1))
+    $DupBody.Add(0x08) # PropSubStreamsInfo
+    $DupBody.Add(0x0D); $DupBody.Add(0x02) # 2 unpack streams
+    $DupBody.Add(0x09); $DupBody.Add(0x04) # PropSize #1
+    $DupBody.Add(0x09); $DupBody.Add(0x04) # Duplicate PropSize #2
+    $DupBody.Add(0x00); $DupBody.Add(0x00); $DupBody.Add(0x00)
+    $DupArchive = New-SyntheticSevenZipBytes -HeaderBody $DupBody.ToArray()
+    $DupStream = [IO.MemoryStream]::new($DupArchive)
+    try {
+      { [Dumplings.MicaSetup.MicaSetupSevenZipArchive]::TryOpen($DupStream, 0, $DupArchive.Length, 64) } |
+        Should -Throw '*Duplicate kSize section in 7z SubStreamsInfo*'
+    } finally { $DupStream.Dispose() }
+
+    # Omitting PropSubStreamsInfo completely: 4 folders > maximumEntries=2 must throw before allocating FolderInfo[].
+    $NoSubBody = [Collections.Generic.List[byte]]::new()
+    $NoSubBody.Add(0x01); $NoSubBody.Add(0x04)
+    $NoSubBody.AddRange([byte[]](New-SingleCopyFolderUnpackInfo -FolderCount 4))
+    $NoSubBody.Add(0x00); $NoSubBody.Add(0x00)
+    $NoSubArchive = New-SyntheticSevenZipBytes -HeaderBody $NoSubBody.ToArray()
+    $NoSubStream = [IO.MemoryStream]::new($NoSubArchive)
+    try {
+      { [Dumplings.MicaSetup.MicaSetupSevenZipArchive]::TryOpen($NoSubStream, 0, $NoSubArchive.Length, 2) } |
+        Should -Throw '*folder count exceeds the configured entry limit*'
+    } finally { $NoSubStream.Dispose() }
+  }
+}

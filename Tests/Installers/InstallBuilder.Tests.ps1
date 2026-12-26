@@ -1079,3 +1079,111 @@ Describe 'InstallBuilder static parser' {
     $FamilyFields.PSObject.Properties.Name | Should -Not -Contain 'InstallerSwitches'
   }
 }
+
+Describe 'InstallBuilder CookFS directory depth and node-count bounds' {
+  BeforeAll {
+    function New-NestedCookfsIndexBytes {
+      param([Parameter(Mandatory)][int]$DirectoryDepth)
+      $Buf = [Collections.Generic.List[byte]]::new()
+      $Buf.AddRange([Text.Encoding]::ASCII.GetBytes('CFS2.200'))
+      # Each nested directory has 1 child directory (blockCount = 0xFFFFFFFF); deepest has 1 empty file.
+      for ($d = 0; $d -lt $DirectoryDepth; $d++) {
+        $Buf.AddRange([byte[]](ConvertTo-TestBigEndianUInt32 1))
+        $Name = [Text.Encoding]::UTF8.GetBytes("d$d")
+        $Buf.Add([byte]$Name.Length)
+        $Buf.AddRange($Name)
+        $Buf.Add(0)
+        $Buf.AddRange([byte[]](ConvertTo-TestBigEndianUInt64 1700000000))
+        $Buf.AddRange([byte[]](ConvertTo-TestBigEndianUInt32 ([uint32]::MaxValue)))
+      }
+      # Leaf directory with 1 zero-block file
+      $Buf.AddRange([byte[]](ConvertTo-TestBigEndianUInt32 1))
+      $Leaf = [Text.Encoding]::UTF8.GetBytes('leaf.txt')
+      $Buf.Add([byte]$Leaf.Length)
+      $Buf.AddRange($Leaf)
+      $Buf.Add(0)
+      $Buf.AddRange([byte[]](ConvertTo-TestBigEndianUInt64 1700000000))
+      $Buf.AddRange([byte[]](ConvertTo-TestBigEndianUInt32 0))
+      # 0 metadata entries
+      $Buf.AddRange([byte[]](ConvertTo-TestBigEndianUInt32 0))
+      return $Buf.ToArray()
+    }
+
+    function New-SiblingDirectoryCookfsIndexBytes {
+      param([int]$DirectoryCount, [int]$FilesPerDirectory)
+      $Buf = [Collections.Generic.List[byte]]::new()
+      $Buf.AddRange([Text.Encoding]::ASCII.GetBytes('CFS2.200'))
+      # Root has only DirectoryCount items; each child directory has FilesPerDirectory files.
+      $Buf.AddRange([byte[]](ConvertTo-TestBigEndianUInt32 ([uint32]$DirectoryCount)))
+      for ($d = 0; $d -lt $DirectoryCount; $d++) {
+        $Name = [Text.Encoding]::UTF8.GetBytes("dir$d")
+        $Buf.Add([byte]$Name.Length); $Buf.AddRange($Name); $Buf.Add(0)
+        $Buf.AddRange([byte[]](ConvertTo-TestBigEndianUInt64 1700000000))
+        $Buf.AddRange([byte[]](ConvertTo-TestBigEndianUInt32 ([uint32]::MaxValue)))
+        $Buf.AddRange([byte[]](ConvertTo-TestBigEndianUInt32 ([uint32]$FilesPerDirectory)))
+        for ($f = 0; $f -lt $FilesPerDirectory; $f++) {
+          $FName = [Text.Encoding]::UTF8.GetBytes("f$f.txt")
+          $Buf.Add([byte]$FName.Length); $Buf.AddRange($FName); $Buf.Add(0)
+          $Buf.AddRange([byte[]](ConvertTo-TestBigEndianUInt64 1700000000))
+          $Buf.AddRange([byte[]](ConvertTo-TestBigEndianUInt32 0))
+        }
+      }
+      $Buf.AddRange([byte[]](ConvertTo-TestBigEndianUInt32 0))
+      return $Buf.ToArray()
+    }
+  }
+
+  It 'allows CookFS directory depth 256 and rejects depth 257 in both managed and PowerShell readers' {
+    $Depth256 = New-NestedCookfsIndexBytes -DirectoryDepth 256
+    $Parsed256 = [Dumplings.InstallBuilder.InstallBuilderCookfsReader]::ParseIndex($Depth256, 1000, 1048576)
+    $Parsed256.Entries | Should -HaveCount 1
+    $Parsed256.Entries[0].Path | Should -Match '^d0/d1/.*/d255/leaf\.txt$'
+
+    $Depth257 = New-NestedCookfsIndexBytes -DirectoryDepth 257
+    { [Dumplings.InstallBuilder.InstallBuilderCookfsReader]::ParseIndex($Depth257, 1000, 1048576) } |
+      Should -Throw '*maximum directory nesting depth*'
+
+    InModuleScope InstallBuilderPayload -Parameters @{ Bytes256 = $Depth256; Bytes257 = $Depth257 } {
+      $PsEntries256 = [Collections.Generic.List[object]]::new()
+      $Pos256 = 8
+      Read-InstallBuilderCookfsIndexNode -Bytes $Bytes256 -Position ([ref]$Pos256) -Prefix '' -Entry $PsEntries256
+      $PsEntries256 | Should -HaveCount 1
+
+      $PsEntries257 = [Collections.Generic.List[object]]::new()
+      $Pos257 = 8
+      { Read-InstallBuilderCookfsIndexNode -Bytes $Bytes257 -Position ([ref]$Pos257) -Prefix '' -Entry $PsEntries257 } |
+        Should -Throw '*maximum directory nesting depth*'
+    }
+  }
+
+  It 'counts directories and files together against maximumEntries in managed and PowerShell readers' {
+    # 4 sibling dirs x 2 files = 8 files total, 12 total nodes. Each single directory has <= 4 items,
+    # so file-only accounting would pass at limit 8, whereas combined dir+file accounting rejects it.
+    $Tree = New-SiblingDirectoryCookfsIndexBytes -DirectoryCount 4 -FilesPerDirectory 2
+    $ParsedOk = [Dumplings.InstallBuilder.InstallBuilderCookfsReader]::ParseIndex($Tree, 12, 1048576)
+    $ParsedOk.Entries | Should -HaveCount 8
+    { [Dumplings.InstallBuilder.InstallBuilderCookfsReader]::ParseIndex($Tree, 8, 1048576) } |
+      Should -Throw '*exceeds the configured entry-count limit*'
+
+    # PowerShell helper enforces the same combined dir+file budget and respects pre-populated Entry.Count.
+    InModuleScope InstallBuilderPayload -Parameters @{ IndexBytes = $Tree } {
+      $SavedMax = $Script:InstallBuilderMaximumCookfsEntries
+      try {
+        $Script:InstallBuilderMaximumCookfsEntries = 8
+        $Empty = [Collections.Generic.List[object]]::new()
+        $PosEmpty = 8
+        { Read-InstallBuilderCookfsIndexNode -Bytes $IndexBytes -Position ([ref]$PosEmpty) -Prefix '' -Entry $Empty } |
+          Should -Throw '*exceeds the configured entry-count limit*'
+
+        $Script:InstallBuilderMaximumCookfsEntries = 12
+        $PrePopulated = [Collections.Generic.List[object]]::new()
+        $PrePopulated.Add([pscustomobject]@{ Path = 'existing.txt' })
+        $PosPre = 8
+        { Read-InstallBuilderCookfsIndexNode -Bytes $IndexBytes -Position ([ref]$PosPre) -Prefix '' -Entry $PrePopulated } |
+          Should -Throw '*exceeds the configured entry-count limit*'
+      } finally {
+        $Script:InstallBuilderMaximumCookfsEntries = $SavedMax
+      }
+    }
+  }
+}

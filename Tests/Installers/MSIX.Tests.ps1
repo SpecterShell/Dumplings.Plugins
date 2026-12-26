@@ -352,4 +352,61 @@ Describe 'MSIX/AppX dependency filtering' {
     Test-MSIXAllowedDependencyPackage -PackageIdentifier 'Microsoft.UI.Xaml.2.8' | Should -BeTrue
     Test-MSIXAllowedDependencyPackage -PackageIdentifier 'Microsoft.NET.Native.Framework.2.2' | Should -BeFalse
   }
+
+  It 'enforces 4 MiB and DTD limits on full-file MSIX manifest and layout readers and works in a fresh process' {
+    function New-MsixZipFile {
+      param([string]$FilePath, [hashtable]$Parts)
+      $Zip = [IO.Compression.ZipFile]::Open($FilePath, 'Create')
+      try {
+        foreach ($Part in $Parts.GetEnumerator()) {
+          $Entry = $Zip.CreateEntry($Part.Key)
+          $Stream = $Entry.Open()
+          try {
+            $Raw = if ($Part.Value -is [byte[]]) { $Part.Value } else { [Text.Encoding]::UTF8.GetBytes([string]$Part.Value) }
+            $Stream.Write($Raw, 0, $Raw.Length)
+          } finally { $Stream.Dispose() }
+        }
+      } finally { $Zip.Dispose() }
+    }
+
+    $PkgXml = '<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"><Identity Name="Example.Full" Publisher="CN=Example" Version="1.0.0.0"/></Package>'
+    $Utf8BomXml = [byte[]]([byte[]](0xEF, 0xBB, 0xBF) + [Text.Encoding]::UTF8.GetBytes($PkgXml))
+    $BomPath = Join-Path $TestDrive 'bom-full.msix'
+    New-MsixZipFile -FilePath $BomPath -Parts @{ 'AppxManifest.xml' = $Utf8BomXml; '[Content_Types].xml' = 't'; 'AppxBlockMap.xml' = 'm' }
+
+    $Arch = [IO.Compression.ZipFile]::OpenRead($BomPath)
+    try {
+      (Read-MSIXZipEntryText -Archive $Arch -Name 'AppxManifest.xml') | Should -BeExactly $PkgXml
+      (Read-MSIXZipEntryText -Archive $Arch -Name 'Missing.xml') | Should -BeNullOrEmpty
+    } finally { $Arch.Dispose() }
+
+    # Fresh process full-file invocation ensures Import-InstallerInfrastructure is loaded before Read-MSIXBoundedEntry.
+    $SelectScript = Join-Path $Script:DumplingsTestRoot 'Support/Import-TestPluginSelection.ps1'
+    $FreshOut = & pwsh -NoProfile -Command "`$null = . '$SelectScript' -Plugin Installer.MSIX; @(Get-MSIXManifestXmlList -Path '$BomPath')[0].Package.Identity.Name"
+    $LASTEXITCODE | Should -Be 0
+    $FreshOut | Should -BeExactly 'Example.Full'
+
+    # Oversized (>4 MiB) manifest rejected before XML loading.
+    $BigPath = Join-Path $TestDrive 'big-full.msix'
+    $BigXml = '<Package><!-- ' + ('A' * (4MB + 1024)) + ' --></Package>'
+    New-MsixZipFile -FilePath $BigPath -Parts @{ 'AppxManifest.xml' = $BigXml; '[Content_Types].xml' = 't'; 'AppxBlockMap.xml' = 'm' }
+    { Get-MSIXManifestXmlList -Path $BigPath } | Should -Throw '*expanded limit*'
+
+    # DTD rejected on full-file manifest read; Get-MSIXPackageLayout keeps warning + fallback on DTD bundle XML.
+    $DtdPath = Join-Path $TestDrive 'dtd-full.msix'
+    New-MsixZipFile -FilePath $DtdPath -Parts @{ 'AppxManifest.xml' = '<!DOCTYPE Package [<!ENTITY x "a">]>' + $PkgXml; '[Content_Types].xml' = 't'; 'AppxBlockMap.xml' = 'm' }
+    { Get-MSIXManifestXmlList -Path $DtdPath } | Should -Throw '*DTD*'
+
+    $DtdBundlePath = Join-Path $TestDrive 'dtd-bundle.msixbundle'
+    New-MsixZipFile -FilePath $DtdBundlePath -Parts @{
+      'AppxMetadata/AppxBundleManifest.xml' = '<!DOCTYPE Bundle [<!ENTITY x "a">]><Bundle />'
+      'app_x64.msix'                        = 'placeholder'
+      '[Content_Types].xml'                 = 't'
+      'AppxBlockMap.xml'                    = 'm'
+    }
+    $Layout = Get-MSIXPackageLayout -Path $DtdBundlePath
+    $Layout.PackageKind | Should -BeExactly 'Bundle'
+    $Layout.BundlePayloadTypes | Should -Contain 'msix'
+    @($Layout.Diagnostics | Where-Object { $_.Message -like '*bundle manifest could not be parsed*' }).Count | Should -Be 1
+  }
 }

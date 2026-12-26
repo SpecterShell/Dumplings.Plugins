@@ -20,6 +20,7 @@ $Script:InstallBuilderMaximumCookfsPages = 1000000
 $Script:InstallBuilderMaximumCookfsPageBytes = 536870912
 
 $Script:InstallBuilderMaximumCookfsEntries = 200000
+$Script:InstallBuilderMaximumCookfsDirectoryDepth = 256
 
 $Script:InstallBuilderMaximumMetakitMetadataBytes = 67108864
 
@@ -628,13 +629,22 @@ function Read-InstallBuilderCookfsIndexNode {
     [Parameter(Mandatory)][byte[]]$Bytes,
     [Parameter(Mandatory)][ref]$Position,
     [Parameter(Mandatory)][AllowEmptyString()][string]$Prefix,
-    [Parameter(Mandatory)][AllowEmptyCollection()][System.Collections.Generic.List[object]]$Entry
+    [Parameter(Mandatory)][AllowEmptyCollection()][System.Collections.Generic.List[object]]$Entry,
+    [ValidateRange(0, [int]::MaxValue)][int]$Depth = 0,
+    [ref]$TotalNodes
   )
 
+  if ($null -eq $TotalNodes) {
+    $InitialNodes = $Entry.Count
+    $TotalNodes = [ref]$InitialNodes
+  }
+
   # Directory nodes are recursive lists. A sentinel block count denotes a child directory; normal
-  # entries contain page/offset/length triples.
+  # entries contain page/offset/length triples. Reserve the full item count before recursing so
+  # directory-only chains and pending siblings count against the same budget.
   $ItemCount = Read-InstallBuilderBigEndianUInt32 -Bytes $Bytes -Position $Position
-  if ($ItemCount -gt $Script:InstallBuilderMaximumCookfsEntries -or $Entry.Count + $ItemCount -gt $Script:InstallBuilderMaximumCookfsEntries) { throw 'The CookFS index exceeds the configured entry-count limit' }
+  if ($ItemCount -gt $Script:InstallBuilderMaximumCookfsEntries -or $TotalNodes.Value + [long]$ItemCount -gt $Script:InstallBuilderMaximumCookfsEntries) { throw 'The CookFS index exceeds the configured entry-count limit' }
+  $TotalNodes.Value += [int]$ItemCount
   for ($ItemIndex = 0; $ItemIndex -lt $ItemCount; $ItemIndex++) {
     if ($Position.Value -ge $Bytes.Length) { throw 'The CookFS index is truncated while reading a file name' }
     $NameLength = [int]$Bytes[$Position.Value]
@@ -653,8 +663,9 @@ function Read-InstallBuilderCookfsIndexNode {
     $BlockCount = Read-InstallBuilderBigEndianUInt32 -Bytes $Bytes -Position $Position
     $RelativePath = if ([string]::IsNullOrEmpty($Prefix)) { $Name } else { "$Prefix/$Name" }
     if ($BlockCount -eq [uint32]::MaxValue) {
+      if ($Depth -ge $Script:InstallBuilderMaximumCookfsDirectoryDepth) { throw 'The CookFS index exceeds the maximum directory nesting depth' }
       # Descend only after the child name has passed path-component validation.
-      Read-InstallBuilderCookfsIndexNode -Bytes $Bytes -Position $Position -Prefix $RelativePath -Entry $Entry
+      Read-InstallBuilderCookfsIndexNode -Bytes $Bytes -Position $Position -Prefix $RelativePath -Entry $Entry -Depth ($Depth + 1) -TotalNodes $TotalNodes
       continue
     }
     if ($BlockCount -gt 1048576 -or $BlockCount * 12 -gt $Bytes.Length - $Position.Value) { throw 'The CookFS index contains an invalid block list' }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 using System;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections;
 using System.Collections.Generic;
@@ -1680,21 +1681,142 @@ namespace Dumplings.InstallerParsers.NSIS
             });
         }
 
+        private const int MaxExpandedStringLength = 65536;
+        private const int MaxStringExpansionSteps = 4096;
+
+        private static void MarkStringBudgetExceeded(VmState state, ref bool budgetExceeded)
+        {
+            if (!budgetExceeded)
+            {
+                budgetExceeded = true;
+                state.Diagnostics.Add("An NSIS string expansion exceeded the bounded static output or expansion budget.");
+            }
+        }
+
+        private static string DecodeBoundedLiteralSpan(
+            byte[] block,
+            int start,
+            int byteLength,
+            bool unicode,
+            Encoding ansi,
+            VmState state,
+            ref int remainingChars,
+            ref bool budgetExceeded)
+        {
+            if (byteLength <= 0) return string.Empty;
+            if (remainingChars <= 0)
+            {
+                MarkStringBudgetExceeded(state, ref budgetExceeded);
+                return string.Empty;
+            }
+            if (unicode)
+            {
+                int availChars = byteLength / 2;
+                if (availChars <= remainingChars)
+                {
+                    string decoded = DecodeLiteralSpan(block, start, availChars * 2, true, ansi);
+                    remainingChars -= decoded.Length;
+                    return decoded;
+                }
+                string truncated = DecodeLiteralSpan(block, start, remainingChars * 2, true, ansi);
+                remainingChars = 0;
+                MarkStringBudgetExceeded(state, ref budgetExceeded);
+                return truncated;
+            }
+
+            int cap = Math.Min(byteLength, remainingChars);
+            char[] rented = ArrayPool<char>.Shared.Rent(cap);
+            try
+            {
+                Decoder decoder = ansi.GetDecoder();
+                decoder.Convert(block, start, byteLength, rented, 0, cap, flush: true, out int bytesUsed, out int charsUsed, out bool completed);
+                string decoded = charsUsed > 0 ? new string(rented, 0, charsUsed) : string.Empty;
+                if (!completed || bytesUsed < byteLength)
+                {
+                    remainingChars = 0;
+                    MarkStringBudgetExceeded(state, ref budgetExceeded);
+                }
+                else
+                {
+                    remainingChars -= charsUsed;
+                }
+                return decoded;
+            }
+            finally
+            {
+                ArrayPool<char>.Shared.Return(rented);
+            }
+        }
+
+        private static void AppendBoundedString(
+            StringBuilder sb,
+            string text,
+            VmState state,
+            ref int remainingChars,
+            ref bool budgetExceeded)
+        {
+            if (string.IsNullOrEmpty(text)) return;
+            if (remainingChars <= 0)
+            {
+                MarkStringBudgetExceeded(state, ref budgetExceeded);
+                return;
+            }
+            if (text.Length <= remainingChars)
+            {
+                sb.Append(text);
+                remainingChars -= text.Length;
+                return;
+            }
+            sb.Append(text, 0, remainingChars);
+            remainingChars = 0;
+            MarkStringBudgetExceeded(state, ref budgetExceeded);
+        }
+
         private static string GetString(StaticConfig cfg, VmState state, int relativeOffset, int depth)
+        {
+            int remainingChars = MaxExpandedStringLength;
+            int remainingSteps = MaxStringExpansionSteps;
+            bool budgetExceeded = false;
+            return GetString(cfg, state, relativeOffset, depth, ref remainingChars, ref remainingSteps, ref budgetExceeded);
+        }
+
+        private static string GetString(
+            StaticConfig cfg,
+            VmState state,
+            int relativeOffset,
+            int depth,
+            ref int remainingChars,
+            ref int remainingSteps,
+            ref bool budgetExceeded)
         {
             if (depth >= 16)
             {
                 state.Diagnostics.Add("An NSIS string recursion or language-reference cycle exceeded the supported depth.");
-                return "$_ERROR_STRING_RECURSION_";
+                const string sentinel = "$_ERROR_STRING_RECURSION_";
+                if (remainingChars >= sentinel.Length)
+                {
+                    remainingChars -= sentinel.Length;
+                    return sentinel;
+                }
+                string partialSentinel = remainingChars > 0 ? sentinel.Substring(0, remainingChars) : string.Empty;
+                remainingChars = 0;
+                MarkStringBudgetExceeded(state, ref budgetExceeded);
+                return partialSentinel;
             }
 
             if (relativeOffset < 0)
             {
+                if (remainingSteps <= 0)
+                {
+                    MarkStringBudgetExceeded(state, ref budgetExceeded);
+                    return string.Empty;
+                }
+                remainingSteps--;
                 int langIdx = Math.Abs(relativeOffset + 1);
                 if (cfg.LanguageStringOffsets == null || langIdx >= cfg.LanguageStringOffsets.Length) return string.Empty;
                 int resolved = cfg.LanguageStringOffsets[langIdx];
                 if (resolved == 0) return string.Empty;
-                return GetString(cfg, state, resolved, depth + 1);
+                return GetString(cfg, state, resolved, depth + 1, ref remainingChars, ref remainingSteps, ref budgetExceeded);
             }
 
             byte[] block = cfg.StringsBlock;
@@ -1715,14 +1837,15 @@ namespace Dumplings.InstallerParsers.NSIS
                 if (ch == 0 || (uint)(ch - firstControl) < 4u) break;
                 pos += width;
             }
-            string firstLit = DecodeLiteralSpan(block, litStart, pos - litStart, unicode, cfg.AnsiEncoding);
+            string firstLit = DecodeBoundedLiteralSpan(block, litStart, pos - litStart, unicode, cfg.AnsiEncoding, state, ref remainingChars, ref budgetExceeded);
             int ctrlIndex = Peek(pos) - firstControl;
-            if ((uint)ctrlIndex >= 4u) return firstLit;
+            if ((uint)ctrlIndex >= 4u || budgetExceeded) return firstLit;
 
-            var sb = new StringBuilder(firstLit.Length + 32);
+            var sb = new StringBuilder(Math.Min(firstLit.Length + 32, MaxExpandedStringLength));
             sb.Append(firstLit);
+            Span<byte> single = stackalloc byte[1];
 
-            while ((uint)ctrlIndex < 4u)
+            while ((uint)ctrlIndex < 4u && !budgetExceeded)
             {
                 pos += width;
                 int val = Peek(pos);
@@ -1743,18 +1866,28 @@ namespace Dumplings.InstallerParsers.NSIS
                 switch (kind)
                 {
                     case 0: // Skip
-                        if (unicode) sb.Append((char)payload);
+                        if (unicode)
+                        {
+                            if (remainingChars <= 0)
+                            {
+                                MarkStringBudgetExceeded(state, ref budgetExceeded);
+                            }
+                            else
+                            {
+                                sb.Append((char)payload);
+                                remainingChars--;
+                            }
+                        }
                         else
                         {
-                            Span<byte> single = stackalloc byte[1];
                             single[0] = (byte)payload;
-                            sb.Append(cfg.AnsiEncoding.GetString(single));
+                            AppendBoundedString(sb, cfg.AnsiEncoding.GetString(single), state, ref remainingChars, ref budgetExceeded);
                         }
                         break;
                     case 1: // Var
                         {
                             int num = cfg.ContiguousNumber ? (payload & 0x7FFF) : ((payload & 0x7F) | ((payload & 0x7F00) >> 1));
-                            sb.Append(GetVariableValue(cfg, state, num));
+                            AppendBoundedString(sb, GetVariableValue(cfg, state, num), state, ref remainingChars, ref budgetExceeded);
                             break;
                         }
                     case 2: // Shell
@@ -1763,23 +1896,35 @@ namespace Dumplings.InstallerParsers.NSIS
                             int idx2 = (payload >> 8) & 0xFF;
                             if ((idx1 & 0x80) != 0)
                             {
+                                if (remainingSteps <= 0)
+                                {
+                                    MarkStringBudgetExceeded(state, ref budgetExceeded);
+                                    break;
+                                }
+                                remainingSteps--;
                                 int strOff = idx1 & 0x3F;
                                 bool is64 = (idx1 & 0x40) != 0;
-                                string shellStr = GetString(cfg, state, strOff, depth + 1);
+                                // Resolve the shell key with enough room to recognize known names and preserve
+                                // full fallback values up to remainingChars, sharing the top-level step cap and
+                                // budgetExceeded flag so exhaustion is diagnosed at most once.
+                                int keyChars = Math.Max(remainingChars, 32);
+                                string shellStr = GetString(cfg, state, strOff, depth + 1, ref keyChars, ref remainingSteps, ref budgetExceeded);
+                                string emitted;
                                 if (string.Equals(shellStr, "ProgramFilesDir", StringComparison.OrdinalIgnoreCase))
-                                    sb.Append(is64 ? "%ProgramFiles%" : "%ProgramFiles(x86)%");
+                                    emitted = is64 ? "%ProgramFiles%" : "%ProgramFiles(x86)%";
                                 else if (string.Equals(shellStr, "CommonFilesDir", StringComparison.OrdinalIgnoreCase))
-                                    sb.Append(is64 ? @"%ProgramFiles%\Common Files" : @"%ProgramFiles(x86)%\Common Files");
+                                    emitted = is64 ? @"%ProgramFiles%\Common Files" : @"%ProgramFiles(x86)%\Common Files";
                                 else
-                                    sb.Append(shellStr);
+                                    emitted = shellStr;
+                                AppendBoundedString(sb, emitted, state, ref remainingChars, ref budgetExceeded);
                             }
                             else if (idx1 < ShellStrings.Length && ShellStrings[idx1] != null)
                             {
-                                sb.Append(ShellStrings[idx1]);
+                                AppendBoundedString(sb, ShellStrings[idx1], state, ref remainingChars, ref budgetExceeded);
                             }
                             else if (idx2 < ShellStrings.Length && ShellStrings[idx2] != null)
                             {
-                                sb.Append(ShellStrings[idx2]);
+                                AppendBoundedString(sb, ShellStrings[idx2], state, ref remainingChars, ref budgetExceeded);
                             }
                             break;
                         }
@@ -1789,11 +1934,22 @@ namespace Dumplings.InstallerParsers.NSIS
                             if (cfg.LanguageStringOffsets != null && num < cfg.LanguageStringOffsets.Length)
                             {
                                 int langOff = cfg.LanguageStringOffsets[num];
-                                if (langOff != 0) sb.Append(GetString(cfg, state, langOff, depth + 1));
+                                if (langOff != 0)
+                                {
+                                    if (remainingSteps <= 0)
+                                    {
+                                        MarkStringBudgetExceeded(state, ref budgetExceeded);
+                                        break;
+                                    }
+                                    remainingSteps--;
+                                    sb.Append(GetString(cfg, state, langOff, depth + 1, ref remainingChars, ref remainingSteps, ref budgetExceeded));
+                                }
                             }
                             break;
                         }
                 }
+
+                if (budgetExceeded) break;
 
                 litStart = pos;
                 while (true)
@@ -1802,7 +1958,10 @@ namespace Dumplings.InstallerParsers.NSIS
                     if (ch == 0 || (uint)(ch - firstControl) < 4u) break;
                     pos += width;
                 }
-                if (pos > litStart) sb.Append(DecodeLiteralSpan(block, litStart, pos - litStart, unicode, cfg.AnsiEncoding));
+                if (pos > litStart)
+                {
+                    sb.Append(DecodeBoundedLiteralSpan(block, litStart, pos - litStart, unicode, cfg.AnsiEncoding, state, ref remainingChars, ref budgetExceeded));
+                }
                 ctrlIndex = Peek(pos) - firstControl;
             }
 

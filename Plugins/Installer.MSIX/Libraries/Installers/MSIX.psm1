@@ -82,10 +82,46 @@ function Read-MSIXZipEntryText {
   $Entry = $Archive.GetEntry($Name)
   if (-not $Entry) { return $null }
 
-  $Stream = $Entry.Open()
-  $Reader = [System.IO.StreamReader]::new($Stream)
+  Import-InstallerInfrastructure
+  $Bytes = Read-MSIXBoundedEntry -Entry $Entry -MaximumBytes 4MB
+  $Stream = [IO.MemoryStream]::new($Bytes, $false)
+  $Reader = [System.IO.StreamReader]::new($Stream, [Text.Encoding]::UTF8, $true)
   try {
     $Reader.ReadToEnd()
+  } finally {
+    $Reader.Dispose()
+    $Stream.Dispose()
+  }
+}
+
+function Read-MSIXBoundedXmlDocument {
+  <#
+  .SYNOPSIS
+    Read and parse an MSIX/AppX XML entry under a bounded byte and DTD-prohibited XML budget.
+  #>
+  [OutputType([xml])]
+  param (
+    [Parameter(Mandatory)][System.IO.Compression.ZipArchive]$Archive,
+    [Parameter(Mandatory)][string]$Name,
+    [ValidateRange(1, 16777216)][int]$MaximumBytes = 4MB
+  )
+
+  $Entry = $Archive.GetEntry($Name)
+  if (-not $Entry) { return $null }
+
+  Import-InstallerInfrastructure
+  $Bytes = Read-MSIXBoundedEntry -Entry $Entry -MaximumBytes $MaximumBytes
+  $Stream = [IO.MemoryStream]::new($Bytes, $false)
+  $Settings = [Xml.XmlReaderSettings]::new()
+  $Settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
+  $Settings.XmlResolver = $null
+  $Settings.MaxCharactersInDocument = $MaximumBytes
+  $Reader = [Xml.XmlReader]::Create($Stream, $Settings)
+  try {
+    $Document = [Xml.XmlDocument]::new()
+    $Document.XmlResolver = $null
+    $Document.Load($Reader)
+    return $Document
   } finally {
     $Reader.Dispose()
     $Stream.Dispose()
@@ -111,14 +147,14 @@ function Get-MSIXManifestXmlList {
     try {
       # A direct package contributes one manifest. A bundle contributes its bundle manifest plus
       # each nested package manifest needed for architecture/dependency evidence.
-      $ManifestText = Read-MSIXZipEntryText -Archive $Archive -Name 'AppxManifest.xml'
-      if ($ManifestText) {
-        [xml]$ManifestText
+      $ManifestXml = Read-MSIXBoundedXmlDocument -Archive $Archive -Name 'AppxManifest.xml'
+      if ($ManifestXml) {
+        $ManifestXml
         return
       }
 
-      $BundleManifestText = Read-MSIXZipEntryText -Archive $Archive -Name 'AppxMetadata/AppxBundleManifest.xml'
-      if ($BundleManifestText) { [xml]$BundleManifestText }
+      $BundleManifestXml = Read-MSIXBoundedXmlDocument -Archive $Archive -Name 'AppxMetadata/AppxBundleManifest.xml'
+      if ($BundleManifestXml) { $BundleManifestXml }
 
       # Bundles store real package metadata in nested appx/msix payloads.
       # Nested package entries may be non-seekable; use the shared spill-to-disk context instead of
@@ -130,8 +166,8 @@ function Get-MSIXManifestXmlList {
           $SeekableContext = New-InstallerSeekableStream -SourceStream $EntryStream -MaximumBytes 4294967296
           $NestedArchive = [System.IO.Compression.ZipArchive]::new($SeekableContext.Stream, [System.IO.Compression.ZipArchiveMode]::Read, $true)
           try {
-            $NestedManifestText = Read-MSIXZipEntryText -Archive $NestedArchive -Name 'AppxManifest.xml'
-            if ($NestedManifestText) { [xml]$NestedManifestText }
+            $NestedManifestXml = Read-MSIXBoundedXmlDocument -Archive $NestedArchive -Name 'AppxManifest.xml'
+            if ($NestedManifestXml) { $NestedManifestXml }
           } finally {
             $NestedArchive.Dispose()
           }
@@ -185,13 +221,14 @@ function Get-MSIXPackageLayout {
       if ($HasBundleManifest) {
         # Bundle package declarations are primary type evidence; nested root filenames are retained
         # only as a fallback for incomplete bundle metadata.
-        $BundleManifestText = Read-MSIXZipEntryText -Archive $Archive -Name 'AppxMetadata/AppxBundleManifest.xml'
         try {
-          [xml]$BundleManifest = $BundleManifestText
-          foreach ($Package in $BundleManifest.GetElementsByTagName('Package')) {
-            switch ([System.IO.Path]::GetExtension([string]$Package.FileName).ToLowerInvariant()) {
-              '.appx' { $null = $PayloadInstallerTypes.Add('appx') }
-              '.msix' { $null = $PayloadInstallerTypes.Add('msix') }
+          $BundleManifest = Read-MSIXBoundedXmlDocument -Archive $Archive -Name 'AppxMetadata/AppxBundleManifest.xml'
+          if ($BundleManifest) {
+            foreach ($Package in $BundleManifest.GetElementsByTagName('Package')) {
+              switch ([System.IO.Path]::GetExtension([string]$Package.FileName).ToLowerInvariant()) {
+                '.appx' { $null = $PayloadInstallerTypes.Add('appx') }
+                '.msix' { $null = $PayloadInstallerTypes.Add('msix') }
+              }
             }
           }
         } catch {

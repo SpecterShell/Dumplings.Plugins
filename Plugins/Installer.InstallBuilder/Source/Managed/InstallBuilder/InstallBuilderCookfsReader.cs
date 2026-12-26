@@ -42,6 +42,7 @@ namespace Dumplings.InstallBuilder
 
     public static class InstallBuilderCookfsReader
     {
+        private const int MaxDirectoryDepth = 256;
         private static readonly Encoding StrictUtf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
         private static readonly char[] UnsafeNameChars = new[] { '/', '\\', ':' };
         private static readonly Regex SensitiveKeyRegex = new Regex(@"(?i)(?:password|passphrase|secret|token|credential|privatekey)", RegexOptions.Compiled);
@@ -97,7 +98,8 @@ namespace Dumplings.InstallBuilder
             ReadOnlySpan<byte> span = indexData;
             int position = 8;
             var entries = new List<CookfsEntryInfo>();
-            ReadNode(span, ref position, string.Empty, entries, maximumEntries, maximumPageBytes);
+            int totalNodes = 0;
+            ReadNode(span, ref position, string.Empty, entries, maximumEntries, maximumPageBytes, 0, ref totalNodes);
             var metadata = ReadMetadata(span, ref position, maximumEntries);
 
             return new CookfsIndexParseResult
@@ -113,13 +115,16 @@ namespace Dumplings.InstallBuilder
           string prefix,
           List<CookfsEntryInfo> entries,
           int maximumEntries,
-          long maximumPageBytes)
+          long maximumPageBytes,
+          int depth,
+          ref int totalNodes)
         {
             uint itemCount = ReadUInt32BE(span, ref position);
-            if (itemCount > (uint)maximumEntries || entries.Count + (long)itemCount > maximumEntries)
+            if (itemCount > (uint)maximumEntries || totalNodes + (long)itemCount > maximumEntries)
             {
                 throw new InvalidDataException("The CookFS index exceeds the configured entry-count limit");
             }
+            totalNodes += (int)itemCount;
 
             for (uint itemIndex = 0; itemIndex < itemCount; itemIndex++)
             {
@@ -149,7 +154,11 @@ namespace Dumplings.InstallBuilder
                 string relativePath = string.IsNullOrEmpty(prefix) ? name : (prefix + "/" + name);
                 if (blockCount == uint.MaxValue)
                 {
-                    ReadNode(span, ref position, relativePath, entries, maximumEntries, maximumPageBytes);
+                    if (depth >= MaxDirectoryDepth)
+                    {
+                        throw new InvalidDataException("The CookFS index exceeds the maximum directory nesting depth");
+                    }
+                    ReadNode(span, ref position, relativePath, entries, maximumEntries, maximumPageBytes, depth + 1, ref totalNodes);
                     continue;
                 }
 

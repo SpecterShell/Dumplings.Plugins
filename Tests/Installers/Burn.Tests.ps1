@@ -491,3 +491,77 @@ Describe 'Burn scope parser' {
     Test-BurnDualScope -Path $Fixture | Should -BeTrue
   }
 }
+
+Describe 'Burn architecture condition evaluator and bounded XML' -Tag Unit {
+  It 'evaluates Burn architecture conditions without executing PowerShell and handles unknown operands' {
+    InModuleScope Burn {
+      # VersionNT64 presence and negation
+      Test-BurnArchitectureCondition -Condition 'VersionNT64' -Architecture x86 | Should -BeFalse
+      Test-BurnArchitectureCondition -Condition 'VersionNT64' -Architecture x64 | Should -BeTrue
+      Test-BurnArchitectureCondition -Condition 'VersionNT64' -Architecture arm64 | Should -BeTrue
+      Test-BurnArchitectureCondition -Condition 'NOT VersionNT64' -Architecture x86 | Should -BeTrue
+      Test-BurnArchitectureCondition -Condition 'NOT VersionNT64' -Architecture x64 | Should -BeFalse
+      Test-BurnArchitectureCondition -Condition 'NOT VersionNT64' -Architecture arm64 | Should -BeFalse
+
+      # NativeMachine decimal, hex, ordering, inequality, and compound logic
+      Test-BurnArchitectureCondition -Condition 'NativeMachine = 34404' -Architecture x86 | Should -BeFalse
+      Test-BurnArchitectureCondition -Condition 'NativeMachine = 34404' -Architecture x64 | Should -BeTrue
+      Test-BurnArchitectureCondition -Condition 'NativeMachine = 0x8664' -Architecture x64 | Should -BeTrue
+      Test-BurnArchitectureCondition -Condition 'NativeMachine = 0x8664' -Architecture arm64 | Should -BeFalse
+      Test-BurnArchitectureCondition -Condition 'NativeMachine > 34404' -Architecture x64 | Should -BeFalse
+      Test-BurnArchitectureCondition -Condition 'NativeMachine > 34404' -Architecture arm64 | Should -BeTrue
+      Test-BurnArchitectureCondition -Condition 'NativeMachine <> 43620' -Architecture x64 | Should -BeTrue
+      Test-BurnArchitectureCondition -Condition 'NativeMachine <> 43620' -Architecture arm64 | Should -BeFalse
+      Test-BurnArchitectureCondition -Condition '(NativeMachine = 332 OR NativeMachine = 34404) AND VersionNT64' -Architecture x86 | Should -BeFalse
+      Test-BurnArchitectureCondition -Condition '(NativeMachine = 332 OR NativeMachine = 34404) AND VersionNT64' -Architecture x64 | Should -BeTrue
+      Test-BurnArchitectureCondition -Condition '(NativeMachine = 332 OR NativeMachine = 34404) AND VersionNT64' -Architecture arm64 | Should -BeFalse
+
+      # Three-valued unknown handling and malformed right-hand operand checks
+      Test-BurnArchitectureCondition -Condition 'SomeProp AND NOT VersionNT64' -Architecture x86 | Should -BeTrue
+      Test-BurnArchitectureCondition -Condition 'SomeProp AND NOT VersionNT64' -Architecture x64 | Should -BeFalse
+      Test-BurnArchitectureCondition -Condition 'SomeProp AND NOT VersionNT64' -Architecture arm64 | Should -BeFalse
+      Test-BurnArchitectureCondition -Condition 'NOT SomeProp' -Architecture x64 | Should -BeTrue
+      Test-BurnArchitectureCondition -Condition 'VersionNT64 >= 6' -Architecture x86 | Should -BeTrue
+      Test-BurnArchitectureCondition -Condition 'NOT VersionNT64 AND (unclosed' -Architecture x64 | Should -BeTrue
+      Test-BurnArchitectureCondition -Condition (('(' * 80) + 'VersionNT64' + (')' * 80)) -Architecture x86 | Should -BeTrue
+    }
+
+    # Untrusted syntax and file-redirection payloads must never execute side effects.
+    $MarkerFile = Join-Path $TestDrive 'burn-condition-side-effect.txt'
+    Remove-Item -LiteralPath $MarkerFile -Force -ErrorAction SilentlyContinue
+    InModuleScope Burn -Parameters @{ Marker = $MarkerFile } {
+      Test-BurnArchitectureCondition -Condition "1 > '$Marker'" -Architecture x64 | Should -BeTrue
+      Test-BurnArchitectureCondition -Condition '1 > file' -Architecture x64 | Should -BeTrue
+      Test-BurnArchitectureCondition -Condition "`$(Set-Content -LiteralPath '$Marker' -Value 'pwn')" -Architecture x64 | Should -BeTrue
+      Test-BurnArchitectureCondition -Condition '& /???/??' -Architecture x64 | Should -BeTrue
+    }
+    $MarkerFile | Should -Not -Exist
+  }
+
+  It 'rejects DTDs and oversized XML in Burn manifest and BootstrapperApplicationData readers' -Skip:(-not $IsWindows) {
+    $DtdDir = Join-Path $TestDrive 'burn-dtd-cab'
+    $null = New-Item -Path $DtdDir -ItemType Directory -Force
+    [IO.File]::WriteAllText((Join-Path $DtdDir '0'), '<!DOCTYPE BurnManifest [<!ENTITY x "a">]><BurnManifest />')
+    $DtdCab = Join-Path $TestDrive 'burn-dtd.cab'
+    [Microsoft.Deployment.Compression.Cab.CabInfo]::new($DtdCab).Pack($DtdDir)
+    { Get-BurnManifest -StubPath $DtdCab } | Should -Throw '*DTD*'
+
+    $BigDir = Join-Path $TestDrive 'burn-big-cab'
+    $null = New-Item -Path $BigDir -ItemType Directory -Force
+    $OversizedXml = '<BurnManifest><!-- ' + ('A' * (4MB + 1024)) + ' --></BurnManifest>'
+    [IO.File]::WriteAllText((Join-Path $BigDir '0'), $OversizedXml, [Text.UTF8Encoding]::new($false))
+    $BigCab = Join-Path $TestDrive 'burn-big.cab'
+    [Microsoft.Deployment.Compression.Cab.CabInfo]::new($BigCab).Pack($BigDir)
+    { Get-BurnManifest -StubPath $BigCab } | Should -Throw
+
+    $BaReader = [IO.StringReader]::new('<!DOCTYPE ApplicationData [<!ENTITY x "a">]><ApplicationData />')
+    $MockBaPayload = [pscustomobject]@{ Reader = $BaReader }
+    Add-Member -InputObject $MockBaPayload -MemberType ScriptMethod -Name OpenText -Value { $this.Reader }
+    Mock Get-BurnUXPayload -ModuleName Burn { $MockBaPayload }
+    try {
+      { Get-BurnBootstrapperApplicationData -StubPath $DtdCab } | Should -Throw '*DTD*'
+    } finally {
+      $BaReader.Dispose()
+    }
+  }
+}

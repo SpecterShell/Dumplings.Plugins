@@ -249,6 +249,38 @@ function Get-BurnStub {
   }
 }
 
+function Read-BurnBoundedXmlDocument {
+  <#
+  .SYNOPSIS
+    Parse a Burn XML document from a stream or text reader under a strict size and DTD budget.
+  #>
+  [OutputType([xml])]
+  param (
+    [Parameter(Mandatory, ParameterSetName = 'Stream')][IO.Stream]$Stream,
+    [Parameter(Mandatory, ParameterSetName = 'Reader')][IO.TextReader]$Reader,
+    [ValidateRange(1, 16777216)][int]$MaximumCharacters = 4MB
+  )
+
+  $Settings = [Xml.XmlReaderSettings]::new()
+  $Settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
+  $Settings.XmlResolver = $null
+  $Settings.MaxCharactersInDocument = $MaximumCharacters
+
+  $XmlReader = if ($PSCmdlet.ParameterSetName -ceq 'Stream') {
+    [Xml.XmlReader]::Create($Stream, $Settings)
+  } else {
+    [Xml.XmlReader]::Create($Reader, $Settings)
+  }
+  try {
+    $Document = [xml]::new()
+    $Document.XmlResolver = $null
+    $Document.Load($XmlReader)
+    return $Document
+  } finally {
+    $XmlReader.Dispose()
+  }
+}
+
 function Get-BurnManifest {
   <#
   .SYNOPSIS
@@ -274,14 +306,32 @@ function Get-BurnManifest {
       'StubPath' { Resolve-InstallerFileSystemPath -Path $StubPath -PathType Leaf }
       default { throw 'Invalid parameter set.' }
     }
+    $StubStream = $null
+    $ManifestStream = $null
     $ManifestReader = $null
     try {
-      # Open entry 0 only after the temporary UX cabinet exists. The finally
-      # block removes a path-owned cabinet even when CAB or XML parsing fails.
-      Import-CabinetDependency
-      $Stub = [Microsoft.Deployment.Compression.Cab.CabInfo]::new($StubPath)
-      $ManifestReader = $Stub.OpenText('0')
-      [xml]$ManifestReader.ReadToEnd()
+      # Open entry 0 through the bounded managed cabinet stream first so member
+      # bytes (4 MiB) and folder decode bytes (128 MiB) are capped before XML
+      # parsing. Fall back to Windows DTF only for unsupported cabinet variants.
+      $UseNativeFallback = $false
+      try {
+        $StubStream = [IO.File]::OpenRead($StubPath)
+        $ManifestStream = Open-CabinetMemberStream -Stream $StubStream -Name '0' -MaximumBytes 4MB -MaximumDecodedBytes 128MB
+        return (Read-BurnBoundedXmlDocument -Stream $ManifestStream -MaximumCharacters 4MB)
+      } catch [NotSupportedException] {
+        if (-not $IsWindows) { throw }
+        $UseNativeFallback = $true
+      } finally {
+        if ($ManifestStream) { $ManifestStream.Dispose(); $ManifestStream = $null }
+        if ($StubStream) { $StubStream.Dispose(); $StubStream = $null }
+      }
+
+      if ($UseNativeFallback) {
+        Import-CabinetDependency
+        $Stub = [Microsoft.Deployment.Compression.Cab.CabInfo]::new($StubPath)
+        $ManifestReader = $Stub.OpenText('0')
+        return (Read-BurnBoundedXmlDocument -Reader $ManifestReader -MaximumCharacters 4MB)
+      }
     } finally {
       if ($ManifestReader) { $ManifestReader.Dispose() }
       if ($OwnsStub) { Remove-Item -LiteralPath $StubPath -Force -ErrorAction SilentlyContinue }
@@ -971,7 +1021,7 @@ function Get-BurnBootstrapperApplicationData {
     try {
       $Reader = (Get-BurnUXPayload -StubPath $StubPath -Name 'BootstrapperApplicationData.xml').OpenText()
       try {
-        [xml]$Reader.ReadToEnd()
+        Read-BurnBoundedXmlDocument -Reader $Reader -MaximumCharacters 4MB
       } finally {
         $Reader.Close()
       }
@@ -1025,39 +1075,230 @@ function Test-BurnArchitectureCondition {
   if ([string]::IsNullOrWhiteSpace($Condition)) { return $true }
 
   $NativeMachine = switch ($Architecture) {
-    'x86' { 332 }
-    'x64' { 34404 }
-    'arm64' { 43620 }
+    'x86' { 332L }
+    'x64' { 34404L }
+    'arm64' { 43620L }
   }
-  $Values = @{
-    VersionNT64   = $Architecture -in @('x64', 'arm64')
-    NativeMachine = $NativeMachine
-  }
+  $IsVersionNT64 = $Architecture -in @('x64', 'arm64')
 
-  # Translate only Burn's common architecture-condition subset into PowerShell operators. Unknown
-  # variables are made permissive to avoid incorrectly excluding a supported architecture.
-  $Expression = $Condition
-  $Expression = [regex]::Replace($Expression, '(?i)\b(NOT|AND|OR)\b', { param($Match) $Match.Value.ToLowerInvariant() })
-  foreach ($Name in $Values.Keys) {
-    $Expression = [regex]::Replace($Expression, "(?i)\b$([regex]::Escape($Name))\b", [string]$Values[$Name])
-  }
-
-  # Keep only the common boolean/numeric subset used by Burn architecture
-  # guards. Unknown variables are treated as true to avoid false negatives.
-  $Expression = [regex]::Replace($Expression, '(?i)\b[A-Z_][A-Z0-9_]*\b', 'True')
-  $Expression = $Expression -replace '<>', '-ne'
-  $Expression = $Expression -replace '>=', '-ge'
-  $Expression = $Expression -replace '<=', '-le'
-  $Expression = $Expression -replace '(?<![<>=!])=(?!=)', '-eq'
-  $Expression = $Expression -replace '(?i)\bnot\b', '-not'
-  $Expression = $Expression -replace '(?i)\band\b', '-and'
-  $Expression = $Expression -replace '(?i)\bor\b', '-or'
-
-  try {
-    return [bool]([scriptblock]::Create($Expression).Invoke())
-  } catch {
+  # Tokenize strictly within Burn's supported architecture-condition subset.
+  # Any token outside this grammar fails permissive ($true) without ever invoking script code.
+  $Tokens = [Collections.Generic.List[hashtable]]::new()
+  $Pos = 0
+  $Len = $Condition.Length
+  while ($Pos -lt $Len) {
+    $Ch = $Condition[$Pos]
+    if ([char]::IsWhiteSpace($Ch)) { $Pos++; continue }
+    if ($Ch -eq '(') { $Tokens.Add(@{ Kind = 'LParen' }); $Pos++; continue }
+    if ($Ch -eq ')') { $Tokens.Add(@{ Kind = 'RParen' }); $Pos++; continue }
+    if ($Pos + 1 -lt $Len) {
+      $Two = $Condition.Substring($Pos, 2)
+      if ($Two -cin @('<>', '!=', '<=', '>=')) {
+        $Tokens.Add(@{ Kind = 'Op'; Value = $Two })
+        $Pos += 2
+        continue
+      }
+    }
+    if ($Ch -in @('=', '<', '>')) {
+      $Tokens.Add(@{ Kind = 'Op'; Value = [string]$Ch })
+      $Pos++
+      continue
+    }
+    if ($Ch -ge '0' -and $Ch -le '9') {
+      $Start = $Pos
+      if ($Ch -eq '0' -and $Pos + 1 -lt $Len -and ($Condition[$Pos + 1] -eq 'x' -or $Condition[$Pos + 1] -eq 'X')) {
+        $Pos += 2
+        $HexStart = $Pos
+        while ($Pos -lt $Len -and (($Condition[$Pos] -ge '0' -and $Condition[$Pos] -le '9') -or ($Condition[$Pos] -ge 'a' -and $Condition[$Pos] -le 'f') -or ($Condition[$Pos] -ge 'A' -and $Condition[$Pos] -le 'F'))) {
+          $Pos++
+        }
+        if ($Pos -eq $HexStart) { return $true }
+        [long]$ParsedHex = 0
+        if (-not [long]::TryParse($Condition.Substring($HexStart, $Pos - $HexStart), [Globalization.NumberStyles]::AllowHexSpecifier, [Globalization.CultureInfo]::InvariantCulture, [ref]$ParsedHex)) {
+          return $true
+        }
+        $Tokens.Add(@{ Kind = 'Int'; Value = $ParsedHex })
+        continue
+      }
+      while ($Pos -lt $Len -and $Condition[$Pos] -ge '0' -and $Condition[$Pos] -le '9') { $Pos++ }
+      if ($Pos -lt $Len -and ($Condition[$Pos] -eq '.' -or [char]::IsLetter($Condition[$Pos]) -or $Condition[$Pos] -eq '_')) {
+        return $true
+      }
+      [long]$ParsedInt = 0
+      if (-not [long]::TryParse($Condition.Substring($Start, $Pos - $Start), [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$ParsedInt)) {
+        return $true
+      }
+      $Tokens.Add(@{ Kind = 'Int'; Value = $ParsedInt })
+      continue
+    }
+    if (($Ch -ge 'A' -and $Ch -le 'Z') -or ($Ch -ge 'a' -and $Ch -le 'z') -or $Ch -eq '_') {
+      $Start = $Pos
+      while ($Pos -lt $Len -and (($Condition[$Pos] -ge 'A' -and $Condition[$Pos] -le 'Z') -or ($Condition[$Pos] -ge 'a' -and $Condition[$Pos] -le 'z') -or ($Condition[$Pos] -ge '0' -and $Condition[$Pos] -le '9') -or $Condition[$Pos] -eq '_')) {
+        $Pos++
+      }
+      $Word = $Condition.Substring($Start, $Pos - $Start)
+      switch -Regex ($Word) {
+        '^(?i)NOT$' { $Tokens.Add(@{ Kind = 'Not' }); break }
+        '^(?i)AND$' { $Tokens.Add(@{ Kind = 'And' }); break }
+        '^(?i)OR$' { $Tokens.Add(@{ Kind = 'Or' }); break }
+        default { $Tokens.Add(@{ Kind = 'Ident'; Value = $Word }); break }
+      }
+      continue
+    }
     return $true
   }
+  if ($Tokens.Count -eq 0) { return $true }
+
+  $State = @{
+    Tokens   = $Tokens
+    Index    = 0
+    Depth    = 0
+    MaxDepth = 64
+    Valid    = $true
+  }
+
+  $ConvertToBool = {
+    param([hashtable]$Val)
+    if ($Val.Kind -ceq 'Bool') { return [bool]$Val.Value }
+    if ($Val.Kind -ceq 'Int') { return ($Val.Value -ne 0L) }
+    return $null
+  }
+
+  $ParseOr = $null
+  $ParseAnd = $null
+  $ParseNot = $null
+  $ParseComparison = $null
+  $ParsePrimary = $null
+
+  $ParsePrimary = {
+    if (-not $State.Valid -or $State.Index -ge $State.Tokens.Count) {
+      $State.Valid = $false
+      return @{ Kind = 'Unknown' }
+    }
+    $Tok = $State.Tokens[$State.Index]
+    if ($Tok.Kind -ceq 'LParen') {
+      if ($State.Depth -ge $State.MaxDepth) {
+        $State.Valid = $false
+        return @{ Kind = 'Unknown' }
+      }
+      $State.Depth++
+      $State.Index++
+      $Inner = & $ParseOr
+      $State.Depth--
+      if (-not $State.Valid -or $State.Index -ge $State.Tokens.Count -or $State.Tokens[$State.Index].Kind -cne 'RParen') {
+        $State.Valid = $false
+        return @{ Kind = 'Unknown' }
+      }
+      $State.Index++
+      return $Inner
+    }
+    if ($Tok.Kind -ceq 'Int') {
+      $State.Index++
+      return @{ Kind = 'Int'; Value = [long]$Tok.Value }
+    }
+    if ($Tok.Kind -ceq 'Ident') {
+      $State.Index++
+      if ($Tok.Value -ieq 'VersionNT64') {
+        return @{ Kind = 'Bool'; Value = $IsVersionNT64 }
+      }
+      if ($Tok.Value -ieq 'NativeMachine') {
+        return @{ Kind = 'Int'; Value = $NativeMachine }
+      }
+      return @{ Kind = 'Unknown' }
+    }
+    $State.Valid = $false
+    return @{ Kind = 'Unknown' }
+  }
+
+  $ParseComparison = {
+    $Left = & $ParsePrimary
+    if (-not $State.Valid) { return @{ Kind = 'Unknown' } }
+    if ($State.Index -lt $State.Tokens.Count -and $State.Tokens[$State.Index].Kind -ceq 'Op') {
+      $Op = $State.Tokens[$State.Index].Value
+      $State.Index++
+      $Right = & $ParsePrimary
+      if (-not $State.Valid) { return @{ Kind = 'Unknown' } }
+      if ($Left.Kind -ceq 'Int' -and $Right.Kind -ceq 'Int') {
+        $CmpResult = switch ($Op) {
+          '=' { $Left.Value -eq $Right.Value }
+          '<>' { $Left.Value -ne $Right.Value }
+          '!=' { $Left.Value -ne $Right.Value }
+          '<' { $Left.Value -lt $Right.Value }
+          '<=' { $Left.Value -le $Right.Value }
+          '>' { $Left.Value -gt $Right.Value }
+          '>=' { $Left.Value -ge $Right.Value }
+          default { $null }
+        }
+        if ($null -ne $CmpResult) { return @{ Kind = 'Bool'; Value = [bool]$CmpResult } }
+      }
+      # VersionNT64 is modeled as presence only; comparisons against its unknown version stay unknown.
+      return @{ Kind = 'Unknown' }
+    }
+    return $Left
+  }
+
+  $ParseNot = {
+    if (-not $State.Valid) { return @{ Kind = 'Unknown' } }
+    if ($State.Index -lt $State.Tokens.Count -and $State.Tokens[$State.Index].Kind -ceq 'Not') {
+      if ($State.Depth -ge $State.MaxDepth) {
+        $State.Valid = $false
+        return @{ Kind = 'Unknown' }
+      }
+      $State.Depth++
+      $State.Index++
+      $Inner = & $ParseNot
+      $State.Depth--
+      if (-not $State.Valid) { return @{ Kind = 'Unknown' } }
+      $InnerBool = & $ConvertToBool $Inner
+      if ($null -eq $InnerBool) { return @{ Kind = 'Unknown' } }
+      return @{ Kind = 'Bool'; Value = (-not $InnerBool) }
+    }
+    return (& $ParseComparison)
+  }
+
+  $ParseAnd = {
+    $Left = & $ParseNot
+    while ($State.Valid -and $State.Index -lt $State.Tokens.Count -and $State.Tokens[$State.Index].Kind -ceq 'And') {
+      $State.Index++
+      $Right = & $ParseNot
+      if (-not $State.Valid) { return @{ Kind = 'Unknown' } }
+      $LeftBool = & $ConvertToBool $Left
+      $RightBool = & $ConvertToBool $Right
+      if ($LeftBool -eq $false -or $RightBool -eq $false) {
+        $Left = @{ Kind = 'Bool'; Value = $false }
+      } elseif ($LeftBool -eq $true -and $RightBool -eq $true) {
+        $Left = @{ Kind = 'Bool'; Value = $true }
+      } else {
+        $Left = @{ Kind = 'Unknown' }
+      }
+    }
+    return $Left
+  }
+
+  $ParseOr = {
+    $Left = & $ParseAnd
+    while ($State.Valid -and $State.Index -lt $State.Tokens.Count -and $State.Tokens[$State.Index].Kind -ceq 'Or') {
+      $State.Index++
+      $Right = & $ParseAnd
+      if (-not $State.Valid) { return @{ Kind = 'Unknown' } }
+      $LeftBool = & $ConvertToBool $Left
+      $RightBool = & $ConvertToBool $Right
+      if ($LeftBool -eq $true -or $RightBool -eq $true) {
+        $Left = @{ Kind = 'Bool'; Value = $true }
+      } elseif ($LeftBool -eq $false -and $RightBool -eq $false) {
+        $Left = @{ Kind = 'Bool'; Value = $false }
+      } else {
+        $Left = @{ Kind = 'Unknown' }
+      }
+    }
+    return $Left
+  }
+
+  $Evaluated = & $ParseOr
+  if (-not $State.Valid -or $State.Index -ne $Tokens.Count) { return $true }
+  $FinalBool = & $ConvertToBool $Evaluated
+  if ($null -eq $FinalBool) { return $true }
+  return [bool]$FinalBool
 }
 
 function Get-BurnPackageArchitectureInfo {

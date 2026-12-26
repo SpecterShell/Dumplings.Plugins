@@ -1580,28 +1580,34 @@ function Invoke-InstallerZipAnalysis {
 
         $CandidateFolder = Join-Path -Path $TempFolder -ChildPath "Candidate$($PortableCandidateEvidence.Count)"
         $null = New-Item -Path $CandidateFolder -ItemType Directory -Force
-        $CandidateFileName = ([System.IO.Path]::GetFileName($Candidate.FullName) -replace '[^\w.\-]', '_')
-        if ([string]::IsNullOrWhiteSpace($CandidateFileName)) { $CandidateFileName = "PortableCandidate$($PortableCandidateEvidence.Count).exe" }
-        $CandidatePath = Join-Path -Path $CandidateFolder -ChildPath $CandidateFileName
-        Copy-InstallerArchiveEntryToFile -Entry $ArchiveEntry -DestinationPath $CandidatePath
+        try {
+          $CandidateFileName = ([System.IO.Path]::GetFileName($Candidate.FullName) -replace '[^\w.\-]', '_')
+          if ([string]::IsNullOrWhiteSpace($CandidateFileName)) { $CandidateFileName = "PortableCandidate$($PortableCandidateEvidence.Count).exe" }
+          $CandidatePath = Join-Path -Path $CandidateFolder -ChildPath $CandidateFileName
+          Copy-InstallerArchiveEntryToFile -Entry $ArchiveEntry -DestinationPath $CandidatePath
 
-        $RelatedPaths = [System.Collections.Generic.List[string]]::new()
-        foreach ($RelatedEntry in @(Get-InstallerPortableArchiveRelatedEntry -Entries $Entries -Candidate $Candidate)) {
-          $RelatedArchiveEntry = $RelatedEntry
-          if (-not $RelatedArchiveEntry) { continue }
-          $RelatedFileName = (Get-InstallerArchiveEntryFileName -EntryName $RelatedEntry.FullName) -replace '[^\w.\-]', '_'
-          if ([string]::IsNullOrWhiteSpace($RelatedFileName)) { continue }
-          $RelatedPath = Join-Path -Path $CandidateFolder -ChildPath $RelatedFileName
-          Copy-InstallerArchiveEntryToFile -Entry $RelatedArchiveEntry -DestinationPath $RelatedPath
-          $RelatedPaths.Add($RelatedPath)
+          $RelatedPaths = [System.Collections.Generic.List[string]]::new()
+          foreach ($RelatedEntry in @(Get-InstallerPortableArchiveRelatedEntry -Entries $Entries -Candidate $Candidate)) {
+            $RelatedArchiveEntry = $RelatedEntry
+            if (-not $RelatedArchiveEntry) { continue }
+            $RelatedFileName = (Get-InstallerArchiveEntryFileName -EntryName $RelatedEntry.FullName) -replace '[^\w.\-]', '_'
+            if ([string]::IsNullOrWhiteSpace($RelatedFileName)) { continue }
+            $RelatedPath = Join-Path -Path $CandidateFolder -ChildPath $RelatedFileName
+            Copy-InstallerArchiveEntryToFile -Entry $RelatedArchiveEntry -DestinationPath $RelatedPath
+            $RelatedPaths.Add($RelatedPath)
+          }
+
+          $PortableCandidateEvidence.Add([pscustomobject]@{
+              RelativeFilePath = $Candidate.FullName
+              RelatedFilePaths = @($RelatedPaths)
+              Length           = $Candidate.Length
+              Evidence         = Get-InstallerPortableEvidence -Path $CandidatePath -RelatedFile @($RelatedPaths)
+            })
+        } finally {
+          if (Test-Path -LiteralPath $CandidateFolder) {
+            Remove-Item -LiteralPath $CandidateFolder -Recurse -Force -ErrorAction SilentlyContinue
+          }
         }
-
-        $PortableCandidateEvidence.Add([pscustomobject]@{
-            RelativeFilePath = $Candidate.FullName
-            RelatedFilePaths = @($RelatedPaths)
-            Length           = $Candidate.Length
-            Evidence         = Get-InstallerPortableEvidence -Path $CandidatePath -RelatedFile @($RelatedPaths)
-          })
       }
     } finally {
       if ($TempFolder -and (Test-Path -LiteralPath $TempFolder)) {

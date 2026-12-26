@@ -1724,4 +1724,204 @@ Describe 'NSIS command simulation' -Tag Unit {
     $Summary.EbInfo.Evidence.HasDualScopeUi | Should -BeFalse
     @($Summary.EbInfo.Diagnostics | Where-Object Id -EQ 'NSIS.Scope.OverriddenInInit').Count | Should -Be 1
   }
+
+  It 'bounds managed NsisVm ANSI skip tokens, exact/over-limit strings, fan-out expansion, and recursion' {
+    $Module = Get-DumplingsInProcessTestModule NSIS
+    $SyntheticPath = Join-Path $TestDrive 'nsis-vm-string-bounds.exe'
+    [IO.File]::WriteAllBytes($SyntheticPath, [byte[]](0x4D, 0x5A))
+
+    $Result = & $Module {
+      param([string]$SyntheticPath)
+
+      function New-TestOp([int]$Opcode, [int[]]$Operands = @()) {
+        $Full = [int[]]@($Opcode) + $Operands
+        while ($Full.Count -lt 7) { $Full += 0 }
+        $Raw = [uint32[]]::new(7)
+        for ($k = 0; $k -lt 7; $k++) { $Raw[$k] = [BitConverter]::ToUInt32([BitConverter]::GetBytes($Full[$k]), 0) }
+        [pscustomobject]@{ Opcode = $Opcode; RawOpcode = $Opcode; LayoutOpcode = $Opcode; Raw = $Raw; Values = $Full }
+      }
+
+      function Invoke-ManagedStringCase {
+        param(
+          [byte[]]$StringsBlock,
+          [int]$TargetStringOffset,
+          [bool]$Unicode = $true,
+          [int[]]$LanguageOffsets = @()
+        )
+        Import-NSISManagedEngine
+        $Entries = @(
+          (New-TestOp $Script:NSIS_OPCODE_ASSIGN_VAR @(0, $TargetStringOffset, 0)),
+          (New-TestOp $Script:NSIS_OPCODE_RETURN @())
+        )
+        $Table = [Dumplings.InstallerParsers.NSIS.NsisCommandTable]::FromEntries([object[]]$Entries, $false)
+        $LangTable = if ($LanguageOffsets.Count -gt 0) {
+          [pscustomobject]@{ StringOffsets = $LanguageOffsets }
+        } else { $null }
+        $State = [pscustomobject]@{
+          Path                  = $SyntheticPath
+          StringsBlock          = $StringsBlock
+          LanguageTable         = $LangTable
+          VersionInfo           = [pscustomobject]@{
+            Unicode = $Unicode; IsV3 = $true; IsNsisBi = $false
+            Type = $(if ($Unicode) { 'NSIS3' } else { 'NSIS2' })
+            StringRoute = $(if ($Unicode) { 'nsis3-unicode' } else { 'nsis3-ansi' })
+            VariableRoute = 'current'; CatalogProfileId = 'nsis3-standard'
+          }
+          CommandTable          = $Table
+          Variables             = @{}
+          UnknownVariables      = [Collections.Generic.HashSet[int]]::new()
+          Registry              = @{}
+          IniFiles              = @{}
+          IniWrites             = [Collections.Generic.List[object]]::new()
+          CreatedShortcuts      = [Collections.Generic.List[object]]::new()
+          HasUnknownControlFlow = $false
+          ConditionalReasons    = [Collections.Generic.HashSet[string]]::new()
+          ShellVarContext       = 'HKLM'
+          TargetScope           = 'machine'
+          Metadata              = @{ DefaultInstallLocation = $null }
+          Diagnostics           = [Collections.Generic.List[string]]::new()
+        }
+        $null = [Dumplings.InstallerParsers.NSIS.NsisVm]::ExecuteCodeSegment($State, $Table, 0, 2, 1000, $false, $false)
+        return [pscustomobject]@{
+          Value       = $State.Variables[0]
+          Diagnostics = @($State.Diagnostics)
+        }
+      }
+
+      # 1. ANSI string with 50,000 escaped Skip tokens (control 0x04 in NSIS3 ANSI -> kind 0) must not stack overflow.
+      $AnsiBytes = [Collections.Generic.List[byte]]::new(100010)
+      $AnsiBytes.Add(0)
+      $AnsiOff = $AnsiBytes.Count
+      for ($i = 0; $i -lt 50000; $i++) { $AnsiBytes.Add(0x04); $AnsiBytes.Add(0x41) }
+      $AnsiBytes.Add(0)
+      $AnsiRes = Invoke-ManagedStringCase -StringsBlock $AnsiBytes.ToArray() -TargetStringOffset $AnsiOff -Unicode $false
+
+      # 2. Exact 65536-char Unicode literal -> 0 budget diagnostics; 70000-char literal -> clamped to 65536 + 1 diagnostic.
+      $ExactBytes = [Collections.Generic.List[byte]]::new(131080)
+      $ExactBytes.AddRange([byte[]](0, 0))
+      $ExactOff = [int]($ExactBytes.Count / 2)
+      $ExactBytes.AddRange([Text.Encoding]::Unicode.GetBytes(('B' * 65536) + [char]0))
+      $ExactRes = Invoke-ManagedStringCase -StringsBlock $ExactBytes.ToArray() -TargetStringOffset $ExactOff -Unicode $true
+
+      $OverBytes = [Collections.Generic.List[byte]]::new(140010)
+      $OverBytes.AddRange([byte[]](0, 0))
+      $OverOff = [int]($OverBytes.Count / 2)
+      $OverBytes.AddRange([Text.Encoding]::Unicode.GetBytes(('C' * 70000) + [char]0))
+      $OverRes = Invoke-ManagedStringCase -StringsBlock $OverBytes.ToArray() -TargetStringOffset $OverOff -Unicode $true
+
+      # 3. Exponential language-string fan-out (11 levels * 2 refs * 100 chars > 65536) -> bounded + 1 diagnostic.
+      $FanBytes = [Collections.Generic.List[byte]]::new()
+      $FanBytes.AddRange([byte[]](0, 0))
+      $FanLangOffsets = [int[]]::new(11)
+      $FanLangOffsets[0] = [int]($FanBytes.Count / 2)
+      $FanBytes.AddRange([Text.Encoding]::Unicode.GetBytes(('X' * 100) + [char]0))
+      for ($lvl = 1; $lvl -lt 11; $lvl++) {
+        $FanLangOffsets[$lvl] = [int]($FanBytes.Count / 2)
+        $Prev = [uint16]($lvl - 1)
+        # NSIS3 Unicode control 0x0001 = Lang (kind 3), contiguous payload = 0x8000 | langIdx
+        $EncodedIdx = [uint16](0x8000 -bor $Prev)
+        $FanBytes.AddRange([BitConverter]::GetBytes([uint16]1))
+        $FanBytes.AddRange([BitConverter]::GetBytes($EncodedIdx))
+        $FanBytes.AddRange([BitConverter]::GetBytes([uint16]1))
+        $FanBytes.AddRange([BitConverter]::GetBytes($EncodedIdx))
+        $FanBytes.AddRange([byte[]](0, 0))
+      }
+      $FanRes = Invoke-ManagedStringCase -StringsBlock $FanBytes.ToArray() -TargetStringOffset $FanLangOffsets[10] -Unicode $true -LanguageOffsets $FanLangOffsets
+
+      # 4. Empty-string exponential fan-out (14 levels -> 16384 expansions > 4096 step cap) -> stops cleanly + 1 diagnostic.
+      $EmptyFanBytes = [Collections.Generic.List[byte]]::new()
+      $EmptyFanBytes.AddRange([byte[]](0, 0))
+      $EmptyOffsets = [int[]]::new(15)
+      $EmptyOffsets[0] = [int]($EmptyFanBytes.Count / 2)
+      $EmptyFanBytes.AddRange([byte[]](0, 0))
+      for ($lvl = 1; $lvl -lt 15; $lvl++) {
+        $EmptyOffsets[$lvl] = [int]($EmptyFanBytes.Count / 2)
+        $EncodedIdx = [uint16](0x8000 -bor ($lvl - 1))
+        $EmptyFanBytes.AddRange([BitConverter]::GetBytes([uint16]1))
+        $EmptyFanBytes.AddRange([BitConverter]::GetBytes($EncodedIdx))
+        $EmptyFanBytes.AddRange([BitConverter]::GetBytes([uint16]1))
+        $EmptyFanBytes.AddRange([BitConverter]::GetBytes($EncodedIdx))
+        $EmptyFanBytes.AddRange([byte[]](0, 0))
+      }
+      $EmptyFanRes = Invoke-ManagedStringCase -StringsBlock $EmptyFanBytes.ToArray() -TargetStringOffset $EmptyOffsets[14] -Unicode $true -LanguageOffsets $EmptyOffsets
+
+      # 5. Direct cycle triggers depth >= 16 recursion sentinel.
+      $CycleBytes = [Collections.Generic.List[byte]]::new()
+      $CycleBytes.AddRange([byte[]](0, 0))
+      $CycleOff = [int]($CycleBytes.Count / 2)
+      $CycleBytes.AddRange([BitConverter]::GetBytes([uint16]1))
+      $CycleBytes.AddRange([BitConverter]::GetBytes([uint16]0x8000))
+      $CycleBytes.AddRange([byte[]](0, 0))
+      $CycleRes = Invoke-ManagedStringCase -StringsBlock $CycleBytes.ToArray() -TargetStringOffset $CycleOff -Unicode $true -LanguageOffsets @($CycleOff)
+
+      # 6. Multibyte ANSI (CP932) string: 40,000 2-byte chars (80,000 bytes) fits within 65,536-char limit without truncation;
+      #    70,000 2-byte chars (140,000 bytes) truncates cleanly at 65,536 characters with 1 diagnostic.
+      [Text.Encoding]::RegisterProvider([Text.CodePagesEncodingProvider]::Instance)
+      $Cp932 = [Text.Encoding]::GetEncoding(932)
+      $JCharBytes = $Cp932.GetBytes([string][char]0x3042) # 2 bytes in CP932 (0x82, 0xA0)
+      function Invoke-Cp932LiteralCase([int]$CharCount) {
+        $Buf = [byte[]]::new(1 + ($CharCount * 2) + 1)
+        for ($i = 0; $i -lt $CharCount; $i++) {
+          $Buf[1 + ($i * 2)] = $JCharBytes[0]
+          $Buf[2 + ($i * 2)] = $JCharBytes[1]
+        }
+        $Entries = @(
+          (New-TestOp $Script:NSIS_OPCODE_ASSIGN_VAR @(0, 1, 0)),
+          (New-TestOp $Script:NSIS_OPCODE_RETURN @())
+        )
+        $Table = [Dumplings.InstallerParsers.NSIS.NsisCommandTable]::FromEntries([object[]]$Entries, $false)
+        $State = [pscustomobject]@{
+          Path = $SyntheticPath; StringsBlock = $Buf; AnsiEncoding = $Cp932; LanguageTable = [pscustomobject]@{ LanguageId = 1041; StringOffsets = @() }
+          VersionInfo = [pscustomobject]@{ Unicode = $false; IsV3 = $true; IsNsisBi = $false; Type = 'NSIS2'; StringRoute = 'nsis3-ansi'; VariableRoute = 'current'; CatalogProfileId = 'nsis3-standard' }
+          CommandTable = $Table; Variables = @{}; UnknownVariables = [Collections.Generic.HashSet[int]]::new()
+          Registry = @{}; IniFiles = @{}; IniWrites = [Collections.Generic.List[object]]::new(); CreatedShortcuts = [Collections.Generic.List[object]]::new()
+          HasUnknownControlFlow = $false; ConditionalReasons = [Collections.Generic.HashSet[string]]::new()
+          ShellVarContext = 'HKLM'; TargetScope = 'machine'; Metadata = @{ DefaultInstallLocation = $null }; Diagnostics = [Collections.Generic.List[string]]::new()
+        }
+        Import-NSISManagedEngine
+        $null = [Dumplings.InstallerParsers.NSIS.NsisVm]::ExecuteCodeSegment($State, $Table, 0, 2, 1000, $false, $false)
+        [pscustomobject]@{ Value = $State.Variables[0]; Diagnostics = @($State.Diagnostics) }
+      }
+      $MbUnder = Invoke-Cp932LiteralCase 40000
+      $MbOver = Invoke-Cp932LiteralCase 70000
+
+      [pscustomobject]@{
+        Ansi     = $AnsiRes
+        Exact    = $ExactRes
+        Over     = $OverRes
+        Fan      = $FanRes
+        EmptyFan = $EmptyFanRes
+        Cycle    = $CycleRes
+        MbUnder  = $MbUnder
+        MbOver   = $MbOver
+      }
+    } $SyntheticPath
+
+    $Result.Ansi.Value.Length | Should -Be 50000
+    $Result.Ansi.Value.Substring(0, 4) | Should -BeExactly 'AAAA'
+    @($Result.Ansi.Diagnostics | Where-Object { $_ -like '*expansion budget*' }).Count | Should -Be 0
+
+    $Result.Exact.Value.Length | Should -Be 65536
+    @($Result.Exact.Diagnostics | Where-Object { $_ -like '*expansion budget*' }).Count | Should -Be 0
+
+    $Result.Over.Value.Length | Should -Be 65536
+    @($Result.Over.Diagnostics | Where-Object { $_ -like '*expansion budget*' }).Count | Should -Be 1
+
+    $Result.Fan.Value.Length | Should -Be 65536
+    @($Result.Fan.Diagnostics | Where-Object { $_ -like '*expansion budget*' }).Count | Should -Be 1
+
+    $Result.EmptyFan.Value | Should -BeExactly ''
+    @($Result.EmptyFan.Diagnostics | Where-Object { $_ -like '*expansion budget*' }).Count | Should -Be 1
+
+    $Result.Cycle.Value | Should -BeExactly '$_ERROR_STRING_RECURSION_'
+    @($Result.Cycle.Diagnostics | Where-Object { $_ -like '*supported depth*' }).Count | Should -Be 1
+
+    $Result.MbUnder.Value.Length | Should -Be 40000
+    $Result.MbUnder.Value[0] | Should -Be ([char]0x3042)
+    @($Result.MbUnder.Diagnostics | Where-Object { $_ -like '*expansion budget*' }).Count | Should -Be 0
+
+    $Result.MbOver.Value.Length | Should -Be 65536
+    $Result.MbOver.Value[65535] | Should -Be ([char]0x3042)
+    @($Result.MbOver.Diagnostics | Where-Object { $_ -like '*expansion budget*' }).Count | Should -Be 1
+  }
 }

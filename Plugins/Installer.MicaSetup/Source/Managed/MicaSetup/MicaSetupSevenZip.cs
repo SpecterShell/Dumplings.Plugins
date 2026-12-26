@@ -449,7 +449,7 @@ namespace Dumplings.MicaSetup
             out byte[] decodedHeader)
         {
             decodedHeader = null;
-            if (!TryReadStreamsInfo(ref reader, out StreamsInfo info))
+            if (!TryReadStreamsInfo(ref reader, 1024, out StreamsInfo info))
             {
                 return false;
             }
@@ -517,7 +517,7 @@ namespace Dumplings.MicaSetup
                     case PropAdditionalStreamsInfo:
                         return null;
                     case PropMainStreamsInfo:
-                        if (!TryReadStreamsInfo(ref reader, out mainStreams))
+                        if (!TryReadStreamsInfo(ref reader, maximumEntries, out mainStreams))
                         {
                             return null;
                         }
@@ -707,7 +707,7 @@ namespace Dumplings.MicaSetup
             }
         }
 
-        private static bool TryReadStreamsInfo(ref HeaderReader reader, out StreamsInfo info)
+        private static bool TryReadStreamsInfo(ref HeaderReader reader, int maximumEntries, out StreamsInfo info)
         {
             info = new StreamsInfo();
             byte prop = reader.ReadByte();
@@ -751,11 +751,12 @@ namespace Dumplings.MicaSetup
                 {
                     throw new InvalidDataException("Expected kFolder in 7z UnpackInfo.");
                 }
-                int numFolders = checked((int)reader.ReadNumber());
-                if (numFolders < 0 || numFolders > 1048576)
+                ulong rawNumFolders = reader.ReadNumber();
+                if (rawNumFolders > (ulong)maximumEntries || rawNumFolders > 1048576UL)
                 {
-                    throw new InvalidDataException("The 7z folder count exceeds parser limits.");
+                    throw new InvalidDataException("The 7z folder count exceeds the configured entry limit.");
                 }
+                int numFolders = (int)rawNumFolders;
                 byte external = reader.ReadByte();
                 if (external != 0)
                 {
@@ -817,6 +818,10 @@ namespace Dumplings.MicaSetup
                 int numFolders = info.Folders?.Length ?? 0;
                 int[] numUnpackStreams = new int[numFolders];
                 for (int i = 0; i < numFolders; i++) { numUnpackStreams[i] = 1; }
+                long totalUnpackStreams = numFolders;
+                bool seenNumUnpackStream = false;
+                bool seenSize = false;
+                bool seenCrc = false;
                 List<long> subSizes = new List<long>();
                 uint?[] subCrcs = null;
 
@@ -826,13 +831,34 @@ namespace Dumplings.MicaSetup
                     if (p == PropEnd) { break; }
                     if (p == PropNumUnpackStream)
                     {
+                        if (seenNumUnpackStream)
+                        {
+                            throw new InvalidDataException("Duplicate kNumUnpackStream section in 7z SubStreamsInfo.");
+                        }
+                        seenNumUnpackStream = true;
+                        totalUnpackStreams = 0;
                         for (int i = 0; i < numFolders; i++)
                         {
-                            numUnpackStreams[i] = checked((int)reader.ReadNumber());
+                            ulong rawCount = reader.ReadNumber();
+                            if (rawCount > (ulong)maximumEntries || totalUnpackStreams + (long)rawCount > maximumEntries)
+                            {
+                                throw new InvalidDataException("The 7z SubStreamsInfo unpack stream count exceeds the configured entry limit.");
+                            }
+                            numUnpackStreams[i] = (int)rawCount;
+                            totalUnpackStreams += (long)rawCount;
                         }
                     }
                     else if (p == PropSize)
                     {
+                        if (seenSize)
+                        {
+                            throw new InvalidDataException("Duplicate kSize section in 7z SubStreamsInfo.");
+                        }
+                        seenSize = true;
+                        if (totalUnpackStreams > maximumEntries)
+                        {
+                            throw new InvalidDataException("The 7z SubStreamsInfo unpack stream count exceeds the configured entry limit.");
+                        }
                         for (int i = 0; i < numFolders; i++)
                         {
                             int count = numUnpackStreams[i];
@@ -844,6 +870,15 @@ namespace Dumplings.MicaSetup
                     }
                     else if (p == PropCrc)
                     {
+                        if (seenCrc)
+                        {
+                            throw new InvalidDataException("Duplicate kCRC section in 7z SubStreamsInfo.");
+                        }
+                        seenCrc = true;
+                        if (totalUnpackStreams > maximumEntries)
+                        {
+                            throw new InvalidDataException("The 7z SubStreamsInfo unpack stream count exceeds the configured entry limit.");
+                        }
                         int numDigests = 0;
                         for (int i = 0; i < numFolders; i++)
                         {
@@ -853,12 +888,20 @@ namespace Dumplings.MicaSetup
                                 numDigests = checked(numDigests + count);
                             }
                         }
+                        if (numDigests > maximumEntries)
+                        {
+                            throw new InvalidDataException("The 7z SubStreamsInfo unpack stream count exceeds the configured entry limit.");
+                        }
                         subCrcs = ReadHashDigests(ref reader, numDigests);
                     }
                     else
                     {
                         return false;
                     }
+                }
+                if (totalUnpackStreams > maximumEntries)
+                {
+                    throw new InvalidDataException("The 7z SubStreamsInfo unpack stream count exceeds the configured entry limit.");
                 }
 
                 info.NumUnpackStreamsPerFolder = numUnpackStreams;
