@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+﻿# SPDX-License-Identifier: Apache-2.0
 #Requires -Version 7.6
 
 BeforeAll {
@@ -717,6 +717,435 @@ Describe 'WinGet.Publication PullRequestBody configuration, hooks, Rune limits, 
         if ($null -eq $SavedRunId) { Remove-Item Env:\GITHUB_RUN_ID -ErrorAction Ignore } else { $Env:GITHUB_RUN_ID = $SavedRunId }
         if ($null -eq $SavedRepoOwner) { Remove-Item Env:\GITHUB_REPOSITORY_OWNER -ErrorAction Ignore } else { $Env:GITHUB_REPOSITORY_OWNER = $SavedRepoOwner }
       }
+    } finally {
+      $Global:DumplingsPreference = $SavedPref
+      $Global:DumplingsSessionStorage = $SavedSession
+    }
+  }
+
+  It 'supports managed create-time sections, omits oversized optional managed sections whole, and merges/preserves winget-pkgs trailing bot metadata' {
+    # 1. Create-time Managed = $true requires explicit Id, rejects duplicate Id, and omits optional managed section whole when MaxLength cuts inside its end marker.
+    $PubNoId = [pscustomobject]@{
+      Id = 'pub-managed-noid'; Config = @{}; BodyContributors = @({ param($Ctx) $Ctx.Sections.Add([ordered]@{ Content = 'Body'; Managed = $true }) })
+    }
+    { Get-WinGetPublicationPullRequestBody -Publication $PubNoId -Writer @{ Owner = 'SpecterShell' } -Identifier 'Contoso.App' -Version '1.0.0' } | Should -Throw '*require an explicit Id*'
+
+    $PubDup = [pscustomobject]@{
+      Id = 'pub-managed-dup'; Config = @{}; BodyContributors = @({
+          param($Ctx)
+          $Ctx.Sections.Add([ordered]@{ Id = 'dup-id'; Content = 'One'; Managed = $true })
+          $Ctx.Sections.Add([ordered]@{ Id = 'dup-id'; Content = 'Two'; Managed = $true })
+        })
+    }
+    { Get-WinGetPublicationPullRequestBody -Publication $PubDup -Writer @{ Owner = 'SpecterShell' } -Identifier 'Contoso.App' -Version '1.0.0' } | Should -Throw "*Duplicate managed PR body section Id 'dup-id'*"
+
+    # Limit cuts directly through the closing marker of an optional managed section -> must omit whole, leaving a clean body that later merges cleanly!
+    $Warnings = [Collections.Generic.List[string]]::new()
+    $BaseAttr = 'B' * 50
+    $OptManagedText = 'M' * 40
+    # Full body with markers would be 50 + 2 + len(start=36) + 1 + 40 + 1 + len(end=34) = 164; set MaxLength = 150 (cuts through end marker!)
+    $PubCut = [pscustomobject]@{
+      Id               = 'pub-managed-cut'
+      Config           = @{ PullRequestBody = @{ Template = $BaseAttr; MaxLength = 150; OverflowBehavior = 'Truncate' } }
+      BodyContributors = @({
+          param($Ctx)
+          $Ctx.Sections.Add([ordered]@{ Id = 'opt-managed'; Content = $OptManagedText; Managed = $true; Required = $false })
+        })
+    }
+    $CutBody = Get-WinGetPublicationPullRequestBody -Publication $PubCut -Writer @{ Owner = 'SpecterShell' } -Identifier 'Contoso.App' -Version '1.0.0' -Logger { param($m, $l) if ($l -ceq 'Warning') { $Warnings.Add($m) } }
+    $CutBody | Should -BeExactly $BaseAttr
+    $CutBody | Should -Not -Match 'dumplings:section:'
+    $Warnings.Count | Should -Be 1
+    $MergedAfterCut = Merge-WinGetPublicationPullRequestBodySection -CurrentBody $CutBody -SectionId 'opt-managed' -Content 'Short note'
+    $MergedAfterCut | Should -Match '<!-- dumplings:section:opt-managed:start -->'
+    $MergedAfterCut | Should -Match '<!-- dumplings:section:opt-managed:end -->'
+
+    # 2. Trailing winget-pkgs CodeFlow footer & non-Dumplings HTML comments are preserved verbatim at the tail.
+    $CodeFlowBody = "Automated by [🥟 SpecterShell/Dumplings](https://github.com/SpecterShell/Dumplings) in workflow run [#26251](https://github.com/SpecterShell/Dumplings/actions/runs/51028536204).`n ###### Microsoft Reviewers: [Open in CodeFlow](https://microsoft.github.io/open-pr/?codeflow=https://github.com/microsoft/winget-pkgs/pull/514177)"
+    $Inserted = Merge-WinGetPublicationPullRequestBodySection -CurrentBody $CodeFlowBody -SectionId 'foo.bar' -Content 'First note'
+    $ExpectedInserted = "Automated by [🥟 SpecterShell/Dumplings](https://github.com/SpecterShell/Dumplings) in workflow run [#26251](https://github.com/SpecterShell/Dumplings/actions/runs/51028536204).`n`n<!-- dumplings:section:foo.bar:start -->`nFirst note`n<!-- dumplings:section:foo.bar:end -->`n ###### Microsoft Reviewers: [Open in CodeFlow](https://microsoft.github.io/open-pr/?codeflow=https://github.com/microsoft/winget-pkgs/pull/514177)"
+    $Inserted | Should -BeExactly $ExpectedInserted
+
+    # Literal '.' in section ID must not match 'fooxbar', and in-place replacement preserves footer byte-for-byte.
+    $WithSibling = Merge-WinGetPublicationPullRequestBodySection -CurrentBody $Inserted -SectionId 'fooxbar' -Content 'Sibling note'
+    $WithSibling | Should -Match 'First note'
+    $WithSibling | Should -Match 'Sibling note'
+    $UpdatedFooDot = Merge-WinGetPublicationPullRequestBodySection -CurrentBody $WithSibling -SectionId 'foo.bar' -Content 'Updated note'
+    $UpdatedFooDot | Should -Match 'Updated note'
+    $UpdatedFooDot | Should -Match 'Sibling note'
+    $UpdatedFooDot.EndsWith("`n ###### Microsoft Reviewers: [Open in CodeFlow](https://microsoft.github.io/open-pr/?codeflow=https://github.com/microsoft/winget-pkgs/pull/514177)", [StringComparison]::Ordinal) | Should -BeTrue
+
+    # Removing a managed section cleans up cleanly without disturbing footer or sibling section,
+    # and consumes a custom SectionSeparator without leaving orphan rules behind.
+    $RemovedFooDot = Merge-WinGetPublicationPullRequestBodySection -CurrentBody $UpdatedFooDot -SectionId 'foo.bar' -Content ''
+    $RemovedFooDot | Should -Not -Match 'dumplings:section:foo\.bar'
+    $RemovedFooDot | Should -Match 'Sibling note'
+    $RemovedFooDot.EndsWith("`n ###### Microsoft Reviewers: [Open in CodeFlow](https://microsoft.github.io/open-pr/?codeflow=https://github.com/microsoft/winget-pkgs/pull/514177)", [StringComparison]::Ordinal) | Should -BeTrue
+    $AddedHr = Merge-WinGetPublicationPullRequestBodySection -CurrentBody 'Original' -SectionId 'hr-sec' -Content 'Body' -SectionSeparator "`n---`n"
+    $RemovedHr = Merge-WinGetPublicationPullRequestBodySection -CurrentBody $AddedHr -SectionId 'hr-sec' -Content '' -SectionSeparator "`n---`n"
+    $RemovedHr | Should -BeExactly 'Original'
+
+    # Explicit Position = 'End' places content after footer; 'Start' places at top; non-Dumplings trailing HTML comment is preserved on default BeforeTrailingMetadata.
+    $AtEnd = Merge-WinGetPublicationPullRequestBodySection -CurrentBody $CodeFlowBody -SectionId 'tail-note' -Content 'After footer' -Position 'End'
+    $AtEnd | Should -BeLike "*<!-- dumplings:section:tail-note:end -->"
+    $WithHtmlComment = "Main text`n`n<!-- winget-bot:state=ok -->"
+    $BeforeComment = Merge-WinGetPublicationPullRequestBodySection -CurrentBody $WithHtmlComment -SectionId 'info' -Content 'Middle'
+    $BeforeComment | Should -BeExactly "Main text`n`n<!-- dumplings:section:info:start -->`nMiddle`n<!-- dumplings:section:info:end -->`n`n<!-- winget-bot:state=ok -->"
+
+    # Strict grammar rejects trailing LF in ID, reserved markers in content, and nested/overlapping/unmatched markers in existing body.
+    { Merge-WinGetPublicationPullRequestBodySection -CurrentBody 'Base' -SectionId "bad`n" -Content 'x' } | Should -Throw '*must match*'
+    { Merge-WinGetPublicationPullRequestBodySection -CurrentBody 'Base' -SectionId 'ok' -Content '<!-- dumplings:section:evil:end -->' } | Should -Throw '*reserved Dumplings section markers*'
+    $NestedBody = "<!-- dumplings:section:a:start -->`n<!-- dumplings:section:b:start -->`nhi`n<!-- dumplings:section:b:end -->`n<!-- dumplings:section:a:end -->"
+    { Merge-WinGetPublicationPullRequestBodySection -CurrentBody $NestedBody -SectionId 'a' -Content 'new' } | Should -Throw '*nested or overlapping*'
+  }
+
+  It 'exposes Update-WinGetPublicationPullRequestBody, Publication.UpdatePullRequestBody, and winget:pull-request-published with strict token handling' {
+    $FakeRepo = [pscustomobject]@{
+      PrBody     = "Automated by Dumplings.`n ###### Microsoft Reviewers: [Open in CodeFlow](https://microsoft.github.io/open-pr/?codeflow=https://github.com/microsoft/winget-pkgs/pull/77)"
+      GetCount   = 0
+      PatchCount = 0
+    }
+    $FakeRepo | Add-Member ScriptMethod GetDescriptor { @{ Kind = 'GitHub'; Owner = 'microsoft'; Repository = 'winget-pkgs'; Ref = 'master'; ManifestPath = 'manifests' } }
+    $FakeRepo | Add-Member ScriptMethod UpdatePullRequestBody {
+      param($Number, $Transform)
+      $this.GetCount++
+      $Next = & $Transform $this.PrBody @{ number = $Number; body = $this.PrBody; state = 'open' }
+      if ($Next -cne $this.PrBody) {
+        $this.PatchCount++
+        $this.PrBody = $Next
+      }
+      @{ number = $Number; body = $this.PrBody; state = 'open' }
+    }
+
+    $PubDef = New-WinGetManifestPublicationDefinition
+    $Runtime = Start-DumplingsPluginRuntime -Plugin @(
+      @{
+        Id       = 'repo'
+        Provides = @('winget.repository.read', 'winget.repository.write', 'winget.repository.pull-request')
+        Apply    = {
+          param($Context, $Config)
+          $Context.Provide('winget.repository.read', $FakeRepo)
+          $Context.Provide('winget.repository.write', $FakeRepo)
+          $Context.Provide('winget.repository.pull-request', $FakeRepo)
+        }
+      }
+      @{
+        Id       = 'pub'
+        Provides = $PubDef.Provides
+        Requires = $PubDef.Requires
+        Config   = @{ Mode = 'PullRequest'; BaseRef = 'master' }
+        Bind     = @{ read = 'repo'; write = 'repo'; pullRequest = 'repo' }
+        Apply    = $PubDef.Apply
+      }
+    )
+    try {
+      $Pub = $Runtime.Resolve('winget.manifest.publication', 'pub')
+      $Res1 = $Pub.UpdatePullRequestBody(77, 'plugin-note', 'Added by plugin')
+      $Res1.Updated | Should -BeTrue
+      $FakeRepo.GetCount | Should -Be 1
+      $FakeRepo.PatchCount | Should -Be 1
+      $FakeRepo.PrBody | Should -Match 'Added by plugin'
+      $FakeRepo.PrBody.EndsWith("`n ###### Microsoft Reviewers: [Open in CodeFlow](https://microsoft.github.io/open-pr/?codeflow=https://github.com/microsoft/winget-pkgs/pull/77)", [StringComparison]::Ordinal) | Should -BeTrue
+
+      # Repeat same update -> Updated=$false, no second PATCH.
+      $Res2 = Update-WinGetPublicationPullRequestBody -Publication $Pub -PullRequestNumber 77 -SectionId 'plugin-note' -Content 'Added by plugin'
+      $Res2.Updated | Should -BeFalse
+      $FakeRepo.PatchCount | Should -Be 1
+
+      # Explicit empty/null ExpectedAuthor and empty/unsupported token MUST fail closed (never dispatch unguarded).
+      { Update-WinGetPublicationPullRequestBody -Publication $Pub -PullRequestNumber 77 -SectionId 'plugin-note' -Content 'Other' -ExpectedAuthor '' } | Should -Throw '*author login*'
+      { Update-WinGetPublicationPullRequestBody -Publication $Pub -PullRequestNumber 77 -SectionId 'plugin-note' -Content 'Other' -ExpectedAuthor $null } | Should -Throw '*author login*'
+      $EmptyTok = [securestring]::new()
+      $RealTok = ConvertTo-SecureString 'tok-123' -AsPlainText -Force
+      try {
+        { Update-WinGetPublicationPullRequestBody -Publication $Pub -PullRequestNumber 77 -SectionId 'plugin-note' -Content 'Other' -Token $EmptyTok } | Should -Throw '*nonempty SecureString*'
+        { Update-WinGetPublicationPullRequestBody -Publication $Pub -PullRequestNumber 77 -SectionId 'plugin-note' -Content 'Other' -Token $RealTok } | Should -Throw '*explicit token*'
+      } finally {
+        $EmptyTok.Dispose()
+        $RealTok.Dispose()
+      }
+    } finally { $Runtime.Dispose() }
+  }
+
+  It 'uses Rollback title only for AddAndRemove downgrades, preserves Add version for pure Add, and recognizes Rollback in title satisfaction' {
+    $PubMod = Get-Module WinGet.Publication
+    & $PubMod {
+      Get-WinGetPublicationTitle -Identifier 'Contoso.App' -Version '1.5.0' -PublishedVersions @('1.0.0', '2.0.0') -ActionShape 'AddAndRemove' |
+        Should -BeExactly 'Rollback: Contoso.App version 1.5.0'
+      Get-WinGetPublicationTitle -Identifier 'Contoso.App' -Version '1.5.0' -PublishedVersions @('1.0.0', '2.0.0') -ActionShape 'Add' |
+        Should -BeExactly 'Add version: Contoso.App version 1.5.0'
+      Get-WinGetPublicationTitle -Identifier 'Contoso.App' -Version '3.0.0' -PublishedVersions @('1.0.0', '2.0.0') -ActionShape 'AddAndRemove' |
+        Should -BeExactly 'New version: Contoso.App version 3.0.0'
+      Get-WinGetPublicationTitle -Identifier 'Contoso.App' -Version '1.0.0' -PublishedVersions @('1.0.0', '2.0.0') -ActionShape 'Update' |
+        Should -BeExactly 'Update: Contoso.App version 1.0.0'
+      Get-WinGetPublicationTitle -Identifier 'Contoso.App' -Version '1.5.0' -PublishedVersions @('1.0.0', '2.0.0') -ActionShape 'AddAndRemove' -SourceVersion '1.5' -HasRealVersion |
+        Should -BeExactly 'Rollback: Contoso.App version 1.5.0 (1.5)'
+      Get-WinGetPublicationTitle -Identifier 'Contoso.App' -Version '1.5.0' -PublishedVersions @('1.0.0', '2.0.0') -ActionShape 'AddAndRemove' -OverrideCommitType 'Custom' |
+        Should -BeExactly 'Custom: Contoso.App version 1.5.0'
+      Test-WinGetPullRequestTitleSatisfied -LiveTitle 'Rollback: Contoso.App version 1.5.0' -ExpectedTitle 'Contoso.App version 1.5.0' -Identifier 'Contoso.App' -Version '1.5.0' |
+        Should -BeTrue
+
+      # Single-action rollback must NOT be classified as multi-action under StrictMode v3.
+      & {
+        Set-StrictMode -Version 3
+        $SinglePlan = [ordered]@{ IsRollback = $true; Actions = @([ordered]@{ ActionIndex = 0; Shape = 'AddAndRemove'; Status = 'Submitted'; PullRequestNumber = 1 }) }
+        $FakePrPub = [pscustomobject]@{ Config = @{ Mode = 'PullRequest' } }
+        Test-WinGetPendingPlanNeedsRollbackCrossLink -Publication $FakePrPub -PendingPlan $SinglePlan | Should -BeFalse
+      }
+    }
+  }
+
+  It 'cross-links multi-PR rollbacks while preserving CodeFlow footers, emits winget:pull-request-published after save, and recovers linking after interruption' {
+    $SavedPref = $Global:DumplingsPreference
+    $SavedSession = $Global:DumplingsSessionStorage
+    try {
+      $Global:DumplingsPreference = @{ EnableWrite = $true; EnableSubmit = $true; Dry = $false }
+      $Global:DumplingsSessionStorage = @{ ClaimNamespaces = [Collections.Concurrent.ConcurrentDictionary[string, Collections.Concurrent.ConcurrentDictionary[string, string]]]::new([StringComparer]::Ordinal) }
+
+      $WriterId = @{ Kind = 'GitHub'; RepositoryId = '2001'; Owner = 'SpecterShell'; Repository = 'winget-pkgs'; ManifestPath = 'manifests' }
+      $DestId = @{ Kind = 'GitHub'; RepositoryId = '1001'; Owner = 'microsoft'; Repository = 'winget-pkgs'; ManifestPath = 'manifests' }
+      $Script:HookEvents = [Collections.Generic.List[object]]::new()
+
+      $MakeDocs = {
+        param([string]$Id, [string]$Ver, [string]$Url)
+        @{
+          Version   = "PackageIdentifier: $Id`nPackageVersion: $Ver`nDefaultLocale: en-US`nManifestType: version`nManifestVersion: 1.12.0`n"
+          Installer = "PackageIdentifier: $Id`nPackageVersion: $Ver`nInstallerType: exe`nInstallers:`n- Architecture: x64`n  InstallerUrl: $Url`n  InstallerSha256: $('A' * 64)`nManifestType: installer`nManifestVersion: 1.12.0`n"
+          Locale    = @{ 'en-US' = "PackageIdentifier: $Id`nPackageVersion: $Ver`nPackageLocale: en-US`nPublisher: Contoso`nPackageName: RollbackApp`nLicense: MIT`nShortDescription: Sample`nManifestType: defaultLocale`nManifestVersion: 1.12.0`n" }
+        }
+      }
+
+      # 1. Normal multi-PR rollback: published 1.0.0, 2.0.0, 3.0.0 -> target 1.5.0 produces AddAndRemove (Rollback 1.5.0, removes 3.0.0) + Remove 2.0.0.
+      $State1 = @{
+        NextPr   = 600
+        Pulls    = @{}
+        GetCount = @{}
+        Versions = @{
+          '1.0.0' = & $MakeDocs 'Contoso.MultiRb' '1.0.0' 'https://example.test/1.exe'
+          '2.0.0' = & $MakeDocs 'Contoso.MultiRb' '2.0.0' 'https://example.test/2.exe'
+          '3.0.0' = & $MakeDocs 'Contoso.MultiRb' '3.0.0' 'https://example.test/3.exe'
+        }
+      }
+      $Writer1 = [pscustomobject]@{}
+      $Writer1 | Add-Member ScriptMethod GetDescriptor { $WriterId }.GetNewClosure()
+      $Writer1 | Add-Member ScriptMethod GetIdentity { $WriterId }.GetNewClosure()
+      $Writer1 | Add-Member ScriptMethod FastForward { param($r, $t, $s, $b) 'UpToDate' }
+      $Writer1 | Add-Member ScriptMethod CreateBranchFromTarget { param($b, $s, $t, $r) }
+      $Writer1 | Add-Member ScriptMethod CreateBranch { param($b, $s) }
+      $Writer1 | Add-Member ScriptMethod Commit { param($b, $s, $c) 'c' * 40 }
+      $Writer1 | Add-Member ScriptMethod GetPlanCommit { param($b, $c) 'c' * 40 }
+
+      $Target1 = [pscustomobject]@{}
+      $Target1 | Add-Member ScriptMethod GetDescriptor { $DestId }.GetNewClosure()
+      $Target1 | Add-Member ScriptMethod GetIdentity { $DestId }.GetNewClosure()
+      $Target1 | Add-Member ScriptMethod GetHead { param($r) @{ Sha = '1' * 40 } }
+      $Target1 | Add-Member ScriptMethod GetAuthenticatedUser { @{ login = 'SpecterShell' } }
+      $Target1 | Add-Member ScriptMethod FindPackagePullRequests { param($p, $v, $l) @() }
+      $Target1 | Add-Member ScriptMethod FindPullRequests { param($o, $b, $base) @() }
+      $Target1 | Add-Member ScriptMethod IsPlanApplied { param($r, $c) $false }
+      $Target1 | Add-Member ScriptMethod GetVersions { param($p) @{ Status = 'Found'; Versions = [string[]]@($State1.Versions.Keys) } }.GetNewClosure()
+      $Target1 | Add-Member ScriptMethod GetVersionsAt { param($p, $rev) @{ Status = 'Found'; Versions = [string[]]@($State1.Versions.Keys) } }.GetNewClosure()
+      $Target1 | Add-Member ScriptMethod ReadManifests { param($p, $v) @{ Status = 'Found'; Documents = $State1.Versions[$v] } }.GetNewClosure()
+      $Target1 | Add-Member ScriptMethod ReadManifestsAt { param($p, $v, $rev) @{ Status = 'Found'; Documents = $State1.Versions[$v] } }.GetNewClosure()
+      $Target1 | Add-Member ScriptMethod ReadVersionFiles {
+        param($p, $v, $rev)
+        if (-not $State1.Versions.ContainsKey($v)) { return , [string[]]@() }
+        $Pfx = Get-WinGetGitHubPackagePath -PackageIdentifier $p -PackageVersion $v -RootPath 'manifests'
+        return , [string[]]@("$Pfx/$p.yaml", "$Pfx/$p.installer.yaml", "$Pfx/$p.locale.en-US.yaml")
+      }.GetNewClosure()
+      $Target1 | Add-Member ScriptMethod OpenPullRequest {
+        param($Plan)
+        $State1.NextPr++
+        $N = $State1.NextPr
+        # Simulate winget-pkgs CodeFlow bot immediately appending its footer after PR creation!
+        $PrObj = [pscustomobject]@{
+          number   = $N
+          html_url = "https://github.com/microsoft/winget-pkgs/pull/$N"
+          title    = [string]$Plan.Title
+          body     = [string]$Plan.Body + "`n ###### Microsoft Reviewers: [Open in CodeFlow](https://microsoft.github.io/open-pr/?codeflow=https://github.com/microsoft/winget-pkgs/pull/$N)"
+          state    = 'open'
+          draft    = $false
+          merged   = $false
+          user     = @{ login = 'SpecterShell' }
+          head     = @{ ref = [string]$Plan.HeadBranch; sha = [string]$Plan.HeadSha; repo = @{ id = 2001 } }
+          base     = @{ ref = [string]$Plan.BaseRef; sha = '1' * 40; repo = @{ id = 1001 } }
+        }
+        $State1.Pulls[$N] = $PrObj
+        return $PrObj
+      }.GetNewClosure()
+      $Target1 | Add-Member ScriptMethod UpdatePullRequestBody {
+        param($Number, $Transform)
+        $State1.GetCount[$Number] = ($State1.GetCount[$Number] ?? 0) + 1
+        $Pr = $State1.Pulls[$Number]
+        $Next = & $Transform ([string]$Pr.body) $Pr
+        $Pr.body = $Next
+        return $Pr
+      }.GetNewClosure()
+
+      $PubDef = New-WinGetManifestPublicationDefinition
+      $Runtime1 = Start-DumplingsPluginRuntime -Plugin @(
+        @{
+          Id       = 'repo1'
+          Provides = @('winget.repository.read', 'winget.repository.write', 'winget.repository.pull-request')
+          Apply    = {
+            param($Context, $Config)
+            $Context.Provide('winget.repository.read', $Target1)
+            $Context.Provide('winget.repository.write', $Writer1)
+            $Context.Provide('winget.repository.pull-request', $Target1)
+          }.GetNewClosure()
+        }
+        @{
+          Id       = 'pub1'
+          Provides = $PubDef.Provides
+          Requires = $PubDef.Requires
+          Config   = @{ Mode = 'PullRequest'; BaseRef = 'master'; ForkBaseRef = 'master'; MaxRollbackRemovalPullRequests = 2 }
+          Bind     = @{ read = 'repo1'; write = 'repo1'; pullRequest = 'repo1' }
+          Apply    = $PubDef.Apply
+        }
+        @{
+          Id    = 'hook-observer'
+          Apply = {
+            param($Context, $Config)
+            $Context.On('winget:pull-request-published', {
+                param($Payload)
+                $Script:HookEvents.Add([pscustomobject]@{ Pr = $Payload.PullRequestNumber; Kind = $Payload.Kind; Title = $Payload.Title })
+              })
+          }
+        }
+      )
+      $Dir1 = Join-Path $TestDrive ("rb-multi-" + [guid]::NewGuid().ToString('N'))
+      $null = New-Item -Path $Dir1 -ItemType Directory -Force
+      Set-Content -LiteralPath (Join-Path $Dir1 'Script.ps1') 'param($Context)'
+      try {
+        $Pub1 = $Runtime1.Resolve('winget.manifest.publication', 'pub1')
+        $Task1 = New-DumplingsPackageTaskContext -Properties @{
+          Name = 'Contoso.MultiRb'; Path = $Dir1; Services = @{ publish = @($Pub1) }
+          Config = [ordered]@{ Type = 'PackageTask'; WinGetIdentifier = 'Contoso.MultiRb'; StateFormat = 2; WinGetInstallerAcquisitionPolicy = 'CachedOnly' }
+        }
+        try {
+          $Task1.SnapshotId = 1L
+          $Task1.CurrentState = [ordered]@{ Version = '1.5.0'; ReleaseTime = [datetimeoffset]'2026-12-25T00:00:00Z'; Installer = @([ordered]@{ Architecture = 'x64'; InstallerUrl = 'https://example.test/1.5.exe'; InstallerSha256 = ('B' * 64) }); Locale = @() }
+          $Receipt1 = Invoke-WinGetManifestPublication -Publication $Pub1 -Task $Task1 -SkipInstallerAnalysis
+          $Receipt1.Status | Should -BeExactly 'Submitted'
+          $Receipt1.PullRequestNumber | Should -Be 601
+          $Receipt1.PullRequestTitle | Should -BeExactly 'Rollback: Contoso.MultiRb version 1.5.0'
+          $Receipt1.RemovalReceipts.Count | Should -Be 1
+          $Receipt1.RemovalReceipts[0].PullRequestNumber | Should -Be 602
+          $Receipt1.RemovalReceipts[0].PullRequestTitle | Should -BeExactly 'Remove version: Contoso.MultiRb version 2.0.0'
+
+          # Hook observed both published PRs.
+          @($Script:HookEvents | ForEach-Object { $_.Pr }) | Should -Be @(601, 602)
+
+          # Both PRs are cross-linked with rollback explanation AND preserve their CodeFlow footers at the tail with 1 GET each!
+          $State1.GetCount[601] | Should -Be 1
+          $State1.GetCount[602] | Should -Be 1
+          $Body601 = $State1.Pulls[601].body
+          $Body602 = $State1.Pulls[602].body
+          $Body601 | Should -Match '<!-- dumplings:section:rollback-context:start -->'
+          $Body601 | Should -Match '#601 — Rollback: Contoso\.MultiRb version 1\.5\.0 \(adds `1\.5\.0`, removes `3\.0\.0`\) \*\(this PR\)\*'
+          $Body601 | Should -Match '#602 — Remove version: Contoso\.MultiRb version 2\.0\.0 \(removes `2\.0\.0`\)'
+          $Body601.EndsWith("`n ###### Microsoft Reviewers: [Open in CodeFlow](https://microsoft.github.io/open-pr/?codeflow=https://github.com/microsoft/winget-pkgs/pull/601)", [StringComparison]::Ordinal) | Should -BeTrue
+
+          $Body602 | Should -Match '<!-- dumplings:section:rollback-context:start -->'
+          $Body602 | Should -Match '#601 — Rollback: Contoso\.MultiRb version 1\.5\.0'
+          $Body602 | Should -Match '#602 — Remove version: Contoso\.MultiRb version 2\.0\.0 \(removes `2\.0\.0`\) \*\(this PR\)\*'
+          $Body602.EndsWith("`n ###### Microsoft Reviewers: [Open in CodeFlow](https://microsoft.github.io/open-pr/?codeflow=https://github.com/microsoft/winget-pkgs/pull/602)", [StringComparison]::Ordinal) | Should -BeTrue
+
+          # Pending plan is cleaned up after cross-linking completes.
+          $Data1 = Get-DumplingsTaskData -Context $Task1
+          $Data1['PendingPublicationPlans'].Count | Should -Be 0
+        } finally { $Task1.ArtifactOwner.Dispose() }
+      } finally { $Runtime1.Dispose() }
+
+      # 2. Decisive recovery interruption test: two submitted PRs (#701, #702) + one Prepared removal (#2) whose upstream files are already gone.
+      # Interrupt right after the third action settles to Unchanged -> persisted plan MUST retain all 3 settled actions!
+      # Then resume -> MUST cross-link #701 and #702 without opening any new PR, then delete the pending plan.
+      $Dir2 = Join-Path $TestDrive ("rb-recover-" + [guid]::NewGuid().ToString('N'))
+      $null = New-Item -Path $Dir2 -ItemType Directory -Force
+      Set-Content -LiteralPath (Join-Path $Dir2 'Script.ps1') 'param($Context)'
+      $State2 = @{
+        OpenCalls   = 0
+        AbortOnLink = $true
+        Pulls       = @{
+          701 = [pscustomobject]@{ number = 701; state = 'open'; draft = $false; merged = $false; body = "Base 701`n ###### Microsoft Reviewers: [Open in CodeFlow](https://microsoft.github.io/open-pr/?codeflow=https://github.com/microsoft/winget-pkgs/pull/701)"; user = @{ login = 'SpecterShell' }; head = @{ ref = 'b1'; sha = 'a' * 40; repo = @{ id = 2001 } }; base = @{ ref = 'master'; sha = '1' * 40; repo = @{ id = 1001 } } }
+          702 = [pscustomobject]@{ number = 702; state = 'open'; draft = $false; merged = $false; body = "Base 702`n ###### Microsoft Reviewers: [Open in CodeFlow](https://microsoft.github.io/open-pr/?codeflow=https://github.com/microsoft/winget-pkgs/pull/702)"; user = @{ login = 'SpecterShell' }; head = @{ ref = 'b2'; sha = 'b' * 40; repo = @{ id = 2001 } }; base = @{ ref = 'master'; sha = '1' * 40; repo = @{ id = 1001 } } }
+        }
+      }
+      $Target2 = [pscustomobject]@{}
+      $Target2 | Add-Member ScriptMethod GetDescriptor { $DestId }.GetNewClosure()
+      $Target2 | Add-Member ScriptMethod GetIdentity { $DestId }.GetNewClosure()
+      $Target2 | Add-Member ScriptMethod GetHead { param($r) @{ Sha = '1' * 40 } }
+      $Target2 | Add-Member ScriptMethod GetAuthenticatedUser { @{ login = 'SpecterShell' } }
+      $Target2 | Add-Member ScriptMethod FindPackagePullRequests { param($p, $v, $l) @() }
+      $Target2 | Add-Member ScriptMethod FindPullRequests { param($o, $b, $base) @() }
+      $Target2 | Add-Member ScriptMethod ReadVersionFiles { param($p, $v, $rev) , [string[]]@() }
+      $Target2 | Add-Member ScriptMethod OpenPullRequest { param($Plan) $State2.OpenCalls++; throw 'Must not reopen PRs' }.GetNewClosure()
+      $Target2 | Add-Member ScriptMethod UpdatePullRequestBody {
+        param($Number, $Transform)
+        if ($State2.AbortOnLink -and $Number -eq 702) { throw 'HTTP 503 Service Unavailable' }
+        $Pr = $State2.Pulls[$Number]
+        $Pr.body = & $Transform ([string]$Pr.body) $Pr
+        return $Pr
+      }.GetNewClosure()
+
+      $Pub2 = [pscustomobject]@{
+        Id = 'pub-rb-rec'; Config = @{ Mode = 'PullRequest'; BaseRef = 'master'; ForkBaseRef = 'master' }
+        Writer = $Writer1; PullRequest = $Target2
+      }
+      $Task2A = New-DumplingsPackageTaskContext -Properties @{
+        Name = 'Contoso.RbRec'; Path = $Dir2; Services = @{ publish = @($Pub2) }
+        Config = [ordered]@{ Type = 'PackageTask'; WinGetIdentifier = 'Contoso.RbRec'; StateFormat = 2 }
+      }
+      try {
+        $Data2 = Get-DumplingsTaskData -Context $Task2A
+        $Data2['PendingPublicationPlans'] = [ordered]@{
+          'rb-rec-1' = [ordered]@{
+            PlanKey                 = 'rb-rec-1'
+            SnapshotId              = 1L
+            PackageIdentifier       = 'Contoso.RbRec'
+            PackageVersion          = '1.0.0'
+            SourceVersion           = '1.0.0'
+            IsRollback              = $true
+            LatestPublishedVersion  = '3.0.0'
+            HigherPublishedVersions = @('3.0.0', '2.0.0', '1.5.0')
+            TargetBinding           = (Get-WinGetPublicationBinding -Publication $Pub2)
+            Actions                 = @(
+              [ordered]@{ ActionIndex = 0; Kind = 'BranchAction'; Shape = 'Update'; TargetVersion = '1.0.0'; Branch = 'b1'; BaseSha = '1' * 40; Commit = 'a' * 40; Message = 'Update: Contoso.RbRec version 1.0.0'; Additions = [ordered]@{}; Deletions = @(); ContentHash = 'c1'; PlanHash = 'p1'; Status = 'Submitted'; PullRequestNumber = 701; PullRequestUrl = 'https://github.com/microsoft/winget-pkgs/pull/701' }
+              [ordered]@{ ActionIndex = 1; Kind = 'BranchAction'; Shape = 'Remove'; RemoveVersion = '3.0.0'; Branch = 'b2'; BaseSha = '1' * 40; Commit = 'b' * 40; Message = 'Remove version: Contoso.RbRec version 3.0.0'; Additions = [ordered]@{}; Deletions = @('manifests/c/Contoso/RbRec/3.0.0/Contoso.RbRec.yaml'); ContentHash = ''; PlanHash = 'p2'; Status = 'Submitted'; PullRequestNumber = 702; PullRequestUrl = 'https://github.com/microsoft/winget-pkgs/pull/702' }
+              [ordered]@{ ActionIndex = 2; Kind = 'BranchAction'; Shape = 'Remove'; RemoveVersion = '2.0.0'; Branch = 'b3'; BaseSha = '1' * 40; Commit = $null; Message = 'Remove version: Contoso.RbRec version 2.0.0'; Additions = [ordered]@{}; Deletions = @('manifests/c/Contoso/RbRec/2.0.0/Contoso.RbRec.yaml'); ContentHash = ''; PlanHash = 'p3'; Status = 'Prepared' }
+            )
+          }
+        }
+        Save-DumplingsTaskData -Context $Task2A
+
+        # Action #2 settles to Unchanged; #701 links cleanly while #702 hits transient HTTP 503 -> plan MUST stay persisted with all 3 settled actions and CrossLinkAttempts = 1!
+        $Global:DumplingsSessionStorage.ClaimNamespaces.Clear()
+        Resume-DumplingsTaskPublicationPlan -Context $Task2A
+        $SavedAfterTransient = (Get-DumplingsTaskData -Context $Task2A)['PendingPublicationPlans']['rb-rec-1']
+        $SavedAfterTransient | Should -Not -BeNullOrEmpty
+        @($SavedAfterTransient['Actions'] | ForEach-Object { $_['Status'] }) | Should -Be @('Submitted', 'Submitted', 'Unchanged')
+        $SavedAfterTransient['CrossLinkAttempts'] | Should -Be 1
+        $State2.Pulls[701].body | Should -Match '#702 — Remove version: Contoso\.RbRec version 3\.0\.0'
+        $State2.Pulls[702].body | Should -Not -Match 'rollback-context'
+      } finally { $Task2A.ArtifactOwner.Dispose() }
+
+      # Reload fresh from disk (with all 3 actions now persisted as settled) and resume cleanly -> must link #701 and #702, zero OpenPullRequest calls, then remove plan!
+      $State2.AbortOnLink = $false
+      $Global:DumplingsSessionStorage.ClaimNamespaces.Clear()
+      $Task2B = New-DumplingsPackageTaskContext -Properties @{
+        Name = 'Contoso.RbRec'; Path = $Dir2; Services = @{ publish = @($Pub2) }
+        Config = [ordered]@{ Type = 'PackageTask'; WinGetIdentifier = 'Contoso.RbRec'; StateFormat = 2 }
+      }
+      try {
+        Resume-DumplingsTaskPublicationPlan -Context $Task2B
+        $State2.OpenCalls | Should -Be 0
+        $State2.Pulls[701].body | Should -Match '#702 — Remove version: Contoso\.RbRec version 3\.0\.0'
+        $State2.Pulls[701].body.EndsWith("`n ###### Microsoft Reviewers: [Open in CodeFlow](https://microsoft.github.io/open-pr/?codeflow=https://github.com/microsoft/winget-pkgs/pull/701)", [StringComparison]::Ordinal) | Should -BeTrue
+        $State2.Pulls[702].body | Should -Match '#701 — Update: Contoso\.RbRec version 1\.0\.0'
+        $State2.Pulls[702].body.EndsWith("`n ###### Microsoft Reviewers: [Open in CodeFlow](https://microsoft.github.io/open-pr/?codeflow=https://github.com/microsoft/winget-pkgs/pull/702)", [StringComparison]::Ordinal) | Should -BeTrue
+        $Data2After = Get-DumplingsTaskData -Context $Task2B
+        $Data2After['PendingPublicationPlans'].Count | Should -Be 0
+      } finally { $Task2B.ArtifactOwner.Dispose() }
     } finally {
       $Global:DumplingsPreference = $SavedPref
       $Global:DumplingsSessionStorage = $SavedSession

@@ -456,4 +456,74 @@ ManifestType: defaultLocale
       { $Pulls.CompareBranchFiles('master', 'SpecterShell', 'hydor-Newpackage') } | Should -Throw
     }
   }
+
+  It 'updates PR bodies idempotently via SetPullRequestBody and single-GET UpdatePullRequestBody while enforcing guards and credentials' {
+    $Script:BodyServer = @{
+      Pull      = @{
+        number = 42; state = 'open'; draft = $false; merged = $false; title = 'Old title'
+        body   = "Automated by Dumplings.`r`n ###### Microsoft Reviewers: [Open in CodeFlow](https://microsoft.github.io/open-pr/?codeflow=https://github.com/microsoft/winget-pkgs/pull/42)"
+        user   = @{ login = 'author-user' }
+        base   = @{ repo = @{ id = 7 } }
+      }
+      GetCount  = 0
+      PatchCalls = [Collections.Generic.List[object]]::new()
+    }
+    Mock Invoke-GitHubApi {
+      param($Uri, $Method, $Body, $Token)
+      if ([string]$Uri -ceq $Script:BaseEndpoint) { return @{ id = 7; full_name = 'catalog-owner/catalog' } }
+      $TokPlain = if ($null -ne $Token) { [Net.NetworkCredential]::new('', $Token).Password } else { '' }
+      if ($Method -eq 'Get') {
+        $Script:BodyServer.GetCount++
+        return $Script:BodyServer.Pull
+      }
+      if ($Method -eq 'Patch') {
+        $Script:BodyServer.PatchCalls.Add([pscustomobject]@{ Body = $Body; Token = $TokPlain })
+        $Script:BodyServer.Pull.body = [string]$Body.body
+        return $Script:BodyServer.Pull
+      }
+      throw "Unexpected API call: $Method $Uri"
+    }
+
+    # Single-GET UpdatePullRequestBody preserves the CodeFlow footer present in that fresh GET.
+    $Updated = $Pulls.UpdatePullRequestBody(42, {
+        param($LiveBody)
+        $LiveBody.Replace("Automated by Dumplings.", "Automated by Dumplings.`n`nAdded note")
+      })
+    $Script:BodyServer.GetCount | Should -Be 1
+    $Script:BodyServer.PatchCalls.Count | Should -Be 1
+    $Updated.body | Should -Match 'Added note'
+    $Updated.body.EndsWith("`n ###### Microsoft Reviewers: [Open in CodeFlow](https://microsoft.github.io/open-pr/?codeflow=https://github.com/microsoft/winget-pkgs/pull/42)", [StringComparison]::Ordinal) | Should -BeTrue
+
+    # Idempotent SetPullRequestBody skips PATCH when normalized body already matches (even with CRLF input).
+    $SameWithCrlf = $Updated.body.Replace("`n", "`r`n")
+    $null = $Pulls.SetPullRequestBody(42, $SameWithCrlf)
+    $Script:BodyServer.PatchCalls.Count | Should -Be 1
+
+    # Explicit SecureString token + author guard succeeds and uses explicit token on PATCH only.
+    $AuthorToken = ConvertTo-SecureString 'body-author-token' -AsPlainText -Force
+    try {
+      $ResAuth = $Pulls.UpdatePullRequestBody(42, { param($b) "$b`nAuthored" }, $AuthorToken, 'author-user')
+      $ResAuth.body | Should -BeLike '*Authored'
+      $Script:BodyServer.PatchCalls[-1].Token | Should -BeExactly 'body-author-token'
+      { $Pulls.UpdatePullRequestBody(42, { param($b) "$b`nX" }, $AuthorToken, 'wrong-user') } | Should -Throw '*no longer matches expected author*'
+    } finally { $AuthorToken.Dispose() }
+
+    # Rejects >65536 runes, null transform output, and empty explicit token before PATCH.
+    $PatchCountBefore = $Script:BodyServer.PatchCalls.Count
+    { $Pulls.SetPullRequestBody(42, ('x' * 65537)) } | Should -Throw '*exceeds maximum allowed length (65536)*'
+    { $Pulls.UpdatePullRequestBody(42, { param($b) }) } | Should -Throw '*must return a string*'
+    $EmptyTok = [securestring]::new()
+    try {
+      { $Pulls.SetPullRequestBody(42, 'body', $EmptyTok) } | Should -Throw '*nonempty SecureString*'
+      { $Pulls.UpdatePullRequestBody(42, { param($b) $b }, $EmptyTok) } | Should -Throw '*nonempty SecureString*'
+    } finally { $EmptyTok.Dispose() }
+
+    # Closed or draft PR is rejected before PATCH.
+    $Script:BodyServer.Pull.state = 'closed'
+    { $Pulls.SetPullRequestBody(42, 'changed') } | Should -Throw '*not open*body*'
+    $Script:BodyServer.Pull.state = 'open'
+    $Script:BodyServer.Pull.draft = $true
+    { $Pulls.UpdatePullRequestBody(42, { param($b) 'changed' }, 'author-user') } | Should -Throw '*non-draft and unmerged*body*'
+    $Script:BodyServer.PatchCalls.Count | Should -Be $PatchCountBefore
+  }
 }

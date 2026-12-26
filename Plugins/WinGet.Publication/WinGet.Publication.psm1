@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+﻿# SPDX-License-Identifier: Apache-2.0
 #Requires -Version 7.6
 
 Import-Module (Join-Path $PSScriptRoot 'Libraries/WinGetPublicationBody.psm1') -Scope Local
@@ -307,10 +307,20 @@ function New-WinGetManifestPublicationDefinition {
           throw 'The writer and PR target must use the same manifest root.'
         }
       }
-      $Context.Provide('winget.manifest.publication', [pscustomobject]@{
-          Id = $Context.Id; Config = $Config; ManifestPath = $ManifestPath; Descriptor = $WriterDesc
-          Reader = $Context.Services['read']; Writer = $WriterSvc; PullRequest = $PrSvc; Runtime = $Context
-        })
+      $PubInstance = [pscustomobject]@{
+        Id = $Context.Id; Config = $Config; ManifestPath = $ManifestPath; Descriptor = $WriterDesc
+        Reader = $Context.Services['read']; Writer = $WriterSvc; PullRequest = $PrSvc; Runtime = $Context
+      }
+      $PubInstance | Add-Member -MemberType ScriptMethod -Name 'UpdatePullRequestBody' -Value {
+        param(
+          [Parameter(Mandatory)][int]$PullRequestNumber,
+          [Parameter(Mandatory)][string]$SectionId,
+          [AllowNull()][AllowEmptyString()][string]$Content,
+          [ValidateSet('BeforeTrailingMetadata', 'End', 'Start')][string]$Position = 'BeforeTrailingMetadata'
+        )
+        Update-WinGetPublicationPullRequestBody -Publication $this -PullRequestNumber $PullRequestNumber -SectionId $SectionId -Content $Content -Position $Position
+      }
+      $Context.Provide('winget.manifest.publication', $PubInstance)
     }
   }
 }
@@ -502,6 +512,326 @@ function Invoke-WinGetPullRequestTitleUpdate {
     } else {
       return $Publication.PullRequest.SetPullRequestTitle($Number, $Title)
     }
+  }
+}
+
+function Test-WinGetPullRequestBodyMethodOverload {
+  param (
+    $Target,
+    [Parameter(Mandatory)][string]$MethodName,
+    [Parameter(Mandatory)][bool]$WithToken,
+    [Parameter(Mandatory)][bool]$WithExpectedAuthor
+  )
+
+  if ($null -eq $Target) { return $false }
+  $Method = $Target.PSObject.Methods[$MethodName]
+  if ($null -eq $Method) { return $false }
+  if ($Method -is [Management.Automation.PSScriptMethod]) {
+    return (-not $WithToken -and -not $WithExpectedAuthor)
+  }
+  $ExpectedArgs = 2 + $(if ($WithToken) { 1 } else { 0 }) + $(if ($WithExpectedAuthor) { 1 } else { 0 })
+  foreach ($Def in @($Method.OverloadDefinitions)) {
+    if ($Def -match '\(([^)]*)\)') {
+      $Params = @(Split-WinGetOverloadParameters -ParameterList $Matches[1])
+      if ($Params.Count -ne $ExpectedArgs) { continue }
+      if ($WithToken -and $WithExpectedAuthor) {
+        if ((Test-WinGetSecureStringParameterType -ParameterDecl $Params[2]) -and (Test-WinGetStringParameterType -ParameterDecl $Params[3])) { return $true }
+      } elseif ($WithToken) {
+        if (Test-WinGetSecureStringParameterType -ParameterDecl $Params[2]) { return $true }
+      } elseif ($WithExpectedAuthor) {
+        if (Test-WinGetStringParameterType -ParameterDecl $Params[2]) { return $true }
+      } else {
+        return $true
+      }
+    }
+  }
+  return $false
+}
+
+function Update-WinGetPublicationPullRequestBody {
+  <#
+  .SYNOPSIS
+    Add, update, or remove a managed text section in an existing pull request body while preserving trailing bot metadata.
+  .DESCRIPTION
+    Reads the live pull request immediately before updating (via a single fresh GET inside UpdatePullRequestBody when supported)
+    and merges the managed section via Merge-WinGetPublicationPullRequestBodySection so trailing bot metadata such as
+    winget-pkgs Microsoft Reviewers / CodeFlow links are preserved verbatim.
+  #>
+  [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Publication API called directly by plugins and rollback cross-linking.')]
+  [CmdletBinding()]
+  [OutputType([pscustomobject])]
+  param (
+    [Parameter(Mandatory)]$Publication,
+    [Parameter(Mandatory)][ValidateRange(1, [int]::MaxValue)][int]$PullRequestNumber,
+    [Parameter(Mandatory)][string]$SectionId,
+    [AllowNull()][AllowEmptyString()][string]$Content,
+    [ValidateSet('BeforeTrailingMetadata', 'End', 'Start')][string]$Position = 'BeforeTrailingMetadata',
+    [AllowNull()][string]$ExpectedAuthor,
+    [AllowNull()][securestring]$Token,
+    [scriptblock]$Logger = { param($Message, $Level) if ($Level -ceq 'Warning') { Write-Warning $Message } else { Write-Verbose "[$Level] $Message" } }
+  )
+
+  if ($null -eq $Publication -or $null -eq $Publication.Config -or [string]$Publication.Config['Mode'] -cne 'PullRequest') {
+    throw 'Updating a pull request body requires a PullRequest-mode publication.'
+  }
+  $PrSvc = Get-WinGetPubField $Publication 'PullRequest'
+  if ($null -eq $PrSvc) {
+    throw 'Configured publication does not expose a pull request service.'
+  }
+
+  $HasExplicitToken = $PSBoundParameters.ContainsKey('Token')
+  if ($HasExplicitToken) {
+    if ($Token -isnot [securestring] -or $Token.Length -le 0) {
+      throw 'An explicit GitHub credential must supply a nonempty SecureString token.'
+    }
+  }
+  $HasExpectedAuthor = $PSBoundParameters.ContainsKey('ExpectedAuthor')
+  if ($HasExpectedAuthor -and [string]::IsNullOrWhiteSpace($ExpectedAuthor)) {
+    throw 'Expected a pull request author login.'
+  }
+  $Policy = Get-WinGetPublicationBodyPolicy -Publication $Publication
+  $MaxLength = [int]$Policy.MaxLength
+  $Separator = [string]$Policy.SectionSeparator
+
+  $MergeState = @{ ObservedBody = $null; MergedBody = $null }
+  $MergeCallback = {
+    param([string]$LiveBody)
+    $MergeState.ObservedBody = if ($null -eq $LiveBody) { '' } else { $LiveBody.Replace("`r`n", "`n").Replace("`r", "`n") }
+    $MergeState.MergedBody = Merge-WinGetPublicationPullRequestBodySection `
+      -CurrentBody $MergeState.ObservedBody `
+      -SectionId $SectionId `
+      -Content $Content `
+      -Position $Position `
+      -SectionSeparator $Separator `
+      -MaxLength $MaxLength
+    return $MergeState.MergedBody
+  }
+
+  $CanUseTransform = Test-WinGetPullRequestBodyMethodOverload -Target $PrSvc -MethodName 'UpdatePullRequestBody' -WithToken:$HasExplicitToken -WithExpectedAuthor:$HasExpectedAuthor
+  if ($CanUseTransform) {
+    $ResultPull = if ($HasExplicitToken -and $HasExpectedAuthor) {
+      $PrSvc.UpdatePullRequestBody($PullRequestNumber, $MergeCallback, $Token, $ExpectedAuthor)
+    } elseif ($HasExplicitToken) {
+      $PrSvc.UpdatePullRequestBody($PullRequestNumber, $MergeCallback, $Token)
+    } elseif ($HasExpectedAuthor) {
+      $PrSvc.UpdatePullRequestBody($PullRequestNumber, $MergeCallback, $ExpectedAuthor)
+    } else {
+      $PrSvc.UpdatePullRequestBody($PullRequestNumber, $MergeCallback)
+    }
+    $WasUpdated = ($null -ne $MergeState.MergedBody) -and ($MergeState.MergedBody -cne $MergeState.ObservedBody)
+    return [pscustomobject]@{
+      Updated           = $WasUpdated
+      PullRequestNumber = $PullRequestNumber
+      PullRequest       = $ResultPull
+      Body              = $MergeState.MergedBody
+    }
+  }
+
+  if (-not (Test-WinGetPullRequestBodyMethodOverload -Target $PrSvc -MethodName 'SetPullRequestBody' -WithToken:$HasExplicitToken -WithExpectedAuthor:$HasExpectedAuthor)) {
+    if ($HasExplicitToken) {
+      throw 'Configured pull request service does not support updating a pull request body with an explicit token.'
+    }
+    if ($HasExpectedAuthor) {
+      throw 'Configured pull request service does not support author-guarded pull request body updates.'
+    }
+    throw 'Configured pull request service does not support SetPullRequestBody or UpdatePullRequestBody.'
+  }
+  if (-not $PrSvc.PSObject.Methods['GetPullRequest']) {
+    throw 'Configured pull request service does not support GetPullRequest.'
+  }
+
+  $LivePull = $PrSvc.GetPullRequest($PullRequestNumber)
+  $RawLiveBody = Get-WinGetPubField $LivePull 'body'
+  $NextBody = & $MergeCallback ([string]($RawLiveBody ?? ''))
+  if ($NextBody -ceq $MergeState.ObservedBody) {
+    return [pscustomobject]@{
+      Updated           = $false
+      PullRequestNumber = $PullRequestNumber
+      PullRequest       = $LivePull
+      Body              = $NextBody
+    }
+  }
+
+  $UpdatedPull = if ($HasExplicitToken -and $HasExpectedAuthor) {
+    $PrSvc.SetPullRequestBody($PullRequestNumber, $NextBody, $Token, $ExpectedAuthor)
+  } elseif ($HasExplicitToken) {
+    $PrSvc.SetPullRequestBody($PullRequestNumber, $NextBody, $Token)
+  } elseif ($HasExpectedAuthor) {
+    $PrSvc.SetPullRequestBody($PullRequestNumber, $NextBody, $ExpectedAuthor)
+  } else {
+    $PrSvc.SetPullRequestBody($PullRequestNumber, $NextBody)
+  }
+  return [pscustomobject]@{
+    Updated           = $true
+    PullRequestNumber = $PullRequestNumber
+    PullRequest       = $UpdatedPull
+    Body              = $NextBody
+  }
+}
+
+function Test-WinGetPendingPlanNeedsRollbackCrossLink {
+  param (
+    [AllowNull()]$Publication,
+    [AllowNull()][Collections.IDictionary]$PendingPlan
+  )
+  if ($null -eq $PendingPlan) { return $false }
+  $PubMode = if ($null -ne $Publication -and $null -ne $Publication.Config) { [string]$Publication.Config['Mode'] } else { '' }
+  if ($PubMode -cne 'PullRequest') { return $false }
+  if ((Get-WinGetPubField $PendingPlan 'IsRollback') -ne $true) { return $false }
+  $RawActions = Get-WinGetPubField $PendingPlan 'Actions'
+  if ($null -eq $RawActions) { return $false }
+  return (@($RawActions).Count -gt 1)
+}
+
+function Format-WinGetRollbackContextSection {
+  [OutputType([string])]
+  param (
+    [Parameter(Mandatory)][Collections.IDictionary]$PendingPlan,
+    [Parameter(Mandatory)][object[]]$PullRequestEntries,
+    [Parameter(Mandatory)][int]$CurrentPullRequestNumber
+  )
+
+  $Identifier = [string](Get-WinGetPubField $PendingPlan 'PackageIdentifier')
+  $TargetVersion = [string](Get-WinGetPubField $PendingPlan 'PackageVersion')
+  $SourceVersion = [string](Get-WinGetPubField $PendingPlan 'SourceVersion')
+  $RawHigher = Get-WinGetPubField $PendingPlan 'HigherPublishedVersions'
+  $Higher = @(if ($null -ne $RawHigher) { @($RawHigher) | ForEach-Object { [string]$_ } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } })
+  $LatestPublished = [string](Get-WinGetPubField $PendingPlan 'LatestPublishedVersion')
+
+  $VersionLabel = if (-not [string]::IsNullOrWhiteSpace($SourceVersion) -and $SourceVersion -cne $TargetVersion) {
+    "`"$TargetVersion`" (upstream version `"$SourceVersion`")"
+  } else {
+    "`"$TargetVersion`""
+  }
+  $HigherSummary = if ($Higher.Count -gt 0) {
+    ($Higher | ForEach-Object { "`"$_`"" }) -join ', '
+  } elseif (-not [string]::IsNullOrWhiteSpace($LatestPublished)) {
+    "`"$LatestPublished`""
+  } else {
+    'higher published version(s)'
+  }
+
+  $Lines = [Collections.Generic.List[string]]::new()
+  $Lines.Add('### Rollback Context')
+  $Lines.Add('')
+  $Lines.Add("Upstream currently serves ``$Identifier`` version $VersionLabel, which is lower than previously published version(s) $HigherSummary. To keep the catalog aligned with the upstream rollback/withdrawal, higher version(s) are removed and the target version is restored.")
+  $Lines.Add('')
+  $Lines.Add('Because `winget-pkgs` limits each pull request to a single version addition/update and at most one version removal (and does not combine updating an existing version with removing another version in the same PR), this rollback is split across the following related pull requests:')
+  $Lines.Add('')
+  foreach ($Entry in $PullRequestEntries) {
+    $PrNum = [int]$Entry.PullRequestNumber
+    $Role = switch ([string]$Entry.Shape) {
+      'AddAndRemove' { "adds ``$($Entry.TargetVersion)``, removes ``$($Entry.RemoveVersion)``" }
+      'Update' { "updates ``$($Entry.TargetVersion)``" }
+      'Remove' { "removes ``$($Entry.RemoveVersion)``" }
+      default { "updates ``$($Entry.TargetVersion)``" }
+    }
+    $TitlePart = if (-not [string]::IsNullOrWhiteSpace([string]$Entry.Title)) { " — $($Entry.Title)" } else { '' }
+    $SelfTag = if ($PrNum -eq $CurrentPullRequestNumber) { ' *(this PR)*' } else { '' }
+    $Lines.Add("- #$PrNum$TitlePart ($Role)$SelfTag")
+  }
+  return ($Lines.ToArray() -join "`n")
+}
+
+function Update-WinGetRollbackPullRequestCrossLink {
+  param (
+    [Parameter(Mandatory)]$Publication,
+    [Parameter(Mandatory)][Collections.IDictionary]$PendingPlan,
+    [scriptblock]$Logger = { param($Message, $Level) if ($Level -ceq 'Warning') { Write-Warning $Message } else { Write-Verbose "[$Level] $Message" } }
+  )
+
+  if (-not (Test-WinGetPendingPlanNeedsRollbackCrossLink -Publication $Publication -PendingPlan $PendingPlan)) { return $true }
+  $PrSvc = Get-WinGetPubField $Publication 'PullRequest'
+  if ($null -eq $PrSvc) { return $true }
+  $HasBodyUpdater = (Test-WinGetPullRequestBodyMethodOverload -Target $PrSvc -MethodName 'UpdatePullRequestBody' -WithToken:$false -WithExpectedAuthor:$false) -or
+    ($PrSvc.PSObject.Methods['GetPullRequest'] -and (Test-WinGetPullRequestBodyMethodOverload -Target $PrSvc -MethodName 'SetPullRequestBody' -WithToken:$false -WithExpectedAuthor:$false))
+  if (-not $HasBodyUpdater) {
+    $null = & $Logger "Skipping rollback PR cross-linking for '$(Get-WinGetPubField $PendingPlan 'PackageIdentifier')': pull request service does not support body updates." 'Warning'
+    return $true
+  }
+
+  $Entries = [Collections.Generic.List[object]]::new()
+  $SeenPrs = [Collections.Generic.HashSet[int]]::new()
+  $RawPlanActions = Get-WinGetPubField $PendingPlan 'Actions'
+  foreach ($Act in @(if ($null -ne $RawPlanActions) { $RawPlanActions })) {
+    if ($Act -isnot [Collections.IDictionary]) { continue }
+    $PrNum = ConvertTo-WinGetPositivePullRequestNumber -Value (Get-WinGetPubField $Act 'PullRequestNumber')
+    if ($PrNum -le 0 -or -not $SeenPrs.Add($PrNum)) { continue }
+    $Entries.Add([pscustomobject]@{
+        PullRequestNumber = $PrNum
+        PullRequestUrl    = [string](Get-WinGetPubField $Act 'PullRequestUrl')
+        Shape             = [string](Get-WinGetPubField $Act 'Shape')
+        TargetVersion     = [string](Get-WinGetPubField $Act 'TargetVersion')
+        RemoveVersion     = [string](Get-WinGetPubField $Act 'RemoveVersion')
+        Title             = [string](Get-WinGetPubField $Act 'Message')
+      })
+  }
+  if ($Entries.Count -lt 2) { return $true }
+
+  $HadRetryableFailure = $false
+  foreach ($Entry in $Entries) {
+    try {
+      $SectionText = Format-WinGetRollbackContextSection -PendingPlan $PendingPlan -PullRequestEntries $Entries.ToArray() -CurrentPullRequestNumber $Entry.PullRequestNumber
+      $null = Update-WinGetPublicationPullRequestBody `
+        -Publication $Publication `
+        -PullRequestNumber $Entry.PullRequestNumber `
+        -SectionId 'rollback-context' `
+        -Content $SectionText `
+        -Position 'BeforeTrailingMetadata' `
+        -Logger $Logger
+    } catch {
+      $ErrRecord = $_
+      $SafeErr = Format-WinGetDiagnosticToken -Value (Format-WinGetSanitizedCredentialError -ErrorRecord $ErrRecord -Token $null) -MaxLength 256
+      $null = & $Logger "Failed to cross-link rollback PR #$($Entry.PullRequestNumber): $SafeErr" 'Warning'
+      $IsTerminal = (Test-WinGetHttpNotFoundError -ErrorRecord $ErrRecord) -or
+        ($SafeErr -cmatch 'is not open|is draft or merged|non-draft and unmerged|exceeds maximum allowed length|malformed Dumplings section|nested or overlapping|unmatched Dumplings section|unclosed Dumplings section|duplicate Dumplings section')
+      if (-not $IsTerminal) { $HadRetryableFailure = $true }
+    }
+  }
+  if ($HadRetryableFailure) {
+    $Attempts = [int]((Get-WinGetPubField $PendingPlan 'CrossLinkAttempts') ?? 0) + 1
+    $PendingPlan['CrossLinkAttempts'] = $Attempts
+    if ($Attempts -lt 3) {
+      return $false
+    }
+  }
+  return $true
+}
+
+function Invoke-WinGetPullRequestPublishedHook {
+  param (
+    [Parameter(Mandatory)]$Publication,
+    [Parameter(Mandatory)]$Task,
+    [Parameter(Mandatory)][Collections.IDictionary]$Receipt,
+    [Parameter(Mandatory)][string]$Kind,
+    [Parameter(Mandatory)][string]$ActionShape,
+    [Parameter(Mandatory)][string]$Title,
+    [scriptblock]$Logger = { param($Message, $Level) if ($Level -ceq 'Warning') { Write-Warning $Message } else { Write-Verbose "[$Level] $Message" } }
+  )
+
+  $Runtime = Get-WinGetPubField $Publication 'Runtime'
+  if ($null -eq $Runtime -or -not $Runtime.PSObject.Methods['Emit']) { return }
+  $PrNum = ConvertTo-WinGetPositivePullRequestNumber -Value (Get-WinGetPubField $Receipt 'PullRequestNumber')
+  if ($PrNum -le 0) { return }
+  $Payload = [ordered]@{
+    Publication       = $Publication
+    PublicationId     = [string](Get-WinGetPubField $Publication 'Id')
+    Kind              = $Kind
+    ActionShape       = $ActionShape
+    PackageIdentifier = [string](Get-WinGetPubField $Receipt 'PackageIdentifier')
+    PackageVersion    = [string](Get-WinGetPubField $Receipt 'PackageVersion')
+    SourceVersion     = [string](Get-WinGetPubField $Receipt 'SourceVersion')
+    Title             = $Title
+    PullRequestNumber = $PrNum
+    PullRequestUrl    = [string](Get-WinGetPubField $Receipt 'PullRequestUrl')
+    Task              = $Task
+    Receipt           = $Receipt
+  }
+  try {
+    $null = $Runtime.Emit('winget:pull-request-published', $Payload)
+  } catch {
+    $SafeErr = Format-WinGetDiagnosticToken -Value (Format-WinGetSanitizedCredentialError -ErrorRecord $_ -Token $null) -MaxLength 256
+    $null = & $Logger "Post-publication hook 'winget:pull-request-published' failed for PR #${PrNum}: $SafeErr" 'Warning'
   }
 }
 
@@ -992,7 +1322,7 @@ function Test-WinGetPullRequestTitleSatisfied {
   if (-not [string]::IsNullOrWhiteSpace($Identifier) -and -not [string]::IsNullOrWhiteSpace($Version)) {
     $LegacyUnprefixed = "$Identifier version $Version"
     if ([string]::Equals($ExpectedTitle, $LegacyUnprefixed, [StringComparison]::Ordinal)) {
-      foreach ($Prefix in 'New package', 'New version', 'Add version', 'Update') {
+      foreach ($Prefix in 'New package', 'New version', 'Add version', 'Update', 'Rollback') {
         if ([string]::Equals($LiveTitle, "${Prefix}: $ExpectedTitle", [StringComparison]::Ordinal)) {
           return $true
         }
@@ -2192,7 +2522,8 @@ function Get-WinGetPublicationTitle {
     [switch]$PackageIsMissing,
     [AllowNull()][string]$SourceVersion,
     [switch]$HasRealVersion,
-    [AllowNull()][string]$OverrideCommitType
+    [AllowNull()][string]$OverrideCommitType,
+    [AllowNull()][string]$ActionShape
   )
 
   $CommitType = if (-not [string]::IsNullOrWhiteSpace($OverrideCommitType)) {
@@ -2217,7 +2548,10 @@ function Get-WinGetPublicationTitle {
         switch (([WinGetVersion]$Version).CompareTo([WinGetVersion]$HighestPublished)) {
           { $_ -gt 0 } { 'New version'; continue }
           0 { 'Update'; continue }
-          { $_ -lt 0 } { 'Add version'; continue }
+          { $_ -lt 0 } {
+            if ($ActionShape -ceq 'AddAndRemove') { 'Rollback' } else { 'Add version' }
+            continue
+          }
         }
       }
     }
@@ -2274,9 +2608,9 @@ function Invoke-WinGetBranchPlanAction {
     }
     try {
       if ($Writer.RepositoryId -cne $Target.RepositoryId -and $Publication.Writer.PSObject.Methods['CreateBranchFromTarget']) {
-        $Publication.Writer.CreateBranchFromTarget($Branch, $BaseSha, $Target, $BaseRef)
+        $null = $Publication.Writer.CreateBranchFromTarget($Branch, $BaseSha, $Target, $BaseRef)
       } else {
-        $Publication.Writer.CreateBranch($Branch, $BaseSha)
+        $null = $Publication.Writer.CreateBranch($Branch, $BaseSha)
       }
     } catch {
       $BranchError = $_
@@ -2384,8 +2718,8 @@ function Invoke-WinGetBranchPlanAction {
     $ActionRecord['Status'] = 'Unchanged'
     $null = $ActionRecord.Remove('AdditionsBase64')
     $null = $ActionRecord.Remove('Additions')
-    $PlanDone = $PendingPlan -and @($PendingPlan.Actions | Where-Object { -not (Test-WinGetPublicationSettledStatus -Status $_['Status']) }).Count -eq 0
-    Save-WinGetPublicationStateAtomically -Task $Task -Receipt $(if ($PersistReceipt) { $Receipt }) -PlanKey $PlanKey -PendingPlan $(if (-not $PlanDone) { $PendingPlan }) -RemovePendingPlan:$PlanDone
+    $CanRemovePlan = $PendingPlan -and (@($PendingPlan.Actions | Where-Object { -not (Test-WinGetPublicationSettledStatus -Status $_['Status']) }).Count -eq 0) -and (-not (Test-WinGetPendingPlanNeedsRollbackCrossLink -Publication $Publication -PendingPlan $PendingPlan))
+    Save-WinGetPublicationStateAtomically -Task $Task -Receipt $(if ($PersistReceipt) { $Receipt }) -PlanKey $PlanKey -PendingPlan $(if (-not $CanRemovePlan) { $PendingPlan }) -RemovePendingPlan:$CanRemovePlan
     return $Receipt
   }
   if ($Publication.Config.Mode -ceq 'Commit') {
@@ -2393,8 +2727,8 @@ function Invoke-WinGetBranchPlanAction {
     $ActionRecord['Status'] = 'Committed'
     $null = $ActionRecord.Remove('AdditionsBase64')
     $null = $ActionRecord.Remove('Additions')
-    $PlanDone = $PendingPlan -and @($PendingPlan.Actions | Where-Object { -not (Test-WinGetPublicationSettledStatus -Status $_['Status']) }).Count -eq 0
-    Save-WinGetPublicationStateAtomically -Task $Task -Receipt $(if ($PersistReceipt) { $Receipt }) -PlanKey $PlanKey -PendingPlan $(if (-not $PlanDone) { $PendingPlan }) -RemovePendingPlan:$PlanDone
+    $CanRemovePlan = $PendingPlan -and (@($PendingPlan.Actions | Where-Object { -not (Test-WinGetPublicationSettledStatus -Status $_['Status']) }).Count -eq 0) -and (-not (Test-WinGetPendingPlanNeedsRollbackCrossLink -Publication $Publication -PendingPlan $PendingPlan))
+    Save-WinGetPublicationStateAtomically -Task $Task -Receipt $(if ($PersistReceipt) { $Receipt }) -PlanKey $PlanKey -PendingPlan $(if (-not $CanRemovePlan) { $PendingPlan }) -RemovePendingPlan:$CanRemovePlan
     return $Receipt
   }
   if ($Publication.PullRequest.PSObject.Methods['IsPlanApplied']) {
@@ -2409,8 +2743,8 @@ function Invoke-WinGetBranchPlanAction {
       $ActionRecord['Status'] = 'Unchanged'
       $null = $ActionRecord.Remove('AdditionsBase64')
       $null = $ActionRecord.Remove('Additions')
-      $PlanDone = $PendingPlan -and @($PendingPlan.Actions | Where-Object { -not (Test-WinGetPublicationSettledStatus -Status $_['Status']) }).Count -eq 0
-      Save-WinGetPublicationStateAtomically -Task $Task -Receipt $(if ($PersistReceipt) { $Receipt }) -PlanKey $PlanKey -PendingPlan $(if (-not $PlanDone) { $PendingPlan }) -RemovePendingPlan:$PlanDone
+      $CanRemovePlan = $PendingPlan -and (@($PendingPlan.Actions | Where-Object { -not (Test-WinGetPublicationSettledStatus -Status $_['Status']) }).Count -eq 0) -and (-not (Test-WinGetPendingPlanNeedsRollbackCrossLink -Publication $Publication -PendingPlan $PendingPlan))
+      Save-WinGetPublicationStateAtomically -Task $Task -Receipt $(if ($PersistReceipt) { $Receipt }) -PlanKey $PlanKey -PendingPlan $(if (-not $CanRemovePlan) { $PendingPlan }) -RemovePendingPlan:$CanRemovePlan
       return $Receipt
     }
   }
@@ -2444,8 +2778,13 @@ function Invoke-WinGetBranchPlanAction {
   $ActionRecord['PullRequestUrl'] = $Result.PullRequestUrl
   $null = $ActionRecord.Remove('AdditionsBase64')
   $null = $ActionRecord.Remove('Additions')
-  $PlanDone = $PendingPlan -and @($PendingPlan.Actions | Where-Object { -not (Test-WinGetPublicationSettledStatus -Status $_['Status']) }).Count -eq 0
-  Save-WinGetPublicationStateAtomically -Task $Task -Receipt $(if ($PersistReceipt) { $Result }) -PlanKey $PlanKey -PendingPlan $(if (-not $PlanDone) { $PendingPlan }) -RemovePendingPlan:$PlanDone
+  $CanRemovePlan = $PendingPlan -and (@($PendingPlan.Actions | Where-Object { -not (Test-WinGetPublicationSettledStatus -Status $_['Status']) }).Count -eq 0) -and (-not (Test-WinGetPendingPlanNeedsRollbackCrossLink -Publication $Publication -PendingPlan $PendingPlan))
+  Save-WinGetPublicationStateAtomically -Task $Task -Receipt $(if ($PersistReceipt) { $Result }) -PlanKey $PlanKey -PendingPlan $(if (-not $CanRemovePlan) { $PendingPlan }) -RemovePendingPlan:$CanRemovePlan
+
+  if ($Result.Status -ceq 'Submitted') {
+    $HookKind = if ([string]$ActionRecord['Shape'] -ceq 'Remove') { 'Removal' } else { 'Primary' }
+    $null = Invoke-WinGetPullRequestPublishedHook -Publication $Publication -Task $Task -Receipt $Result -Kind $HookKind -ActionShape ([string]$ActionRecord['Shape']) -Title $Title -Logger $Logger
+  }
 
   $Closed = [Collections.Generic.HashSet[int]]::new()
   foreach ($Pull in $CloseCandidates) {
@@ -3144,7 +3483,8 @@ function Invoke-WinGetManifestPublication {
     -PackageIsMissing:$PackageIsMissingAtTarget `
     -SourceVersion ([string](Get-WinGetPubField $TaskState 'Version')) `
     -HasRealVersion:$HasRealVersion `
-    -OverrideCommitType $OverrideCommitType
+    -OverrideCommitType $OverrideCommitType `
+    -ActionShape ([string]$PrimaryAction.Shape)
 
   $MatchedSelfPrNum = 0
   if ($null -ne $MatchedSelfPr) {
@@ -3442,6 +3782,15 @@ function Invoke-WinGetManifestPublication {
     TargetBinding       = $TargetBinding
     Actions             = @($PlanActions.ToArray())
   }
+  if ($SubmissionPlan.IsRollback) {
+    $PendingPlan['IsRollback'] = $true
+    if (-not [string]::IsNullOrWhiteSpace([string]$SubmissionPlan.LatestPublishedVersion)) {
+      $PendingPlan['LatestPublishedVersion'] = [string]$SubmissionPlan.LatestPublishedVersion
+    }
+    if ($null -ne $SubmissionPlan.HigherPublishedVersions -and $SubmissionPlan.HigherPublishedVersions.Count -gt 0) {
+      $PendingPlan['HigherPublishedVersions'] = [string[]]@($SubmissionPlan.HigherPublishedVersions)
+    }
+  }
   if ($null -ne $Reference -and $null -ne $Reference.PullRequest) {
     $RefPersistNum = ConvertTo-WinGetPositivePullRequestNumber -Value (Get-WinGetPubField $Reference.PullRequest 'number')
     if ($RefPersistNum -le 0) {
@@ -3508,10 +3857,18 @@ function Invoke-WinGetManifestPublication {
     $Receipt.RemovalReceipts = $RemovalReceipts.ToArray()
   }
 
-  # Clear pending plan once every action has settled (idempotent guard).
+  # Clear pending plan once every action has settled (after rollback PR cross-linking if applicable).
   $AllSettled = @($PendingPlan.Actions | Where-Object { -not (Test-WinGetPublicationSettledStatus -Status $_['Status']) }).Count -eq 0
   if ($AllSettled) {
-    Remove-WinGetPendingPublicationPlan -Task $Task -PlanKey $PlanKey
+    $CrossLinkFinished = $true
+    if (Test-WinGetPendingPlanNeedsRollbackCrossLink -Publication $Publication -PendingPlan $PendingPlan) {
+      $CrossLinkFinished = [bool](Update-WinGetRollbackPullRequestCrossLink -Publication $Publication -PendingPlan $PendingPlan -Logger $Logger)
+    }
+    if ($CrossLinkFinished) {
+      Remove-WinGetPendingPublicationPlan -Task $Task -PlanKey $PlanKey
+    } else {
+      Save-WinGetPendingPublicationPlan -Task $Task -PlanKey $PlanKey -Plan $PendingPlan
+    }
   }
   return $Receipt
 }
@@ -4251,8 +4608,8 @@ function Resume-DumplingsTaskPublicationPlan {
             $OwnLiveTitle = [string](Get-WinGetPubField $ExistingOwnPr 'title')
             $OwnTitle = if (-not [string]::IsNullOrWhiteSpace($OwnLiveTitle)) { $OwnLiveTitle.Trim() } elseif (-not [string]::IsNullOrWhiteSpace([string]$Act['Message'])) { ([string]$Act['Message']).Trim() } else { '' }
             if (-not [string]::IsNullOrWhiteSpace($OwnTitle)) { $OwnReceipt['PullRequestTitle'] = $OwnTitle }
-            $PlanDone = @($Plan['Actions'] | Where-Object { -not (Test-WinGetPublicationSettledStatus -Status $_['Status']) }).Count -eq 0
-            Save-WinGetPublicationStateAtomically -Task $Owner -Receipt $OwnReceipt -PlanKey $PlanKey -PendingPlan $(if (-not $PlanDone) { $Plan }) -RemovePendingPlan:$PlanDone
+            $CanRemovePlan = (@($Plan['Actions'] | Where-Object { -not (Test-WinGetPublicationSettledStatus -Status $_['Status']) }).Count -eq 0) -and (-not (Test-WinGetPendingPlanNeedsRollbackCrossLink -Publication $Publication -PendingPlan $Plan))
+            Save-WinGetPublicationStateAtomically -Task $Owner -Receipt $OwnReceipt -PlanKey $PlanKey -PendingPlan $(if (-not $CanRemovePlan) { $Plan }) -RemovePendingPlan:$CanRemovePlan
             $OwnerResults = Get-WinGetPubField $Owner 'PublicationResults'
             if ($null -ne $OwnerResults -and $Act['Shape'] -cne 'Remove') {
               $OwnerResults.Add($OwnReceipt)
@@ -4318,8 +4675,8 @@ function Resume-DumplingsTaskPublicationPlan {
               $MergedLiveTitle = [string](Get-WinGetPubField $MergedPr 'title')
               $MergedTitle = if (-not [string]::IsNullOrWhiteSpace($MergedLiveTitle)) { $MergedLiveTitle.Trim() } elseif (-not [string]::IsNullOrWhiteSpace([string]$Act['Message'])) { ([string]$Act['Message']).Trim() } else { '' }
               if (-not [string]::IsNullOrWhiteSpace($MergedTitle)) { $MergedReceipt['PullRequestTitle'] = $MergedTitle }
-              $PlanDone = @($Plan['Actions'] | Where-Object { -not (Test-WinGetPublicationSettledStatus -Status $_['Status']) }).Count -eq 0
-              Save-WinGetPublicationStateAtomically -Task $Owner -Receipt $MergedReceipt -PlanKey $PlanKey -PendingPlan $(if (-not $PlanDone) { $Plan }) -RemovePendingPlan:$PlanDone
+              $CanRemovePlan = (@($Plan['Actions'] | Where-Object { -not (Test-WinGetPublicationSettledStatus -Status $_['Status']) }).Count -eq 0) -and (-not (Test-WinGetPendingPlanNeedsRollbackCrossLink -Publication $Publication -PendingPlan $Plan))
+              Save-WinGetPublicationStateAtomically -Task $Owner -Receipt $MergedReceipt -PlanKey $PlanKey -PendingPlan $(if (-not $CanRemovePlan) { $Plan }) -RemovePendingPlan:$CanRemovePlan
               $OwnerResults = Get-WinGetPubField $Owner 'PublicationResults'
               if ($null -ne $OwnerResults -and $Act['Shape'] -cne 'Remove') {
                 $OwnerResults.Add($MergedReceipt)
@@ -4407,8 +4764,8 @@ function Resume-DumplingsTaskPublicationPlan {
                 PlanHash = [string]$Act['PlanHash']; Deletions = [string[]]@($Act['Deletions']); ActionShape = 'Remove'
                 Status = 'Unchanged'; SourceVersion = [string]$Plan['SourceVersion']; SnapshotId = $Plan['SnapshotId']
               }
-              $PlanDone = @($Plan['Actions'] | Where-Object { -not (Test-WinGetPublicationSettledStatus -Status $_['Status']) }).Count -eq 0
-              Save-WinGetPublicationStateAtomically -Task $Owner -Receipt $UnchangedRec -PlanKey $PlanKey -PendingPlan $(if (-not $PlanDone) { $Plan }) -RemovePendingPlan:$PlanDone
+              $CanRemovePlan = (@($Plan['Actions'] | Where-Object { -not (Test-WinGetPublicationSettledStatus -Status $_['Status']) }).Count -eq 0) -and (-not (Test-WinGetPendingPlanNeedsRollbackCrossLink -Publication $Publication -PendingPlan $Plan))
+              Save-WinGetPublicationStateAtomically -Task $Owner -Receipt $UnchangedRec -PlanKey $PlanKey -PendingPlan $(if (-not $CanRemovePlan) { $Plan }) -RemovePendingPlan:$CanRemovePlan
               continue
             }
             $SavedRemSet = [Collections.Generic.HashSet[string]]::new([string[]]@($SavedDeletions), [StringComparer]::Ordinal)
@@ -4430,8 +4787,8 @@ function Resume-DumplingsTaskPublicationPlan {
                 PlanHash = [string]$Act['PlanHash']; Deletions = [string[]]@($Act['Deletions']); ActionShape = 'Remove'
                 Status = 'Unchanged'; SourceVersion = [string]$Plan['SourceVersion']; SnapshotId = $Plan['SnapshotId']
               }
-              $PlanDone = @($Plan['Actions'] | Where-Object { -not (Test-WinGetPublicationSettledStatus -Status $_['Status']) }).Count -eq 0
-              Save-WinGetPublicationStateAtomically -Task $Owner -Receipt $UnchangedRec -PlanKey $PlanKey -PendingPlan $(if (-not $PlanDone) { $Plan }) -RemovePendingPlan:$PlanDone
+              $CanRemovePlan = (@($Plan['Actions'] | Where-Object { -not (Test-WinGetPublicationSettledStatus -Status $_['Status']) }).Count -eq 0) -and (-not (Test-WinGetPendingPlanNeedsRollbackCrossLink -Publication $Publication -PendingPlan $Plan))
+              Save-WinGetPublicationStateAtomically -Task $Owner -Receipt $UnchangedRec -PlanKey $PlanKey -PendingPlan $(if (-not $CanRemovePlan) { $Plan }) -RemovePendingPlan:$CanRemovePlan
               continue
             }
             # In PullRequest mode only, refresh BaseSha/Deletions ONLY when branch absence is confirmed via
@@ -4657,7 +5014,15 @@ function Resume-DumplingsTaskPublicationPlan {
       }
     }
     if ($PlanComplete -and -not $PlanSuperseded) {
-      Remove-WinGetPendingPublicationPlan -Task $Owner -PlanKey $PlanKey
+      $CrossLinkFinished = $true
+      if (Test-WinGetPendingPlanNeedsRollbackCrossLink -Publication $Publication -PendingPlan $Plan) {
+        $CrossLinkFinished = [bool](Update-WinGetRollbackPullRequestCrossLink -Publication $Publication -PendingPlan $Plan -Logger $Logger)
+      }
+      if ($CrossLinkFinished) {
+        Remove-WinGetPendingPublicationPlan -Task $Owner -PlanKey $PlanKey
+      } else {
+        Save-WinGetPendingPublicationPlan -Task $Owner -PlanKey $PlanKey -Plan $Plan
+      }
     }
   }
 }
@@ -4778,4 +5143,4 @@ if (Get-Command -Name Register-DumplingsTaskDeliveryProvider -ErrorAction Ignore
   }
 }
 
-Export-ModuleMember -Function Get-WinGetPublicationContentHash, New-WinGetManifestPublicationDefinition, Invoke-WinGetManifestPublication, Resume-DumplingsTaskPublicationPlan, Save-WinGetPublicationReceipt, Get-WinGetPublicationBinding
+Export-ModuleMember -Function Get-WinGetPublicationContentHash, New-WinGetManifestPublicationDefinition, Invoke-WinGetManifestPublication, Resume-DumplingsTaskPublicationPlan, Save-WinGetPublicationReceipt, Get-WinGetPublicationBinding, Update-WinGetPublicationPullRequestBody

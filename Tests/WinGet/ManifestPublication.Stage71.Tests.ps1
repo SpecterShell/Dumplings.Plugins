@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+﻿# SPDX-License-Identifier: Apache-2.0
 #Requires -Version 7.6
 
 BeforeAll {
@@ -1879,7 +1879,7 @@ Describe 'Stage 7.1 — Pre-write Prepared recovery, guarded task:before hook, a
         $Pub1.State.Calls | Should -Contain 'target.openpr:New version: Contoso.TitleFmt version 2.1.0 (2026-12-17)'
       } finally { $Task1.ArtifactOwner.Dispose() }
 
-      # 3. Add version (unpublished 1.5.0 < highest published 2.0.0) => 'Add version: Contoso.AddVer version 1.5.0'
+      # 3. Rollback AddAndRemove (unpublished 1.5.0 < highest published 2.0.0, removing 2.0.0) => 'Rollback: Contoso.AddVer version 1.5.0'
       $Dir3 = Join-Path $TestDrive ("title-addver-" + [guid]::NewGuid().ToString('N'))
       $null = New-Item -Path $Dir3 -ItemType Directory -Force
       Set-Content -LiteralPath (Join-Path $Dir3 'Script.ps1') 'param($Context)'
@@ -1896,7 +1896,7 @@ Describe 'Stage 7.1 — Pre-write Prepared recovery, guarded task:before hook, a
         $Task3.CurrentState = [ordered]@{ Version = '1.5.0'; ReleaseTime = [datetimeoffset]'2026-12-17T00:00:00Z'; Installer = @([ordered]@{ Architecture = 'x64'; InstallerUrl = 'https://example.test/1.5.exe'; InstallerSha256 = ('D' * 64) }); Locale = @() }
         $Res3 = Invoke-WinGetManifestPublication -Publication $Pub3 -Task $Task3 -SkipInstallerAnalysis
         $Res3.Status | Should -BeExactly 'Submitted'
-        $Pub3.State.Calls | Should -Contain 'target.openpr:Add version: Contoso.AddVer version 1.5.0'
+        $Pub3.State.Calls | Should -Contain 'target.openpr:Rollback: Contoso.AddVer version 1.5.0'
       } finally { $Task3.ArtifactOwner.Dispose() }
 
       # 4. Update existing published version (2.0.0 == published 2.0.0) => 'Update: Contoso.UpdVer version 2.0.0'

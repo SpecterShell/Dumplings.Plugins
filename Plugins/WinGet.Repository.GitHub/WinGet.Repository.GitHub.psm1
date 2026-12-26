@@ -1313,7 +1313,7 @@ class WinGetGitHubRepositoryClient : IDisposable {
     return $Updated
   }
 
-  hidden [void] AssertPullRequestTitleMutable([object]$Pull, [int]$Number, [string]$ExpectedAuthor, [bool]$RequireEligibilityFlags) {
+  hidden [void] AssertPullRequestMutable([object]$Pull, [int]$Number, [string]$ExpectedAuthor, [bool]$RequireEligibilityFlags, [string]$FieldLabel) {
     $State = $null
     if ($Pull -is [Collections.IDictionary]) {
       foreach ($Entry in ([Collections.IDictionary]$Pull).GetEnumerator()) {
@@ -1324,7 +1324,7 @@ class WinGetGitHubRepositoryClient : IDisposable {
       if ($null -ne $StateProp) { $State = $StateProp.Value }
     }
     if ($State -isnot [string] -or -not [string]::Equals($State, 'open', [StringComparison]::Ordinal)) {
-      throw "Pull request #$Number is not open and its title cannot be updated."
+      throw "Pull request #$Number is not open and its $FieldLabel cannot be updated."
     }
     $HasDraft = $false; $Draft = $null
     $HasMerged = $false; $Merged = $null
@@ -1341,11 +1341,11 @@ class WinGetGitHubRepositoryClient : IDisposable {
     }
     if ($RequireEligibilityFlags) {
       if (-not $HasDraft -or $Draft -isnot [bool] -or $Draft -or -not $HasMerged -or $Merged -isnot [bool] -or $Merged) {
-        throw "Pull request #$Number must be affirmatively non-draft and unmerged before updating its title."
+        throw "Pull request #$Number must be affirmatively non-draft and unmerged before updating its $FieldLabel."
       }
     } else {
       if (($HasDraft -and ($Draft -isnot [bool] -or $Draft)) -or ($HasMerged -and ($Merged -isnot [bool] -or $Merged))) {
-        throw "Pull request #$Number is draft or merged and its title cannot be updated."
+        throw "Pull request #$Number is draft or merged and its $FieldLabel cannot be updated."
       }
     }
     $HasUser = $false
@@ -1377,6 +1377,62 @@ class WinGetGitHubRepositoryClient : IDisposable {
         throw "Pull request #$Number author no longer matches expected author '$ExpectedAuthor'."
       }
     }
+  }
+
+  hidden [void] AssertPullRequestTitleMutable([object]$Pull, [int]$Number, [string]$ExpectedAuthor, [bool]$RequireEligibilityFlags) {
+    $this.AssertPullRequestMutable($Pull, $Number, $ExpectedAuthor, $RequireEligibilityFlags, 'title')
+  }
+
+  hidden static [string] ReadPullRequestBodyText([object]$Pull) {
+    $Raw = $null
+    if ($Pull -is [Collections.IDictionary]) {
+      foreach ($Entry in ([Collections.IDictionary]$Pull).GetEnumerator()) {
+        if ($Entry.Key -is [string] -and [string]::Equals($Entry.Key, 'body', [StringComparison]::Ordinal)) { $Raw = $Entry.Value; break }
+      }
+    } elseif ($null -ne $Pull) {
+      $BodyProp = $Pull.PSObject.Properties['body']
+      if ($null -ne $BodyProp) { $Raw = $BodyProp.Value }
+    }
+    if ($null -eq $Raw) { return '' }
+    return ([string]$Raw).Replace("`r`n", "`n").Replace("`r", "`n")
+  }
+
+  hidden static [string] NormalizePullRequestBodyText([string]$Body) {
+    if ($null -eq $Body) { return '' }
+    $Normalized = $Body.Replace("`r`n", "`n").Replace("`r", "`n")
+    $Count = 0
+    foreach ($null in $Normalized.EnumerateRunes()) { $Count++ }
+    if ($Count -gt 65536) {
+      throw "Pull request body length ($Count characters) exceeds maximum allowed length (65536)."
+    }
+    return $Normalized
+  }
+
+  hidden [object] PatchPullRequestBody([int]$Number, [object]$Pull, [string]$NormalizedBody, [securestring]$Token) {
+    $LiveBody = [WinGetGitHubRepositoryClient]::ReadPullRequestBodyText($Pull)
+    if ($LiveBody -ceq $NormalizedBody) { return $Pull }
+    $Updated = if ($null -ne $Token) {
+      $this.RequestWithToken($this.PullRequestUri($Number), 'Patch', @{ body = $NormalizedBody }, -1, $Token)
+    } else {
+      $this.Request($this.PullRequestUri($Number), 'Patch', @{ body = $NormalizedBody }, -1)
+    }
+    $this.AssertPullRequest($Updated, $Number)
+    $ReturnedBody = [WinGetGitHubRepositoryClient]::ReadPullRequestBodyText($Updated)
+    if ($ReturnedBody -cne $NormalizedBody) { throw "GitHub did not return the requested body for pull request #$Number." }
+    return $Updated
+  }
+
+  hidden [object] ApplyPullRequestBodyTransform([int]$Number, [scriptblock]$Transform, [securestring]$Token, [string]$ExpectedAuthor, [bool]$RequireEligibilityFlags) {
+    if ($null -eq $Transform) { throw 'A pull request body transform scriptblock is required.' }
+    $Pull = $this.GetPullRequest($Number)
+    $this.AssertPullRequestMutable($Pull, $Number, $ExpectedAuthor, $RequireEligibilityFlags, 'body')
+    $LiveBody = [WinGetGitHubRepositoryClient]::ReadPullRequestBodyText($Pull)
+    $NextRaw = & $Transform $LiveBody $Pull
+    if ($NextRaw -isnot [string]) {
+      throw 'Pull request body transform must return a string.'
+    }
+    $NormalizedBody = [WinGetGitHubRepositoryClient]::NormalizePullRequestBodyText($NextRaw)
+    return $this.PatchPullRequestBody($Number, $Pull, $NormalizedBody, $Token)
   }
 
   [object] SetPullRequestTitle([int]$Number, [string]$Title) {
@@ -1429,6 +1485,66 @@ class WinGetGitHubRepositoryClient : IDisposable {
     $this.AssertPullRequest($Updated, $Number)
     if ($Updated.title -cne $Title) { throw "GitHub did not return the requested title for pull request #$Number." }
     return $Updated
+  }
+
+  [object] SetPullRequestBody([int]$Number, [string]$Body) {
+    $NormalizedBody = [WinGetGitHubRepositoryClient]::NormalizePullRequestBodyText($Body)
+    $Pull = $this.GetPullRequest($Number)
+    $this.AssertPullRequestMutable($Pull, $Number, '', $false, 'body')
+    return $this.PatchPullRequestBody($Number, $Pull, $NormalizedBody, $null)
+  }
+
+  [object] SetPullRequestBody([int]$Number, [string]$Body, [string]$ExpectedAuthor) {
+    if ([string]::IsNullOrWhiteSpace($ExpectedAuthor)) { throw 'Expected a pull request author login.' }
+    $NormalizedBody = [WinGetGitHubRepositoryClient]::NormalizePullRequestBodyText($Body)
+    $Pull = $this.GetPullRequest($Number)
+    $this.AssertPullRequestMutable($Pull, $Number, $ExpectedAuthor, $true, 'body')
+    return $this.PatchPullRequestBody($Number, $Pull, $NormalizedBody, $null)
+  }
+
+  [object] SetPullRequestBody([int]$Number, [string]$Body, [securestring]$Token) {
+    if ($Token -isnot [securestring] -or !$Token.Length) {
+      throw 'An explicit GitHub credential must supply a nonempty SecureString token.'
+    }
+    $NormalizedBody = [WinGetGitHubRepositoryClient]::NormalizePullRequestBodyText($Body)
+    $Pull = $this.GetPullRequest($Number)
+    $this.AssertPullRequestMutable($Pull, $Number, '', $false, 'body')
+    return $this.PatchPullRequestBody($Number, $Pull, $NormalizedBody, $Token)
+  }
+
+  [object] SetPullRequestBody([int]$Number, [string]$Body, [securestring]$Token, [string]$ExpectedAuthor) {
+    if ($Token -isnot [securestring] -or !$Token.Length) {
+      throw 'An explicit GitHub credential must supply a nonempty SecureString token.'
+    }
+    if ([string]::IsNullOrWhiteSpace($ExpectedAuthor)) { throw 'Expected a pull request author login.' }
+    $NormalizedBody = [WinGetGitHubRepositoryClient]::NormalizePullRequestBodyText($Body)
+    $Pull = $this.GetPullRequest($Number)
+    $this.AssertPullRequestMutable($Pull, $Number, $ExpectedAuthor, $true, 'body')
+    return $this.PatchPullRequestBody($Number, $Pull, $NormalizedBody, $Token)
+  }
+
+  [object] UpdatePullRequestBody([int]$Number, [scriptblock]$Transform) {
+    return $this.ApplyPullRequestBodyTransform($Number, $Transform, $null, '', $false)
+  }
+
+  [object] UpdatePullRequestBody([int]$Number, [scriptblock]$Transform, [string]$ExpectedAuthor) {
+    if ([string]::IsNullOrWhiteSpace($ExpectedAuthor)) { throw 'Expected a pull request author login.' }
+    return $this.ApplyPullRequestBodyTransform($Number, $Transform, $null, $ExpectedAuthor, $true)
+  }
+
+  [object] UpdatePullRequestBody([int]$Number, [scriptblock]$Transform, [securestring]$Token) {
+    if ($Token -isnot [securestring] -or !$Token.Length) {
+      throw 'An explicit GitHub credential must supply a nonempty SecureString token.'
+    }
+    return $this.ApplyPullRequestBodyTransform($Number, $Transform, $Token, '', $false)
+  }
+
+  [object] UpdatePullRequestBody([int]$Number, [scriptblock]$Transform, [securestring]$Token, [string]$ExpectedAuthor) {
+    if ($Token -isnot [securestring] -or !$Token.Length) {
+      throw 'An explicit GitHub credential must supply a nonempty SecureString token.'
+    }
+    if ([string]::IsNullOrWhiteSpace($ExpectedAuthor)) { throw 'Expected a pull request author login.' }
+    return $this.ApplyPullRequestBodyTransform($Number, $Transform, $Token, $ExpectedAuthor, $true)
   }
 
   [object] OpenPullRequest([Collections.IDictionary]$Plan) {
@@ -1705,6 +1821,14 @@ class WinGetGitHubRepositoryPullRequests {
   [object] SetPullRequestTitle([int]$Number, [string]$Title, [string]$ExpectedAuthor) { return $this.Client.SetPullRequestTitle($Number, $Title, $ExpectedAuthor) }
   [object] SetPullRequestTitle([int]$Number, [string]$Title, [securestring]$Token) { return $this.Client.SetPullRequestTitle($Number, $Title, $Token) }
   [object] SetPullRequestTitle([int]$Number, [string]$Title, [securestring]$Token, [string]$ExpectedAuthor) { return $this.Client.SetPullRequestTitle($Number, $Title, $Token, $ExpectedAuthor) }
+  [object] SetPullRequestBody([int]$Number, [string]$Body) { return $this.Client.SetPullRequestBody($Number, $Body) }
+  [object] SetPullRequestBody([int]$Number, [string]$Body, [string]$ExpectedAuthor) { return $this.Client.SetPullRequestBody($Number, $Body, $ExpectedAuthor) }
+  [object] SetPullRequestBody([int]$Number, [string]$Body, [securestring]$Token) { return $this.Client.SetPullRequestBody($Number, $Body, $Token) }
+  [object] SetPullRequestBody([int]$Number, [string]$Body, [securestring]$Token, [string]$ExpectedAuthor) { return $this.Client.SetPullRequestBody($Number, $Body, $Token, $ExpectedAuthor) }
+  [object] UpdatePullRequestBody([int]$Number, [scriptblock]$Transform) { return $this.Client.UpdatePullRequestBody($Number, $Transform) }
+  [object] UpdatePullRequestBody([int]$Number, [scriptblock]$Transform, [string]$ExpectedAuthor) { return $this.Client.UpdatePullRequestBody($Number, $Transform, $ExpectedAuthor) }
+  [object] UpdatePullRequestBody([int]$Number, [scriptblock]$Transform, [securestring]$Token) { return $this.Client.UpdatePullRequestBody($Number, $Transform, $Token) }
+  [object] UpdatePullRequestBody([int]$Number, [scriptblock]$Transform, [securestring]$Token, [string]$ExpectedAuthor) { return $this.Client.UpdatePullRequestBody($Number, $Transform, $Token, $ExpectedAuthor) }
   [object[]] FindPullRequests([string]$HeadOwner, [string]$HeadBranch, [string]$BaseRef) { return $this.Client.FindPullRequests($HeadOwner, $HeadBranch, $BaseRef) }
   [object] OpenPullRequest([Collections.IDictionary]$Plan) { return $this.Client.OpenPullRequest($Plan) }
 }
