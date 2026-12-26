@@ -5,20 +5,49 @@ $Script:MsiOwner = $PSScriptRoot
 $Script:MsiLibrary = Join-Path $Script:MsiOwner 'Libraries'
 $Script:MsiDefaults = Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot 'Defaults.psd1')
 $Script:MsiToolkitLibraryRoot = (Get-InstallerToolkitLibraryRoot).TrimEnd('\', '/')
-$Script:MsiPluginsRoot = Split-Path -Parent $Script:MsiOwner
-$Script:MsiImports = @{}
+$Script:MsiBaseImports = @{}
+$Script:MsiOptionalImports = @{}
 foreach ($Reader in 'Native', 'Managed') {
-  $Script:MsiImports[$Reader] = [string[]]@(foreach ($Relative in $Script:MsiParsers["${Reader}Parser"].Imports) {
-      if ($Relative.Contains(':')) {
-        $OwnerId, $SubPath = $Relative.Split(':', 2)
-        $Candidate = Join-Path $Script:MsiPluginsRoot (Join-Path $OwnerId $SubPath)
-        if (Test-Path -LiteralPath $Candidate -PathType Leaf) { $Candidate }
-      } elseif ($Relative.StartsWith('Libraries/Infrastructure/')) {
-        Join-Path $Script:MsiToolkitLibraryRoot $Relative.Substring('Libraries/'.Length)
-      } else {
-        Join-Path $Script:MsiOwner $Relative
+  $BaseList = [Collections.Generic.List[string]]::new()
+  $OptList = [Collections.Generic.List[object]]::new()
+  foreach ($Relative in $Script:MsiParsers["${Reader}Parser"].Imports) {
+    if ($Relative.Contains(':')) {
+      $OwnerId, $SubPath = $Relative.Split(':', 2)
+      $Candidate = Resolve-InstallerPluginModulePath -Owner $OwnerId -RelativePath $SubPath -PluginRoot $Script:MsiOwner -Optional
+      if ($Candidate) {
+        $OptList.Add([pscustomobject]@{ Owner = $OwnerId; Path = $Candidate })
       }
-    })
+    } elseif ($Relative.StartsWith('Libraries/Infrastructure/')) {
+      $BaseList.Add((Join-Path $Script:MsiToolkitLibraryRoot $Relative.Substring('Libraries/'.Length)))
+    } else {
+      $BaseList.Add((Join-Path $Script:MsiOwner $Relative))
+    }
+  }
+  $Script:MsiBaseImports[$Reader] = $BaseList.ToArray()
+  $Script:MsiOptionalImports[$Reader] = $OptList.ToArray()
+}
+
+function Get-MsiActivePluginImports {
+  param([Parameter(Mandatory)][string]$Reader)
+  $Imports = [Collections.Generic.List[string]]::new()
+  $Base = $Script:MsiBaseImports[$Reader]
+  # Keep the reader's own main module last so optional enrichers load before it.
+  for ($i = 0; $i -lt $Base.Count - 1; $i++) { $Imports.Add($Base[$i]) }
+  foreach ($Opt in @($Script:MsiOptionalImports[$Reader])) {
+    if ($Opt.Owner -ceq 'Installer.ChromiumSetup') {
+      $PipelineHasEntries = @((Get-InstallerPipeline).GetDescriptors($null)).Count -gt 0
+      $ChromiumSelected = if ($PipelineHasEntries) {
+        $null -ne (Get-InstallerMsiEnricher -Kind 'ChromiumEnterprise')
+      } else {
+        $null -ne (Get-InstallerMsiEnricher -Kind 'ChromiumEnterprise') -or
+          $null -ne (Get-Command -Name Get-MsiChromiumEnterpriseInfoFromStaticTableInfo -ErrorAction Ignore)
+      }
+      if (-not $ChromiumSelected) { continue }
+    }
+    $Imports.Add($Opt.Path)
+  }
+  if ($Base.Count -gt 0) { $Imports.Add($Base[$Base.Count - 1]) }
+  return $Imports.ToArray()
 }
 $Script:MsiPartialImports = [string[]]@(
   (Join-Path $Script:MsiToolkitLibraryRoot 'Infrastructure/Runtime.psm1')
@@ -44,8 +73,9 @@ function Invoke-MsiPluginCommand {
     return Invoke-IndependentInstallerCommand -LibraryRoot $Script:MsiLibrary -ModuleName MSIExtraction -Command Expand-MsiManagedInstaller -Path $Path -Options $Parameters -ImportPath $Script:MsiExpandImports -TypeTable $Script:MsiTypeTable
   }
   $Parser = $Script:MsiParsers["${Reader}Parser"]
+  $ActiveImports = Get-MsiActivePluginImports -Reader $Reader
   Invoke-IndependentInstallerCommand -LibraryRoot $Script:MsiLibrary -ModuleName $Parser.Module `
-    -Command $Parser[$Operation] -Path $Path -Options $Parameters -ImportPath $Script:MsiImports[$Reader] -TypeTable $Script:MsiTypeTable
+    -Command $Parser[$Operation] -Path $Path -Options $Parameters -ImportPath $ActiveImports -TypeTable $Script:MsiTypeTable
 }
 
 function New-MsiInProcessFamilyPlugin {

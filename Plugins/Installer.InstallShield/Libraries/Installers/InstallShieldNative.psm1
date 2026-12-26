@@ -1,11 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
-# The independently staged adapter can use the MSI backend if it was staged too.
+# The independently staged adapter loads Installer.MSI via its manifest import closure when co-staged.
 Import-CabinetDependency
-$MsiPath = Join-Path $PSScriptRoot '../../../Installer.MSI/Libraries/Installers/MSI.psm1'
-if ([IO.File]::Exists($MsiPath)) {
-  Import-Module $MsiPath -Global -ErrorAction Stop
-}
 Import-Module (Join-Path $PSScriptRoot 'InstallShield.psm1') -Global -ErrorAction Stop
 
 function Test-InstallShieldSetup {

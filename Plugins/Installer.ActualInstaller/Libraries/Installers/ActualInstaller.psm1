@@ -1206,25 +1206,17 @@ function Get-ActualInstallerCustomAppsAndFeaturesEntry {
   [OutputType([pscustomobject[]])]
   param ([AllowNull()][object[]]$RegistryWrite)
 
-  $Groups = @($RegistryWrite | Where-Object { $_.Root -in 'HKCU', 'HKLM' -and $_.Key -match '^(?i:Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\)[^\\]+$' } | Group-Object Root, RegistryView, Key)
-  foreach ($Group in $Groups) {
-    $Values = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
-    foreach ($Write in $Group.Group) { $Values[[string]$Write.Name] = $Write.Value }
-    [long]$SystemComponent = 0
-    $Hidden = $Values.ContainsKey('SystemComponent') -and [long]::TryParse([string]$Values['SystemComponent'], [ref]$SystemComponent) -and $SystemComponent -ne 0
-    if ($Hidden -or -not $Values.ContainsKey('DisplayName') -or [string]::IsNullOrWhiteSpace([string]$Values['DisplayName'])) { continue }
-    $ProductCode = ([string]$Group.Group[0].Key -split '\\')[-1]
-    $Entry = [ordered]@{ ProductCode = $ProductCode; InstallerType = 'exe' }
-    foreach ($Name in 'DisplayName', 'DisplayVersion', 'Publisher') {
-      if ($Values.ContainsKey($Name) -and -not [string]::IsNullOrWhiteSpace([string]$Values[$Name])) { $Entry[$Name] = [string]$Values[$Name] }
-    }
+  $ScopedWrites = @($RegistryWrite | Where-Object { $null -ne $_ -and $_.Root -in 'HKCU', 'HKLM' })
+  if ($ScopedWrites.Count -eq 0) { return }
+  $ArpEvidence = Get-InstallerArpEvidence -RegistryWrite $ScopedWrites -DefaultInstallerType 'exe' -Source 'ActualInstaller'
+  foreach ($Entry in @($ArpEvidence.VisibleEntries)) {
     [pscustomobject]@{
-      ProductCode    = $ProductCode
-      Root           = $Group.Group[0].Root
-      RegistryView   = $Group.Group[0].RegistryView
-      ManifestEntry  = [pscustomobject]$Entry
-      Values         = $Values
-      RegistryWrites = @($Group.Group)
+      ProductCode    = $Entry.ProductCode
+      Root           = $Entry.Root
+      RegistryView   = $Entry.RegistryView
+      ManifestEntry  = $Entry.ManifestEntry
+      Values         = $Entry.Values
+      RegistryWrites = $Entry.RegistryWrites
     }
   }
 }

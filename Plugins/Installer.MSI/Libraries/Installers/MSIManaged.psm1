@@ -88,11 +88,23 @@ function Get-MsiManagedInstallerInfo {
       $chromiumCommand = $Script:MsiChromiumUpdaterCommand
       $inspectScript = {
         param($snapshot, $actions)
-        & $scriptCommand -StaticTableInfo $snapshot -ScriptActions $actions -ExportBinary $exportBinary -ErrorAction Stop
+        if ($null -ne $scriptCommand) {
+          & $scriptCommand -StaticTableInfo $snapshot -ScriptActions $actions -ExportBinary $exportBinary -ErrorAction Stop
+        }
       }.GetNewClosure()
       $inspectChromium = {
         param($snapshot)
-        & $chromiumCommand -StaticTableInfo $snapshot -ReadStream $readStream -ErrorAction Stop
+        $Enricher = if (Get-Command -Name Get-InstallerMsiEnricher -ErrorAction Ignore) {
+          Get-InstallerMsiEnricher -Kind 'ChromiumEnterprise'
+        } else { $null }
+        if ($null -ne $Enricher) {
+          & $Enricher @{
+            StaticTableInfo = $snapshot
+            ReadStream      = $readStream
+          }
+        } elseif ($null -ne $chromiumCommand) {
+          & $chromiumCommand -StaticTableInfo $snapshot -ReadStream $readStream -ErrorAction Stop
+        }
       }.GetNewClosure()
       Get-MsiInspectionFromStaticSnapshot -StaticTableInfo $result.Snapshot -InspectScript $inspectScript -InspectChromium $inspectChromium -Path $sourcePath -ErrorAction Stop
     } finally { ${owned}?.Dispose() }

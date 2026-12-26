@@ -653,11 +653,17 @@ function Get-KachinaPayloadEvidence {
     $MainPath = Join-Path $TemporaryDirectory $Main.Path
     if (-not (Test-Path -LiteralPath $MainPath -PathType Leaf)) { return [pscustomobject]@{ Architectures = @(); ArchitectureInfo = $null; DependencyInfo = $null } }
     $RelatedFiles = @($Expanded.Files | Where-Object FullName -NE ([IO.Path]::GetFullPath($MainPath)) | Select-Object -ExpandProperty FullName)
-    $ArchitectureInfo = $null
-    $DependencyInfo = $null
-    try { $ArchitectureInfo = Get-PEArchitectureInfo -Path $MainPath -RelatedFile @($RelatedFiles | Where-Object { [IO.Path]::GetExtension($_) -ieq '.dll' }) } catch { $Warnings.Add("Kachina payload architecture analysis failed: $($_.Exception.Message)") }
-    try { $DependencyInfo = Get-PEDependencyInfo -Path $MainPath -RelatedFile $RelatedFiles } catch { $Warnings.Add("Kachina payload dependency analysis failed: $($_.Exception.Message)") }
-    [pscustomobject]@{ Architectures = if ($ArchitectureInfo) { @($ArchitectureInfo.RecommendedWinGetArchitectures) } else { @() }; ArchitectureInfo = $ArchitectureInfo; DependencyInfo = $DependencyInfo }
+    $PeEvidence = Get-InstallerPayloadPeEvidence -PrimaryPath $MainPath -RelatedFile $RelatedFiles -IncludeDependencies -Source 'Kachina'
+    foreach ($Diagnostic in @($PeEvidence.Diagnostics)) {
+      if ($Diagnostic -and -not [string]::IsNullOrWhiteSpace([string]$Diagnostic.Message)) {
+        $Warnings.Add([string]$Diagnostic.Message)
+      }
+    }
+    [pscustomobject]@{
+      Architectures    = @($PeEvidence.Architectures)
+      ArchitectureInfo = $PeEvidence.ArchitectureInfo
+      DependencyInfo   = $PeEvidence.DependencyInfo
+    }
   } finally { Remove-Item -LiteralPath $TemporaryDirectory -Recurse -Force -ErrorAction SilentlyContinue }
 }
 

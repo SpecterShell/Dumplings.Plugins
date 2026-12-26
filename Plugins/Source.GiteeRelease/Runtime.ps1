@@ -23,8 +23,6 @@ $PluginRoot = $PSScriptRoot
           # Let Core preflight resolve the instance supplied by the trusted composer.
           $Requirements['credential.token'] = $CredentialProviderId
         } else {
-          $CredentialPath = Join-Path (Split-Path -Parent $OwnerRoot) 'Credentials.Token/Credentials.Token.psm1'
-          $CredentialModule = Import-Module -Name $CredentialPath -Scope Local -PassThru -ErrorAction Stop
           # Adapt the existing runner secret only at the composition boundary. An
           # unavailable token must not fail startup for unrelated source providers.
           $Secrets = Get-Variable -Name DumplingsSecret -Scope Global -ValueOnly -ErrorAction Ignore
@@ -32,7 +30,7 @@ $PluginRoot = $PSScriptRoot
           $Token = if ($Value -is [string] -and $Value.Length -and $Value -notmatch '[\s\p{Cc}]') {
             [Net.NetworkCredential]::new('', $Value).SecurePassword
           }
-          $Credential = & $CredentialModule.ExportedCommands['New-DumplingsTokenCredential'] -Token $Token
+          $Credential = New-DumplingsTokenCredential -Token $Token
           $Scope.Own($Credential)
           $Registry.Register('credential.token', $Requirements['credential.token'], $Credential)
         }

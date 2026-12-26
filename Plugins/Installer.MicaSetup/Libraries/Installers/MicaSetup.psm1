@@ -382,12 +382,15 @@ function Get-MicaSetupPayloadEvidence {
           }
           $MainPath = $Extracted[0]
           $RelatedFiles = @($Extracted | Select-Object -Skip 1)
-          try {
-            $ArchitectureInfo = Get-PEArchitectureInfo -Path $MainPath -RelatedFile @($RelatedFiles | Where-Object { [IO.Path]::GetExtension($_) -ieq '.dll' })
-            $Architectures = @($ArchitectureInfo.RecommendedWinGetArchitectures)
-          } catch { $Warnings.Add("MicaSetup payload architecture analysis failed: $($_.Exception.Message)") }
-          try { $DependencyInfo = Get-PEDependencyInfo -Path $MainPath -RelatedFile $RelatedFiles }
-          catch { $Warnings.Add("MicaSetup payload dependency analysis failed: $($_.Exception.Message)") }
+          $PeEvidence = Get-InstallerPayloadPeEvidence -PrimaryPath $MainPath -RelatedFile $RelatedFiles -IncludeDependencies -Source 'MicaSetup'
+          $ArchitectureInfo = $PeEvidence.ArchitectureInfo
+          $Architectures = @($PeEvidence.Architectures)
+          $DependencyInfo = $PeEvidence.DependencyInfo
+          foreach ($Diagnostic in @($PeEvidence.Diagnostics)) {
+            if ($Diagnostic -and -not [string]::IsNullOrWhiteSpace([string]$Diagnostic.Message)) {
+              $Warnings.Add([string]$Diagnostic.Message)
+            }
+          }
         } finally {
           if (Test-Path -LiteralPath $TempFolder) { Remove-Item -LiteralPath $TempFolder -Recurse -Force -ErrorAction SilentlyContinue }
         }

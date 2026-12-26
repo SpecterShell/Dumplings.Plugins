@@ -4,15 +4,18 @@ $data = (Import-PowerShellDataFile -LiteralPath ([IO.Path]::ChangeExtension($PSC
 $script:parser = $data.NativeParser
 $script:family = $data.DumplingsInstallerPlugin
 $script:library = Join-Path $PSScriptRoot 'Libraries'
-$pluginsRoot = Split-Path -Parent (Split-Path -Parent (Get-InstallerToolkitLibraryRoot))
-$script:imports = [string[]]@($parser.Imports | ForEach-Object {
-    if ($_ -is [string] -and $_.Contains(':')) {
-      $owner, $subPath = $_.Split(':', 2)
-      Join-Path $pluginsRoot (Join-Path $owner $subPath)
+$script:imports = [string[]]@(
+  foreach ($Entry in $parser.Imports) {
+    if ($Entry -is [string] -and $Entry.Contains(':')) {
+      $owner, $subPath = $Entry.Split(':', 2)
+      Resolve-InstallerPluginModulePath -Owner $owner -RelativePath $subPath -PluginRoot $PSScriptRoot
     } else {
-      Join-Path $PSScriptRoot $_
+      Join-Path $PSScriptRoot $Entry
     }
-  })
+  }
+  $OptionalMsi = Resolve-InstallerPluginModulePath -Owner 'Installer.MSI' -RelativePath 'Libraries/Installers/MSI.psm1' -PluginRoot $PSScriptRoot -Optional
+  if ($OptionalMsi) { $OptionalMsi }
+)
 $script:InstallShieldTypeTable = $null
 
 function Invoke-InstallShieldPluginCommand {

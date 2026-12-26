@@ -222,23 +222,11 @@ function Get-DeployMasterCustomAppsAndFeaturesEntry {
   [OutputType([pscustomobject[]])]
   param ([AllowNull()][object[]]$RegistryWrite)
 
-  $Groups = @($RegistryWrite | Where-Object {
-      -not $_.OnlyIfMissing -and $_.Key -match '^(?i:Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\)(?<ProductCode>[^\\]+)$'
-    } | Group-Object Root, Key)
-  foreach ($Group in $Groups) {
-    $Values = [ordered]@{}
-    foreach ($Write in $Group.Group) { $Values[[string]$Write.Name] = $Write.Value }
-    # Windows hides entries without DisplayName and entries explicitly marked as system components.
-    # Keep their registry writes in CustomRegistryWrites, but do not present them as visible ARP rows.
-    $SystemComponent = 0L
-    $IsHidden = $Values.Contains('SystemComponent') -and [long]::TryParse([string]$Values.SystemComponent, [ref]$SystemComponent) -and $SystemComponent -ne 0
-    if (-not $Values.Contains('DisplayName') -or [string]::IsNullOrWhiteSpace([string]$Values.DisplayName) -or $IsHidden) { continue }
-    $ProductCode = ([string]$Group.Group[0].Key -split '\\')[-1]
-    $Entry = [ordered]@{ ProductCode = $ProductCode; InstallerType = 'exe' }
-    foreach ($Name in 'DisplayName', 'DisplayVersion', 'Publisher') {
-      if ($Values.Contains($Name) -and -not [string]::IsNullOrWhiteSpace([string]$Values[$Name])) { $Entry[$Name] = [string]$Values[$Name] }
-    }
-    [pscustomobject]$Entry
+  $UnconditionalWrites = @($RegistryWrite | Where-Object { $null -ne $_ -and -not $_.OnlyIfMissing })
+  if ($UnconditionalWrites.Count -eq 0) { return }
+  $ArpEvidence = Get-InstallerArpEvidence -RegistryWrite $UnconditionalWrites -DefaultInstallerType 'exe' -Source 'DeployMaster'
+  foreach ($Entry in @($ArpEvidence.VisibleEntries)) {
+    $Entry.ManifestEntry
   }
 }
 

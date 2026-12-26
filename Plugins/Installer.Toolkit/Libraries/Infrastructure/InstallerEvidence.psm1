@@ -425,4 +425,244 @@ function Get-InstallerRegistryAssociationInfo {
   }
 }
 
-Export-ModuleMember -Function Merge-InstallerConditionState, Resolve-InstallerBooleanExpression, Get-InstallerRegistryAssociationInfo
+function Get-InstallerArpEvidence {
+  <#
+  .SYNOPSIS
+    Normalize static Uninstall registry writes into structured Apps & Features evidence.
+  .DESCRIPTION
+    Groups explicit registry writes by normalized hive (HKLM/HKCU), registry view
+    (recognizing WOW6432Node as 32-bit), and Uninstall subkey (GUID or non-GUID).
+    Classifies entries hidden by SystemComponent, ParentKeyName, or missing DisplayName,
+    and reports dual-hive ambiguity when the same ProductCode appears visible in both
+    HKLM and HKCU. Strictly emits static evidence without reading the host registry or
+    making manifest-mutation decisions.
+  .PARAMETER RegistryWrite
+    Static registry-write evidence objects containing Root/Hive, Key, Name, Value/Data,
+    and optional View/RegistryView properties.
+  .PARAMETER DefaultInstallerType
+    InstallerType recorded on projected ManifestEntry objects (defaults to 'exe').
+  .PARAMETER Source
+    Diagnostic source label for any emitted ambiguity diagnostics.
+  #>
+  [CmdletBinding()]
+  [OutputType([pscustomobject])]
+  param (
+    [AllowNull()][object[]]$RegistryWrite,
+    [string]$DefaultInstallerType = 'exe',
+    [string]$Source = 'InstallerEvidence'
+  )
+
+  $GetField = {
+    param($Record, [string]$FieldName)
+    if ($Record -is [Collections.IDictionary]) {
+      foreach ($Key in $Record.Keys) {
+        if ([string]$Key -ieq $FieldName) { return $Record[$Key] }
+      }
+      return $null
+    }
+    $Prop = $Record.PSObject.Properties[$FieldName]
+    if ($null -ne $Prop) { return $Prop.Value }
+    return $null
+  }
+  $HasField = {
+    param($Record, [string]$FieldName)
+    if ($Record -is [Collections.IDictionary]) {
+      foreach ($Key in $Record.Keys) {
+        if ([string]$Key -ieq $FieldName) { return $true }
+      }
+      return $false
+    }
+    return $null -ne $Record.PSObject.Properties[$FieldName]
+  }
+
+  $GroupedWrites = [Collections.Specialized.OrderedDictionary]::new([StringComparer]::OrdinalIgnoreCase)
+  foreach ($Write in @($RegistryWrite)) {
+    if ($null -eq $Write) { continue }
+    $RawRootVal = & $GetField $Write 'Root'
+    $RawHiveVal = & $GetField $Write 'Hive'
+    $RawRoot = if (-not [string]::IsNullOrWhiteSpace([string]$RawRootVal)) {
+      [string]$RawRootVal
+    } elseif (-not [string]::IsNullOrWhiteSpace([string]$RawHiveVal)) {
+      [string]$RawHiveVal
+    } else {
+      ''
+    }
+    $RawKeyVal = & $GetField $Write 'Key'
+    $RawKey = if ($null -ne $RawKeyVal) { [string]$RawKeyVal } else { '' }
+    if ($RawKey -match '^(?<Root>HKEY_LOCAL_MACHINE|HKLM|HKEY_CURRENT_USER|HKCU|HKEY_AUTO|SHCTX)\\?(?<Key>.*)$') {
+      if ([string]::IsNullOrWhiteSpace($RawRoot)) { $RawRoot = $Matches.Root }
+      $RawKey = $Matches.Key
+    }
+    $NormalizedRoot = switch -Regex ($RawRoot.Trim()) {
+      '^(?i:HKEY_CURRENT_USER|HKCU|1)$' { 'HKCU'; break }
+      '^(?i:HKEY_LOCAL_MACHINE|HKLM|2)$' { 'HKLM'; break }
+      '^(?i:SHCTX|HKEY_AUTO|AUTO)$' { 'SHCTX'; break }
+      default { $null }
+    }
+    if ($null -eq $NormalizedRoot) { continue }
+
+    $TrimmedKey = $RawKey.Trim('\')
+    if ($TrimmedKey -notmatch '^(?i:Software\\(?<Wow>WOW6432Node\\)?Microsoft\\Windows\\CurrentVersion\\Uninstall\\)(?<ProductCode>[^\\]+)$') {
+      continue
+    }
+    $ProductCode = $Matches.ProductCode
+    $RawRegistryView = & $GetField $Write 'RegistryView'
+    $RawView = & $GetField $Write 'View'
+    $ExplicitView = if (-not [string]::IsNullOrWhiteSpace([string]$RawRegistryView)) {
+      [string]$RawRegistryView
+    } elseif (-not [string]::IsNullOrWhiteSpace([string]$RawView)) {
+      [string]$RawView
+    } else {
+      $null
+    }
+    $IsWow64 = -not [string]::IsNullOrEmpty($Matches.Wow)
+    $View = if ($IsWow64) {
+      '32-bit'
+    } elseif (-not [string]::IsNullOrWhiteSpace($ExplicitView)) {
+      $ExplicitView
+    } else {
+      'default'
+    }
+    $GroupKey = "$NormalizedRoot`0$View`0$ProductCode"
+    if (-not $GroupedWrites.Contains($GroupKey)) {
+      $GroupedWrites.Add($GroupKey, [pscustomobject]@{
+          Root         = $NormalizedRoot
+          View         = $View
+          ExplicitView = $ExplicitView
+          IsWow64      = $IsWow64
+          ProductCode  = $ProductCode
+          Key          = $TrimmedKey
+          Writes       = [Collections.Generic.List[object]]::new()
+        })
+    }
+    $GroupedWrites[$GroupKey].Writes.Add($Write)
+  }
+
+  $Entries = [Collections.Generic.List[object]]::new()
+  $VisibleEntries = [Collections.Generic.List[object]]::new()
+  $HiddenEntries = [Collections.Generic.List[object]]::new()
+  $VisibleHivesByCode = [Collections.Generic.Dictionary[string, Collections.Generic.HashSet[string]]]::new([StringComparer]::OrdinalIgnoreCase)
+
+  foreach ($Group in $GroupedWrites.Values) {
+    $Values = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($Write in $Group.Writes) {
+      $NameVal = & $GetField $Write 'Name'
+      $Name = if ($null -ne $NameVal) { [string]$NameVal } else { '' }
+      if ([string]::IsNullOrWhiteSpace($Name)) { continue }
+      $Value = if (& $HasField $Write 'Value') {
+        & $GetField $Write 'Value'
+      } elseif (& $HasField $Write 'Data') {
+        & $GetField $Write 'Data'
+      } else {
+        $null
+      }
+      $Values[$Name] = $Value
+    }
+
+    [long]$SystemComponentNum = 0
+    $HasSystemComponent = $Values.ContainsKey('SystemComponent') -and
+      [long]::TryParse([string]$Values['SystemComponent'], [ref]$SystemComponentNum) -and
+      $SystemComponentNum -ne 0
+    $ParentKeyName = if ($Values.ContainsKey('ParentKeyName') -and -not [string]::IsNullOrWhiteSpace([string]$Values['ParentKeyName'])) {
+      [string]$Values['ParentKeyName']
+    } else {
+      $null
+    }
+    $DisplayName = if ($Values.ContainsKey('DisplayName') -and -not [string]::IsNullOrWhiteSpace([string]$Values['DisplayName'])) {
+      [string]$Values['DisplayName']
+    } else {
+      $null
+    }
+    $HiddenReason = if ($HasSystemComponent) {
+      'SystemComponent'
+    } elseif ($null -ne $ParentKeyName) {
+      'ParentKeyName'
+    } elseif ($null -eq $DisplayName) {
+      'MissingDisplayName'
+    } else {
+      $null
+    }
+    $IsVisible = $null -eq $HiddenReason
+
+    $ManifestOrdered = [ordered]@{ ProductCode = $Group.ProductCode }
+    if (-not [string]::IsNullOrWhiteSpace($DefaultInstallerType)) {
+      $ManifestOrdered['InstallerType'] = $DefaultInstallerType
+    }
+    foreach ($Field in 'DisplayName', 'DisplayVersion', 'Publisher') {
+      if ($Values.ContainsKey($Field) -and -not [string]::IsNullOrWhiteSpace([string]$Values[$Field])) {
+        $ManifestOrdered[$Field] = [string]$Values[$Field]
+      }
+    }
+
+    $Record = [pscustomobject][ordered]@{
+      ProductCode          = $Group.ProductCode
+      Root                 = $Group.Root
+      View                 = $Group.View
+      RegistryView         = if ($Group.IsWow64) { '32-bit' } else { $Group.ExplicitView }
+      Scope                = if ($Group.Root -ceq 'HKLM') { 'machine' } elseif ($Group.Root -ceq 'HKCU') { 'user' } else { $null }
+      Key                  = $Group.Key
+      DisplayName          = $DisplayName
+      DisplayVersion       = if ($Values.ContainsKey('DisplayVersion') -and -not [string]::IsNullOrWhiteSpace([string]$Values['DisplayVersion'])) { [string]$Values['DisplayVersion'] } else { $null }
+      Publisher            = if ($Values.ContainsKey('Publisher') -and -not [string]::IsNullOrWhiteSpace([string]$Values['Publisher'])) { [string]$Values['Publisher'] } else { $null }
+      InstallLocation      = if ($Values.ContainsKey('InstallLocation') -and -not [string]::IsNullOrWhiteSpace([string]$Values['InstallLocation'])) { [string]$Values['InstallLocation'] } else { $null }
+      UninstallString      = if ($Values.ContainsKey('UninstallString') -and -not [string]::IsNullOrWhiteSpace([string]$Values['UninstallString'])) { [string]$Values['UninstallString'] } else { $null }
+      QuietUninstallString = if ($Values.ContainsKey('QuietUninstallString') -and -not [string]::IsNullOrWhiteSpace([string]$Values['QuietUninstallString'])) { [string]$Values['QuietUninstallString'] } else { $null }
+      DisplayIcon          = if ($Values.ContainsKey('DisplayIcon') -and -not [string]::IsNullOrWhiteSpace([string]$Values['DisplayIcon'])) { [string]$Values['DisplayIcon'] } else { $null }
+      SystemComponent      = $HasSystemComponent
+      ParentKeyName        = $ParentKeyName
+      IsVisible            = $IsVisible
+      HiddenReason         = $HiddenReason
+      ManifestEntry        = [pscustomobject]$ManifestOrdered
+      Values               = $Values
+      RegistryWrites       = @($Group.Writes.ToArray())
+    }
+    $Entries.Add($Record)
+    if ($IsVisible) {
+      $VisibleEntries.Add($Record)
+      if ($Group.Root -in 'HKLM', 'HKCU') {
+        $Hives = $null
+        if (-not $VisibleHivesByCode.TryGetValue($Group.ProductCode, [ref]$Hives)) {
+          $Hives = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+          $VisibleHivesByCode.Add($Group.ProductCode, $Hives)
+        }
+        $null = $Hives.Add($Group.Root)
+      }
+    } else {
+      $HiddenEntries.Add($Record)
+    }
+  }
+
+  $Diagnostics = [Collections.Generic.List[object]]::new()
+  $ConflictCodes = [Collections.Generic.List[string]]::new()
+  foreach ($Pair in $VisibleHivesByCode.GetEnumerator()) {
+    if ($Pair.Value.Count -gt 1) {
+      $ConflictCodes.Add($Pair.Key)
+      $Diagnostics.Add((New-InstallerDiagnostic `
+            -Id 'InstallerEvidence.Arp.DualHiveAmbiguity' `
+            -Source $Source `
+            -Message "Visible Uninstall entry '$($Pair.Key)' is written to both HKLM and HKCU; scope and ARP provenance remain ambiguous without runtime evidence." `
+            -Kind Ambiguous `
+            -Areas Metadata `
+            -AffectedFields @('Scope', 'AppsAndFeaturesEntries') `
+            -Evidence ([ordered]@{ ProductCode = $Pair.Key; Hives = @($Pair.Value | Sort-Object) })))
+    }
+  }
+
+  $ProductCodes = [Collections.Generic.List[string]]::new()
+  $SeenCodes = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+  foreach ($Entry in $VisibleEntries) {
+    if ($SeenCodes.Add($Entry.ProductCode)) { $ProductCodes.Add($Entry.ProductCode) }
+  }
+
+  [pscustomobject][ordered]@{
+    Entries               = @($Entries.ToArray())
+    VisibleEntries        = @($VisibleEntries.ToArray())
+    HiddenEntries         = @($HiddenEntries.ToArray())
+    ProductCodes          = [string[]]$ProductCodes.ToArray()
+    HasDualHiveConflict   = $ConflictCodes.Count -gt 0
+    DualHiveProductCodes  = [string[]]$ConflictCodes.ToArray()
+    Diagnostics           = @(Merge-InstallerDiagnostics -Diagnostic @($Diagnostics.ToArray()))
+  }
+}
+
+Export-ModuleMember -Function Merge-InstallerConditionState, Resolve-InstallerBooleanExpression, Get-InstallerRegistryAssociationInfo, Get-InstallerArpEvidence

@@ -11,7 +11,6 @@
     'WinGet.Analysis', 'WinGet.Download', 'WinGet.Manifest'
   )
   Modules           = @('Libraries/WinGet/WinGetManifestUpdate.psm1')
-  Initialize        = 'Initialize.ps1'
   Runtime           = 'Runtime.ps1'
   Defaults          = 'Defaults.psd1'
   ConfigSchema      = 'Config.schema.json'

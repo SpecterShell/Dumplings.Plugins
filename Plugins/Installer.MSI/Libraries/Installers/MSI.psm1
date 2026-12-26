@@ -605,8 +605,19 @@ function Get-MsiInstallerInfo {
       }.GetNewClosure()
       $chromiumReader = {
         param($snapshot)
-        if (Get-Command -Name Get-MsiChromiumEnterpriseInfoFromStaticTableInfo -ErrorAction Ignore) {
-          Get-MsiChromiumEnterpriseInfoFromStaticTableInfo -StaticTableInfo $snapshot -Database $nativeDatabase
+        $Enricher = if (Get-Command -Name Get-InstallerMsiEnricher -ErrorAction Ignore) {
+          Get-InstallerMsiEnricher -Kind 'ChromiumEnterprise'
+        } else { $null }
+        if ($null -ne $Enricher) {
+          & $Enricher @{
+            StaticTableInfo = $snapshot
+            Database        = $nativeDatabase
+          }
+        } elseif (Get-Command -Name Get-MsiChromiumEnterpriseInfoFromStaticTableInfo -ErrorAction Ignore) {
+          Invoke-MsiOptionalCommand -Name 'Get-MsiChromiumEnterpriseInfoFromStaticTableInfo' -Arguments @{
+            StaticTableInfo = $snapshot
+            Database        = $nativeDatabase
+          }
         }
       }.GetNewClosure()
       $sourcePath = if ($PSCmdlet.ParameterSetName -ceq 'Path') { $Path }

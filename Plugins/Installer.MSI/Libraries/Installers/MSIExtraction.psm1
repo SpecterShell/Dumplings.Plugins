@@ -244,7 +244,7 @@ function Expand-MsiManagedInstaller {
     Extract files from a base MSI without Windows Installer.
   .PARAMETER Path
     Literal filesystem path to the base MSI. External media must be present beside it.
-  .PARAMETER Destination
+  .PARAMETER DestinationPath
     Filesystem root for the authored target directory tree. No installation actions run.
   .PARAMETER Name
     Wildcard matched against the long target filename or its relative path. Defaults to all files.
@@ -262,7 +262,7 @@ function Expand-MsiManagedInstaller {
   [OutputType([string])]
   param(
     [Parameter(Mandatory, Position = 0)][string]$Path,
-    [Parameter(Mandatory, Position = 1)][Alias('DestinationPath')][string]$Destination,
+    [Parameter(Mandatory, Position = 1)][Alias('Destination')][string]$DestinationPath,
     [ValidateNotNullOrEmpty()][string]$Name = '*',
     [ValidateSet('Prompt', 'Error', 'Skip', 'Overwrite', 'Rename')][string]$CollisionAction = 'Prompt',
     [ValidateRange(1, [long]::MaxValue)][long]$MaximumExpandedBytes = [long](Get-MsiReaderDefaults).ExtractionMaximumExpandedBytes,
@@ -270,10 +270,10 @@ function Expand-MsiManagedInstaller {
   )
 
   $Path = Resolve-InstallerFileSystemPath -Path $Path -PathType Leaf
-  $Destination = [IO.Path]::TrimEndingDirectorySeparator((Resolve-InstallerFileSystemPath -Path $Destination -AllowNonexistent))
+  $DestinationPath = [IO.Path]::TrimEndingDirectorySeparator((Resolve-InstallerFileSystemPath -Path $DestinationPath -AllowNonexistent))
   $SourceRoot = [IO.Path]::GetDirectoryName($Path)
   Assert-MsiFileSystemPath $Path
-  Assert-MsiFileSystemPath $Destination -Directory
+  Assert-MsiFileSystemPath $DestinationPath -Directory
   $Source = [IO.File]::OpenRead($Path)
   $Stage = $null
   try {
@@ -285,7 +285,7 @@ function Expand-MsiManagedInstaller {
     $Cabinets = [Collections.Generic.SortedList[int, object]]::new()
     $Total = 0L
     foreach ($Item in $Files) {
-      $Target = Resolve-InstallerExtractionTarget -DestinationPath $Destination -RelativePath $Item.Relative -CollisionAction $CollisionAction -ReservedPath $Reserved
+      $Target = Resolve-InstallerExtractionTarget -DestinationPath $DestinationPath -RelativePath $Item.Relative -CollisionAction $CollisionAction -ReservedPath $Reserved
       if (!$Target.ShouldWrite) { continue }
       $OriginalCase = ''
       if ($Target.Disposition -eq 'Overwrite' -and $Reserved.TryGetValue($Target.Path, [ref]$OriginalCase)) { $Target.Path = $OriginalCase }
@@ -352,7 +352,7 @@ function Expand-MsiManagedInstaller {
     }
     $Written = [Collections.Generic.List[string]]::new($Selected.Count)
     $StageRoot = [IO.Path]::GetPathRoot($Stage)
-    $DestRoot = [IO.Path]::GetPathRoot($Destination)
+    $DestRoot = [IO.Path]::GetPathRoot($DestinationPath)
     $SameVolume = [string]::Equals($StageRoot, $DestRoot, [StringComparison]::OrdinalIgnoreCase)
     foreach ($Item in $Selected) {
       $TargetPath = $Item.Target.Path

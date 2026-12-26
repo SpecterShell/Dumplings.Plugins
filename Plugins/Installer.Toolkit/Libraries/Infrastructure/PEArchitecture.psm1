@@ -375,4 +375,149 @@ function Get-PEFileIfValid {
   return $null
 }
 
-Export-ModuleMember -Function Resolve-PortablePEMachineArchitecture, Get-PEFileKind, Get-PortableAnyCpuSupportedArchitecture, Read-ProductVersionFromExe, Read-ProductVersionRawFromExe, Read-FileVersionFromExe, Read-FileVersionRawFromExe, Get-PEArchitectureInfo, Read-ArchitectureFromPE, Test-PEArchitecture, Get-PEFileIfValid
+function Get-InstallerPayloadPeEvidence {
+  <#
+  .SYNOPSIS
+    Collect static PE architecture and optional dependency evidence from materialized payload files.
+  .DESCRIPTION
+    Supports either one primary PE executable with adjacent related sidecars (-PrimaryPath/-RelatedFile)
+    or a set of materialized PE paths (-Path). Captures per-file failures as structured Incomplete
+    diagnostics and distinguishes unavailable dependency tooling from a successful empty result.
+    Strictly emits static evidence without executing payloads.
+  .PARAMETER PrimaryPath
+    Primary materialized PE executable path.
+  .PARAMETER RelatedFile
+    Adjacent related payload files (such as DLLs and .runtimeconfig.json/.deps.json). Only .dll
+    files are forwarded to Get-PEArchitectureInfo for narrowing; all related files are forwarded
+    to Get-PEDependencyInfo when -IncludeDependencies is specified.
+  .PARAMETER Path
+    One or more materialized PE paths to analyze independently for architecture; when
+    -IncludeDependencies is specified, the first path is analyzed with the remaining paths as related files.
+  .PARAMETER IncludeDependencies
+    Attempt static PE dependency analysis via Get-PEDependencyInfo when available in the current session.
+  .PARAMETER AllowedArchitecture
+    Concrete WinGet architectures retained in the deduplicated Architectures summary.
+  .PARAMETER Source
+    Diagnostic source label for emitted Incomplete diagnostics.
+  #>
+  [CmdletBinding(DefaultParameterSetName = 'Primary')]
+  [OutputType([pscustomobject])]
+  param (
+    [Parameter(Mandatory, ParameterSetName = 'Primary')][string]$PrimaryPath,
+    [Parameter(ParameterSetName = 'Primary')][AllowEmptyCollection()][string[]]$RelatedFile = @(),
+    [Parameter(Mandatory, ParameterSetName = 'Collection')][string[]]$Path,
+    [switch]$IncludeDependencies,
+    [string[]]$AllowedArchitecture = @('x86', 'x64', 'arm', 'arm64'),
+    [string]$Source = 'PEArchitecture'
+  )
+
+  $Diagnostics = [Collections.Generic.List[object]]::new()
+  $ArchitectureResults = [Collections.Generic.List[object]]::new()
+  $DependencyInfo = $null
+  $DependencyAnalysisAvailable = $false
+
+  if ($PSCmdlet.ParameterSetName -ceq 'Primary') {
+    $RelatedDlls = @($RelatedFile | Where-Object { -not [string]::IsNullOrWhiteSpace($_) -and [IO.Path]::GetExtension($_) -ieq '.dll' })
+    try {
+      $ArchInfo = Get-PEArchitectureInfo -Path $PrimaryPath -RelatedFile $RelatedDlls
+      if ($null -ne $ArchInfo) { $ArchitectureResults.Add($ArchInfo) }
+    } catch {
+      $Diagnostics.Add((New-InstallerDiagnostic `
+            -Id "$Source.Payload.ArchitectureUnavailable" `
+            -Source $Source `
+            -Message "Payload architecture analysis failed for '$([IO.Path]::GetFileName($PrimaryPath))': $($_.Exception.Message)" `
+            -Kind Incomplete `
+            -Areas Metadata `
+            -AffectedFields @('Architecture') `
+            -Evidence ([ordered]@{ Path = [IO.Path]::GetFileName($PrimaryPath) })))
+    }
+
+    if ($IncludeDependencies) {
+      $DepCmd = Get-Command -Name Get-PEDependencyInfo -ErrorAction Ignore | Select-Object -First 1
+      if ($null -ne $DepCmd) {
+        $DependencyAnalysisAvailable = $true
+        try {
+          $DependencyInfo = & $DepCmd -Path $PrimaryPath -RelatedFile @($RelatedFile | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        } catch {
+          $Diagnostics.Add((New-InstallerDiagnostic `
+                -Id "$Source.Payload.DependenciesUnavailable" `
+                -Source $Source `
+                -Message "Payload dependency analysis failed for '$([IO.Path]::GetFileName($PrimaryPath))': $($_.Exception.Message)" `
+                -Kind Incomplete `
+                -Areas Metadata `
+                -AffectedFields @('Dependencies') `
+                -Evidence ([ordered]@{ Path = [IO.Path]::GetFileName($PrimaryPath) })))
+        }
+      } else {
+        $Diagnostics.Add((New-InstallerDiagnostic `
+              -Id "$Source.Payload.DependenciesUnavailable" `
+              -Source $Source `
+              -Message "Payload dependency analysis is unavailable for '$([IO.Path]::GetFileName($PrimaryPath))' because Get-PEDependencyInfo is not loaded." `
+              -Kind Incomplete `
+              -Areas Metadata `
+              -AffectedFields @('Dependencies') `
+              -Evidence ([ordered]@{ Path = [IO.Path]::GetFileName($PrimaryPath) })))
+      }
+    }
+  } else {
+    $ValidPaths = @($Path | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    foreach ($CandidatePath in $ValidPaths) {
+      try {
+        $ArchInfo = Get-PEArchitectureInfo -Path $CandidatePath
+        if ($null -ne $ArchInfo) { $ArchitectureResults.Add($ArchInfo) }
+      } catch {
+        $Diagnostics.Add((New-InstallerDiagnostic `
+              -Id "$Source.Payload.ArchitectureUnavailable" `
+              -Source $Source `
+              -Message "Payload architecture analysis failed for '$([IO.Path]::GetFileName($CandidatePath))': $($_.Exception.Message)" `
+              -Kind Incomplete `
+              -Areas Metadata `
+              -AffectedFields @('Architecture') `
+              -Evidence ([ordered]@{ Path = [IO.Path]::GetFileName($CandidatePath) })))
+      }
+    }
+
+    if ($IncludeDependencies -and $ValidPaths.Count -gt 0) {
+      $DepCmd = Get-Command -Name Get-PEDependencyInfo -ErrorAction Ignore | Select-Object -First 1
+      if ($null -ne $DepCmd) {
+        $DependencyAnalysisAvailable = $true
+        try {
+          $DependencyInfo = & $DepCmd -Path $ValidPaths[0] -RelatedFile @($ValidPaths | Select-Object -Skip 1)
+        } catch {
+          $Diagnostics.Add((New-InstallerDiagnostic `
+                -Id "$Source.Payload.DependenciesUnavailable" `
+                -Source $Source `
+                -Message "Payload dependency analysis failed: $($_.Exception.Message)" `
+                -Kind Incomplete `
+                -Areas Metadata `
+                -AffectedFields @('Dependencies')))
+        }
+      } else {
+        $Diagnostics.Add((New-InstallerDiagnostic `
+              -Id "$Source.Payload.DependenciesUnavailable" `
+              -Source $Source `
+              -Message 'Payload dependency analysis is unavailable because Get-PEDependencyInfo is not loaded.' `
+              -Kind Incomplete `
+              -Areas Metadata `
+              -AffectedFields @('Dependencies')))
+      }
+    }
+  }
+
+  $Architectures = [string[]]@($ArchitectureResults | ForEach-Object { @($_.RecommendedWinGetArchitectures) } |
+      Where-Object { $_ -in $AllowedArchitecture } | Sort-Object -Unique)
+  $RecommendedArchitecture = if ($Architectures.Count -eq 1) { $Architectures[0] } else { $null }
+  $SingleArchitectureInfo = if ($ArchitectureResults.Count -eq 1) { $ArchitectureResults[0] } else { $null }
+
+  [pscustomobject][ordered]@{
+    Architectures               = $Architectures
+    RecommendedArchitecture     = $RecommendedArchitecture
+    ArchitectureInfo            = $SingleArchitectureInfo
+    ArchitectureResults         = @($ArchitectureResults.ToArray())
+    DependencyInfo              = $DependencyInfo
+    DependencyAnalysisAvailable = $DependencyAnalysisAvailable
+    Diagnostics                 = @(Merge-InstallerDiagnostics -Diagnostic @($Diagnostics.ToArray()))
+  }
+}
+
+Export-ModuleMember -Function Resolve-PortablePEMachineArchitecture, Get-PEFileKind, Get-PortableAnyCpuSupportedArchitecture, Read-ProductVersionFromExe, Read-ProductVersionRawFromExe, Read-FileVersionFromExe, Read-FileVersionRawFromExe, Get-PEArchitectureInfo, Read-ArchitectureFromPE, Test-PEArchitecture, Get-PEFileIfValid, Get-InstallerPayloadPeEvidence

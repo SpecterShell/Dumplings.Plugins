@@ -29,6 +29,7 @@
         'Libraries/Infrastructure/PE.psm1'
         'Libraries/Infrastructure/InstallerDiagnostics.psm1'
         'Libraries/Infrastructure/InstallerEvidence.psm1'
+        'Libraries/Infrastructure/InstallerFamilyRegistry.psm1'
         'Installer.InstallShield:Libraries/Installers/InstallShieldMsi.psm1'
         'Installer.ChromiumSetup:Libraries/Installers/ChromiumUpdater.psm1'
         'Libraries/Installers/MSI.psm1'
@@ -41,6 +42,7 @@
       Imports = @(
         'Libraries/Infrastructure/InstallerDiagnostics.psm1'
         'Libraries/Infrastructure/InstallerEvidence.psm1'
+        'Libraries/Infrastructure/InstallerFamilyRegistry.psm1'
         'Installer.InstallShield:Libraries/Installers/InstallShieldMsi.psm1'
         'Installer.ChromiumSetup:Libraries/Installers/ChromiumUpdater.psm1'
         'Libraries/Installers/MSIManaged.psm1'

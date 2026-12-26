@@ -1,22 +1,30 @@
 # SPDX-License-Identifier: Apache-2.0
 
-# Task scripts call these functions directly. Import the original commands so their
-# pipeline, parameter sets, help and module-qualified names survive in each worker.
+# Task scripts call these functions directly. All owning plugins are declared in
+# Plugin.psd1 Dependencies and imported globally before this initializer runs;
+# verify that each expected command and module identity is present without
+# cross-plugin path traversal.
 & {
-  $Modules = Split-Path -Parent $PSScriptRoot
-  $Commands = [ordered]@{
-    'Toolkit/Bootstrapper' = @('Resolve-BootstrapperCommand')
-    AKInstaller            = @('Read-ProductVersionFromAKInstaller')
-    Burn                   = @('Read-ProductCodeFromBurn', 'Read-UpgradeCodeFromBurn')
-    DotNetInstaller        = @('Expand-DotNetInstaller', 'Get-DotNetInstallerInfo')
-    InstallBuilder         = @('Read-ProductVersionFromInstallBuilder')
-    MSIX                   = @('Get-AppInstallerInfo', 'Get-MSIXInfo', 'Get-MSIXManifest', 'Get-MSIXSignatureHash', 'Read-ProductVersionFromMSIX')
-    SevenZipSfx            = @('Expand-SevenZipSfx')
-    Squirrel               = @('ConvertFrom-SquirrelReleases')
+  $ExpectedCommands = [ordered]@{
+    'Resolve-BootstrapperCommand'         = @('Bootstrapper')
+    'Read-ProductVersionFromAKInstaller'  = @('AKInstaller')
+    'Read-ProductCodeFromBurn'            = @('Burn')
+    'Read-UpgradeCodeFromBurn'            = @('Burn')
+    'Expand-DotNetInstaller'              = @('DotNetInstaller')
+    'Get-DotNetInstallerInfo'             = @('DotNetInstaller')
+    'Read-ProductVersionFromInstallBuilder' = @('InstallBuilder')
+    'Get-AppInstallerInfo'                = @('MSIX')
+    'Get-MSIXInfo'                        = @('MSIX')
+    'Get-MSIXManifest'                    = @('MSIX')
+    'Get-MSIXSignatureHash'               = @('MSIX')
+    'Read-ProductVersionFromMSIX'         = @('MSIX')
+    'Expand-SevenZipSfx'                  = @('SevenZipSfx')
+    'ConvertFrom-SquirrelReleases'        = @('Squirrel', 'Source.SquirrelReleases')
   }
-  foreach ($Entry in $Commands.GetEnumerator()) {
-    $Family, $Library = $Entry.Key.Split('/')
-    if (!$Library) { $Library = $Family }
-    Import-Module (Join-Path $Modules "Installer.$Family/Libraries/Installers/$Library.psm1") -Function $Entry.Value -Global -DisableNameChecking -ErrorAction Stop
+  foreach ($Entry in $ExpectedCommands.GetEnumerator()) {
+    $Resolved = Get-Command -Name $Entry.Key -CommandType Function -ErrorAction Stop | Select-Object -First 1
+    if ($Resolved.ModuleName -notin $Entry.Value) {
+      throw "Task.InstallerCommands expected '$($Entry.Key)' from module [$($Entry.Value -join ', ')], but resolved '$($Resolved.ModuleName)'."
+    }
   }
 }

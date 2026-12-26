@@ -125,8 +125,9 @@ function Get-MsiInstallShieldScriptActionInfo {
 function Resolve-MsiInstallShieldDependency {
   param([string]$Owner, [string]$LibraryPath)
 
-  $Path = Join-Path $PSScriptRoot "../../../$Owner/Libraries/$LibraryPath"
-  if (Test-Path -LiteralPath $Path -PathType Leaf) { return $Path }
+  $OwnPluginRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
+  $Resolved = Resolve-InstallerPluginModulePath -Owner $Owner -RelativePath "Libraries/$LibraryPath" -PluginRoot $OwnPluginRoot -Optional
+  if ($Resolved) { return $Resolved }
   throw "InstallShield MSI analysis requires '$Owner/Libraries/$LibraryPath', but it was not found in the installed layout."
 }
 
@@ -256,27 +257,30 @@ function Get-MsiInstallShieldEmbeddedScriptInfo {
   $Warnings = [Collections.Generic.List[object]]::new()
   $TemporaryPath = $null
   try {
+    $RequiredCommands = @('New-TempFolder', 'Expand-InstallShieldInstaller', 'ConvertFrom-Ini', 'Invoke-InstallShieldInstallScriptAnalysis', 'Resolve-UniqueInstallerFile')
+    $MissingCommands = @($RequiredCommands | Where-Object { -not (Get-Command $_ -ErrorAction SilentlyContinue) })
+    $UseIsolatedRunspace = $false
+    $ImportPath = $null
     if ($PSCmdlet.ParameterSetName -eq 'Callback') {
-      $FileSystemPath = Resolve-MsiInstallShieldDependency 'Installer.Toolkit' 'Infrastructure/FileSystem.psm1'
-      Import-Module $FileSystemPath -Scope Local -ErrorAction Stop
-      $ImportPath = @(
-        Resolve-MsiInstallShieldDependency 'Installer.Toolkit' 'Infrastructure/Runtime.psm1'
-        $FileSystemPath
-        foreach ($Name in 'Binary', 'PE', 'Archive', 'Cabinet', 'InstallerDiagnostics', 'InstallerEvidence') {
-          Resolve-MsiInstallShieldDependency 'Installer.Toolkit' "Infrastructure/$Name.psm1"
-        }
-        Resolve-MsiInstallShieldDependency 'Content.Text' 'Data/Text.psm1'
-        Resolve-MsiInstallShieldDependency 'Data.Object' 'Data/Object.psm1'
-        foreach ($Name in 'InstallShieldContainer', 'InstallShieldInstallScript') {
-          Resolve-MsiInstallShieldDependency 'Installer.InstallShield' "Installers/$Name.psm1"
-        }
-      )
-    } else {
-      foreach ($RequiredCommand in 'New-TempFolder', 'Expand-InstallShieldInstaller', 'ConvertFrom-Ini', 'Invoke-InstallShieldInstallScriptAnalysis', 'Resolve-UniqueInstallerFile') {
-        if (-not (Get-Command $RequiredCommand -ErrorAction SilentlyContinue)) {
-          throw "The required parser helper '$RequiredCommand' is unavailable."
-        }
+      if ($MissingCommands.Count -gt 0) {
+        $UseIsolatedRunspace = $true
+        $FileSystemPath = Resolve-MsiInstallShieldDependency 'Installer.Toolkit' 'Infrastructure/FileSystem.psm1'
+        Import-Module $FileSystemPath -Scope Local -ErrorAction Stop
+        $ImportPath = @(
+          Resolve-MsiInstallShieldDependency 'Installer.Toolkit' 'Infrastructure/Runtime.psm1'
+          $FileSystemPath
+          foreach ($Name in 'Binary', 'PE', 'Archive', 'Cabinet', 'InstallerDiagnostics', 'InstallerEvidence') {
+            Resolve-MsiInstallShieldDependency 'Installer.Toolkit' "Infrastructure/$Name.psm1"
+          }
+          Resolve-MsiInstallShieldDependency 'Content.Text' 'Data/Text.psm1'
+          Resolve-MsiInstallShieldDependency 'Data.Object' 'Data/Object.psm1'
+          foreach ($Name in 'InstallShieldContainer', 'InstallShieldInstallScript') {
+            Resolve-MsiInstallShieldDependency 'Installer.InstallShield' "Installers/$Name.psm1"
+          }
+        )
       }
+    } elseif ($MissingCommands.Count -gt 0) {
+      throw "The required parser helper '$($MissingCommands[0])' is unavailable."
     }
 
     $TemporaryPath = New-TempFolder
@@ -299,7 +303,7 @@ function Get-MsiInstallShieldEmbeddedScriptInfo {
       BinaryPath = $BinaryPath; ExtractedPath = $ExtractedPath
       ScriptActions = $ScriptActions; Warnings = $Warnings
     }
-    if ($PSCmdlet.ParameterSetName -eq 'Callback') {
+    if ($UseIsolatedRunspace) {
       return Invoke-MsiInstallShieldScriptInIsolation -ImportPath $ImportPath -Arguments $Arguments
     }
     return Invoke-MsiInstallShieldStaticScriptAnalysis @Arguments

@@ -26,6 +26,68 @@ function Get-NativeInstallerFamilyInitializerPath {
   Join-Path (Split-Path -Parent $PSScriptRoot) 'NativeFamily/Initialize-NativeInstallerFamily.ps1'
 }
 
+function Resolve-InstallerPluginModulePath {
+  <#
+  .SYNOPSIS
+    Resolve a sibling or Toolkit module path anchored to the caller's plugin store.
+  .PARAMETER Owner
+    Single plugin ID (for example 'Installer.MSI' or 'Installer.Toolkit').
+  .PARAMETER RelativePath
+    Owner-relative path to the module file (for example 'Libraries/Installers/MSI.psm1').
+  .PARAMETER PluginRoot
+    Root directory of the calling plugin; sibling owners resolve beneath its parent store directory
+    so relocated standalone stages never silently borrow modules from another checkout.
+  .PARAMETER Optional
+    Return $null when the validated target file is absent from the store instead of throwing.
+    Invalid plugin IDs or path traversal attempts always throw.
+  #>
+  [CmdletBinding()]
+  [OutputType([string])]
+  param (
+    [Parameter(Mandatory)][string]$Owner,
+    [Parameter(Mandatory)][string]$RelativePath,
+    [Parameter(Mandatory)][string]$PluginRoot,
+    [switch]$Optional
+  )
+
+  if ($Owner -cnotmatch '\A[A-Za-z][A-Za-z0-9.-]*\z') {
+    throw "Invalid plugin owner ID '$Owner'."
+  }
+  if ([string]::IsNullOrWhiteSpace($RelativePath) -or
+    [IO.Path]::IsPathRooted($RelativePath) -or
+    $RelativePath -match '[:\x00-\x1f]') {
+    throw "Expected a plugin-relative module path, not '$RelativePath'."
+  }
+  $Segments = $RelativePath -split '[\\/]'
+  if ($Segments -contains '..' -or $Segments -contains '.') {
+    throw "Plugin module path '$RelativePath' must not contain dot segments."
+  }
+
+  $OwnerRoot = if ($Owner -ceq 'Toolkit' -or $Owner -ceq 'Installer.Toolkit') {
+    [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
+  } else {
+    $ResolvedCallerRoot = [IO.Path]::GetFullPath($PluginRoot).TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar)
+    $StoreRoot = Split-Path -Parent $ResolvedCallerRoot
+    if ([string]::IsNullOrWhiteSpace($StoreRoot)) {
+      throw "Cannot determine plugin store root from '$PluginRoot'."
+    }
+    [IO.Path]::GetFullPath((Join-Path $StoreRoot $Owner))
+  }
+  $OwnerPrefix = $OwnerRoot.TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
+  $Candidate = [IO.Path]::GetFullPath((Join-Path $OwnerRoot $RelativePath))
+  $Comparison = if ($IsWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+  if (-not $Candidate.StartsWith($OwnerPrefix, $Comparison)) {
+    throw "Resolved module path '$RelativePath' escapes plugin owner '$Owner'."
+  }
+  if ([IO.File]::Exists($Candidate)) {
+    return $Candidate
+  }
+  if ($Optional) {
+    return $null
+  }
+  throw "Required plugin module '$Owner/$RelativePath' was not found at '$Candidate'."
+}
+
 function Read-InstallerPluginSpecification {
   param ([string]$Path)
 
@@ -1004,6 +1066,69 @@ function Invoke-InstallerNestedAnalysis {
   throw "$CommandName is not loaded in the current runspace."
 }
 
+# Runspace-local optional MSI static-table enrichers (for example Chromium Enterprise),
+# decoupling Installer.MSI from optional sibling plugins while supporting lazy activation.
+# Track live registrations in an ordered list per kind so out-of-order disposal never resurrects
+# a previously disposed handler.
+$Script:InstallerMsiEnricherRegistry = [Collections.Generic.Dictionary[string, Collections.Generic.List[object]]]::new([StringComparer]::OrdinalIgnoreCase)
+
+function Register-InstallerMsiEnricher {
+  <#
+  .SYNOPSIS
+    Register a runspace-local MSI static-table enricher and return an undo callback.
+  .PARAMETER Kind
+    Enricher slot identifier.
+  .PARAMETER Handler
+    Scriptblock accepting a hashtable of MSI static-table arguments (StaticTableInfo plus Database or ReadStream).
+  #>
+  [CmdletBinding()]
+  [OutputType([scriptblock])]
+  param (
+    [Parameter(Mandatory)][ValidateSet('ChromiumEnterprise')][string]$Kind,
+    [Parameter(Mandatory)][scriptblock]$Handler
+  )
+
+  $Stack = $null
+  if (-not $Script:InstallerMsiEnricherRegistry.TryGetValue($Kind, [ref]$Stack)) {
+    $Stack = [Collections.Generic.List[object]]::new()
+    $Script:InstallerMsiEnricherRegistry[$Kind] = $Stack
+  }
+  $Token = [pscustomobject]@{ Handler = $Handler }
+  $Stack.Add($Token)
+  $Registry = $Script:InstallerMsiEnricherRegistry
+  $TargetKind = $Kind
+  return {
+    $CurrentStack = $null
+    if ($Registry.TryGetValue($TargetKind, [ref]$CurrentStack)) {
+      $null = $CurrentStack.Remove($Token)
+      if ($CurrentStack.Count -eq 0) {
+        $null = $Registry.Remove($TargetKind)
+      }
+    }
+  }.GetNewClosure()
+}
+
+function Get-InstallerMsiEnricher {
+  <#
+  .SYNOPSIS
+    Return the currently registered runspace-local MSI static-table enricher handler, or $null.
+  #>
+  [CmdletBinding()]
+  [OutputType([scriptblock])]
+  param (
+    [Parameter(Mandatory)][ValidateSet('ChromiumEnterprise')][string]$Kind
+  )
+
+  $Stack = $null
+  if ($Script:InstallerMsiEnricherRegistry.TryGetValue($Kind, [ref]$Stack) -and $Stack.Count -gt 0) {
+    $Top = $Stack[$Stack.Count - 1]
+    if ($null -ne $Top -and $Top.Handler -is [scriptblock]) {
+      return $Top.Handler
+    }
+  }
+  return $null
+}
+
 function Invoke-InstallerFamilyCommand {
   <#
   .SYNOPSIS
@@ -1019,4 +1144,4 @@ function Invoke-InstallerFamilyCommand {
   & $Resolved @Arguments
 }
 
-Export-ModuleMember -Function Import-InstallerFamilyPlugin, New-InstallerFamilyPluginDefinition, New-InstallerFamilyRegistry, Invoke-InstallerFamilyOperation, Get-EnabledInstallerFamilyRegistry, Get-InstallerParserPluginCatalog, Enable-InstallerParserPreset, Disable-InstallerParserPreset, New-InstallerPipeline, Get-InstallerPipeline, Set-ActiveInstallerPipeline, New-InstallerPipelinePluginDefinition, Invoke-IndependentInstallerCommand, Get-IndependentInstallerImportPath, Get-InstallerToolkitLibraryRoot, Get-NativeInstallerFamilyInitializerPath, Register-InstallerNestedAnalyzer, Invoke-InstallerNestedAnalysis, Invoke-InstallerFamilyCommand
+Export-ModuleMember -Function Import-InstallerFamilyPlugin, New-InstallerFamilyPluginDefinition, New-InstallerFamilyRegistry, Invoke-InstallerFamilyOperation, Get-EnabledInstallerFamilyRegistry, Get-InstallerParserPluginCatalog, Enable-InstallerParserPreset, Disable-InstallerParserPreset, New-InstallerPipeline, Get-InstallerPipeline, Set-ActiveInstallerPipeline, New-InstallerPipelinePluginDefinition, Invoke-IndependentInstallerCommand, Get-IndependentInstallerImportPath, Get-InstallerToolkitLibraryRoot, Get-NativeInstallerFamilyInitializerPath, Resolve-InstallerPluginModulePath, Register-InstallerMsiEnricher, Get-InstallerMsiEnricher, Register-InstallerNestedAnalyzer, Invoke-InstallerNestedAnalysis, Invoke-InstallerFamilyCommand

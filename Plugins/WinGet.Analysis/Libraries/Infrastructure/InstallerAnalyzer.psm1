@@ -868,32 +868,47 @@ function Get-InstallerStructuralExeFamilyCandidate {
       [pscustomobject]@{ Family = 'Inno Setup'; Confidence = 'high'; MatchedMarkers = @('RCDATA/11111 loader offset table') }
     }
 
-    $PipelineProbedAdvancedInstaller = $false
+    $PipelineProbedFamilies = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $Pipeline = Get-ActiveAnalysisPipeline
-    if (-not $HasConfirmedOuterContainer -and $null -ne $Pipeline) {
+    $InvokePipelineStructuralPhase = {
+      param([string]$TargetPhase, [ref]$ConfirmedOuter)
+      if ($null -eq $Pipeline) { return }
       foreach ($Entry in $Pipeline.GetDescriptors($null)) {
-        if ($Entry.PSObject.Properties['StructuralProbe'] -and $Entry.StructuralProbe -is [scriptblock]) {
-          if ($Entry.PSObject.Properties['DetectorName'] -and $Entry.DetectorName -ceq 'Advanced Installer') {
-            $PipelineProbedAdvancedInstaller = $true
+        if (-not ($Entry.PSObject.Properties['StructuralProbe'] -and $Entry.StructuralProbe -is [scriptblock])) { continue }
+        $EntryPhase = if ($Entry.PSObject.Properties['ProbePhase'] -and -not [string]::IsNullOrWhiteSpace([string]$Entry.ProbePhase)) {
+          [string]$Entry.ProbePhase
+        } else { 'Early' }
+        if ($EntryPhase -cne $TargetPhase) { continue }
+        if ($Entry.PSObject.Properties['DetectorName'] -and -not [string]::IsNullOrWhiteSpace([string]$Entry.DetectorName)) {
+          $null = $PipelineProbedFamilies.Add([string]$Entry.DetectorName)
+        }
+        if ($Entry.PSObject.Properties['CandidateNames']) {
+          foreach ($CName in @($Entry.CandidateNames)) {
+            if (-not [string]::IsNullOrWhiteSpace([string]$CName)) { $null = $PipelineProbedFamilies.Add([string]$CName) }
           }
-          $ProbeHit = & $Entry.StructuralProbe $File $Resources $Layout $ParserContexts
-          foreach ($Candidate in @($ProbeHit)) {
-            if ($null -ne $Candidate -and $Candidate.Family) {
-              if ($Candidate.Family -ceq 'Advanced Installer' -and
-                $Candidate.PSObject.Properties['FormatInfo'] -and
-                $Candidate.FormatInfo -and
-                $Candidate.FormatInfo.IsAdvancedInstaller -and
-                $Candidate.FormatInfo.IsSupported) {
-                $HasConfirmedOuterContainer = $true
-              }
-              if ($Seen.Add([string]$Candidate.Family)) {
-                $Candidate
-              }
+        }
+        $ProbeHit = & $Entry.StructuralProbe $File $Resources $Layout $ParserContexts $ProbeContext
+        foreach ($Candidate in @($ProbeHit)) {
+          if ($null -ne $Candidate -and $Candidate.Family) {
+            if ($Candidate.Family -ceq 'Advanced Installer' -and
+              $Candidate.PSObject.Properties['FormatInfo'] -and
+              $Candidate.FormatInfo -and
+              $Candidate.FormatInfo.IsAdvancedInstaller -and
+              $Candidate.FormatInfo.IsSupported) {
+              $ConfirmedOuter.Value = $true
+            } elseif ($Candidate.PSObject.Properties['IsExclusiveOuterContainer'] -and $Candidate.IsExclusiveOuterContainer) {
+              $ConfirmedOuter.Value = $true
+            }
+            if ($Seen.Add([string]$Candidate.Family)) {
+              $Candidate
             }
           }
-          if ($HasConfirmedOuterContainer) { break }
         }
+        if ($ConfirmedOuter.Value) { break }
       }
+    }
+    if (-not $HasConfirmedOuterContainer -and $null -ne $Pipeline) {
+      & $InvokePipelineStructuralPhase 'Early' ([ref]$HasConfirmedOuterContainer)
     }
 
     # Zero Install and MicaSetup are managed .NET executables. Native PEs without
@@ -972,7 +987,7 @@ function Get-InstallerStructuralExeFamilyCandidate {
     $AdvancedInstallerEnabled = (Get-EnabledInstallerFamilyRegistry).ByName.ContainsKey('Advanced Installer') -and (Get-Command -Name Get-AdvancedInstallerFormatInfo -ErrorAction Ignore)
     $AdvancedInstallerMagic = [Text.Encoding]::ASCII.GetBytes('ADVINSTSFX')
     $AdvancedInstallerTailHit = $false
-    if (-not $HasConfirmedOuterContainer -and -not $PipelineProbedAdvancedInstaller -and $AdvancedInstallerEnabled -and $TailLength -gt 0) {
+    if (-not $HasConfirmedOuterContainer -and -not $PipelineProbedFamilies.Contains('Advanced Installer') -and $AdvancedInstallerEnabled -and $TailLength -gt 0) {
       $CertOffset = $ProbeContext.GetCertificateOffset()
       $TailStart = $File.Length - $TailLength
       if (@(Find-BinaryPattern -Stream $Stream -Pattern $AdvancedInstallerMagic -StartOffset $TailStart -Length $TailLength -Maximum 1 -Reverse).Count -gt 0) {
@@ -1017,9 +1032,15 @@ function Get-InstallerStructuralExeFamilyCandidate {
         [pscustomobject]@{ Family = 'AKInstaller'; Confidence = 'high'; MatchedMarkers = @('AKInstaller classic/legacy/modern footer and catalog or AKInstallerMSI nested database identity') }
       }
 
+      # Pipeline overlay-phase structural probes (such as the Kachina pilot) run
+      # at Kachina's precedence point after AKInstaller and before raw marker scans.
+      if (-not $HasConfirmedOuterContainer -and $null -ne $Pipeline) {
+        & $InvokePipelineStructuralPhase 'Overlay' ([ref]$HasConfirmedOuterContainer)
+      }
+
       # Kachina is a native Tauri executable with a validated JSON-bearing TLV
-      # stream. Route it before generic heuristics.
-      if (-not $HasConfirmedOuterContainer -and (Get-Command -Name Test-KachinaInstaller -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-KachinaInstaller' -Arguments @{ Path = $File.FullName; Stream = $Stream; Layout = $Layout }) -and $Seen.Add('Kachina')) {
+      # stream. Route it before generic heuristics when no active pipeline handled it.
+      if (-not $HasConfirmedOuterContainer -and -not $PipelineProbedFamilies.Contains('Kachina') -and (Get-Command -Name Test-KachinaInstaller -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-KachinaInstaller' -Arguments @{ Path = $File.FullName; Stream = $Stream; Layout = $Layout }) -and $Seen.Add('Kachina')) {
         $HasConfirmedOuterContainer = $true
         [pscustomobject]@{ Family = 'Kachina'; Confidence = 'high'; MatchedMarkers = @('PE overlay Kachina TLV stream + compiled configuration') }
       }
