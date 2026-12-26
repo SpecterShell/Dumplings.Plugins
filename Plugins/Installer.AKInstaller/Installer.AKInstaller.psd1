@@ -41,6 +41,7 @@
         'Installer.Toolkit:Libraries/Infrastructure/Cabinet.psm1'
         'Installer.Toolkit:Libraries/NativeFamily/Initialize-NativeMsiCabinet.psm1'
         'Installer.MSI:Libraries/Installers/MSI.psm1'
+        'Installer.MSI:Libraries/Installers/MSIPartial.psm1'
       )
     }
   }

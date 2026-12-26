@@ -856,6 +856,14 @@ function Get-Install4jLauncherProbe {
   }
   $Candidates = [Collections.Generic.List[psobject]]::new()
   try {
+    # All three launcher routes require the same 4-byte launcher magic at the PE overlay start.
+    # Checking it once avoids parsing the PE layout and throwing three speculative exceptions
+    # for every non-install4j executable.
+    $OverlayOffset = try { Get-PEOverlayOffset -Stream $Stream } catch { 0L }
+    if ($OverlayOffset -le 0 -or $OverlayOffset + 12 -gt $Stream.Length) { return }
+    $OverlayMagic = Read-BinaryBytes -Stream $Stream -Offset $OverlayOffset -Count 4
+    if (-not (Test-BinarySequence -Left $OverlayMagic -Right $Script:Install4jLauncherMagic)) { return }
+
     foreach ($Probe in @(
         [pscustomobject]@{ Route = 'ModernOverlayV1'; LengthSize = 0 },
         [pscustomobject]@{ Route = 'LegacyParameterBlock32'; LengthSize = 4 },
@@ -1543,15 +1551,20 @@ function Get-Install4jAnalysisContext {
     Parse one install4j source once and retain all route, table, and configuration evidence.
   .PARAMETER Path
     Path to a native Windows setup executable or extracted i4jparams.conf.
+  .PARAMETER StructuralOnly
+    Require a validated structural launcher or embedded-file table and skip low-confidence text fallback.
   #>
   [OutputType([pscustomobject])]
-  param ([Parameter(Mandatory)][string]$Path)
+  param (
+    [Parameter(Mandatory)][string]$Path,
+    [switch]$StructuralOnly
+  )
 
   $ResolvedPath = Resolve-InstallerFileSystemPath -Path $Path -PathType Leaf
   $File = Get-Item -LiteralPath $ResolvedPath -Force
   $Warnings = [Collections.Generic.List[object]]::new()
   $Evidence = [Collections.Generic.List[string]]::new()
-  $VersionInfo = Get-Install4jVersionInfo -File $File
+  $VersionInfo = if ($StructuralOnly) { $null } else { Get-Install4jVersionInfo -File $File }
   $Launcher = $null
   $Descriptor = $null
   $Config = $null
@@ -1564,7 +1577,7 @@ function Get-Install4jAnalysisContext {
   try {
     # A standalone configuration file is accepted through XML structure, not its filename.
     # An MZ prefix cannot start that XML; do not decode a small executable as text.
-    if ($Stream.Length -le $Script:Install4jMaximumConfigBytes -and
+    if (-not $StructuralOnly -and $Stream.Length -le $Script:Install4jMaximumConfigBytes -and
       ($Stream.Length -lt 2 -or (Read-BinaryInteger -Stream $Stream -Offset 0 -Size 2) -ne 0x5A4D)) {
       $Bytes = Read-BinaryBytes -Stream $Stream -Offset 0 -Count ([int]$Stream.Length)
       $CandidateText = [Text.Encoding]::UTF8.GetString($Bytes).TrimStart([char]0xFEFF, [char]0x0000, [char]0x0020, [char]0x0009, [char]0x000D, [char]0x000A)
@@ -1659,6 +1672,9 @@ function Get-Install4jAnalysisContext {
       }
 
       if (-not $Launcher -and $EmbeddedFileTables.Count -eq 0) {
+        if ($StructuralOnly) {
+          throw 'The file does not contain structurally valid install4j media'
+        }
         $ScanText = Get-Install4jScanText -File $File -Stream $Stream
         if ($ScanText.IndexOf('install4j', [StringComparison]::OrdinalIgnoreCase) -lt 0 -or
           ($ScanText.IndexOf('i4jparams.conf', [StringComparison]::OrdinalIgnoreCase) -lt 0 -and
@@ -1732,12 +1748,13 @@ function Get-Install4jFormatInfo {
   #>
   [OutputType([pscustomobject])]
   param (
-    [Parameter(Position = 0, ValueFromPipeline, Mandatory)][string]$Path
+    [Parameter(Position = 0, ValueFromPipeline, Mandatory)][string]$Path,
+    [Parameter(DontShow)][switch]$StructuralOnly
   )
 
   process {
     try {
-      $Context = Get-Install4jAnalysisContext -Path $Path
+      $Context = Get-Install4jAnalysisContext -Path $Path -StructuralOnly:$StructuralOnly
     } catch {
       return [pscustomobject][ordered]@{
         IsInstall4j       = $false

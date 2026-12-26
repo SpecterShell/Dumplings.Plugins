@@ -422,12 +422,51 @@ function Get-ActualInstallerZipCatalog {
     Enumerate independently bounded ZIP ranges and their central-directory entries.
   .PARAMETER Path
     Resolved installer path.
+  .PARAMETER RequireConfiguration
+    Throw the standard missing-configuration error without opening ZIP decoders when
+    at least one valid ZIP range exists and none of their central directories mention
+    setup.ini / aisetup.ini.
   #>
   [OutputType([pscustomobject[]])]
-  param ([Parameter(Mandatory)][string]$Path)
+  param (
+    [Parameter(Mandatory)][string]$Path,
+    [switch]$RequireConfiguration
+  )
+
+  $Ranges = @(Get-EmbeddedZipArchiveRange -Path $Path -MaximumArchives 64)
+  if ($Ranges.Count -eq 0) { return @() }
+
+  # Every ZIP-based Actual Installer route requires at least one container whose
+  # uncompressed central directory names setup.ini or aisetup.ini (both contain
+  # "setup.ini"). Pre-screen central directories before instantiating archive
+  # decoders on unrelated embedded ZIPs/JARs, while retaining all ranges intact
+  # once any candidate matches or exceeds the pre-screen cap.
+  $HasSetupIniCandidate = $false
+  $CdStream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+  try {
+    foreach ($Range in $Ranges) {
+      [long]$CdSize = [long]$Range.CentralDirectorySize
+      [long]$CdOffset = [long]$Range.Offset + [long]$Range.CentralDirectoryOffset
+      if ($CdSize -le 0 -or $CdSize -gt 16MB -or $CdOffset -lt 0 -or $CdOffset + $CdSize -gt $CdStream.Length) {
+        $HasSetupIniCandidate = $true
+        break
+      }
+      $CdBytes = Read-BinaryBytes -Stream $CdStream -Offset $CdOffset -Count ([int]$CdSize)
+      if ([Text.Encoding]::Latin1.GetString($CdBytes).IndexOf('setup.ini', [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        $HasSetupIniCandidate = $true
+        break
+      }
+    }
+  } finally {
+    $CdStream.Dispose()
+  }
+  if (-not $HasSetupIniCandidate) {
+    if ($RequireConfiguration) { throw 'Expected one Actual Installer setup configuration, found 0.' }
+    return @()
+  }
 
   $Containers = [Collections.Generic.List[object]]::new()
-  foreach ($Range in @(Get-EmbeddedZipArchiveRange -Path $Path -MaximumArchives 64)) {
+  foreach ($Range in $Ranges) {
     $Context = $null
     try {
       $Context = Open-InstallerArchiveRange -Path $Path -Range $Range
@@ -1849,16 +1888,42 @@ function Get-ActualInstallerLayout {
   param ([Parameter(Mandatory)][string]$Path)
 
   $File = Get-Item -LiteralPath (Resolve-InstallerFileSystemPath -Path $Path -PathType Leaf) -Force
-  $PELayout = Get-PELayout -Path $File.FullName
-  if (-not $PELayout) { throw 'The file is not a valid PE image.' }
-  $OverlayOffset = Get-PEOverlayOffset -Path $File.FullName
-  $Containers = @(Read-ActualInstallerCabinetCatalog -Path $File.FullName -OverlayOffset $OverlayOffset)
+  $MscfSignature = [byte[]](0x4D, 0x53, 0x43, 0x46)
+  $EocdSignature = [byte[]](0x50, 0x4B, 0x05, 0x06)
+  $HasOverlayMscf = $false
+  $HasAnyEocd = $false
+  $Stream = [IO.File]::Open($File.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+  try {
+    $PELayout = Get-PELayout -Stream $Stream
+    if (-not $PELayout) { throw 'The file is not a valid PE image.' }
+    $OverlayOffset = Get-PEOverlayOffset -Stream $Stream
+    # Preserve full-file EOCD coverage while combining overlay MSCF + EOCD into
+    # one SIMD pass so unrelated PEs avoid scanning large overlays twice.
+    if ($OverlayOffset -gt 0) {
+      $PrefixLength = [Math]::Min([long]$OverlayOffset + 3L, $Stream.Length)
+      $HasAnyEocd = @(Find-BinaryPattern -Stream $Stream -StartOffset 0 -Length $PrefixLength -Pattern $EocdSignature -Maximum 1).Count -gt 0
+    }
+    if ($OverlayOffset -lt $Stream.Length) {
+      $OverlayHits = Find-FirstBinaryPattern -Stream $Stream -StartOffset $OverlayOffset -Pattern ([byte[][]]@($MscfSignature, $EocdSignature))
+      $HasOverlayMscf = $OverlayHits[0] -ge 0
+      if ($OverlayHits[1] -ge 0) { $HasAnyEocd = $true }
+    }
+  } finally {
+    $Stream.Dispose()
+  }
+  if (-not $HasOverlayMscf -and -not $HasAnyEocd) {
+    throw 'The PE does not contain a supported Actual Installer container sequence.'
+  }
+
+  $Containers = if ($HasOverlayMscf) { @(Read-ActualInstallerCabinetCatalog -Path $File.FullName -OverlayOffset $OverlayOffset) } else { @() }
   $CabinetHasConfiguration = @($Containers.Entries | Where-Object { $_.FullName -iin @('setup.ini', 'aisetup.ini') }).Count -gt 0
 
   # A modern payload ZIP can itself store a CAB file. Such nested bytes are a
   # valid cabinet signature but not an outer Cabinet3/4/5 route. Prefer the ZIP
   # route unless a discovered top-level cabinet names the setup configuration.
-  if ($Containers.Count -eq 0 -or -not $CabinetHasConfiguration) { $Containers = @(Get-ActualInstallerZipCatalog -Path $File.FullName) }
+  if ($Containers.Count -eq 0 -or -not $CabinetHasConfiguration) {
+    $Containers = if ($HasAnyEocd) { @(Get-ActualInstallerZipCatalog -Path $File.FullName -RequireConfiguration) } else { @() }
+  }
   if ($Containers.Count -eq 0) { throw 'The PE does not contain a supported Actual Installer container sequence.' }
   $Containers = @($Containers | Sort-Object Offset)
 

@@ -1494,20 +1494,6 @@ function Get-PaquetBuilderArchiveData {
       }
       $VersionResourceError = $_.Exception.Message
     }
-    $ExecutionLevel = Get-PaquetBuilderRequestedExecutionLevel -Stream $Stream -Resources $Resources
-    try {
-      $ScriptEvidence = Get-PaquetBuilderPeScriptEvidence -Stream $Stream -Layout $Layout
-      $ScriptScanError = $null
-      if ($ScriptEvidence.Assignments.Count -eq 0 -and @($Layout.Sections.Name) -icontains 'UPX0') {
-        $PackedScriptEvidence = Get-PaquetBuilderUpxPeScriptEvidence -Stream $Stream -Layout $Layout
-        if ($PackedScriptEvidence) { $ScriptEvidence = $PackedScriptEvidence }
-      }
-    } catch {
-      # Script scanning is additive metadata analysis. A historical import-table
-      # shape must not invalidate an otherwise proven Paquet Builder container.
-      $ScriptEvidence = [pscustomobject]@{ MappedBytes = $null; SetVarImportFound = $false; Assignments = @(); UninstallProductCodes = @(); PackedPeInfo = $null }
-      $ScriptScanError = $_.Exception.Message
-    }
 
     $ResourceNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($Resource in $Resources) { if ($Resource.TypeId -eq 10 -and -not [string]::IsNullOrWhiteSpace($Resource.Name)) { $null = $ResourceNames.Add($Resource.Name) } }
@@ -1537,23 +1523,26 @@ function Get-PaquetBuilderArchiveData {
   # Archive ranges are independently validated so an incidental 7z signature is not accepted.
   $Candidates = [Collections.Generic.List[object]]::new()
   if ($OverlayOffset -gt 0 -and $OverlayOffset -lt $File.Length) {
-    foreach ($Range in @(Get-EmbeddedSevenZipArchiveRange -Path $SourcePath -StartOffset $OverlayOffset -MaximumArchives 16 -MaximumArchiveBytes $Script:PaquetBuilderMaximumArchiveBytes)) {
-      $Context = $null
-      try {
-        $Context = Open-InstallerArchiveRange -Path $SourcePath -Range $Range
-        $Entries = @(Get-InstallerArchiveEntry -Archive $Context.Archive)
-        if ($Entries.Count -eq 0) { continue }
-        $RuntimeMarkers = @($Entries | Where-Object { $_.FullName -ieq 'pbfprop.dat' -or $_.FullName -match '(?i)^PBCore(?:64|A64)?\.dll$' })
-        $Kind = $RuntimeMarkers.Count -gt 0 ? 'Runtime' : 'Payload'
-        $RuntimeCatalog = $null
-        $NestedMsi = $null
-        if ($IncludeMetadata -and $Kind -eq 'Runtime') { $RuntimeCatalog = Read-PaquetBuilderRuntimeCatalog -Entries $Entries -Archive $Context.Archive }
-        if ($IncludeMetadata -and $Kind -eq 'Payload') { $NestedMsi = Get-PaquetBuilderNestedMsiInfo -Entries $Entries }
-        $Candidates.Add([pscustomobject]@{ SourcePath = $SourcePath; Range = $Range; Entries = $Entries; Kind = $Kind; RuntimeCatalog = $RuntimeCatalog; NestedMsi = $NestedMsi })
-      } catch {
-        continue
-      } finally {
-        if ($Context) { Close-InstallerArchiveRange -Context $Context }
+    $SevenZipRanges = @(Get-EmbeddedSevenZipArchiveRange -Path $SourcePath -StartOffset $OverlayOffset -MaximumArchives 16 -MaximumArchiveBytes $Script:PaquetBuilderMaximumArchiveBytes)
+    if ($HasPaquetIdentity -or $SevenZipRanges.Count -ge 2) {
+      foreach ($Range in $SevenZipRanges) {
+        $Context = $null
+        try {
+          $Context = Open-InstallerArchiveRange -Path $SourcePath -Range $Range
+          $Entries = @(Get-InstallerArchiveEntry -Archive $Context.Archive)
+          if ($Entries.Count -eq 0) { continue }
+          $RuntimeMarkers = @($Entries | Where-Object { $_.FullName -ieq 'pbfprop.dat' -or $_.FullName -match '(?i)^PBCore(?:64|A64)?\.dll$' })
+          $Kind = $RuntimeMarkers.Count -gt 0 ? 'Runtime' : 'Payload'
+          $RuntimeCatalog = $null
+          $NestedMsi = $null
+          if ($IncludeMetadata -and $Kind -eq 'Runtime') { $RuntimeCatalog = Read-PaquetBuilderRuntimeCatalog -Entries $Entries -Archive $Context.Archive }
+          if ($IncludeMetadata -and $Kind -eq 'Payload') { $NestedMsi = Get-PaquetBuilderNestedMsiInfo -Entries $Entries }
+          $Candidates.Add([pscustomobject]@{ SourcePath = $SourcePath; Range = $Range; Entries = $Entries; Kind = $Kind; RuntimeCatalog = $RuntimeCatalog; NestedMsi = $NestedMsi })
+        } catch {
+          continue
+        } finally {
+          if ($Context) { Close-InstallerArchiveRange -Context $Context }
+        }
       }
     }
   }
@@ -1636,6 +1625,30 @@ function Get-PaquetBuilderArchiveData {
   if (-not $ProfileId) { throw 'The PE does not contain a supported Paquet Builder structural layout.' }
   if ($ProfileId -eq 'ClassicResourcePackage' -and $ClassicPackage) { $Payload = $ClassicPackage }
   if ($ProfileId -eq 'CabinetPackageRuntime') { $Payload = $CabinetPackage }
+
+  $ExecutionLevel = $null
+  $ScriptEvidence = [pscustomobject]@{ MappedBytes = $null; SetVarImportFound = $false; Assignments = @(); UninstallProductCodes = @(); PackedPeInfo = $null }
+  $ScriptScanError = $null
+  $MatchStream = [IO.File]::Open($SourcePath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+  try {
+    $ExecutionLevel = Get-PaquetBuilderRequestedExecutionLevel -Stream $MatchStream -Resources $Resources
+    if ($IncludeMetadata) {
+      try {
+        $ScriptEvidence = Get-PaquetBuilderPeScriptEvidence -Stream $MatchStream -Layout $Layout
+        if ($ScriptEvidence.Assignments.Count -eq 0 -and @($Layout.Sections.Name) -icontains 'UPX0') {
+          $PackedScriptEvidence = Get-PaquetBuilderUpxPeScriptEvidence -Stream $MatchStream -Layout $Layout
+          if ($PackedScriptEvidence) { $ScriptEvidence = $PackedScriptEvidence }
+        }
+      } catch {
+        # Script scanning is additive metadata analysis. A historical import-table
+        # shape must not invalidate an otherwise proven Paquet Builder container.
+        $ScriptEvidence = [pscustomobject]@{ MappedBytes = $null; SetVarImportFound = $false; Assignments = @(); UninstallProductCodes = @(); PackedPeInfo = $null }
+        $ScriptScanError = $_.Exception.Message
+      }
+    }
+  } finally {
+    $MatchStream.Dispose()
+  }
 
   $AllArchives = [Collections.Generic.List[object]]::new()
   foreach ($Archive in $Candidates) { $AllArchives.Add($Archive) }

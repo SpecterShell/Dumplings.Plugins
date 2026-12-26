@@ -14,7 +14,7 @@ function Test-Install4jPluginStructure {
   param ([Parameter(Mandatory)][string]$Path)
 
   if (-not (Get-PELayout -Path $Path)) { return $false }
-  $Format = Get-Install4jFormatInfo -Path $Path
+  $Format = Get-Install4jFormatInfo -Path $Path -StructuralOnly
   return [bool]($Format.IsInstall4j -and $Format.MediaType -eq 'WindowsSetupExecutable')
 }
 

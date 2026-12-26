@@ -498,15 +498,23 @@ function Get-InstallForgeLegacyConfiguration {
   $File = Get-Item -LiteralPath $Path -Force
   $Stream = [IO.File]::Open($File.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
   try {
-    foreach ($Offset in @(Find-BinaryPattern -Path $File.FullName -Pattern ([Text.Encoding]::ASCII.GetBytes('MSCF')) -StartOffset $OverlayOffset -Maximum 16)) {
+    $SearchLength = [Math]::Min([long](1MB + 4), $Stream.Length - $OverlayOffset)
+    if ($SearchLength -lt 4) { return $null }
+    foreach ($Offset in @(Find-BinaryPattern -Stream $Stream -Pattern ([Text.Encoding]::ASCII.GetBytes('MSCF')) -StartOffset $OverlayOffset -Length $SearchLength -Maximum 16)) {
       if ($Offset -gt $OverlayOffset + 1MB -or $Offset + 12 -gt $Stream.Length) { continue }
       $CabinetLength = [long](Read-BinaryInteger -Stream $Stream -Offset ($Offset + 8) -Size 4 -Endian LittleEndian)
       if ($CabinetLength -lt 36 -or $CabinetLength -gt $Script:InstallForgeMaximumConfigurationBytes -or $CabinetLength -gt $Stream.Length - $Offset) { continue }
+      $Partial = Get-CabinetPartialInfo -Stream $Stream -Offset $Offset -Length $CabinetLength -MaximumEntries $Script:InstallForgeMaximumEntries
+      if ($Partial.Status -ceq 'Complete' -and -not ($Partial.Metadata.Entries | Where-Object FullName -IEQ 'SC.dat')) { continue }
       $TemporaryPath = Join-Path ([IO.Path]::GetTempPath()) ("Dumplings-InstallForge-$([guid]::NewGuid().ToString('N')).cab")
       $Destination = [IO.File]::Open($TemporaryPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
       try { Copy-BinaryStreamRange -Source $Stream -Destination $Destination -Offset $Offset -Length $CabinetLength } finally { $Destination.Dispose() }
       try {
-        try { $CabinetEntries = @(Get-CabinetEntry -Path $TemporaryPath -MaximumEntries $Script:InstallForgeMaximumEntries) } catch { continue }
+        $CabinetEntries = if ($Partial.Status -ceq 'Complete') {
+          @($Partial.Metadata.Entries)
+        } else {
+          try { @(Get-CabinetEntry -Path $TemporaryPath -MaximumEntries $Script:InstallForgeMaximumEntries) } catch { continue }
+        }
         if (-not ($CabinetEntries | Where-Object FullName -IEQ 'SC.dat')) { continue }
         $Content = [ordered]@{}
         $Entries = [Collections.Generic.List[object]]::new()

@@ -911,26 +911,73 @@ function Get-AKInstallerDirectMsiContext {
   [OutputType([pscustomobject])]
   param ([Parameter(Mandatory)][string]$Path)
 
-  $Layout = Get-PELayout -Path $Path -ErrorAction SilentlyContinue
-  if (-not $Layout) { return $null }
-  # The direct-MSI host can place the CFB before the final PE section extent,
-  # so search the complete file and let the MSI parser provide the strong
-  # AKInstallerMSI CreatingApp check.
-  $Offsets = @(Find-BinaryPattern -Path $Path -Pattern $Script:AKInstallerCfbMarker -Maximum 8)
-  foreach ($Offset in $Offsets) {
-    $LogicalEnd = (Get-Item -LiteralPath $Path).Length
+  $File = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+  if (-not $File) { return $null }
+  $Stream = [IO.File]::Open($File.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+  try {
+    $Layout = Get-PELayout -Stream $Stream -ErrorAction SilentlyContinue
+    if (-not $Layout) { return $null }
+    # The direct-MSI host can place the CFB before the final PE section extent,
+    # so search the complete file and let the MSI parser provide the strong
+    # AKInstallerMSI CreatingApp check.
+    $Offsets = @(Find-BinaryPattern -Stream $Stream -Pattern $Script:AKInstallerCfbMarker -Maximum 8)
+    $CanPartialCheck = $null -ne (Get-Command -Name Get-MsiPartialInfo -ErrorAction Ignore)
     $Certificate = $Layout.DataDirectories['Certificate']
-    if ($Certificate -and $Certificate.Offset -gt $Offset) { $LogicalEnd = [long]$Certificate.Offset }
-    if ($LogicalEnd -le $Offset) { continue }
-    $TemporaryDirectory = New-TempFolder
-    try {
-      $MsiPath = Join-Path $TemporaryDirectory 'embedded.msi'
-      $null = Export-InstallerArchiveRange -Path $Path -Offset $Offset -Length ($LogicalEnd - $Offset) -DestinationPath $MsiPath -CollisionAction Overwrite
-      $Info = Get-MsiInstallerInfo -Path $MsiPath
-      if ([string]$Info.SummaryCreatingApplication -notmatch '(?i)\bAKInstallerMSI\b') { continue }
-      return [pscustomobject][ordered]@{ Route = 'AKInstallerMSI/EmbeddedMsi'; File = Get-Item -LiteralPath $Path; ArchiveOffset = [long]$Offset; ArchiveLength = [long]($LogicalEnd - $Offset); MsiInfo = $Info }
-    } catch { $null = $_.Exception.Message }
-    finally { Remove-Item -LiteralPath $TemporaryDirectory -Recurse -Force -ErrorAction SilentlyContinue }
+    foreach ($Offset in $Offsets) {
+      $LogicalEnd = [long]$File.Length
+      if ($Certificate -and $Certificate.Offset -gt $Offset) { $LogicalEnd = [long]$Certificate.Offset }
+      if ($LogicalEnd -le $Offset) { continue }
+      $MemberLength = $LogicalEnd - $Offset
+      if ($CanPartialCheck) {
+        try {
+          $Partial = Get-MsiPartialInfo -Stream $Stream -Offset $Offset -Length $MemberLength -IncludeSummaryInformation
+          if ($Partial -and $Partial.Status -ceq 'Complete' -and $Partial.SummaryInformation -and
+            -not $Partial.SummaryInformation.CreatingApplicationDecodingLossy -and
+            [string]$Partial.SummaryInformation.CreatingApplication -notmatch '(?i)\bAKInstallerMSI\b') {
+            continue
+          }
+          if ($Partial -and $Partial.Status -ceq 'Incomplete' -and $Partial.Reason -cin 'Malformed', 'NotMsi') {
+            # Non-MSI or malformed CFB hits (e.g. accidental headers or trailing non-CFB data
+            # inside unrelated installers) should not copy tens of megabytes to disk when the
+            # uncompressed AKInstallerMSI creating-application token is absent from the range.
+            $HasMarkerToken = $false
+            $ChunkSize = 262144
+            $Overlap = 15
+            $Buffer = [byte[]]::new($ChunkSize + $Overlap)
+            [long]$Cursor = $Offset
+            $Carry = 0
+            while ($Cursor -lt $LogicalEnd) {
+              $ToRead = [int][Math]::Min([long]$ChunkSize, $LogicalEnd - $Cursor)
+              $Stream.Position = $Cursor
+              $Read = $Stream.Read($Buffer, $Carry, $ToRead)
+              if ($Read -le 0) { break }
+              $Total = $Carry + $Read
+              if ([Text.Encoding]::Latin1.GetString($Buffer, 0, $Total).IndexOf('AKInstallerMSI', [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                $HasMarkerToken = $true
+                break
+              }
+              $Carry = [Math]::Min($Overlap, $Total)
+              if ($Carry -gt 0) { [Array]::Copy($Buffer, $Total - $Carry, $Buffer, 0, $Carry) }
+              $Cursor += $Read
+            }
+            if (-not $HasMarkerToken) { continue }
+          }
+        } catch {
+          $null = $_.Exception.Message
+        }
+      }
+      $TemporaryDirectory = New-TempFolder
+      try {
+        $MsiPath = Join-Path $TemporaryDirectory 'embedded.msi'
+        $null = Export-InstallerArchiveRange -Path $File.FullName -Offset $Offset -Length $MemberLength -DestinationPath $MsiPath -CollisionAction Overwrite
+        $Info = Get-MsiInstallerInfo -Path $MsiPath
+        if ([string]$Info.SummaryCreatingApplication -notmatch '(?i)\bAKInstallerMSI\b') { continue }
+        return [pscustomobject][ordered]@{ Route = 'AKInstallerMSI/EmbeddedMsi'; File = $File; ArchiveOffset = [long]$Offset; ArchiveLength = [long]$MemberLength; MsiInfo = $Info }
+      } catch { $null = $_.Exception.Message }
+      finally { Remove-Item -LiteralPath $TemporaryDirectory -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+  } finally {
+    $Stream.Dispose()
   }
   return $null
 }
