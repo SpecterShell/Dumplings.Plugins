@@ -352,20 +352,17 @@ namespace Dumplings.ZeroInstall
 
         private static byte[] HashBytes(byte[] bytes, string algorithm)
         {
-            using (var stream = new MemoryStream(bytes, false)) return HashStream(stream, algorithm);
+            return algorithm == "sha1" || algorithm == "sha1new" ? SHA1.HashData(bytes) : SHA256.HashData(bytes);
         }
 
         private static byte[] HashStream(Stream stream, string algorithm)
         {
-            using (HashAlgorithm hash = algorithm == "sha1" || algorithm == "sha1new" ? (HashAlgorithm)SHA1.Create() : SHA256.Create())
-                return hash.ComputeHash(stream);
+            return algorithm == "sha1" || algorithm == "sha1new" ? SHA1.HashData(stream) : SHA256.HashData(stream);
         }
 
         private static string ToHex(byte[] bytes)
         {
-            var result = new StringBuilder(bytes.Length * 2);
-            foreach (byte value in bytes) result.Append(value.ToString("x2", CultureInfo.InvariantCulture));
-            return result.ToString();
+            return Convert.ToHexStringLower(bytes);
         }
 
         private static string ToBase32(byte[] bytes)

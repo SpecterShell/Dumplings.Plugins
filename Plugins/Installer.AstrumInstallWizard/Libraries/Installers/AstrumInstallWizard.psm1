@@ -1580,8 +1580,8 @@ function Open-AstrumSpannedContainer {
     Copy-BinaryStreamRange -Source $Stream -Destination $Output -Offset $FooterOffset -Length ($LogicalEnd - $FooterOffset)
 
     # The catalog uses virtual offsets already. Only the footer self pointer and trailer pointer were physical to the main EXE.
-    $BigEndianFooter = [BitConverter]::GetBytes([uint32]$VirtualFooterOffset)
-    if ([BitConverter]::IsLittleEndian) { [Array]::Reverse($BigEndianFooter) }
+    $BigEndianFooter = [byte[]]::new(4)
+    [Buffers.Binary.BinaryPrimitives]::WriteUInt32BigEndian($BigEndianFooter, [uint32]$VirtualFooterOffset)
     $Output.Position = $VirtualFooterOffset + [int]$FooterOffsets.SelfPointer
     $Output.Write($BigEndianFooter, 0, 4)
     $Output.Position = $Trailer.PointerOffset + $RequiredContinuation

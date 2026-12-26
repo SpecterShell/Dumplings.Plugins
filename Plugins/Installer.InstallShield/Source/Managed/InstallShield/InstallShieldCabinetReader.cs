@@ -1514,9 +1514,7 @@ namespace Dumplings.InstallShield
         private static bool FixedTimeEquals(byte[] left, byte[] right)
         {
             if (left == null || right == null || left.Length != right.Length) return false;
-            var difference = 0;
-            for (var index = 0; index < left.Length; index++) difference |= left[index] ^ right[index];
-            return difference == 0;
+            return CryptographicOperations.FixedTimeEquals(left, right);
         }
 
         private static long CheckedRange(long bufferLength, long offset, long length, string name)

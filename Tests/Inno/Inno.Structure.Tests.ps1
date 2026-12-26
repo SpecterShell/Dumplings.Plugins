@@ -10,6 +10,7 @@ Describe 'Inno structures and version handling' -Tag Unit {
     $null = New-Item -ItemType Directory -Path $coldLib -Force
     $path = Join-Path $coldLib 'ColdCatalog.psm1'
     Copy-Item -LiteralPath (Join-Path $source 'InnoFormat.psm1') -Destination $path
+    Copy-Item -Path (Join-Path $source 'InnoFormat.*.ps1') -Destination $coldLib -ErrorAction SilentlyContinue
     Copy-Item -LiteralPath (Join-Path $source 'InnoFormatCatalog.psd1') -Destination $coldLib
     Copy-Item -LiteralPath (Join-Path $Script:DumplingsInstallerPlugins 'Installer.Inno/Defaults.psd1') -Destination $coldRoot
     $module = Import-Module -Name $path -PassThru -Scope Local -Prefix ColdCatalog

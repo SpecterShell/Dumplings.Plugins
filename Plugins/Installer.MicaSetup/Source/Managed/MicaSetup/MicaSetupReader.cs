@@ -1524,6 +1524,6 @@ namespace Dumplings.MicaSetup
         private static uint ReadUInt32(Stream stream) { Span<byte> bytes = stackalloc byte[4]; ReadExactly(stream, bytes); return BinaryPrimitives.ReadUInt32LittleEndian(bytes); }
         private static long ReadInt64(Stream stream) { return unchecked((long)ReadUInt64(stream)); }
         private static ulong ReadUInt64(Stream stream) { Span<byte> bytes = stackalloc byte[8]; ReadExactly(stream, bytes); return BinaryPrimitives.ReadUInt64LittleEndian(bytes); }
-        private static void ReadExactly(Stream stream, Span<byte> buffer) { int offset = 0; while (offset < buffer.Length) { int read = stream.Read(buffer.Slice(offset)); if (read <= 0) { throw new EndOfStreamException(); } offset += read; } }
+        private static void ReadExactly(Stream stream, Span<byte> buffer) { stream.ReadExactly(buffer); }
     }
 }

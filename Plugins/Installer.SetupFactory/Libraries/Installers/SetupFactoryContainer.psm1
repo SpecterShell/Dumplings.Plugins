@@ -9,6 +9,8 @@ if ($DumplingsDefaultParameterValues) { $PSDefaultParameterValues = $DumplingsDe
 
 Set-StrictMode -Version 3.0
 
+$Script:SetupFactory4Prefix = [byte[]](0xE0, 0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE6)
+
 $Script:SetupFactory7Signature = [byte[]](0xE0, 0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7)
 
 $Script:SetupFactory8PlusSignature = [byte[]](0xE0, 0xE0, 0xE1, 0xE1, 0xE2, 0xE2, 0xE3, 0xE3, 0xE4, 0xE4, 0xE5, 0xE5, 0xE6, 0xE6, 0xE7, 0xE7)
@@ -650,7 +652,6 @@ function Get-SetupFactoryOverlayInfo {
     $OverlayOffset = Get-PEOverlayOffset -Stream $Stream
     $Stream.Position = $OverlayOffset
     $Probe = Read-SetupFactoryExactByte -Stream $Stream -Count ([Math]::Min(32, [int]($Stream.Length - $OverlayOffset)))
-    $ProbeHex = [BitConverter]::ToString($Probe)
 
     # Product projects can replace the launcher's version resource. Accept it as
     # builder evidence only while the PE still identifies the Indigo Rose runtime.
@@ -673,10 +674,10 @@ function Get-SetupFactoryOverlayInfo {
 
     $FormatProfile = $null
     $HeaderPrefixLength = 0
-    if ($Probe.Length -ge 16 -and $ProbeHex.StartsWith([BitConverter]::ToString($Script:SetupFactory8PlusSignature), [StringComparison]::Ordinal)) {
+    if ($Probe.Length -ge 16 -and (Test-BinarySequence -Left ([byte[]]$Probe[0..15]) -Right $Script:SetupFactory8PlusSignature)) {
       $FormatProfile = $Script:SetupFactoryFormatCatalog.Profiles.Modern8Plus
       $HeaderPrefixLength = 26
-    } elseif ($Probe.Length -ge 8 -and $ProbeHex.StartsWith([BitConverter]::ToString($Script:SetupFactory7Signature), [StringComparison]::Ordinal)) {
+    } elseif ($Probe.Length -ge 8 -and (Test-BinarySequence -Left ([byte[]]$Probe[0..7]) -Right $Script:SetupFactory7Signature)) {
       # Setup Factory 7.3 and later usually inserts one byte after the magic, but
       # one 7.0.3 runtime does not. Select the prefix by proving that the declared
       # runtime range starts with the first two bytes of "MZ" XOR 0x07.
@@ -704,7 +705,7 @@ function Get-SetupFactoryOverlayInfo {
           }
         }
       }
-    } elseif ($Probe.Length -ge 8 -and $ProbeHex.StartsWith('E0-E1-E2-E3-E4-E5-E6', [StringComparison]::Ordinal) -and (Test-SetupFactoryLegacyCatalog -Stream $Stream -OverlayOffset $OverlayOffset -CountInSignature -NameSize 16)) {
+    } elseif ($Probe.Length -ge 8 -and (Test-BinarySequence -Left ([byte[]]$Probe[0..6]) -Right $Script:SetupFactory4Prefix) -and (Test-SetupFactoryLegacyCatalog -Stream $Stream -OverlayOffset $OverlayOffset -CountInSignature -NameSize 16)) {
       $FormatProfile = $Script:SetupFactoryFormatCatalog.Profiles.Classic4
     }
 

@@ -26,7 +26,7 @@ namespace Dumplings.DeployMaster
         {
             if (buffer is null) throw new ArgumentNullException(nameof(buffer));
             if (switches is null) throw new ArgumentNullException(nameof(switches));
-            int validLen = Math.Min(Math.Max(0, length), buffer.Length);
+            int validLen = Math.Clamp(length, 0, buffer.Length);
             ReadOnlySpan<byte> span = buffer.AsSpan(0, validLen);
             var results = new bool[switches.Length];
             for (int i = 0; i < switches.Length; i++)
