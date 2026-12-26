@@ -680,4 +680,53 @@ SET_PERFORM_XML_OP(|<InstallDir>\probe.xml|/root/name|Value|Create|Remove|);
     $Info.ExecutedPayloads.Command | Should -Contain '<SrcDir>\vc100redist_x86.exe'
     $Info.ExecutedPayloads.Parameters | Should -Contain '/passive /norestart'
   }
+
+  It 'Should bound nested QSetup wrapper recursion depth across Test-QSetup and Expand-QSetupInstaller' {
+    function New-QSetupBytes ([byte[]]$RecordsBytes, [uint32]$Count) {
+      $Preamble = [Text.Encoding]::ASCII.GetBytes('|http:|.info|.exe|nested|0|')
+      $Out = [byte[]]::new(512) + [BitConverter]::GetBytes([uint32]1) + [byte]2 + [BitConverter]::GetBytes([uint32]$Preamble.Length) + $Preamble + $RecordsBytes
+      $Out += ConvertTo-TestQSetupFooter -OverlayOffset 512 -RecordCount $Count
+      return , [byte[]]$Out
+    }
+
+    # Grandchild (level 2): contains Setup.txt + app.bin
+    $SetupText = "SET_PROG_NAME(NestedApp);`r`nSET_PROG_VERSION(1.0);`r`nSET_COMPOSER_BUILD(12.0.0.5);`r`nSET_TARGET_DIR(<ProgramFiles>\NestedApp);`r`nSET_ALL_USERS;`r`nSET_SUB_DIR(<Application Folder>\bin);`r`nSET_COPY_FILES(app.bin);"
+    $InnerRecords = [byte[]]((ConvertTo-TestQSetupRecord -Name 'Setup.txt' -Content ([Text.Encoding]::UTF8.GetBytes($SetupText))) + (ConvertTo-TestQSetupRecord -Name 'app.bin' -Content ([Text.Encoding]::ASCII.GetBytes('INNER'))))
+    $GrandchildBytes = New-QSetupBytes -RecordsBytes $InnerRecords -Count 2
+
+    # Child (level 1): wraps grandchild.exe
+    $ChildBytes = New-QSetupBytes -RecordsBytes (ConvertTo-TestQSetupRecord -Name 'grandchild.exe' -Content $GrandchildBytes) -Count 1
+
+    # Outer (level 0): wraps child.exe
+    $OuterBytes = New-QSetupBytes -RecordsBytes (ConvertTo-TestQSetupRecord -Name 'child.exe' -Content $ChildBytes) -Count 1
+    $OuterPath = Join-Path $TestDrive 'nested-outer.exe'
+    [IO.File]::WriteAllBytes($OuterPath, $OuterBytes)
+
+    InModuleScope QSetup -Parameters @{ OuterPath = $OuterPath } {
+      param($OuterPath)
+      Mock Get-PEOverlayOffset { 512 }
+
+      # At depth 1: outer -> child is allowed, but child -> grandchild must NOT be inspected.
+      Test-QSetup -Path $OuterPath -MaximumWrapperDepth 1 | Should -BeFalse
+      $Script:ObservedChildProbeDepths = [Collections.Generic.List[int]]::new()
+      Mock Test-QSetup {
+        param($Path, $CompanionPath, [int]$MaximumWrapperDepth = -1)
+        $Script:ObservedChildProbeDepths.Add($MaximumWrapperDepth)
+        return $false
+      }
+      { Expand-QSetupInstaller -Path $OuterPath -DestinationPath (Join-Path $TestDrive 'depth1-out') -MaximumWrapperDepth 1 -CollisionAction Error } |
+        Should -Throw '*does not contain Setup.txt*'
+      @($Script:ObservedChildProbeDepths) | Should -Be @(0)
+
+      # At depth 2: outer -> child -> grandchild succeeds (unmock Test-QSetup via fresh scope or call real behavior).
+      Mock Test-QSetup {
+        param($Path, $CompanionPath, $MaximumWrapperDepth)
+        try { $null = Get-QSetupInfo -Path $Path -CompanionPath $CompanionPath -MaximumWrapperDepth $MaximumWrapperDepth; return $true } catch { return $false }
+      }
+      Test-QSetup -Path $OuterPath -MaximumWrapperDepth 2 | Should -BeTrue
+      $Extracted = @(Expand-QSetupInstaller -Path $OuterPath -DestinationPath (Join-Path $TestDrive 'depth2-out') -MaximumWrapperDepth 2 -CollisionAction Error)
+      $Extracted | Should -HaveCount 1
+      [IO.File]::ReadAllText($Extracted[0].FullName) | Should -BeExactly 'INNER'
+    }
+  }
 }

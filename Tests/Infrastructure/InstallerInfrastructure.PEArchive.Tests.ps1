@@ -397,4 +397,115 @@ Describe 'Shared archive helpers' {
     $Ranges[0].Length | Should -Be $ArchiveBytes.Length
     $Ranges[0].EntryCount | Should -Be 1
   }
+
+  It 'enforces Get-InstallerArchiveEntry -MaximumEntries including directory entries' {
+    $FakeArchive = [pscustomobject]@{
+      Entries = @(
+        [pscustomobject]@{ Key = 'dir1/'; IsDirectory = $true; Size = 0L; CompressedSize = 0L }
+        [pscustomobject]@{ Key = 'dir2/'; IsDirectory = $true; Size = 0L; CompressedSize = 0L }
+        [pscustomobject]@{ Key = 'dir1/a.txt'; IsDirectory = $false; Size = 10L; CompressedSize = 10L }
+        [pscustomobject]@{ Key = 'dir2/b.txt'; IsDirectory = $false; Size = 20L; CompressedSize = 20L }
+      )
+    }
+
+    { @(Get-InstallerArchiveEntry -Archive $FakeArchive -MaximumEntries 3) } | Should -Throw '*3-entry limit*'
+    $Entries = @(Get-InstallerArchiveEntry -Archive $FakeArchive -MaximumEntries 4)
+    $Entries | Should -HaveCount 2
+    $Entries.FullName | Should -Be @('dir1/a.txt', 'dir2/b.txt')
+  }
+
+  It 'enforces LZMA and LZMA2 dictionary ceilings via toolkit limits without allocating large dictionaries' {
+    InModuleScope Archive {
+      # LZMA 5-byte props: 256 MiB passes, 256 MiB + 1 fails.
+      $Lzma256M = [byte[]](0x5D, 0x00, 0x00, 0x00, 0x10)
+      $LzmaOver = [byte[]](0x5D, 0x01, 0x00, 0x00, 0x10)
+      { Assert-InstallerLzmaDictionaryLimit -Algorithm Lzma -Properties $Lzma256M -MaximumDictionaryBytes 268435456u } | Should -Not -Throw
+      { Assert-InstallerLzmaDictionaryLimit -Algorithm Lzma -Properties $LzmaOver -MaximumDictionaryBytes 268435456u } | Should -Throw '*exceeds the 268435456-byte limit*'
+
+      # LZMA2 1-byte prop: 0 (4 KiB) and 32 (256 MiB) pass; 33 (384 MiB) and 40 (4 GiB) fail before constructing LzmaStream.
+      { Assert-InstallerLzmaDictionaryLimit -Algorithm Lzma2 -Properties ([byte[]]@(0)) -MaximumDictionaryBytes 4096u } | Should -Not -Throw
+      { Assert-InstallerLzmaDictionaryLimit -Algorithm Lzma2 -Properties ([byte[]]@(32)) -MaximumDictionaryBytes 268435456u } | Should -Not -Throw
+      { Assert-InstallerLzmaDictionaryLimit -Algorithm Lzma2 -Properties ([byte[]]@(33)) -MaximumDictionaryBytes 268435456u } | Should -Throw '*exceeds the 268435456-byte limit*'
+      { Assert-InstallerLzmaDictionaryLimit -Algorithm Lzma2 -Properties ([byte[]]@(40)) -MaximumDictionaryBytes 268435456u } | Should -Throw '*exceeds the 268435456-byte limit*'
+      { Assert-InstallerLzmaDictionaryLimit -Algorithm Lzma2 -Properties ([byte[]]@(41)) -MaximumDictionaryBytes 268435456u } | Should -Throw '*invalid*'
+    }
+
+    $Empty = [IO.MemoryStream]::new([byte[]]::new(0), $false)
+    $Prev = Set-InstallerToolkitLimits -Configuration @{ ArchiveMaximumLzmaDictionaryBytes = 65536 }
+    try {
+      { New-InstallerDecompressionStream -Algorithm Lzma -Stream $Empty -Properties ([byte[]](0x5D, 0x01, 0x00, 0x00, 0x10)) } | Should -Throw '*exceeds the 65536-byte limit*'
+      { New-InstallerDecompressionStream -Algorithm Lzma2 -Stream $Empty -Properties ([byte[]]@(33)) } | Should -Throw '*exceeds the 65536-byte limit*'
+      # Prop 10 = (2 << 16) = 131072 > 65536 fails under toolkit override, passes when raised via explicit override.
+      { New-InstallerDecompressionStream -Algorithm Lzma2 -Stream $Empty -Properties ([byte[]]@(10)) } | Should -Throw '*exceeds the 65536-byte limit*'
+      $Dec = New-InstallerDecompressionStream -Algorithm Lzma2 -Stream $Empty -Properties ([byte[]]@(10)) -MaximumDictionaryBytes 131072u
+      try { $Dec | Should -Not -BeNullOrEmpty } finally { $Dec.Dispose() }
+    } finally {
+      $null = Set-InstallerToolkitLimits -Configuration $Prev
+      $Empty.Dispose()
+    }
+  }
+
+  It 'reports exact consumed bytes on valid, over-limit, and corrupt streams in BinaryIO.TryMeasureCrc32' {
+    $Payload = [Text.Encoding]::ASCII.GetBytes('0123456789abcdefghijklmnopqrstuvwxyz')
+    $ExpectedCrc = Get-BinaryCrc32 -Bytes $Payload
+    $MsOk = [IO.MemoryStream]::new($Payload, $false)
+    try {
+      $Ok = [Dumplings.InstallerInfrastructure.BinaryIO]::TryMeasureCrc32($MsOk, [long]$Payload.Length)
+      $Ok.Completed | Should -BeTrue
+      $Ok.ExceededLimit | Should -BeFalse
+      $Ok.BytesRead | Should -Be $Payload.Length
+      $Ok.Checksum | Should -Be $ExpectedCrc
+    } finally { $MsOk.Dispose() }
+
+    # Over-limit must read at most maximumBytes + 1 bytes (not an entire 1 MiB chunk).
+    $MsOver = [IO.MemoryStream]::new($Payload, $false)
+    try {
+      $Over = [Dumplings.InstallerInfrastructure.BinaryIO]::TryMeasureCrc32($MsOver, 10L)
+      $Over.Completed | Should -BeFalse
+      $Over.ExceededLimit | Should -BeTrue
+      $Over.BytesRead | Should -Be 11
+      $MsOver.Position | Should -Be 11
+    } finally { $MsOver.Dispose() }
+
+    # Corrupt zlib stream (>chunk size so first Read emits 4096B before Adler-32 fails) still reports BytesRead > 0 to PowerShell.
+    $ValidZlibMs = [IO.MemoryStream]::new()
+    $Comp = [IO.Compression.ZLibStream]::new($ValidZlibMs, [IO.Compression.CompressionLevel]::NoCompression, $true)
+    try {
+      $Comp.Write([byte[]]::new(5000), 0, 5000)
+    } finally { $Comp.Dispose() }
+    $CorruptBytes = $ValidZlibMs.ToArray()
+    $ValidZlibMs.Dispose()
+    # Corrupt Adler-32 trailer so ZLibStream emits the first 4096-byte chunk then throws InvalidDataException.
+    $CorruptBytes[$CorruptBytes.Length - 1] = $CorruptBytes[$CorruptBytes.Length - 1] -bxor 0xFF
+    $SavedChunk = [Dumplings.InstallerInfrastructure.BinaryIO]::DefaultCopyBufferBytes
+    $MsCorrupt = [IO.MemoryStream]::new($CorruptBytes, $false)
+    $ZlibCorrupt = [IO.Compression.ZLibStream]::new($MsCorrupt, [IO.Compression.CompressionMode]::Decompress, $false)
+    try {
+      [Dumplings.InstallerInfrastructure.BinaryIO]::DefaultCopyBufferBytes = 4096
+      $Bad = [Dumplings.InstallerInfrastructure.BinaryIO]::TryMeasureCrc32($ZlibCorrupt, 65536L)
+      $Bad.Completed | Should -BeFalse
+      $Bad.ExceededLimit | Should -BeFalse
+      $Bad.BytesRead | Should -Be 4096
+      $Bad.ChargedBytes | Should -BeGreaterThan 4096
+    } finally {
+      [Dumplings.InstallerInfrastructure.BinaryIO]::DefaultCopyBufferBytes = $SavedChunk
+      $ZlibCorrupt.Dispose()
+    }
+
+    # First-read Adler-32 checksum failure (BytesRead == 0) still charges a bounded allowance in ChargedBytes.
+    $SmallZlibMs = [IO.MemoryStream]::new()
+    $SmallComp = [IO.Compression.ZLibStream]::new($SmallZlibMs, [IO.Compression.CompressionLevel]::NoCompression, $true)
+    try { $SmallComp.Write([byte[]]::new(32), 0, 32) } finally { $SmallComp.Dispose() }
+    $SmallCorrupt = $SmallZlibMs.ToArray(); $SmallZlibMs.Dispose()
+    $SmallCorrupt[$SmallCorrupt.Length - 1] = $SmallCorrupt[$SmallCorrupt.Length - 1] -bxor 0xFF
+    $MsSmall = [IO.MemoryStream]::new($SmallCorrupt, $false)
+    $ZlibSmall = [IO.Compression.ZLibStream]::new($MsSmall, [IO.Compression.CompressionMode]::Decompress, $false)
+    try {
+      $FirstReadFail = [Dumplings.InstallerInfrastructure.BinaryIO]::TryMeasureCrc32($ZlibSmall, 512L)
+      $FirstReadFail.Completed | Should -BeFalse
+      $FirstReadFail.ExceededLimit | Should -BeFalse
+      $FirstReadFail.BytesRead | Should -Be 0
+      $FirstReadFail.ChargedBytes | Should -Be 512
+    } finally { $ZlibSmall.Dispose() }
+  }
 }

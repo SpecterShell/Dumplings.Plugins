@@ -263,11 +263,12 @@ namespace Dumplings.InstallShield
         private static byte[] ReadMember(string path, InstallShieldClassicEntry entry)
         {
             if (entry.CompressedSize > int.MaxValue) throw new InvalidDataException("A TTCOMP member exceeds the managed read limit.");
-            var bytes = new byte[checked((int)entry.CompressedSize)];
+            byte[] bytes;
             using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
             {
                 if (entry.DataOffset > stream.Length || entry.CompressedSize > stream.Length - entry.DataOffset)
                     throw new InvalidDataException("A TTCOMP member range is truncated.");
+                bytes = new byte[checked((int)entry.CompressedSize)];
                 stream.Position = entry.DataOffset;
                 ReadExactly(stream, bytes, 0, bytes.Length);
             }
@@ -289,9 +290,20 @@ namespace Dumplings.InstallShield
                 }
 
                 if (entry.CompressedSize > int.MaxValue) throw new InvalidDataException("A multipart TTCOMP member exceeds the managed read limit.");
+                var startIndex = Array.IndexOf(paths, startPath);
+                long available = 0;
+                var checkOffset = (long)entry.DataOffset;
+                for (var index = startIndex; index < paths.Length && available < entry.CompressedSize; index++)
+                {
+                    var partLength = new FileInfo(paths[index]).Length;
+                    if (checkOffset >= partLength) break;
+                    available += partLength - checkOffset;
+                    checkOffset = 0;
+                }
+                if (available < entry.CompressedSize) continue;
+
                 var result = new byte[checked((int)entry.CompressedSize)];
                 var written = 0;
-                var startIndex = Array.IndexOf(paths, startPath);
                 var offset = (long)entry.DataOffset;
                 for (var index = startIndex; index < paths.Length && written < result.Length; index++)
                 {

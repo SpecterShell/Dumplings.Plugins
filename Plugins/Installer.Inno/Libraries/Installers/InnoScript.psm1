@@ -369,9 +369,25 @@ function Get-InnoPascalScriptStaticReturnInfo {
           try {
             $LeftValue = $Path.State[$Destination]
             $Path.State[$Destination] = switch ($Code) {
-              'Add' { $LeftValue -is [string] -or $Right.Value -is [string] ? ([string]$LeftValue + [string]$Right.Value) : ($LeftValue + $Right.Value) }
+              'Add' {
+                if ($LeftValue -is [string] -or $Right.Value -is [string]) {
+                  $LeftText = [string]$LeftValue
+                  $RightText = [string]$Right.Value
+                  if ($LeftText.Length + $RightText.Length -gt 65536) {
+                    throw 'Inno Pascal Script static string concatenation exceeds the 65536-character limit.'
+                  }
+                  $LeftText + $RightText
+                } else {
+                  $LeftValue + $Right.Value
+                }
+              }
               'Sub' { $LeftValue - $Right.Value }
-              'Mul' { $LeftValue * $Right.Value }
+              'Mul' {
+                if ($null -eq $LeftValue -or $null -eq $Right.Value -or $LeftValue -is [string] -or $Right.Value -is [string] -or $LeftValue -is [bool] -or $Right.Value -is [bool] -or $LeftValue -is [char] -or $Right.Value -is [char]) {
+                  throw 'Inno Pascal Script Mul requires numeric operands.'
+                }
+                $LeftValue * $Right.Value
+              }
               'Div' { $LeftValue / $Right.Value }
               'Mod' { $LeftValue % $Right.Value }
               'Shl' { [long]$LeftValue -shl [int]$Right.Value }

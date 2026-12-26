@@ -166,4 +166,46 @@ Result=1
     $Analysis.ParserVersionInfo.PropertyHandlerCount | Should -Be $Analysis.PropertyHandlers.Count
     $Analysis.OpcodeCoverage | Where-Object Opcode -EQ 0x003B | Select-Object -ExpandProperty Emulation | Should -Be 'Structural'
   }
+
+  It 'bounds static string concatenation length and marks truncated multi-alternative sums incomplete' {
+    # Ensure managed InstallScript analyzer assembly is loaded via a tiny synthetic INX.
+    $TinyInx = Join-Path $TestDrive 'load-analyzer.inx'
+    New-TestInstallScriptFile -Path $TinyInx -String @('program')
+    $null = Invoke-InstallShieldInstallScriptAnalysis -Path $TinyInx
+
+    $AnalyzerType = [Dumplings.InstallShield.InstallScript.InstallScriptStaticAnalyzer]
+    $ValueType = $AnalyzerType.GetNestedType('Value', [Reflection.BindingFlags]'NonPublic,Public')
+    $AddMethod = $AnalyzerType.GetMethod('Add', [Reflection.BindingFlags]'NonPublic,Static')
+    $ValueCtor = $ValueType.GetConstructor([Reflection.BindingFlags]'Instance,Public,NonPublic', $null, @([string[]], [Nullable[long]], [string], [bool], [bool]), $null)
+    $StringsField = $ValueType.GetField('Strings', [Reflection.BindingFlags]'Instance,NonPublic,Public')
+    $CompleteField = $ValueType.GetField('Complete', [Reflection.BindingFlags]'Instance,NonPublic,Public')
+
+    # 1. Single-pair string concatenation exceeding 65536 chars returns unknown ('<string-too-long>').
+    $LeftBig = $ValueCtor.Invoke(@([string[]]@('A' * 40000), $null, $null, $false, $true))
+    $RightBig = $ValueCtor.Invoke(@([string[]]@('B' * 40000), $null, $null, $false, $true))
+    $PairArr = [Array]::CreateInstance($ValueType, 2)
+    $PairArr.SetValue($LeftBig, 0); $PairArr.SetValue($RightBig, 1)
+    $BigSum = $AddMethod.Invoke($null, @($PairArr, $false))
+    $CompleteField.GetValue($BigSum) | Should -BeFalse
+    @($StringsField.GetValue($BigSum)) | Should -Be @('<string-too-long>')
+
+    # 2. Multi-alternative Cartesian product exceeding MaximumValueAlternatives (32) marks Complete = false
+    # when pairs remain unexamined (6 x 6 = 36 > 32, with oversized pair in the tail).
+    $LeftAlts = $ValueCtor.Invoke(@([string[]]@('a1', 'a2', 'a3', 'a4', 'a5', 'a6'), $null, $null, $false, $true))
+    $RightAlts = $ValueCtor.Invoke(@([string[]]@('b1', 'b2', 'b3', 'b4', 'b5', ('Z' * 65536)), $null, $null, $false, $true))
+    $AltArr = [Array]::CreateInstance($ValueType, 2)
+    $AltArr.SetValue($LeftAlts, 0); $AltArr.SetValue($RightAlts, 1)
+    $AltSum = $AddMethod.Invoke($null, @($AltArr, $false))
+    $CompleteField.GetValue($AltSum) | Should -BeFalse
+    @($StringsField.GetValue($AltSum)).Count | Should -Be 30
+
+    # 3. Multi-alternative product hitting exact 32 with more pairs remaining marks Complete = false (7 x 5 = 35 > 32).
+    $Left7 = $ValueCtor.Invoke(@([string[]]@('x1', 'x2', 'x3', 'x4', 'x5', 'x6', 'x7'), $null, $null, $false, $true))
+    $Right5 = $ValueCtor.Invoke(@([string[]]@('y1', 'y2', 'y3', 'y4', 'y5'), $null, $null, $false, $true))
+    $TruncArr = [Array]::CreateInstance($ValueType, 2)
+    $TruncArr.SetValue($Left7, 0); $TruncArr.SetValue($Right5, 1)
+    $TruncSum = $AddMethod.Invoke($null, @($TruncArr, $false))
+    $CompleteField.GetValue($TruncSum) | Should -BeFalse
+    @($StringsField.GetValue($TruncSum)).Count | Should -Be 32
+  }
 }

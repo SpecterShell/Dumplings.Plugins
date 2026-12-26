@@ -993,6 +993,37 @@ function Resolve-InstallShieldPrerequisiteOperatingSystemCondition {
   }
 }
 
+function Read-InstallShieldXmlDocument {
+  param (
+    [Parameter(Mandatory)][string]$Path,
+    [ValidateRange(1, [int]::MaxValue)][int]$MaximumBytes = 16777216
+  )
+
+  $File = Get-Item -LiteralPath $Path -Force
+  if ($File.Length -gt $MaximumBytes) {
+    throw "InstallShield XML file '$($File.FullName)' exceeds the $MaximumBytes-byte size limit."
+  }
+  $Settings = [System.Xml.XmlReaderSettings]::new()
+  $Settings.DtdProcessing = [System.Xml.DtdProcessing]::Prohibit
+  $Settings.XmlResolver = $null
+  $Settings.MaxCharactersFromEntities = 1024
+  $Settings.MaxCharactersInDocument = $MaximumBytes
+  $Stream = [IO.File]::Open($File.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+  try {
+    $Reader = [System.Xml.XmlReader]::Create($Stream, $Settings)
+    try {
+      $Document = [xml]::new()
+      $Document.XmlResolver = $null
+      $Document.Load($Reader)
+      return $Document
+    } finally {
+      $Reader.Dispose()
+    }
+  } finally {
+    $Stream.Dispose()
+  }
+}
+
 function Get-InstallShieldPrerequisiteInfo {
   <#
   .SYNOPSIS
@@ -1032,7 +1063,7 @@ function Get-InstallShieldPrerequisiteInfo {
 
   process {
     $PrerequisitePath = (Get-Item -LiteralPath $Path -Force).FullName
-    [xml]$Xml = Get-Content -LiteralPath $PrerequisitePath -Raw
+    $Xml = Read-InstallShieldXmlDocument -Path $PrerequisitePath
     $Root = $Xml.DocumentElement
     if ($Root.LocalName -ne 'SetupPrereq') { throw "'$PrerequisitePath' is not an InstallShield setup-prerequisite definition." }
 
@@ -1140,7 +1171,7 @@ function Get-InstallShieldAdvancedUiInfo {
 
   process {
     $SetupXmlPath = (Get-Item -LiteralPath $Path -Force).FullName
-    [xml]$Xml = Get-Content -LiteralPath $SetupXmlPath -Raw
+    $Xml = Read-InstallShieldXmlDocument -Path $SetupXmlPath
     $Root = $Xml.DocumentElement
     # Early Suite/Advanced UI releases encoded a point release in the XML
     # namespace (for example, 2012.2). Preserve that exact token while using

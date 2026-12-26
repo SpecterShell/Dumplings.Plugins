@@ -492,6 +492,7 @@ function Get-WiseNestedMsiEvidence {
     if ([IO.Path]::GetExtension([string]$Record.ResolvedDestinationPath) -ine '.exe') { continue }
     if (++$CandidateCount -gt 16) { break }
     $CandidatePath = Join-Path $TemporaryFolder ("candidate-{0:D2}.exe" -f $Record.Index)
+    $Kept = $false
     try {
       $null = Export-WisePayloadRecord -Stream $Stream -Context $Context -Record $Record -DestinationPath $CandidatePath
       $CandidateStream = [IO.File]::Open($CandidatePath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
@@ -503,9 +504,13 @@ function Get-WiseNestedMsiEvidence {
         $MsiPath = Join-Path $TemporaryFolder 'embedded.msi'
         Import-WiseDeflateHelper
         [Dumplings.Installers.Wise.WiseDeflateHelper]::CopyRangeAndVerifyCrc32($CandidateStream, [long]$Range.Offset, [long]$Range.Length, $MsiPath, [Convert]::ToUInt32([string]$Range.Crc32, 16))
+        $Kept = $true
         return [pscustomobject]@{ MsiPath = $MsiPath; Range = $Range; PayloadRecord = $Record; LauncherPath = $CandidatePath }
       } finally { $CandidateStream.Dispose() }
     } catch { continue }
+    finally {
+      if (-not $Kept) { Remove-Item -LiteralPath $CandidatePath -Force -ErrorAction SilentlyContinue }
+    }
   }
   return $null
 }

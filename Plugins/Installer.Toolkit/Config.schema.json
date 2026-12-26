@@ -83,6 +83,10 @@
     "ArchiveMaximumEntries": {
       "type": "integer",
       "minimum": 1
+    },
+    "ArchiveMaximumLzmaDictionaryBytes": {
+      "type": "integer",
+      "minimum": 1
     }
   }
 }

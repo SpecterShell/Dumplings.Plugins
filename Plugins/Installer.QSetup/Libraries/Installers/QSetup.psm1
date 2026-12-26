@@ -1930,7 +1930,7 @@ function Get-QSetupInfo {
       $CombinedPath = Join-QSetupSpannedMedia -InstallerPath $File.FullName -PartPath $SpannedPartPath
       try {
         $RemainingCompanionPath = @($CompanionInventory | Where-Object FullName -NotIn $SpannedPartPath | Select-Object -ExpandProperty FullName)
-        $SpannedInfo = Get-QSetupInfo -Path $CombinedPath -CompanionPath $RemainingCompanionPath
+        $SpannedInfo = Get-QSetupInfo -Path $CombinedPath -CompanionPath $RemainingCompanionPath -MaximumWrapperDepth $MaximumWrapperDepth
         Disconnect-QSetupEphemeralMediaReference -Info $SpannedInfo -SourceRole 'SpannedLogicalStream'
         $SpannedInfo.Path = $File.FullName
         $SpannedInfo | Add-Member -NotePropertyName MediaRoute -NotePropertyValue 'SpannedConcatenation' -Force
@@ -2305,7 +2305,8 @@ function Expand-QSetupInstaller {
     [string[]]$CompanionPath,
     [switch]$RawRecords,
     [ValidateSet('Prompt', 'Error', 'Skip', 'Overwrite', 'Rename')][string]$CollisionAction = 'Prompt',
-    [ValidateRange(1, [long]::MaxValue)][long]$MaximumExpandedBytes = 17179869184
+    [ValidateRange(1, [long]::MaxValue)][long]$MaximumExpandedBytes = 17179869184,
+    [ValidateRange(0, 4)][int]$MaximumWrapperDepth = 2
   )
 
   process {
@@ -2316,10 +2317,10 @@ function Expand-QSetupInstaller {
       $CombinedPath = Join-QSetupSpannedMedia -InstallerPath $ResolvedPath -PartPath $SpannedPartPath
       try {
         $RemainingCompanionPath = @($CompanionInventory | Where-Object FullName -NotIn $SpannedPartPath | Select-Object -ExpandProperty FullName)
-        return Expand-QSetupInstaller -Path $CombinedPath -DestinationPath $DestinationPath -Name $Name -CompanionPath $RemainingCompanionPath -RawRecords:$RawRecords -CollisionAction $CollisionAction -MaximumExpandedBytes $MaximumExpandedBytes
+        return Expand-QSetupInstaller -Path $CombinedPath -DestinationPath $DestinationPath -Name $Name -CompanionPath $RemainingCompanionPath -RawRecords:$RawRecords -CollisionAction $CollisionAction -MaximumExpandedBytes $MaximumExpandedBytes -MaximumWrapperDepth $MaximumWrapperDepth
       } finally { Remove-Item -LiteralPath $CombinedPath -Force -ErrorAction SilentlyContinue }
     }
-    if (-not $RawRecords) {
+    if (-not $RawRecords -and $MaximumWrapperDepth -gt 0) {
       try { $OuterLayout = Get-QSetupLayout -Path $ResolvedPath } catch { $OuterLayout = $null }
       if ($OuterLayout -and $OuterLayout.Complete -and -not ($OuterLayout.Records | Where-Object Name -IEQ 'Setup.txt')) {
         foreach ($Candidate in @($OuterLayout.Records | Where-Object { $_.Name -match '(?i)\.exe$' -and $_.CompressedLength -le $Script:QSetupMaximumPayloadAnalysisBytes })) {
@@ -2328,8 +2329,8 @@ function Expand-QSetupInstaller {
           try {
             $NestedPayload = [pscustomobject]@{ Record = $Candidate; RecordName = $Candidate.Name; ExternalSource = $null }
             $null = Export-QSetupPayload -Payload $NestedPayload -OutputPath $TemporaryPath -MaximumBytes $Script:QSetupMaximumPayloadAnalysisBytes
-            if (Test-QSetup -Path $TemporaryPath) {
-              return Expand-QSetupInstaller -Path $TemporaryPath -DestinationPath $DestinationPath -Name $Name -CollisionAction $CollisionAction -MaximumExpandedBytes $MaximumExpandedBytes
+            if (Test-QSetup -Path $TemporaryPath -MaximumWrapperDepth ($MaximumWrapperDepth - 1)) {
+              return Expand-QSetupInstaller -Path $TemporaryPath -DestinationPath $DestinationPath -Name $Name -CollisionAction $CollisionAction -MaximumExpandedBytes $MaximumExpandedBytes -MaximumWrapperDepth ($MaximumWrapperDepth - 1)
             }
           } finally { Remove-Item -LiteralPath $TemporaryPath -Force -ErrorAction SilentlyContinue }
         }
@@ -2344,7 +2345,7 @@ function Expand-QSetupInstaller {
       $PhysicalRecords = @($PhysicalContext.Records | Select-Object Name, Required, Stamp, Offset, CompressedLength, SourcePath, SourceRole, DataEndOffset)
       $Info = $null
     } else {
-      $Info = Get-QSetupInfo -Path $ResolvedPath -CompanionPath $CompanionPath
+      $Info = Get-QSetupInfo -Path $ResolvedPath -CompanionPath $CompanionPath -MaximumWrapperDepth $MaximumWrapperDepth
     }
     if ([string]::IsNullOrWhiteSpace($DestinationPath)) { $DestinationPath = Join-Path ([IO.Path]::GetTempPath()) ("Dumplings-QSetup-$([guid]::NewGuid().ToString('N'))") }
     $DestinationPath = Resolve-InstallerFileSystemPath -Path $DestinationPath -AllowNonexistent
@@ -2393,9 +2394,13 @@ function Test-QSetup {
     Optional explicit split or spanned companion paths used for complete validation.
   #>
   [OutputType([bool])]
-  param ([Parameter(Position = 0, ValueFromPipeline, Mandatory)][string]$Path, [string[]]$CompanionPath)
+  param (
+    [Parameter(Position = 0, ValueFromPipeline, Mandatory)][string]$Path,
+    [string[]]$CompanionPath,
+    [ValidateRange(0, 4)][int]$MaximumWrapperDepth = 2
+  )
   process {
-    try { $null = Get-QSetupInfo -Path $Path -CompanionPath $CompanionPath; return $true } catch {
+    try { $null = Get-QSetupInfo -Path $Path -CompanionPath $CompanionPath -MaximumWrapperDepth $MaximumWrapperDepth; return $true } catch {
       # A split kernel is structurally QSetup even before its caller supplies the
       # authenticated companion needed for metadata and payload parsing.
       try {

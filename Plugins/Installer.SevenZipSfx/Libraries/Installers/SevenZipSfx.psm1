@@ -57,13 +57,15 @@ function ConvertFrom-SevenZipSfxConfiguration {
 
   # Retain duplicate ordered records as well as last-value lookup semantics:
   # RunProgram and AutoInstall may legally appear more than once.
+  $ConfigLinePattern = '^(?<Key>[A-Za-z][A-Za-z0-9]*)\s*=\s*"(?<Value>(?:\\.|[^"])*)"\s*$'
   foreach ($Line in Split-LineEndings -Content $Content) {
     $Trimmed = $Line.Trim()
     if (-not $Trimmed -or $Trimmed.StartsWith(';')) { continue }
-    if ($Trimmed -notmatch '^(?<Key>[A-Za-z][A-Za-z0-9]*)\s*=\s*"(?<Value>(?:\\.|[^"])*)"\s*$') { continue }
-    $Value = $Matches.Value
+    $Match = [regex]::Match($Trimmed, $ConfigLinePattern, [Text.RegularExpressions.RegexOptions]::NonBacktracking)
+    if (-not $Match.Success) { continue }
+    $Value = $Match.Groups['Value'].Value
     $Value = $Value.Replace('\n', "`n").Replace('\t', "`t").Replace('\"', '"').Replace('\\', '\')
-    $Key = $Matches.Key
+    $Key = $Match.Groups['Key'].Value
     $Values[$Key] = $Value
     $Entries.Add([pscustomobject]@{ Key = $Key; Value = $Value })
   }

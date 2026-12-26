@@ -14,6 +14,7 @@
   CabinetMaximumDecodedBytes     = 4294967296
   CabinetPartialMaximumReadBytes = 1048576
   ZipMemberMaximumReadBytes      = 8388608
-  ArchiveMaximumExpandedBytes    = 2147483648
-  ArchiveMaximumEntries          = 65536
+  ArchiveMaximumExpandedBytes        = 2147483648
+  ArchiveMaximumEntries              = 65536
+  ArchiveMaximumLzmaDictionaryBytes  = 268435456
 }

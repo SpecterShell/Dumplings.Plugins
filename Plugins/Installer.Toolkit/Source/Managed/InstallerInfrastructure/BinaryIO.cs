@@ -259,6 +259,26 @@ namespace Dumplings.InstallerInfrastructure
         }
     }
 
+    public sealed class Crc32ProbeResult
+    {
+        public bool Completed { get; }
+        public bool ExceededLimit { get; }
+        public uint Checksum { get; }
+        public long BytesRead { get; }
+        public long ChargedBytes { get; }
+        public string ErrorMessage { get; }
+
+        public Crc32ProbeResult(bool completed, bool exceededLimit, uint checksum, long bytesRead, long chargedBytes, string errorMessage)
+        {
+            Completed = completed;
+            ExceededLimit = exceededLimit;
+            Checksum = checksum;
+            BytesRead = bytesRead;
+            ChargedBytes = chargedBytes;
+            ErrorMessage = errorMessage;
+        }
+    }
+
     public static class BinaryIO
     {
         private static readonly uint[] CrcTables = CreateSlicingBy8CrcTables();
@@ -764,6 +784,50 @@ namespace Dumplings.InstallerInfrastructure
             finally
             {
                 if (restorePosition && stream.CanSeek && stream.Position != original) stream.Position = original;
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+        }
+
+        public static Crc32ProbeResult TryMeasureCrc32(Stream stream, long maximumBytes)
+        {
+            if (stream == null) throw new ArgumentNullException(nameof(stream));
+            if (!stream.CanRead) throw new ArgumentException("The stream must be readable.", nameof(stream));
+            if (maximumBytes < 0) throw new ArgumentOutOfRangeException(nameof(maximumBytes));
+
+            uint crc = uint.MaxValue;
+            long total = 0;
+            int lastReadAttempt = 0;
+            int chunkSize = (int)Math.Min(defaultCopyBufferBytes, Math.Max(4096L, Math.Min(maximumBytes, (long)defaultCopyBufferBytes - 1L) + 1L));
+            byte[] buffer = ArrayPool<byte>.Shared.Rent(chunkSize);
+            try
+            {
+                int maxRead = Math.Min(buffer.Length, chunkSize);
+                while (true)
+                {
+                    long remaining = maximumBytes - total;
+                    int toRead = remaining >= maxRead ? maxRead : (int)(remaining + 1L);
+                    lastReadAttempt = toRead;
+                    int read = stream.Read(buffer, 0, toRead);
+                    if (read <= 0)
+                        return new Crc32ProbeResult(true, false, crc ^ uint.MaxValue, total, total, null);
+                    total += read;
+                    if (total > maximumBytes)
+                        return new Crc32ProbeResult(false, true, 0u, total, total, $"The stream exceeds the {maximumBytes}-byte CRC limit.");
+                    crc = UpdateCrc32(crc, buffer.AsSpan(0, read));
+                }
+            }
+            catch (InvalidDataException ex)
+            {
+                long failedCharge = Math.Min(maximumBytes, total + Math.Max(1, lastReadAttempt));
+                return new Crc32ProbeResult(false, false, 0u, total, Math.Max(total, failedCharge), ex.Message);
+            }
+            catch (IOException ex)
+            {
+                long failedCharge = Math.Min(maximumBytes, total + Math.Max(1, lastReadAttempt));
+                return new Crc32ProbeResult(false, false, 0u, total, Math.Max(total, failedCharge), ex.Message);
+            }
+            finally
+            {
                 ArrayPool<byte>.Shared.Return(buffer);
             }
         }

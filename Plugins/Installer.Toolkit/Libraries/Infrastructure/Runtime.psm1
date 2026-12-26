@@ -695,8 +695,9 @@ $Script:InstallerToolkitDefaultLimits = @{
   CabinetMaximumDecodedBytes     = 4294967296L
   CabinetPartialMaximumReadBytes = 1048576
   ZipMemberMaximumReadBytes      = 8388608
-  ArchiveMaximumExpandedBytes    = 2147483648L
-  ArchiveMaximumEntries          = 65536
+  ArchiveMaximumExpandedBytes       = 2147483648L
+  ArchiveMaximumEntries             = 65536
+  ArchiveMaximumLzmaDictionaryBytes = 268435456
 }
 $Script:InstallerToolkitActiveLimits = $Script:InstallerToolkitDefaultLimits.Clone()
 

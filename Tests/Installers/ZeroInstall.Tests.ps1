@@ -1026,4 +1026,33 @@ integrate_args = --add-all
     $Result.Result.ProductCode | Should -Be 'https%3a##appdownload.deepl.com#windows#0install#deepl.xml'
     ($Result.Result.SuggestedManifestVariants | Where-Object Name -EQ machine).ManifestFields.InstallerSwitches.Custom | Should -Be '--machine'
   }
+
+  It 'generates modern and legacy manifests iteratively for deeply nested trees in exact order' {
+    $Root = Join-Path $TestDrive 'zi-deep'
+    $Current = $Root
+    $null = New-Item -Path $Current -ItemType Directory -Force
+    [IO.File]::WriteAllText((Join-Path $Current 'a-root.txt'), 'root-a')
+    [IO.File]::WriteAllText((Join-Path $Current 'z-root.txt'), 'root-z')
+    # Depth 60 single-char segments (~120 relative chars) exercises iterative Walk and AppendLegacyDirectory cleanly on Windows and Linux.
+    for ($i = 0; $i -lt 60; $i++) {
+      $Current = Join-Path $Current 'd'
+      $null = New-Item -Path $Current -ItemType Directory -Force
+    }
+    [IO.File]::WriteAllText((Join-Path $Current 'leaf.txt'), 'deep-leaf')
+
+    $Modern = Get-ZeroInstallImplementationManifest -Path $Root -Algorithm sha256new
+    $Modern.DirectoryCount | Should -Be 60
+    $Modern.FileCount | Should -Be 3
+    $Modern.ManifestText | Should -Match 'F [0-9a-f]{64} \d+ 9 leaf\.txt'
+
+    $Legacy = Get-ZeroInstallImplementationManifest -Path $Root -Algorithm sha1
+    $Legacy.DirectoryCount | Should -Be 60
+    $Legacy.FileCount | Should -Be 3
+    $Lines = @($Legacy.ManifestText -split "`n" | Where-Object { $_ })
+    # Exact legacy interleaving at root: 'a-root.txt' < 'd' < 'z-root.txt', with 'd/...' emitted immediately after 'D <mtime> /d'.
+    $Lines[0] | Should -Match '^F [0-9a-f]{40} \d+ 6 a-root\.txt$'
+    $Lines[1] | Should -Match '^D \d+ /d$'
+    $Lines[61] | Should -Match '^F [0-9a-f]{40} \d+ 9 leaf\.txt$'
+    $Lines[62] | Should -Match '^F [0-9a-f]{40} \d+ 6 z-root\.txt$'
+  }
 }

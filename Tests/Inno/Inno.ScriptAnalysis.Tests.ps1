@@ -224,4 +224,49 @@ Describe 'Inno Pascal Script analysis' -Tag Unit {
       { ConvertTo-InnoPascalScriptInfo -Bytes $Bytes } | Should -Throw '*invalid entity count*'
     }
   }
+
+  It 'Should reject string repetition in Mul and >64 KiB string concatenation in Add without leaving null state' {
+    & (Get-DumplingsInProcessTestModule Inno) {
+      Import-InnoPascalScriptDependency
+
+      # 1. Mul on string * int must drop destination from state (not repeat string or store $null).
+      $MulFn = [IFPSLib.Emit.ScriptFunction]::new()
+      $MulFn.Name = 'StringMul'
+      $MulFn.ReturnArgument = [IFPSLib.Types.PrimitiveType]::Create[string]()
+      $MulRet = $MulFn.CreateReturnVariable()
+      $MulLocal = [IFPSLib.Emit.LocalVariable]::Create(0)
+      $MulFn.Instructions.Add([IFPSLib.Emit.Instruction]::Create([IFPSLib.Emit.OpCodes]::Assign, [IFPSLib.Emit.Operand]::Create($MulLocal), [IFPSLib.Emit.Operand]::Create('A')))
+      $MulFn.Instructions.Add([IFPSLib.Emit.Instruction]::Create([IFPSLib.Emit.OpCodes]::Mul, [IFPSLib.Emit.Operand]::Create($MulLocal), [IFPSLib.Emit.Operand]::Create(2)))
+      $MulFn.Instructions.Add([IFPSLib.Emit.Instruction]::Create([IFPSLib.Emit.OpCodes]::Assign, [IFPSLib.Emit.Operand]::Create($MulRet), [IFPSLib.Emit.Operand]::Create($MulLocal)))
+      $MulFn.Instructions.Add([IFPSLib.Emit.Instruction]::Create([IFPSLib.Emit.OpCodes]::Ret))
+      $MulRes = Get-InnoPascalScriptStaticReturnInfo -Function $MulFn
+      $MulRes.IsResolved | Should -BeFalse
+
+      # 1b. Mul on int * char must also drop destination from state (not coerce char to int).
+      $CharMulFn = [IFPSLib.Emit.ScriptFunction]::new()
+      $CharMulFn.Name = 'CharMul'
+      $CharMulFn.ReturnArgument = [IFPSLib.Types.PrimitiveType]::Create[int]()
+      $CharMulRet = $CharMulFn.CreateReturnVariable()
+      $CharMulLocal = [IFPSLib.Emit.LocalVariable]::Create(0)
+      $CharMulFn.Instructions.Add([IFPSLib.Emit.Instruction]::Create([IFPSLib.Emit.OpCodes]::Assign, [IFPSLib.Emit.Operand]::Create($CharMulLocal), [IFPSLib.Emit.Operand]::Create(2)))
+      $CharMulFn.Instructions.Add([IFPSLib.Emit.Instruction]::Create([IFPSLib.Emit.OpCodes]::Mul, [IFPSLib.Emit.Operand]::Create($CharMulLocal), [IFPSLib.Emit.Operand]::Create([char]'A')))
+      $CharMulFn.Instructions.Add([IFPSLib.Emit.Instruction]::Create([IFPSLib.Emit.OpCodes]::Assign, [IFPSLib.Emit.Operand]::Create($CharMulRet), [IFPSLib.Emit.Operand]::Create($CharMulLocal)))
+      $CharMulFn.Instructions.Add([IFPSLib.Emit.Instruction]::Create([IFPSLib.Emit.OpCodes]::Ret))
+      $CharMulRes = Get-InnoPascalScriptStaticReturnInfo -Function $CharMulFn
+      $CharMulRes.IsResolved | Should -BeFalse
+
+      # 2. Add concatenating >65536 chars must drop destination from state (not store $null or grow unbounded).
+      $AddFn = [IFPSLib.Emit.ScriptFunction]::new()
+      $AddFn.Name = 'BigStringAdd'
+      $AddFn.ReturnArgument = [IFPSLib.Types.PrimitiveType]::Create[string]()
+      $AddRet = $AddFn.CreateReturnVariable()
+      $AddLocal = [IFPSLib.Emit.LocalVariable]::Create(0)
+      $AddFn.Instructions.Add([IFPSLib.Emit.Instruction]::Create([IFPSLib.Emit.OpCodes]::Assign, [IFPSLib.Emit.Operand]::Create($AddLocal), [IFPSLib.Emit.Operand]::Create('X' * 40000)))
+      $AddFn.Instructions.Add([IFPSLib.Emit.Instruction]::Create([IFPSLib.Emit.OpCodes]::Add, [IFPSLib.Emit.Operand]::Create($AddLocal), [IFPSLib.Emit.Operand]::Create('Y' * 40000)))
+      $AddFn.Instructions.Add([IFPSLib.Emit.Instruction]::Create([IFPSLib.Emit.OpCodes]::Assign, [IFPSLib.Emit.Operand]::Create($AddRet), [IFPSLib.Emit.Operand]::Create($AddLocal)))
+      $AddFn.Instructions.Add([IFPSLib.Emit.Instruction]::Create([IFPSLib.Emit.OpCodes]::Ret))
+      $AddRes = Get-InnoPascalScriptStaticReturnInfo -Function $AddFn
+      $AddRes.IsResolved | Should -BeFalse
+    }
+  }
 }

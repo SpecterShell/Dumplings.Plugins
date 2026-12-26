@@ -48,4 +48,21 @@ AutoInstall3="cleanup.cmd"
     $Result.Commands[2].Detail.Command.ExecutedPayload | Should -Be 'payload\Product.msi'
     $Result.Commands[3].Trigger | Should -Be '-ai3'
   }
+
+  It 'Preserves trailing backslashes and escaped quotes while rejecting unclosed backslash lines in linear time' {
+    $Content = @(
+      'InstallPath="C:\Tools\"'
+      'RunProgram="\"setup.exe\" /S"'
+      ('BadLine="' + ('\' * 2000) + 'unclosed')
+    ) -join "`r`n"
+
+    $Sw = [Diagnostics.Stopwatch]::StartNew()
+    $Result = ConvertFrom-SevenZipSfxConfiguration -Content $Content -ArchiveEntry @('setup.exe')
+    $Sw.Stop()
+
+    $Sw.ElapsedMilliseconds | Should -BeLessThan 1000
+    $Result.Values.InstallPath | Should -BeExactly 'C:\Tools\'
+    $Result.Values.RunProgram | Should -BeExactly '"setup.exe" /S'
+    $Result.Values.PSObject.Properties.Name | Should -Not -Contain 'BadLine'
+  }
 }

@@ -171,6 +171,30 @@ function Get-DeployMasterClassicZlibRecord {
   return [object[]]@($ByOffset.Values | Sort-Object Offset)
 }
 
+$Script:DeployMasterClassicMaximumProbeBytes = 134217728L
+
+function Measure-DeployMasterClassicZlibRecord {
+  <#
+  .SYNOPSIS
+    Stream-decompress one classic zlib record to compute its expanded byte count and CRC32 without buffering it in memory.
+  #>
+  [OutputType([pscustomobject])]
+  param (
+    [Parameter(Mandatory)][IO.Stream]$Stream,
+    [Parameter(Mandatory)][psobject]$Record,
+    [ValidateRange(0, [long]::MaxValue)][long]$MaximumBytes
+  )
+
+  Import-InstallerInfrastructure
+  $InputStream = New-BoundedReadStream -Stream $Stream -Offset $Record.DataOffset -Length $Record.CompressedSize -LeaveOpen
+  $Zlib = [IO.Compression.ZLibStream]::new($InputStream, [IO.Compression.CompressionMode]::Decompress, $false)
+  try {
+    return [Dumplings.InstallerInfrastructure.BinaryIO]::TryMeasureCrc32($Zlib, $MaximumBytes)
+  } finally {
+    $Zlib.Dispose()
+  }
+}
+
 function Read-DeployMasterClassicZlibRecordData {
   <#
   .SYNOPSIS
@@ -359,23 +383,38 @@ function Complete-DeployMasterClassicFileCatalog {
   # Locate auxiliary payloads by the expanded-size and CRC columns. UI/configuration records can
   # occur in the same pre-catalog range, so neither record position nor apparent file magic alone
   # is sufficient evidence. Each auxiliary record must match exactly once and in catalog order.
-  $PreCatalogRecords = @($Record | Where-Object { $_.Offset -ge $IdentityEnd -and $_.EndOffset -le $Catalog.FileNameRecord.Offset } | Sort-Object Offset)
-  $DecodedCandidates = [Collections.Generic.List[object]]::new()
-  $MaximumCandidateBytes = [Math]::Max(1L, ($ExpandedSizes | Measure-Object -Maximum).Maximum)
-  foreach ($Candidate in $PreCatalogRecords) {
-    if ($Candidate.CompressedSize -gt 134217728) { continue }
-    try {
-      $CandidateBytes = Read-DeployMasterClassicZlibRecordData -Stream $Stream -Record $Candidate -MaximumBytes $MaximumCandidateBytes
-      $DecodedCandidates.Add([pscustomobject]@{ Record = $Candidate; ExpandedSize = [long]$CandidateBytes.Length; Crc32 = [uint32](Get-BinaryCrc32 -Bytes $CandidateBytes) })
-    } catch { continue }
-  }
   $AuxiliaryRecords = [Collections.Generic.List[object]]::new($AuxiliaryCount)
-  $PreviousOffset = -1L
-  for ($Index = 0; $Index -lt $AuxiliaryCount; $Index++) {
-    $CandidateMatches = @($DecodedCandidates | Where-Object { $_.Record.Offset -gt $PreviousOffset -and $_.ExpandedSize -eq $ExpandedSizes[$Index] -and $_.Crc32 -eq $Crc32Values[$Index] })
-    if ($CandidateMatches.Count -ne 1) { throw "The classic DeployMaster auxiliary file at index $Index could not be located unambiguously." }
-    $AuxiliaryRecords.Add($CandidateMatches[0].Record)
-    $PreviousOffset = [long]$CandidateMatches[0].Record.Offset
+  if ($AuxiliaryCount -gt 0) {
+    $PreCatalogRecords = @($Record | Where-Object { $_.Offset -ge $IdentityEnd -and $_.EndOffset -le $Catalog.FileNameRecord.Offset } | Sort-Object Offset)
+    $DecodedCandidates = [Collections.Generic.List[object]]::new()
+    $AuxiliarySizes = [long[]]::new($AuxiliaryCount)
+    for ($Index = 0; $Index -lt $AuxiliaryCount; $Index++) { $AuxiliarySizes[$Index] = $ExpandedSizes[$Index] }
+    $MaximumCandidateBytes = [Math]::Max(1L, ($AuxiliarySizes | Measure-Object -Maximum).Maximum)
+    $RemainingProbeBytes = [long]$Script:DeployMasterClassicMaximumProbeBytes
+    foreach ($Candidate in $PreCatalogRecords) {
+      if ($Candidate.CompressedSize -gt 134217728) { continue }
+      if ($RemainingProbeBytes -le 0) {
+        throw 'The classic DeployMaster pre-catalog auxiliary probe exceeded the configured byte budget.'
+      }
+      $CandidateLimit = [Math]::Min($MaximumCandidateBytes, $RemainingProbeBytes)
+      $Probe = Measure-DeployMasterClassicZlibRecord -Stream $Stream -Record $Candidate -MaximumBytes $CandidateLimit
+      $RemainingProbeBytes -= [long]$Probe.ChargedBytes
+      if ($Probe.ExceededLimit) {
+        if ($CandidateLimit -lt $MaximumCandidateBytes) {
+          throw 'The classic DeployMaster pre-catalog auxiliary probe exceeded the configured byte budget.'
+        }
+        continue
+      }
+      if (-not $Probe.Completed) { continue }
+      $DecodedCandidates.Add([pscustomobject]@{ Record = $Candidate; ExpandedSize = [long]$Probe.BytesRead; Crc32 = [uint32]$Probe.Checksum })
+    }
+    $PreviousOffset = -1L
+    for ($Index = 0; $Index -lt $AuxiliaryCount; $Index++) {
+      $CandidateMatches = @($DecodedCandidates | Where-Object { $_.Record.Offset -gt $PreviousOffset -and $_.ExpandedSize -eq $ExpandedSizes[$Index] -and $_.Crc32 -eq $Crc32Values[$Index] })
+      if ($CandidateMatches.Count -ne 1) { throw "The classic DeployMaster auxiliary file at index $Index could not be located unambiguously." }
+      $AuxiliaryRecords.Add($CandidateMatches[0].Record)
+      $PreviousOffset = [long]$CandidateMatches[0].Record.Offset
+    }
   }
 
   $AllRecords = [Collections.Generic.List[object]]::new($EntryCount)

@@ -717,3 +717,121 @@ Describe 'DeployMaster static parser' {
     (Get-PEArchitectureInfo -Path $ExtractedSupportDll[0].FullName).FileKind | Should -Be 'Dll'
   }
 }
+
+Describe 'DeployMaster classic pre-catalog streaming probe budget' {
+  It 'charges decoded bytes across candidates, throws on budget exhaustion before unscanned duplicates, and skips probing when AuxiliaryCount is zero' {
+    InModuleScope DeployMasterClassic {
+      function New-ZlibBytes ([byte[]]$Raw) {
+        $Ms = [IO.MemoryStream]::new()
+        $Zl = [IO.Compression.ZLibStream]::new($Ms, [IO.Compression.CompressionLevel]::SmallestSize, $true)
+        try { $Zl.Write($Raw, 0, $Raw.Length) } finally { $Zl.Dispose() }
+        $Arr = $Ms.ToArray()
+        $Ms.Dispose()
+        return , $Arr
+      }
+
+      $AuxRaw = [byte[]]::new(4500)
+      for ($i = 0; $i -lt $AuxRaw.Length; $i++) { $AuxRaw[$i] = [byte](($i * 17 + 3) -band 0xFF) }
+      $AuxCrc = [uint32](Get-BinaryCrc32 -Bytes $AuxRaw)
+      $AuxZlib = New-ZlibBytes $AuxRaw
+
+      # Build a corrupt zlib record (4300B < 4500B aux size, >4096B chunk so first 4096B are emitted and charged before Adler-32 fails).
+      $BadMs = [IO.MemoryStream]::new()
+      $BadZl = [IO.Compression.ZLibStream]::new($BadMs, [IO.Compression.CompressionLevel]::NoCompression, $true)
+      try { $BadZl.Write([byte[]]::new(4300), 0, 4300) } finally { $BadZl.Dispose() }
+      $BadZlib = $BadMs.ToArray(); $BadMs.Dispose()
+      $BadZlib[$BadZlib.Length - 1] = $BadZlib[$BadZlib.Length - 1] -bxor 0xFF
+
+      # Stream layout:
+      # [0..Cand1] = valid match #1 (4500B expanded)
+      # [Cand2]    = corrupt zlib emitting 4096B before failing (charged to probe budget!)
+      # [Cand3]    = duplicate valid match #2 (4500B expanded)
+      # [FileNameRecord] -> [CatalogTable (48B for 2 entries: 1 aux + 1 ordinary)] -> [BehaviorRecord] -> [OrdinaryRecord]
+      $Buf = [Collections.Generic.List[byte]]::new()
+      $Off1 = 0L; $Buf.AddRange($AuxZlib); $End1 = [long]$Buf.Count
+      $Off2 = $End1; $Buf.AddRange($BadZlib); $End2 = [long]$Buf.Count
+      $Off3 = $End2; $Buf.AddRange($AuxZlib); $End3 = [long]$Buf.Count
+      $FnOff = $End3; $Buf.AddRange([byte[]](1, 2, 3, 4)); $FnEnd = [long]$Buf.Count
+      $CatOff = $FnEnd
+      $EntryCount = 2
+      $CatBytes = [byte[]]::new(24 * $EntryCount)
+      $BehOff = $CatOff + $CatBytes.Length
+      $OrdOff = $BehOff + 8L
+      # Offsets table: [0] = 0xFFFFFFFF (aux), [1] = OrdOff
+      [BitConverter]::GetBytes([uint32]::MaxValue).CopyTo($CatBytes, 0)
+      [BitConverter]::GetBytes([uint32]$OrdOff).CopyTo($CatBytes, 4)
+      # Expanded sizes at 16 * EntryCount = 32: aux=4500, ordinary=512
+      [BitConverter]::GetBytes([uint32]$AuxRaw.Length).CopyTo($CatBytes, 32)
+      [BitConverter]::GetBytes([uint32]512).CopyTo($CatBytes, 36)
+      # CRC32 values at 20 * EntryCount = 40: aux=$AuxCrc, ordinary=0
+      [BitConverter]::GetBytes($AuxCrc).CopyTo($CatBytes, 40)
+      $Buf.AddRange($CatBytes)
+      $Buf.AddRange([byte[]]::new(8)) # Behavior placeholder
+      $Buf.AddRange([byte[]]::new(8)) # Ordinary placeholder
+
+      $Stream = [IO.MemoryStream]::new($Buf.ToArray(), $false)
+      $Records = @(
+        [pscustomobject]@{ Offset = $Off1; DataOffset = $Off1; CompressedSize = [long]$AuxZlib.Length; EndOffset = $End1 }
+        [pscustomobject]@{ Offset = $Off2; DataOffset = $Off2; CompressedSize = [long]$BadZlib.Length; EndOffset = $End2 }
+        [pscustomobject]@{ Offset = $Off3; DataOffset = $Off3; CompressedSize = [long]$AuxZlib.Length; EndOffset = $End3 }
+        [pscustomobject]@{ Offset = $BehOff; DataOffset = $BehOff; CompressedSize = 8L; EndOffset = $OrdOff }
+      )
+      $Catalog = [pscustomobject]@{
+        LogicalEnd     = $OrdOff + 8L
+        Records        = @([pscustomobject]@{ Offset = $OrdOff; DataOffset = $OrdOff; CompressedSize = 8L; EndOffset = $OrdOff + 8L })
+        FileNameRecord = [pscustomobject]@{ Offset = $FnOff; EndOffset = $FnEnd }
+        FileNameBytes  = [byte[]](1, 2, 3, 4)
+        FileNames      = @('app.exe')
+      }
+      $Identity = [pscustomobject]@{ DisplayIconFileName = $null; ReadmeFileName = 'readme.txt'; LicenseFileName = $null; SupportDll32FileName = $null }
+
+      $SavedBudget = $Script:DeployMasterClassicMaximumProbeBytes
+      try {
+        # 1. Even with default 1 MiB chunk (so 4300B corrupt cand #2 fails on its FIRST read with BytesRead == 0),
+        # ChargedBytes still deducts CandidateLimit (4500B), exhausting budget = 9000B (4500B match #1 + 4500B cand #2)
+        # before dup #3 and throwing an explicit budget error instead of accepting match #1 as unique.
+        $Script:DeployMasterClassicMaximumProbeBytes = 9000L
+        { Complete-DeployMasterClassicFileCatalog -Stream $Stream -Record $Records -Catalog $Catalog -Identity $Identity -IdentityEnd 0L } |
+          Should -Throw '*exceeded the configured byte budget*'
+
+        # 2. With budget = 9100B (4500B + 4500B = 9000B; only 100B left when deciding dup #3 -> CandidateLimit 100 < 4500),
+        # must ALSO throw explicit probe budget error when budget runs out mid-candidate on the last record.
+        $Script:DeployMasterClassicMaximumProbeBytes = 9100L
+        { Complete-DeployMasterClassicFileCatalog -Stream $Stream -Record $Records -Catalog $Catalog -Identity $Identity -IdentityEnd 0L } |
+          Should -Throw '*exceeded the configured byte budget*'
+
+        # 3. With ample budget = 32768B, all 3 candidates are probed and duplicate match is caught.
+        $Script:DeployMasterClassicMaximumProbeBytes = 32768L
+        { Complete-DeployMasterClassicFileCatalog -Stream $Stream -Record $Records -Catalog $Catalog -Identity $Identity -IdentityEnd 0L } |
+          Should -Throw '*could not be located unambiguously*'
+
+        # 4. When AuxiliaryCount == 0, pre-catalog probing is skipped completely (0 calls).
+        $NoAuxCat = [byte[]]::new(28)
+        [BitConverter]::GetBytes([uint32]($CatOff + 28 + 8)).CopyTo($NoAuxCat, 0)
+        [BitConverter]::GetBytes([uint32]512).CopyTo($NoAuxCat, 16)
+        $NoAuxBuf = [Collections.Generic.List[byte]]::new()
+        $NoAuxBuf.AddRange($AuxZlib); $NoAuxBuf.AddRange($BadZlib); $NoAuxBuf.AddRange($AuxZlib); $NoAuxBuf.AddRange([byte[]](1, 2, 3, 4))
+        $NoAuxBuf.AddRange($NoAuxCat); $NoAuxBuf.AddRange([byte[]]::new(16))
+        $NoAuxStream = [IO.MemoryStream]::new($NoAuxBuf.ToArray(), $false)
+        try {
+          $NoAuxRecords = @(
+            $Records[0], $Records[1], $Records[2],
+            [pscustomobject]@{ Offset = $CatOff + 28; DataOffset = $CatOff + 28; CompressedSize = 8L; EndOffset = $CatOff + 36 }
+          )
+          $NoAuxCatalog = [pscustomobject]@{
+            LogicalEnd = $CatOff + 44; Records = @([pscustomobject]@{ Offset = $CatOff + 36; DataOffset = $CatOff + 36; CompressedSize = 8L; EndOffset = $CatOff + 44 })
+            FileNameRecord = $Catalog.FileNameRecord; FileNameBytes = $Catalog.FileNameBytes; FileNames = @('app.exe')
+          }
+          $EmptyIdentity = [pscustomobject]@{ DisplayIconFileName = $null; ReadmeFileName = $null; LicenseFileName = $null; SupportDll32FileName = $null }
+          Mock Measure-DeployMasterClassicZlibRecord { throw 'Should not probe when AuxiliaryCount is zero.' }
+          $Res = Complete-DeployMasterClassicFileCatalog -Stream $NoAuxStream -Record $NoAuxRecords -Catalog $NoAuxCatalog -Identity $EmptyIdentity -IdentityEnd 0L
+          $Res.AuxiliaryCount | Should -Be 0
+          Should -Invoke Measure-DeployMasterClassicZlibRecord -Times 0 -Exactly
+        } finally { $NoAuxStream.Dispose() }
+      } finally {
+        $Script:DeployMasterClassicMaximumProbeBytes = $SavedBudget
+        $Stream.Dispose()
+      }
+    }
+  }
+}

@@ -422,4 +422,29 @@ PreReq0=First.prq
     (Resolve-InstallShieldSuiteCondition -Condition $Condition -Architecture x64 -OSVersion 10.0).State | Should -Be 'True'
     (Resolve-InstallShieldSuiteCondition -Condition $Condition -Architecture x86 -OSVersion 10.0).State | Should -Be 'False'
   }
+
+  It 'Should reject DTD declarations and oversized XML files in prerequisite and Setup.xml readers' {
+    $DtdPrq = Join-Path $TestDrive 'dtd.prq'
+    @'
+<?xml version="1.0" encoding="utf-8"?>
+<!DOCTYPE SetupPrereq [<!ENTITY x "y">]>
+<SetupPrereq><properties Id="p" /></SetupPrereq>
+'@ | Set-Content -LiteralPath $DtdPrq -Encoding utf8
+    { Get-InstallShieldPrerequisiteInfo -Path $DtdPrq } | Should -Throw '*DTD*'
+
+    $DtdSetup = Join-Path $TestDrive 'dtd-setup.xml'
+    @'
+<?xml version="1.0" encoding="utf-8"?>
+<!DOCTYPE Setup [<!ENTITY x "y">]>
+<Setup SuiteId="{11111111-1111-1111-1111-111111111111}" xmlns="installshield/2026/bootstrap" />
+'@ | Set-Content -LiteralPath $DtdSetup -Encoding utf8
+    { Get-InstallShieldAdvancedUiInfo -Path $DtdSetup } | Should -Throw '*DTD*'
+
+    $BigXml = Join-Path $TestDrive 'oversized.xml'
+    Set-Content -LiteralPath $BigXml -Value ('<Setup>' + ('A' * 256) + '</Setup>') -Encoding utf8
+    InModuleScope InstallShield -Parameters @{ BigXml = $BigXml } {
+      param($BigXml)
+      { Read-InstallShieldXmlDocument -Path $BigXml -MaximumBytes 64 } | Should -Throw '*exceeds the 64-byte size limit*'
+    }
+  }
 }

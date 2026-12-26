@@ -1423,6 +1423,8 @@ namespace Dumplings.InstallShield.InstallScript
             });
         }
 
+        private const int MaximumStaticStringLength = 65536;
+
         private static Value Add(Value[] values, bool xorWhenNumeric)
         {
             if (values.Length < 2) return Value.Unknown("add");
@@ -1432,12 +1434,23 @@ namespace Dumplings.InstallShield.InstallScript
             var rightAlternatives = values[1].TextAlternatives();
             var complete = values[0].Complete && values[1].Complete;
             if (leftAlternatives.Length == 1 && rightAlternatives.Length == 1)
+            {
+                if ((long)leftAlternatives[0].Length + rightAlternatives[0].Length > MaximumStaticStringLength)
+                    return Value.Unknown("string-too-long");
                 return new Value(new[] { leftAlternatives[0] + rightAlternatives[0] }, null, null, false, complete);
+            }
             var list = new List<string>(Math.Min(MaximumValueAlternatives, leftAlternatives.Length * rightAlternatives.Length));
-            for (var i = 0; i < leftAlternatives.Length; i++)
+            var skippedOversized = false;
+            var truncated = false;
+            for (var i = 0; i < leftAlternatives.Length && !truncated; i++)
             {
                 for (var j = 0; j < rightAlternatives.Length; j++)
                 {
+                    if ((long)leftAlternatives[i].Length + rightAlternatives[j].Length > MaximumStaticStringLength)
+                    {
+                        skippedOversized = true;
+                        continue;
+                    }
                     var combined = leftAlternatives[i] + rightAlternatives[j];
                     var duplicate = false;
                     for (var k = 0; k < list.Count; k++)
@@ -1446,10 +1459,15 @@ namespace Dumplings.InstallShield.InstallScript
                     }
                     if (!duplicate) list.Add(combined);
                     if (list.Count >= MaximumValueAlternatives)
-                        return new Value(list.ToArray(), null, null, false, complete);
+                    {
+                        if (i < leftAlternatives.Length - 1 || j < rightAlternatives.Length - 1)
+                            truncated = true;
+                        break;
+                    }
                 }
             }
-            return new Value(list.ToArray(), null, null, false, complete);
+            if (list.Count == 0) return Value.Unknown("string-too-long");
+            return new Value(list.ToArray(), null, null, false, complete && !skippedOversized && !truncated);
         }
 
         private static Value Numeric(Value[] values, Func<long, long, long> operation)

@@ -148,3 +148,35 @@ Describe 'WinGet analyzer Wise routing' {
     $EntryNames | Should -Not -Contain 'InstallerBuilder'
   }
 }
+
+Describe 'Wise nested MSI candidate cleanup' {
+  It 'deletes rejected nested executable candidates immediately during Get-WiseNestedMsiEvidence' {
+    InModuleScope Wise {
+      $Scratch = Join-Path $TestDrive 'wise-nested-cleanup'
+      $null = New-Item -Path $Scratch -ItemType Directory -Force
+      $Context = [pscustomobject]@{
+        ScriptContext = [pscustomobject]@{
+          Script = [pscustomobject]@{
+            Files = @(
+              [pscustomobject]@{ Index = 0; ResolvedDestinationPath = 'helper1.exe' }
+              [pscustomobject]@{ Index = 1; ResolvedDestinationPath = 'helper2.exe' }
+            )
+          }
+        }
+      }
+      Mock Export-WisePayloadRecord {
+        param($Stream, $Context, $Record, $DestinationPath)
+        [IO.File]::WriteAllBytes($DestinationPath, [byte[]](0x00, 0x01, 0x02, 0x03))
+        Get-Item -LiteralPath $DestinationPath -Force
+      }
+      $Stream = [IO.MemoryStream]::new([byte[]](0), $false)
+      try {
+        $Result = Get-WiseNestedMsiEvidence -Stream $Stream -Context $Context -TemporaryFolder $Scratch
+        $Result | Should -BeNullOrEmpty
+        @(Get-ChildItem -LiteralPath $Scratch -File) | Should -HaveCount 0
+      } finally {
+        $Stream.Dispose()
+      }
+    }
+  }
+}

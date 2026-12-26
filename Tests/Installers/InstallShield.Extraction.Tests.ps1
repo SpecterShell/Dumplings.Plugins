@@ -312,4 +312,43 @@ Describe 'InstallShield cabinets and extraction' -Tag Unit {
       }
     }
   }
+
+  It 'rejects single-part and multipart TTCOMP members whose CompressedSize exceeds actual file bytes before allocation' {
+    $Part1 = Join-Path $TestDrive 'classic-part1.z'
+    $Part2 = Join-Path $TestDrive 'classic-part2.z'
+    $DeclaredSize = [uint32](32 * 1024 * 1024)
+    $NameBytes = [Text.Encoding]::ASCII.GetBytes('huge.bin')
+    $Header = [byte[]]::new(16 + 27 + $NameBytes.Length + 1)
+    # Valid TTCOMP header at offset 0 (0x00, 0x05)
+    $Header[0] = 0x00; $Header[1] = 0x05
+    $PrefixAt = 16
+    [BitConverter]::GetBytes([uint32]64).CopyTo($Header, $PrefixAt + 0)
+    [BitConverter]::GetBytes($DeclaredSize).CopyTo($Header, $PrefixAt + 4)
+    [BitConverter]::GetBytes([uint32]0).CopyTo($Header, $PrefixAt + 8) # DataOffset = 0
+    $Header[$PrefixAt + 26] = [byte]$NameBytes.Length
+    $NameBytes.CopyTo($Header, $PrefixAt + 27)
+    [IO.File]::WriteAllBytes($Part1, $Header)
+    [IO.File]::WriteAllBytes($Part2, [byte[]]::new(32))
+
+    # 1. Multipart extraction must reject before allocating the 32 MiB buffer.
+    $Targets = [Collections.Generic.Dictionary[int, string]]::new()
+    $Targets[0] = Join-Path $TestDrive 'out-huge.bin'
+    try { $null = [Dumplings.InstallShield.InstallShieldClassicExtractor]::ExtractMultipart([string[]]@($Part1, $Part2), $Targets, 1MB) } catch { $null = $_ }
+    $BeforeMulti = [GC]::GetAllocatedBytesForCurrentThread()
+    { [Dumplings.InstallShield.InstallShieldClassicExtractor]::ExtractMultipart([string[]]@($Part1, $Part2), $Targets, 1MB) } |
+      Should -Throw '*No multipart volume contains the TTCOMP start*'
+    ([GC]::GetAllocatedBytesForCurrentThread() - $BeforeMulti) | Should -BeLessThan (16 * 1024 * 1024)
+
+    # 2. Single-part ReadMember must also reject truncated member before allocating the 32 MiB buffer.
+    $EntryCtor = [Dumplings.InstallShield.InstallShieldClassicEntry].GetConstructors([Reflection.BindingFlags]'Instance,NonPublic,Public')[0]
+    $Entry = $EntryCtor.Invoke(@(0, 'huge.bin', [uint32]64, $DeclaredSize, [uint32]0, [uint32]0, [uint32]0, [uint32]0, [uint16]0))
+    $ReadMember = [Dumplings.InstallShield.InstallShieldClassicExtractor].GetMethod('ReadMember', [Reflection.BindingFlags]'Static,NonPublic')
+    try { $null = $ReadMember.Invoke($null, [object[]]@([string]$Part1, $Entry)) } catch { $null = $_ }
+    $BeforeSingle = [GC]::GetAllocatedBytesForCurrentThread()
+    {
+      try { $null = $ReadMember.Invoke($null, [object[]]@([string]$Part1, $Entry)) }
+      catch [Reflection.TargetInvocationException] { throw $_.Exception.InnerException }
+    } | Should -Throw '*range is truncated*'
+    ([GC]::GetAllocatedBytesForCurrentThread() - $BeforeSingle) | Should -BeLessThan (16 * 1024 * 1024)
+  }
 }

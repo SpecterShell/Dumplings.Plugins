@@ -148,6 +148,14 @@ namespace Dumplings.ZeroInstall
             };
         }
 
+        private sealed class LegacyDirectoryFrame
+        {
+            public List<string> Children;
+            public List<FileRecord> Files;
+            public int ChildIndex;
+            public int FileIndex;
+        }
+
         private static void Walk(
             string root,
             string directory,
@@ -160,37 +168,43 @@ namespace Dumplings.ZeroInstall
             int maximumEntries,
             long maximumBytes)
         {
-            foreach (string childDirectory in Directory.EnumerateDirectories(directory))
+            var pending = new Stack<string>();
+            pending.Push(directory);
+            while (pending.Count > 0)
             {
-                RejectReparsePoint(childDirectory);
-                string relative = NormalizeRelativePath(Path.GetRelativePath(root, childDirectory), "directory path");
-                if (++entries > maximumEntries) throw new InvalidDataException("The implementation exceeds the entry limit.");
-                directories.Add(relative);
-                directoryModifiedTimes.Add(relative, new DateTimeOffset(Directory.GetLastWriteTimeUtc(childDirectory)).ToUnixTimeSeconds());
-                Walk(root, childDirectory, directories, directoryModifiedTimes, files, executable, ref entries, ref totalBytes, maximumEntries, maximumBytes);
-            }
-
-            foreach (string childFile in Directory.EnumerateFiles(directory))
-            {
-                RejectReparsePoint(childFile);
-                string relative = NormalizeRelativePath(Path.GetRelativePath(root, childFile), "file path");
-                RejectManifestPath(relative);
-                if (++entries > maximumEntries) throw new InvalidDataException("The implementation exceeds the entry limit.");
-                var info = new FileInfo(childFile);
-                checked { totalBytes += info.Length; }
-                if (totalBytes > maximumBytes) throw new InvalidDataException("The implementation exceeds the byte limit.");
-
-                int separator = relative.LastIndexOf('/');
-                files.Add(new FileRecord
+                string current = pending.Pop();
+                foreach (string childDirectory in Directory.EnumerateDirectories(current))
                 {
-                    RelativePath = relative,
-                    Directory = separator < 0 ? string.Empty : relative.Substring(0, separator),
-                    Name = separator < 0 ? relative : relative.Substring(separator + 1),
-                    FullPath = childFile,
-                    Length = info.Length,
-                    ModifiedTime = new DateTimeOffset(info.LastWriteTimeUtc).ToUnixTimeSeconds(),
-                    Executable = executable.Contains(relative)
-                });
+                    RejectReparsePoint(childDirectory);
+                    string relative = NormalizeRelativePath(Path.GetRelativePath(root, childDirectory), "directory path");
+                    if (++entries > maximumEntries) throw new InvalidDataException("The implementation exceeds the entry limit.");
+                    directories.Add(relative);
+                    directoryModifiedTimes.Add(relative, new DateTimeOffset(Directory.GetLastWriteTimeUtc(childDirectory)).ToUnixTimeSeconds());
+                    pending.Push(childDirectory);
+                }
+
+                foreach (string childFile in Directory.EnumerateFiles(current))
+                {
+                    RejectReparsePoint(childFile);
+                    string relative = NormalizeRelativePath(Path.GetRelativePath(root, childFile), "file path");
+                    RejectManifestPath(relative);
+                    if (++entries > maximumEntries) throw new InvalidDataException("The implementation exceeds the entry limit.");
+                    var info = new FileInfo(childFile);
+                    checked { totalBytes += info.Length; }
+                    if (totalBytes > maximumBytes) throw new InvalidDataException("The implementation exceeds the byte limit.");
+
+                    int separator = relative.LastIndexOf('/');
+                    files.Add(new FileRecord
+                    {
+                        RelativePath = relative,
+                        Directory = separator < 0 ? string.Empty : relative.Substring(0, separator),
+                        Name = separator < 0 ? relative : relative.Substring(separator + 1),
+                        FullPath = childFile,
+                        Length = info.Length,
+                        ModifiedTime = new DateTimeOffset(info.LastWriteTimeUtc).ToUnixTimeSeconds(),
+                        Executable = executable.Contains(relative)
+                    });
+                }
             }
         }
 
@@ -202,35 +216,59 @@ namespace Dumplings.ZeroInstall
             Dictionary<string, List<FileRecord>> filesByDirectory,
             string algorithm)
         {
-            var children = new List<string>();
+            var childrenByDirectory = new Dictionary<string, List<string>>(StringComparer.Ordinal);
             foreach (string candidate in directories)
             {
-                if (candidate.Length == 0 || GetUnixDirectoryName(candidate) != directory) continue;
-                children.Add(candidate);
+                if (candidate.Length == 0) continue;
+                string parent = GetUnixDirectoryName(candidate);
+                List<string> parentChildren;
+                if (!childrenByDirectory.TryGetValue(parent, out parentChildren))
+                {
+                    parentChildren = new List<string>();
+                    childrenByDirectory.Add(parent, parentChildren);
+                }
+                parentChildren.Add(candidate);
             }
-            children.Sort(StringComparer.Ordinal);
+            foreach (List<string> parentChildren in childrenByDirectory.Values)
+                parentChildren.Sort(StringComparer.Ordinal);
 
-            List<FileRecord> files;
-            if (!filesByDirectory.TryGetValue(directory, out files)) files = new List<FileRecord>();
-            int childIndex = 0;
-            int fileIndex = 0;
-            while (childIndex < children.Count || fileIndex < files.Count)
+            var emptyChildren = new List<string>(0);
+            var emptyFiles = new List<FileRecord>(0);
+            var stack = new Stack<LegacyDirectoryFrame>();
+            stack.Push(new LegacyDirectoryFrame
             {
-                string child = childIndex < children.Count ? children[childIndex] : null;
-                FileRecord file = fileIndex < files.Count ? files[fileIndex] : null;
+                Children = childrenByDirectory.TryGetValue(directory, out List<string> rootChildren) ? rootChildren : emptyChildren,
+                Files = filesByDirectory.TryGetValue(directory, out List<FileRecord> rootFiles) ? rootFiles : emptyFiles
+            });
+
+            while (stack.Count > 0)
+            {
+                LegacyDirectoryFrame frame = stack.Peek();
+                if (frame.ChildIndex >= frame.Children.Count && frame.FileIndex >= frame.Files.Count)
+                {
+                    stack.Pop();
+                    continue;
+                }
+
+                string child = frame.ChildIndex < frame.Children.Count ? frame.Children[frame.ChildIndex] : null;
+                FileRecord file = frame.FileIndex < frame.Files.Count ? frame.Files[frame.FileIndex] : null;
                 string childName = child == null ? null : GetUnixFileName(child);
                 if (file == null || (child != null && StringComparer.Ordinal.Compare(childName, file.Name) < 0))
                 {
                     text.Append("D ")
                         .Append(directoryModifiedTimes[child].ToString(CultureInfo.InvariantCulture)).Append(" /")
                         .Append(child).Append('\n');
-                    AppendLegacyDirectory(text, child, directories, directoryModifiedTimes, filesByDirectory, algorithm);
-                    childIndex++;
+                    frame.ChildIndex++;
+                    stack.Push(new LegacyDirectoryFrame
+                    {
+                        Children = childrenByDirectory.TryGetValue(child, out List<string> nextChildren) ? nextChildren : emptyChildren,
+                        Files = filesByDirectory.TryGetValue(child, out List<FileRecord> nextFiles) ? nextFiles : emptyFiles
+                    });
                 }
                 else
                 {
                     AppendFile(text, file, algorithm);
-                    fileIndex++;
+                    frame.FileIndex++;
                 }
             }
         }

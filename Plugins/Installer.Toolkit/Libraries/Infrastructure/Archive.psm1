@@ -1,6 +1,33 @@
 # SPDX-License-Identifier: MIT
 
 # Compression streams and archive readers share ownership and output-bound semantics.
+function Assert-InstallerLzmaDictionaryLimit {
+  param (
+    [Parameter(Mandatory)][ValidateSet('Lzma', 'Lzma2')][string]$Algorithm,
+    [byte[]]$Properties,
+    [Parameter(Mandatory)][ValidateRange(1, [uint32]::MaxValue)][uint32]$MaximumDictionaryBytes
+  )
+  if ($Algorithm -eq 'Lzma') {
+    if ($null -eq $Properties -or $Properties.Length -ne 5) { throw 'LZMA properties must be 5 bytes.' }
+    if ($Properties[0] -ge 225) { throw 'LZMA property byte is invalid.' }
+    [uint32]$DictionarySize = [BitConverter]::ToUInt32($Properties, 1)
+    if ($DictionarySize -gt $MaximumDictionaryBytes) {
+      throw "The LZMA dictionary size ($DictionarySize bytes) exceeds the $MaximumDictionaryBytes-byte limit."
+    }
+    return
+  }
+  if ($null -eq $Properties -or $Properties.Length -ne 1) { throw 'LZMA2 properties must be 1 byte.' }
+  if ($Properties[0] -gt 40) { throw 'LZMA2 property byte is invalid.' }
+  [uint32]$DictionarySize = if ($Properties[0] -eq 40) {
+    [uint32]::MaxValue
+  } else {
+    ([uint32](2 -bor ($Properties[0] -band 1))) -shl ([int][Math]::Floor($Properties[0] / 2) + 11)
+  }
+  if ($DictionarySize -gt $MaximumDictionaryBytes) {
+    throw "The LZMA2 dictionary size ($DictionarySize bytes) exceeds the $MaximumDictionaryBytes-byte limit."
+  }
+}
+
 function New-InstallerDecompressionStream {
   <#
   .SYNOPSIS
@@ -13,16 +40,25 @@ function New-InstallerDecompressionStream {
     [byte[]]$Properties,
     [long]$CompressedSize = -1,
     [long]$UncompressedSize = -1,
+    [ValidateRange(1, [uint32]::MaxValue)][uint32]$MaximumDictionaryBytes,
     [switch]$LeaveOpen
   )
   if ($Algorithm -in 'Lzma', 'Lzma2', 'BZip2', 'Zstd') { Import-InstallerArchiveDependency }
+  if ($Algorithm -in 'Lzma', 'Lzma2') {
+    $EffectiveMaximumDictionaryBytes = if ($PSBoundParameters.ContainsKey('MaximumDictionaryBytes')) {
+      $MaximumDictionaryBytes
+    } elseif (Get-Command -Name Get-InstallerToolkitLimits -ErrorAction SilentlyContinue) {
+      [uint32](Get-InstallerToolkitLimits).ArchiveMaximumLzmaDictionaryBytes
+    } else {
+      [uint32]268435456u
+    }
+    Assert-InstallerLzmaDictionaryLimit -Algorithm $Algorithm -Properties $Properties -MaximumDictionaryBytes $EffectiveMaximumDictionaryBytes
+  }
   switch ($Algorithm) {
     'Lzma' {
-      if (-not $Properties) { throw 'LZMA properties are required.' }
       return [SharpCompress.Compressors.LZMA.LzmaStream]::new($Properties, $Stream, $CompressedSize, $UncompressedSize)
     }
     'Lzma2' {
-      if (-not $Properties) { throw 'LZMA2 properties are required.' }
       return [SharpCompress.Compressors.LZMA.LzmaStream]::new($Properties, $Stream, $CompressedSize, $UncompressedSize, $null, $true)
     }
     'BZip2' {
@@ -57,10 +93,22 @@ function Expand-InstallerCompressedStream {
     [byte[]]$Properties,
     [long]$CompressedSize = -1,
     [long]$UncompressedSize = -1,
+    [ValidateRange(1, [uint32]::MaxValue)][uint32]$MaximumDictionaryBytes,
     [Parameter(Mandatory, ParameterSetName = 'Bytes')][switch]$AsByteArray
   )
   if ($UncompressedSize -gt $MaximumBytes) { throw "The declared decompressed size exceeds the $MaximumBytes-byte output limit." }
-  $Decoder = New-InstallerDecompressionStream -Algorithm $Algorithm -Stream $Stream -Properties $Properties -CompressedSize $CompressedSize -UncompressedSize $UncompressedSize -LeaveOpen
+  $DecoderParameters = @{
+    Algorithm        = $Algorithm
+    Stream           = $Stream
+    Properties       = $Properties
+    CompressedSize   = $CompressedSize
+    UncompressedSize = $UncompressedSize
+    LeaveOpen        = $true
+  }
+  if ($PSBoundParameters.ContainsKey('MaximumDictionaryBytes')) {
+    $DecoderParameters['MaximumDictionaryBytes'] = $MaximumDictionaryBytes
+  }
+  $Decoder = New-InstallerDecompressionStream @DecoderParameters
   try {
     if ($AsByteArray) {
       Import-InstallerInfrastructure
@@ -200,9 +248,14 @@ function Get-InstallerArchiveEntry {
     Return normalized non-directory archive entries
   #>
   [OutputType([pscustomobject[]])]
-  param ([Parameter(Mandatory)]$Archive)
+  param (
+    [Parameter(Mandatory)]$Archive,
+    [ValidateRange(1, [int]::MaxValue)][int]$MaximumEntries = [int](Get-InstallerToolkitLimits).ArchiveMaximumEntries
+  )
 
+  $Scanned = 0
   foreach ($Entry in $Archive.Entries) {
+    if (++$Scanned -gt $MaximumEntries) { throw "The archive exceeds the $MaximumEntries-entry limit." }
     if ($Entry.IsDirectory) { continue }
     [pscustomobject]@{
       Key            = [string]$Entry.Key
