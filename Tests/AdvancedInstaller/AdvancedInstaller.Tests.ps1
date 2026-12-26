@@ -753,3 +753,59 @@ Describe 'Advanced Installer parser' {
     $Stopwatch.Elapsed.TotalSeconds | Should -BeLessThan 60
   }
 }
+
+Describe 'AdvancedInstaller extraction budget and cleanup boundaries' -Tag 'Unit' {
+  It 'closes SourceStream when opening DestinationStream fails and preserves truncated XOR header errors' {
+    InModuleScope AdvancedInstaller {
+      $SourceFile = Join-Path $TestDrive 'ai-cleanup-source.bin'
+      [IO.File]::WriteAllBytes($SourceFile, [byte[]](1, 2, 3, 4))
+
+      $ExistingDirTarget = Join-Path $TestDrive 'existing-dir-blocks-file-open'
+      $null = New-Item -Path $ExistingDirTarget -ItemType Directory -Force
+      $Entry = [pscustomobject]@{ Offset = 0L; Size = 4L; XorLength = 0; IsExternal = $false }
+      { Write-AdvancedInstallerEntry -Path $SourceFile -Entry $Entry -DestinationPath $ExistingDirTarget } | Should -Throw
+
+      # If SourceStream leaked on destination-open failure, deleting the source file on Windows would fail with a sharing violation.
+      Remove-Item -LiteralPath $SourceFile -Force
+      Test-Path -LiteralPath $SourceFile | Should -BeFalse
+
+      $ShortSource = Join-Path $TestDrive 'ai-short-header.bin'
+      $OutPath = Join-Path $TestDrive 'ai-short-out.bin'
+      [IO.File]::WriteAllBytes($ShortSource, [byte[]](1, 2))
+      $ShortEntry = [pscustomobject]@{ Offset = 0L; Size = 16L; XorLength = 8; IsExternal = $false }
+      { Write-AdvancedInstallerEntry -Path $ShortSource -Entry $ShortEntry -DestinationPath $OutPath } | Should -Throw '*Unexpected end of stream while decoding an Advanced Installer payload header*'
+    }
+  }
+
+  It 'enforces MaximumExpandedBytes and cleans up temporary .7z files on write failure in Expand-AdvancedInstaller' {
+    $SourceFile = Join-Path $TestDrive 'ai-budget-source.bin'
+    [IO.File]::WriteAllBytes($SourceFile, [byte[]]::new(64))
+    $OutDir = Join-Path $TestDrive 'ai-budget-out'
+    $FakeInstaller = [pscustomobject]@{
+      Path  = $SourceFile
+      Files = @(
+        [pscustomobject]@{ Name = 'payload.msi'; Offset = 0L; Size = 1024L; XorLength = 0; SelectorType = 3; SelectorGroup = 7; EncodingFlag = 0; CanExtract = $true }
+      )
+    }
+    { Expand-AdvancedInstaller -Installer $FakeInstaller -DestinationPath $OutDir -CollisionAction Overwrite -MaximumExpandedBytes 512 } | Should -Throw '*maximum expanded byte limit*'
+
+    InModuleScope AdvancedInstaller {
+      $FailOutDir = Join-Path $TestDrive 'ai-temp-cleanup-out'
+      $FailSource = Join-Path $TestDrive 'ai-temp-cleanup-source.bin'
+      [IO.File]::WriteAllBytes($FailSource, [byte[]]::new(16))
+      Mock Write-AdvancedInstallerEntry {
+        param($Path, $Entry, $DestinationPath)
+        [IO.File]::WriteAllBytes($DestinationPath, [byte[]](1, 2, 3))
+        throw 'simulated write failure'
+      }
+      $InstallerObj = [pscustomobject]@{
+        Path  = $FailSource
+        Files = @(
+          [pscustomobject]@{ Name = 'app.msi'; Offset = 0L; Size = 32L; XorLength = 0; SelectorType = 3; SelectorGroup = 7; EncodingFlag = 0; CanExtract = $true }
+        )
+      }
+      { Expand-AdvancedInstaller -Installer $InstallerObj -DestinationPath $FailOutDir -CollisionAction Overwrite } | Should -Throw '*simulated write failure*'
+      @(Get-ChildItem -LiteralPath $FailOutDir -Filter '*.7z' -File -ErrorAction SilentlyContinue) | Should -HaveCount 0
+    }
+  }
+}

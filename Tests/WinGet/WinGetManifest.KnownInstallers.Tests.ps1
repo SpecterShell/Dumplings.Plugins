@@ -1251,5 +1251,151 @@ Describe 'WinGet known installer manifest updates' -Tag Unit {
 
       $Result.ProductCode | Should -Be '{BUNDLE}'
     }
+
+    It 'Preserves existing single ARP entry and InstallerType when parent AppsAndFeaturesEntries is unresolved' {
+      $Installer = [ordered]@{
+        Architecture           = 'x64'
+        InstallerType          = 'exe'
+        AppsAndFeaturesEntries = @([ordered]@{
+            DisplayName    = 'Existing App'
+            DisplayVersion = '1.0.0'
+            InstallerType  = 'exe'
+          })
+      }
+      $Metadata = ConvertTo-WinGetInstallerManifestMetadata -InputObject @(
+        [pscustomobject]@{
+          DisplayName                  = 'Guessed App'
+          DisplayVersion               = '2.0.0'
+          AppsAndFeaturesInstallerType = 'msi'
+          UnresolvedFields             = @('AppsAndFeaturesEntries')
+        }
+      ) -InstallerType 'exe' -OldInstaller ($Installer | Copy-Object)
+
+      Set-WinGetInstallerManifestMetadata -Installer $Installer -OldInstaller ($Installer | Copy-Object) -InstallerEntry ([ordered]@{}) -Metadata $Metadata -ParserName 'InstallBuilder' -DiagnosticCollection ([Collections.Generic.List[object]]::new())
+
+      $Installer.AppsAndFeaturesEntries[0].DisplayName | Should -Be 'Existing App'
+      $Installer.AppsAndFeaturesEntries[0].DisplayVersion | Should -Be '1.0.0'
+      $Installer.AppsAndFeaturesEntries[0].InstallerType | Should -Be 'exe'
+    }
+
+    It 'Preserves package list fields when listed in UnresolvedFields' {
+      $Installer = [ordered]@{
+        Architecture           = 'x64'
+        InstallerType          = 'msix'
+        Platform               = @('Windows.Desktop')
+        Capabilities           = @('internetClient')
+        RestrictedCapabilities = @('runFullTrust')
+      }
+      $Metadata = [ordered]@{
+        Platform               = @('Windows.Universal')
+        Capabilities           = @('privateNetworkClientServer')
+        RestrictedCapabilities = @('broadFileSystemAccess')
+        UnresolvedFields       = @('Platform', 'Capabilities', 'RestrictedCapabilities')
+      }
+
+      Set-WinGetInstallerManifestMetadata -Installer $Installer -OldInstaller ($Installer | Copy-Object) -InstallerEntry ([ordered]@{}) -Metadata $Metadata -ParserName 'MSIX/AppX' -DiagnosticCollection ([Collections.Generic.List[object]]::new())
+
+      $Installer.Platform | Should -Be @('Windows.Desktop')
+      $Installer.Capabilities | Should -Be @('internetClient')
+      $Installer.RestrictedCapabilities | Should -Be @('runFullTrust')
+    }
+
+    It 'Preserves lower-priority UnresolvedFields when higher-priority parser output has an empty UnresolvedFields array' {
+      $MsiInfo = [pscustomobject]@{
+        ProductCode      = '{NEW-MSI-CODE}'
+        DisplayName      = 'Nested MSI App'
+        UnresolvedFields = @()
+      }
+      $OuterResult = [pscustomobject]@{
+        DefaultInstallLocation = '%ProgramFiles%\Guessed'
+        UnresolvedFields       = @('DefaultInstallLocation')
+      }
+      $Installer = [ordered]@{
+        Architecture           = 'x64'
+        InstallerType          = 'exe'
+        ProductCode            = '{OLD-MSI-CODE}'
+        InstallationMetadata   = [ordered]@{ DefaultInstallLocation = '%ProgramFiles%\Authoritative' }
+        AppsAndFeaturesEntries = @([ordered]@{
+            DisplayName = 'Old App'
+            ProductCode = '{OLD-MSI-CODE}'
+          })
+      }
+      $Metadata = ConvertTo-WinGetInstallerManifestMetadata -InputObject @($MsiInfo, $OuterResult) -InstallerType 'exe' -OldInstaller ($Installer | Copy-Object)
+
+      $Metadata.UnresolvedFields | Should -Contain 'DefaultInstallLocation'
+      Set-WinGetInstallerManifestMetadata -Installer $Installer -OldInstaller ($Installer | Copy-Object) -InstallerEntry ([ordered]@{}) -Metadata $Metadata -ParserName 'dotNetInstaller' -DiagnosticCollection ([Collections.Generic.List[object]]::new())
+
+      $Installer.ProductCode | Should -Be '{NEW-MSI-CODE}'
+      $Installer.AppsAndFeaturesEntries[0].DisplayName | Should -Be 'Nested MSI App'
+      $Installer.InstallationMetadata.DefaultInstallLocation | Should -Be '%ProgramFiles%\Authoritative'
+    }
+
+    It 'Lets authoritative nested MSI resolve its own ARP fields while keeping outer unresolved fields guarded' {
+      $MsiInfo = [pscustomobject]@{
+        ProductCode      = '{MSI-RESOLVED-CODE}'
+        UpgradeCode      = '{MSI-UPGRADE}'
+        UnresolvedFields = @()
+      }
+      $OuterResult = [pscustomobject]@{
+        DisplayName            = 'Outer Wrapper Guess'
+        DefaultInstallLocation = '%ProgramFiles%\OuterGuess'
+        UnresolvedFields       = @('ProductCode', 'AppsAndFeaturesEntries', 'DefaultInstallLocation')
+      }
+      $Installer = [ordered]@{
+        Architecture           = 'x64'
+        InstallerType          = 'exe'
+        ProductCode            = '{OLD-CODE}'
+        InstallationMetadata   = [ordered]@{ DefaultInstallLocation = '%ProgramFiles%\Existing' }
+        AppsAndFeaturesEntries = @([ordered]@{
+            DisplayName = 'Existing ARP Name'
+            ProductCode = '{OLD-CODE}'
+            UpgradeCode = '{MSI-UPGRADE}'
+          })
+      }
+      $Metadata = ConvertTo-WinGetInstallerManifestMetadata -InputObject @($MsiInfo, $OuterResult) -InstallerType 'exe' -OldInstaller ($Installer | Copy-Object)
+
+      $Metadata.UnresolvedFields | Should -Not -Contain 'ProductCode'
+      $Metadata.UnresolvedFields | Should -Not -Contain 'AppsAndFeaturesEntries'
+      $Metadata.UnresolvedFields | Should -Contain 'DisplayName'
+      $Metadata.UnresolvedFields | Should -Contain 'DefaultInstallLocation'
+
+      Set-WinGetInstallerManifestMetadata -Installer $Installer -OldInstaller ($Installer | Copy-Object) -InstallerEntry ([ordered]@{}) -Metadata $Metadata -ParserName 'dotNetInstaller' -DiagnosticCollection ([Collections.Generic.List[object]]::new())
+
+      $Installer.ProductCode | Should -Be '{MSI-RESOLVED-CODE}'
+      $Installer.AppsAndFeaturesEntries[0].ProductCode | Should -Be '{MSI-RESOLVED-CODE}'
+      $Installer.AppsAndFeaturesEntries[0].DisplayName | Should -Be 'Existing ARP Name'
+      $Installer.InstallationMetadata.DefaultInstallLocation | Should -Be '%ProgramFiles%\Existing'
+    }
+
+    It 'Ignores unresolved UpgradeCode when matching ARP entries and resolves qualified lower-priority paths from authoritative upstream output' {
+      $MsiInfo = [pscustomobject]@{
+        DisplayName            = 'Authoritative Name'
+        DefaultInstallLocation = '%ProgramFiles%\AuthoritativeDir'
+        UnresolvedFields       = @()
+      }
+      $OuterResult = [pscustomobject]@{
+        UpgradeCode      = '{ENTRY-2-UPGRADE}'
+        UnresolvedFields = @('UpgradeCode', 'InstallationMetadata.DefaultInstallLocation')
+      }
+      $Installer = [ordered]@{
+        Architecture           = 'x64'
+        InstallerType          = 'exe'
+        InstallationMetadata   = [ordered]@{ DefaultInstallLocation = '%ProgramFiles%\OldDir' }
+        AppsAndFeaturesEntries = @(
+          [ordered]@{ DisplayName = 'Entry 1'; UpgradeCode = '{ENTRY-1-UPGRADE}' }
+          [ordered]@{ DisplayName = 'Entry 2'; UpgradeCode = '{ENTRY-2-UPGRADE}' }
+        )
+      }
+      $Metadata = ConvertTo-WinGetInstallerManifestMetadata -InputObject @($MsiInfo, $OuterResult) -InstallerType 'exe' -OldInstaller ($Installer | Copy-Object)
+
+      $Metadata.UnresolvedFields | Should -Contain 'UpgradeCode'
+      $Metadata.UnresolvedFields | Should -Not -Contain 'InstallationMetadata.DefaultInstallLocation'
+
+      Set-WinGetInstallerManifestMetadata -Installer $Installer -OldInstaller ($Installer | Copy-Object) -InstallerEntry ([ordered]@{}) -Metadata $Metadata -ParserName 'dotNetInstaller' -DiagnosticCollection ([Collections.Generic.List[object]]::new())
+
+      $Installer.InstallationMetadata.DefaultInstallLocation | Should -Be '%ProgramFiles%\AuthoritativeDir'
+      $Installer.AppsAndFeaturesEntries[0].DisplayName | Should -Be 'Entry 1'
+      $Installer.AppsAndFeaturesEntries[1].DisplayName | Should -Be 'Entry 2'
+    }
   }
 }

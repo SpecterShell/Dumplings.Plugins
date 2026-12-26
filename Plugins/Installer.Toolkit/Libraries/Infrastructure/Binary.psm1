@@ -450,4 +450,171 @@ function Resolve-UniqueInstallerFile {
   throw "Multiple files matched the $Description pattern: $Pattern"
 }
 
-Export-ModuleMember -Function New-BoundedReadStream, New-InstallerSeekableStream, Read-BinaryBytes, Read-BinaryInteger, Read-BinarySequentialInteger, Find-BinaryPattern, Copy-BoundedStream, Copy-BinaryStreamRange, Copy-BinaryXorStream, Get-BinaryCrc32, Test-BinarySequence, Read-InstallerCollisionAction, Resolve-InstallerExtractionTarget, Test-ExtractionPattern, Resolve-UniqueInstallerFile
+function Read-InstallerXmlDocument {
+  <#
+  .SYNOPSIS
+    Read and parse an untrusted XML document from a file, stream, or byte array under a strict byte, character, and DTD budget.
+  .PARAMETER Path
+    Local file path. Enforces MaximumBytes before reading and preserves XML-declared encoding and BOMs.
+  .PARAMETER Stream
+    Caller-owned readable stream. Bytes are read incrementally up to MaximumBytes without closing the caller's stream.
+  .PARAMETER Bytes
+    Caller-owned raw XML bytes. Enforces MaximumBytes and preserves XML-declared encoding and BOMs.
+  .PARAMETER MaximumBytes
+    Maximum raw byte length accepted before or during acquisition. Defaults to 16 MiB.
+  .PARAMETER MaximumCharacters
+    Maximum parsed character length enforced by XmlReaderSettings. Defaults to MaximumBytes.
+  .PARAMETER IgnoreComments
+    Strip XML comments during parsing.
+  .PARAMETER IgnoreDtd
+    Ignore DTD declarations instead of prohibiting them. XmlResolver remains null so external entities are never resolved.
+  #>
+  [CmdletBinding(DefaultParameterSetName = 'Path')]
+  [OutputType([xml])]
+  param (
+    [Parameter(Mandatory, ParameterSetName = 'Path')][string]$Path,
+    [Parameter(Mandatory, ParameterSetName = 'Stream')][System.IO.Stream]$Stream,
+    [Parameter(Mandatory, ParameterSetName = 'Bytes')][AllowEmptyCollection()][byte[]]$Bytes,
+    [ValidateRange(1, [long]::MaxValue)][long]$MaximumBytes = 16777216,
+    [ValidateRange(1, [long]::MaxValue)][long]$MaximumCharacters = 0,
+    [switch]$IgnoreComments,
+    [switch]$IgnoreDtd
+  )
+
+  $EffectiveMaxChars = $MaximumCharacters -gt 0 ? $MaximumCharacters : $MaximumBytes
+  $Settings = [System.Xml.XmlReaderSettings]::new()
+  $Settings.DtdProcessing = $IgnoreDtd.IsPresent ? [System.Xml.DtdProcessing]::Ignore : [System.Xml.DtdProcessing]::Prohibit
+  $Settings.XmlResolver = $null
+  $Settings.MaxCharactersFromEntities = 1024
+  $Settings.MaxCharactersInDocument = $EffectiveMaxChars
+  $Settings.IgnoreComments = $IgnoreComments.IsPresent
+
+  $SourceStream = $null
+  $OwnsSourceStream = $false
+  try {
+    switch ($PSCmdlet.ParameterSetName) {
+      'Path' {
+        $ResolvedPath = Resolve-InstallerFileSystemPath -Path $Path -PathType Leaf
+        $File = Get-Item -LiteralPath $ResolvedPath -Force
+        if ($File.Length -gt $MaximumBytes) {
+          throw [System.IO.InvalidDataException]::new("XML document '$($File.FullName)' exceeds the $MaximumBytes-byte size limit.")
+        }
+        $SourceStream = [System.IO.File]::Open($File.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        $OwnsSourceStream = $true
+      }
+      'Bytes' {
+        if ($Bytes.Length -gt $MaximumBytes) {
+          throw [System.IO.InvalidDataException]::new("XML document exceeds the $MaximumBytes-byte size limit.")
+        }
+        $SourceStream = [System.IO.MemoryStream]::new($Bytes, $false)
+        $OwnsSourceStream = $true
+      }
+      'Stream' {
+        if ($Stream.CanSeek) {
+          $Remaining = $Stream.Length - $Stream.Position
+          if ($Remaining -gt $MaximumBytes) {
+            throw [System.IO.InvalidDataException]::new("XML stream exceeds the $MaximumBytes-byte size limit.")
+          }
+        }
+        # Copy incrementally up to MaximumBytes + 1 so non-seekable streams
+        # fail fast without unbounded memory buffering.
+        $BufferStream = [System.IO.MemoryStream]::new()
+        try {
+          $Chunk = [byte[]]::new([int][Math]::Min(65536L, $MaximumBytes))
+          [long]$TotalRead = 0
+          while ($true) {
+            $RemainingAllowed = $MaximumBytes - $TotalRead
+            $ToRead = $RemainingAllowed -ge $Chunk.Length ? $Chunk.Length : [int]($RemainingAllowed + 1L)
+            $Read = $Stream.Read($Chunk, 0, $ToRead)
+            if ($Read -le 0) { break }
+            $TotalRead += $Read
+            if ($TotalRead -gt $MaximumBytes) {
+              throw [System.IO.InvalidDataException]::new("XML stream exceeds the $MaximumBytes-byte size limit.")
+            }
+            $BufferStream.Write($Chunk, 0, $Read)
+          }
+          $BufferStream.Position = 0
+          $SourceStream = $BufferStream
+          $OwnsSourceStream = $true
+        } catch {
+          $BufferStream.Dispose()
+          throw
+        }
+      }
+    }
+
+    $XmlReader = [System.Xml.XmlReader]::Create($SourceStream, $Settings)
+    try {
+      $Document = [System.Xml.XmlDocument]::new()
+      $Document.XmlResolver = $null
+      $Document.Load($XmlReader)
+      return , $Document
+    } finally {
+      $XmlReader.Dispose()
+    }
+  } finally {
+    if ($OwnsSourceStream -and $SourceStream) { $SourceStream.Dispose() }
+  }
+}
+
+function ConvertFrom-InstallerXml {
+  <#
+  .SYNOPSIS
+    Parse an untrusted XML string or TextReader under a strict character and DTD budget.
+  .PARAMETER Content
+    Caller-owned XML text. A leading UTF-8 BOM (U+FEFF) is stripped before parsing.
+  .PARAMETER Reader
+    Caller-owned TextReader. Enforces MaximumCharacters via XmlReaderSettings without closing the caller's reader.
+  .PARAMETER MaximumCharacters
+    Maximum parsed character length enforced before and during XML parsing. Defaults to 16 MiB characters.
+  .PARAMETER IgnoreComments
+    Strip XML comments during parsing.
+  .PARAMETER IgnoreDtd
+    Ignore DTD declarations instead of prohibiting them. XmlResolver remains null so external entities are never resolved.
+  #>
+  [CmdletBinding(DefaultParameterSetName = 'Content')]
+  [OutputType([xml])]
+  param (
+    [Parameter(Mandatory, ParameterSetName = 'Content')][AllowEmptyString()][string]$Content,
+    [Parameter(Mandatory, ParameterSetName = 'Reader')][System.IO.TextReader]$Reader,
+    [ValidateRange(1, [long]::MaxValue)][long]$MaximumCharacters = 16777216,
+    [switch]$IgnoreComments,
+    [switch]$IgnoreDtd
+  )
+
+  $Settings = [System.Xml.XmlReaderSettings]::new()
+  $Settings.DtdProcessing = $IgnoreDtd.IsPresent ? [System.Xml.DtdProcessing]::Ignore : [System.Xml.DtdProcessing]::Prohibit
+  $Settings.XmlResolver = $null
+  $Settings.MaxCharactersFromEntities = 1024
+  $Settings.MaxCharactersInDocument = $MaximumCharacters
+  $Settings.IgnoreComments = $IgnoreComments.IsPresent
+
+  $TextReader = $null
+  $OwnsReader = $false
+  try {
+    if ($PSCmdlet.ParameterSetName -ceq 'Content') {
+      $Normalized = $Content.TrimStart([char]0xFEFF)
+      if ($Normalized.Length -gt $MaximumCharacters) {
+        throw [System.IO.InvalidDataException]::new("XML content exceeds the $MaximumCharacters-character size limit.")
+      }
+      $TextReader = [System.IO.StringReader]::new($Normalized)
+      $OwnsReader = $true
+    } else {
+      $TextReader = $Reader
+    }
+
+    $XmlReader = [System.Xml.XmlReader]::Create($TextReader, $Settings)
+    try {
+      $Document = [System.Xml.XmlDocument]::new()
+      $Document.XmlResolver = $null
+      $Document.Load($XmlReader)
+      return , $Document
+    } finally {
+      $XmlReader.Dispose()
+    }
+  } finally {
+    if ($OwnsReader -and $TextReader) { $TextReader.Dispose() }
+  }
+}
+
+Export-ModuleMember -Function New-BoundedReadStream, New-InstallerSeekableStream, Read-BinaryBytes, Read-BinaryInteger, Read-BinarySequentialInteger, Find-BinaryPattern, Copy-BoundedStream, Copy-BinaryStreamRange, Copy-BinaryXorStream, Get-BinaryCrc32, Test-BinarySequence, Read-InstallerCollisionAction, Resolve-InstallerExtractionTarget, Test-ExtractionPattern, Resolve-UniqueInstallerFile, Read-InstallerXmlDocument, ConvertFrom-InstallerXml

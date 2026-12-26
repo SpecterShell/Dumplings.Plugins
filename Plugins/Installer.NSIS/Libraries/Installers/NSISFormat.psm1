@@ -62,9 +62,6 @@
 # Apply default function parameters
 if ($DumplingsDefaultParameterValues) { $PSDefaultParameterValues = $DumplingsDefaultParameterValues }
 
-# Force stop on error
-$ErrorActionPreference = 'Stop'
-
 Import-InstallerArchiveDependency
 
 $Script:NSISFormatCatalog = Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot 'NSISFormatCatalog.psd1')
@@ -3245,7 +3242,7 @@ function Assert-NSISPayloadCrc32 {
   # so do not access Nullable.Value here. Normalize either representation to
   # the serialized unsigned checksum before comparing it.
   $ExpectedValue = [uint32]$Expected
-  $File = Get-Item -LiteralPath $Path -Force
+  $File = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
   $CrcArguments = @{ Path = $File.FullName; MaximumBytes = $File.Length }
   if ($IncludePackedSize) {
     $CrcArguments.SuffixBytes = if ($PackedSizeWidth -eq 8) { [BitConverter]::GetBytes($PackedValue) } else { [BitConverter]::GetBytes([uint32]$PackedValue) }
@@ -3417,7 +3414,7 @@ function Copy-NSISPayloadAliases {
   )
 
   $Result = [System.Collections.Generic.List[System.IO.FileInfo]]::new()
-  $Length = (Get-Item -LiteralPath $SourcePath -Force).Length
+  $Length = (Get-Item -LiteralPath $SourcePath -Force -ErrorAction Stop).Length
   $AliasCount = [Math]::Max(0, $Payload.Count - 1)
   if ($Length -gt 0 -and $AliasCount -gt [Math]::Floor($MaximumExpandedBytes / $Length)) {
     throw 'The selected NSIS payload aliases exceed the maximum expanded-byte limit'

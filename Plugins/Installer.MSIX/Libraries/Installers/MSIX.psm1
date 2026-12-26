@@ -13,9 +13,6 @@
 # Apply default function parameters
 if ($DumplingsDefaultParameterValues) { $PSDefaultParameterValues = $DumplingsDefaultParameterValues }
 
-# Force stop on error
-$ErrorActionPreference = 'Stop'
-
 # AppX manifests use framework package identity names, which are not always the identifiers used by
 # winget-pkgs. Each accepted identity pattern maps explicitly to a WinGet package. A null target means
 # the source identity is already the corresponding WinGet identifier and should pass through unchanged.
@@ -58,7 +55,7 @@ function Get-MSIXZipArchive {
   )
 
   Add-Type -AssemblyName System.IO.Compression.FileSystem
-  [System.IO.Compression.ZipFile]::OpenRead((Get-Item -Path $Path -Force).FullName)
+  [System.IO.Compression.ZipFile]::OpenRead((Get-Item -Path $Path -Force -ErrorAction Stop).FullName)
 }
 
 function Read-MSIXZipEntryText {
@@ -111,21 +108,7 @@ function Read-MSIXBoundedXmlDocument {
 
   Import-InstallerInfrastructure
   $Bytes = Read-MSIXBoundedEntry -Entry $Entry -MaximumBytes $MaximumBytes
-  $Stream = [IO.MemoryStream]::new($Bytes, $false)
-  $Settings = [Xml.XmlReaderSettings]::new()
-  $Settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
-  $Settings.XmlResolver = $null
-  $Settings.MaxCharactersInDocument = $MaximumBytes
-  $Reader = [Xml.XmlReader]::Create($Stream, $Settings)
-  try {
-    $Document = [Xml.XmlDocument]::new()
-    $Document.XmlResolver = $null
-    $Document.Load($Reader)
-    return $Document
-  } finally {
-    $Reader.Dispose()
-    $Stream.Dispose()
-  }
+  return (Read-InstallerXmlDocument -Bytes $Bytes -MaximumBytes $MaximumBytes -MaximumCharacters $MaximumBytes)
 }
 
 function Get-MSIXManifestXmlList {
@@ -271,15 +254,7 @@ function Read-MSIXIdentityDocument {
   [OutputType([xml])]
   param ([Parameter(Mandatory)][IO.Stream]$Stream, [switch]$Bundle)
 
-  $Settings = [Xml.XmlReaderSettings]::new()
-  $Settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
-  $Settings.XmlResolver = $null
-  $Settings.MaxCharactersInDocument = 4MB
-  $Reader = [Xml.XmlReader]::Create($Stream, $Settings)
-  try {
-    $Document = [Xml.XmlDocument]::new()
-    $Document.Load($Reader)
-  } finally { $Reader.Dispose() }
+  $Document = Read-InstallerXmlDocument -Stream $Stream -MaximumBytes 4MB -MaximumCharacters 4MB
 
   $Root = $Document.DocumentElement
   if ($Bundle) {
@@ -1245,7 +1220,7 @@ function Get-MSIXInfo {
   )
 
   process {
-    $File = Get-Item -Path $Path -Force
+    $File = Get-Item -Path $Path -Force -ErrorAction Stop
     $PackageTypeInfo = Get-MSIXPackageTypeInfo -Path $File.FullName -InstallerTypeHint $InstallerTypeHint
     $Manifests = @(Get-MSIXManifestXmlList -Path $File.FullName)
     if ($Manifests.Count -eq 0) { throw 'No AppX/MSIX manifest could be read from the package' }
@@ -1485,43 +1460,53 @@ function Get-AppInstallerInfo {
     # Preserve the document URI so relative MainPackage/MainBundle references can
     # be resolved exactly as an App Installer client would resolve them.
     $BaseUri = $null
-    $XmlContent = switch ($PSCmdlet.ParameterSetName) {
+    $Xml = switch ($PSCmdlet.ParameterSetName) {
       'Uri' {
         $BaseUri = $Uri
-        $Response = Invoke-WebRequest -Uri $Uri
-        # Prefer response bytes/stream over implicit string conversion so XML
-        # encoding declarations and BOMs remain available to the XML parser.
+        $Response = Invoke-WebRequest -Uri $Uri -ErrorAction Stop
+        # Pass raw bytes or stream directly to the bounded XML reader so byte
+        # limits apply before parsing and XML-declared encodings/BOMs survive.
         if ($Response.RawContentStream) {
-          $Response.RawContentStream.Position = 0
-          $Reader = [System.IO.StreamReader]::new($Response.RawContentStream)
-          try {
-            $Reader.ReadToEnd()
-          } finally {
-            $Reader.Dispose()
-          }
+          if ($Response.RawContentStream.CanSeek) { $Response.RawContentStream.Position = 0 }
+          Read-InstallerXmlDocument -Stream $Response.RawContentStream -MaximumBytes 4MB
         } elseif ($Response.Content -is [byte[]]) {
-          [System.Text.Encoding]::UTF8.GetString($Response.Content)
+          Read-InstallerXmlDocument -Bytes $Response.Content -MaximumBytes 4MB
         } else {
-          [string]$Response.Content
+          ConvertFrom-InstallerXml -Content ([string]$Response.Content) -MaximumCharacters 4MB
         }
       }
       'Path' {
-        $ContentPath = Get-Item -Path $Path -Force
+        $ContentPath = Get-Item -LiteralPath (Resolve-InstallerFileSystemPath -Path $Path -PathType Leaf) -Force
         $BaseUri = [uri]$ContentPath.FullName
-        Get-Content -Path $ContentPath.FullName -Raw
+        if (-not $BaseUri.IsAbsoluteUri) {
+          $EscapedUnixPath = ($ContentPath.FullName -split '/' | ForEach-Object { [uri]::EscapeDataString($_) }) -join '/'
+          $BaseUri = [uri]"file://$EscapedUnixPath"
+        }
+        Read-InstallerXmlDocument -Path $ContentPath.FullName -MaximumBytes 4MB
       }
-      'Content' { $Content }
+      'Content' { ConvertFrom-InstallerXml -Content $Content -MaximumCharacters 4MB }
       default { throw 'Invalid parameter set.' }
     }
 
     # AppInstaller itself is not a WinGet-supported installer. It is a signed-
-    # package locator, so require one explicit main package or bundle element.
-    [xml]$Xml = $XmlContent
-    $AppInstaller = $Xml.GetElementsByTagName('AppInstaller')[0]
-    if (-not $AppInstaller) { throw 'The AppInstaller element does not exist in the .appinstaller file' }
+    # package locator, so require exactly one direct-child MainPackage or MainBundle.
+    $AppInstaller = $Xml.DocumentElement
+    if (-not $AppInstaller -or $AppInstaller.LocalName -cne 'AppInstaller') {
+      throw 'The AppInstaller element does not exist in the .appinstaller file'
+    }
 
-    $MainElement = ($Xml.GetElementsByTagName('MainPackage') | Select-Object -First 1) ?? ($Xml.GetElementsByTagName('MainBundle') | Select-Object -First 1)
-    if (-not $MainElement) { throw 'The .appinstaller file does not contain MainPackage or MainBundle' }
+    $MainCandidates = @($AppInstaller.ChildNodes | Where-Object {
+        $_.NodeType -eq [System.Xml.XmlNodeType]::Element -and
+        $_.NamespaceURI -ceq $AppInstaller.NamespaceURI -and
+        $_.LocalName -cin @('MainPackage', 'MainBundle')
+      })
+    if ($MainCandidates.Count -eq 0) {
+      throw 'The .appinstaller file does not contain MainPackage or MainBundle'
+    }
+    if ($MainCandidates.Count -gt 1) {
+      throw 'The .appinstaller file must contain exactly one MainPackage or MainBundle element'
+    }
+    $MainElement = $MainCandidates[0]
 
     # Resolve relative URIs against the source document; raw Content input has no
     # trustworthy base and therefore leaves the authored value unchanged.

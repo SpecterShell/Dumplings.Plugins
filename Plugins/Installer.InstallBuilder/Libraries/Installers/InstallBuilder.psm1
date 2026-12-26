@@ -508,7 +508,7 @@ function Get-InstallBuilderInfo {
     # project.xml is authoritative for identity, scope actions, and registry writes. CookFS is an
     # independent optional payload index and is not required for metadata-only parsing.
     $Project = Get-InstallBuilderProjectData -Path $File.FullName
-    $Xml = [xml]$Project.Content
+    $Xml = ConvertFrom-InstallerXml -Content $Project.Content
     $RawFullName = Get-InstallBuilderXmlValue -Xml $Xml -XPath '/project/fullName'
     $Context = Get-InstallBuilderProjectContext -Xml $Xml -Path $File.FullName
     $ShortName = $Context.Identity.ShortName.Value
@@ -886,7 +886,7 @@ function Expand-InstallBuilderInstaller {
     }
     if ($Cookfs) {
       if (-not $Project) { $Project = Get-InstallBuilderProjectData -Path $Path -MaximumExpandedBytes ([Math]::Min($MaximumExpandedBytes, $Script:InstallBuilderMaximumProjectBytes)) }
-      $Xml = [xml]$Project.Content
+      $Xml = ConvertFrom-InstallerXml -Content $Project.Content
       $Context = Get-InstallBuilderProjectContext -Xml $Xml -Path $Path
       $LogicalEntries = @(Get-InstallBuilderCookfsLogicalEntry -Entry $Cookfs.Entries -Xml $Xml -Context $Context | Where-Object {
           (Test-ExtractionPattern -Path $_.Path -Pattern $Name) -or (Test-ExtractionPattern -Path $_.PhysicalPath -Pattern $Name)
@@ -918,7 +918,7 @@ function Expand-InstallBuilderInstaller {
       $LegacyArchive = $null
       try {
         if (-not $Project) { $Project = Get-InstallBuilderProjectData -Path $Path -MaximumExpandedBytes ([Math]::Min($MaximumExpandedBytes, $Script:InstallBuilderMaximumProjectBytes)) }
-        $Xml = [xml]$Project.Content
+        $Xml = ConvertFrom-InstallerXml -Content $Project.Content
         $Context = Get-InstallBuilderProjectContext -Xml $Xml -Path $Path
         $LegacyArchive = Open-InstallBuilderMetakitArchive -Path $Path -Layout $MetakitLayouts -RequiredEntryPath 'origindist'
         $OriginEntry = @($LegacyArchive.Entries | Where-Object Path -CEQ 'origindist')

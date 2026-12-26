@@ -462,10 +462,12 @@ function Write-AdvancedInstallerEntry {
     return Get-Item -LiteralPath $SourcePath -Force
   }
 
-  $SourceStream = [System.IO.File]::OpenRead($SourcePath)
-  $DestinationStream = [System.IO.File]::Open($DestinationPath, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)
-
+  $SourceStream = $null
+  $DestinationStream = $null
   try {
+    $SourceStream = [System.IO.File]::OpenRead($SourcePath)
+    $DestinationStream = [System.IO.File]::Open($DestinationPath, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)
+
     # Embedded catalog offsets are absolute file offsets. External records name a complete sibling
     # file and therefore start at offset zero in their own bounded source stream.
     $null = $SourceStream.Seek($IsExternal ? 0 : $Entry.Offset, 'Begin')
@@ -474,8 +476,11 @@ function Write-AdvancedInstallerEntry {
     $DecodedHeaderLength = [int][Math]::Min([long]$Entry.XorLength, [long]$Entry.Size)
     if ($DecodedHeaderLength -gt 0) {
       $HeaderBytes = New-Object 'byte[]' $DecodedHeaderLength
-      $Read = $SourceStream.Read($HeaderBytes, 0, $DecodedHeaderLength)
-      if ($Read -ne $DecodedHeaderLength) { throw 'Unexpected end of stream while decoding an Advanced Installer payload header' }
+      try {
+        $SourceStream.ReadExactly($HeaderBytes, 0, $DecodedHeaderLength)
+      } catch [System.IO.EndOfStreamException] {
+        throw 'Unexpected end of stream while decoding an Advanced Installer payload header'
+      }
       for ($Index = 0; $Index -lt $DecodedHeaderLength; $Index++) {
         $HeaderBytes[$Index] = $HeaderBytes[$Index] -bxor 0xFF
       }
@@ -483,10 +488,11 @@ function Write-AdvancedInstallerEntry {
     }
 
     Write-AdvancedInstallerStream -SourceStream $SourceStream -DestinationStream $DestinationStream -Length ($Entry.Size - $DecodedHeaderLength)
+    $DestinationStream.Flush()
     return Get-Item -Path $DestinationPath -Force
   } finally {
-    $DestinationStream.Close()
-    $SourceStream.Close()
+    if ($DestinationStream) { $DestinationStream.Close() }
+    if ($SourceStream) { $SourceStream.Close() }
   }
 }
 
@@ -502,6 +508,10 @@ function Expand-AdvancedInstallerArchive {
     Optional wildcard selecting nested archive paths or file names.
   .PARAMETER CollisionAction
     Behavior when a nested output path already exists.
+  .PARAMETER MaximumExpandedBytes
+    Maximum aggregate bytes allowed to be written from this archive.
+  .PARAMETER WrittenBytes
+    Optional reference receiving the aggregate bytes written by this call.
   #>
   [OutputType([string])]
   param (
@@ -514,7 +524,12 @@ function Expand-AdvancedInstallerArchive {
     [string]$Name = '*',
 
     [ValidateSet('Prompt', 'Error', 'Skip', 'Overwrite', 'Rename')]
-    [string]$CollisionAction = 'Rename'
+    [string]$CollisionAction = 'Rename',
+
+    [ValidateRange(1, [long]::MaxValue)]
+    [long]$MaximumExpandedBytes = [long](Get-InstallerToolkitLimits).ArchiveMaximumExpandedBytes,
+
+    [ref]$WrittenBytes
   )
 
   $DestinationPath = Resolve-InstallerFileSystemPath -Path $DestinationPath -AllowNonexistent
@@ -522,7 +537,8 @@ function Expand-AdvancedInstallerArchive {
   $Archive = Open-AdvancedInstallerArchive -Path $Path
   try {
     $Reserved = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    $Remaining = 16GB
+    [long]$Remaining = $MaximumExpandedBytes
+    [long]$Expanded = 0
     for ($Index = 0; $Index -lt $Archive.Count; ++$Index) {
       $Entry = $Archive.ReadEntry($Index)
       if ($Entry.IsDirectory -or !($Entry.Name) -or !(Test-ExtractionPattern -Path $Entry.Name -Pattern $Name)) { continue }
@@ -530,9 +546,14 @@ function Expand-AdvancedInstallerArchive {
       $Target = Resolve-InstallerExtractionTarget -DestinationPath $DestinationPath -RelativePath $Entry.Name `
         -CollisionAction $CollisionAction -ReservedPath $Reserved
       if (!$Target.ShouldWrite) { continue }
+      if ([long]$Entry.Length -gt $Remaining) {
+        throw [System.IO.InvalidDataException]::new("Advanced Installer nested archive extraction exceeds the maximum expanded byte limit ($MaximumExpandedBytes).")
+      }
       $Archive.WriteEntry($Entry.Index, $DestinationPath, $Target.Path, ($Target.Disposition -eq 'Overwrite'), $Remaining)
-      $Remaining -= $Entry.Length
+      $Remaining -= [long]$Entry.Length
+      $Expanded += [long]$Entry.Length
     }
+    if ($null -ne $WrittenBytes) { $WrittenBytes.Value = $Expanded }
     return (Get-Item -Path $DestinationPath -Force).FullName
   } finally {
     $Archive.Dispose()
@@ -2141,6 +2162,8 @@ function Expand-AdvancedInstaller {
     Optional wildcard selecting catalog payload paths or file names. All payloads are extracted when omitted.
   .PARAMETER CollisionAction
     Behavior when a destination path already exists or catalog names collide.
+  .PARAMETER MaximumExpandedBytes
+    Maximum aggregate bytes allowed across outer payload writes and nested MSI archive expansion.
   #>
   [OutputType([string])]
   param (
@@ -2156,7 +2179,10 @@ function Expand-AdvancedInstaller {
     [string]$Name = '*',
 
     [ValidateSet('Prompt', 'Error', 'Skip', 'Overwrite', 'Rename')]
-    [string]$CollisionAction = 'Prompt'
+    [string]$CollisionAction = 'Prompt',
+
+    [ValidateRange(1, [long]::MaxValue)]
+    [long]$MaximumExpandedBytes = [long](Get-InstallerToolkitLimits).ArchiveMaximumExpandedBytes
   )
 
   process {
@@ -2172,9 +2198,11 @@ function Expand-AdvancedInstaller {
     $DestinationPath = Resolve-InstallerFileSystemPath -Path $DestinationPath -AllowNonexistent
     $null = New-Item -Path $DestinationPath -ItemType Directory -Force
     $ReservedPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    [long]$TotalWritten = 0
 
     # Export catalog entries by their declared names. Only archives that actually contain MSI
-    # databases are expanded; large application-file archives remain opaque.
+    # databases are expanded; large application-file archives remain opaque. Outer writes and
+    # nested MSI archive expansion share the same MaximumExpandedBytes budget.
     foreach ($Entry in $Installer.Files) {
       if (-not (Test-ExtractionPattern -Path $Entry.Name -Pattern $Name)) { continue }
       $CanExtractProperty = $Entry.PSObject.Properties['CanExtract']
@@ -2195,19 +2223,30 @@ function Expand-AdvancedInstaller {
       if (-not $Target.ShouldWrite) { continue }
       $CompressedMainWithPackageName = $Entry.SelectorType -eq 3 -and $Entry.SelectorGroup -eq 7 -and [IO.Path]::GetExtension($Target.Path) -ine '.7z'
       $EntryWritePath = $CompressedMainWithPackageName ? "$($Target.Path).$([guid]::NewGuid().ToString('N')).7z" : $Target.Path
-      $EntryFile = Write-AdvancedInstallerEntry -Path $Installer.Path -Entry $Entry -DestinationPath $EntryWritePath
+      $WritesToDisk = -not ($ExternalSourceIsTarget -and -not $CompressedMainWithPackageName)
+      if ($WritesToDisk -and [long]$Entry.Size -gt ($MaximumExpandedBytes - $TotalWritten)) {
+        throw [System.IO.InvalidDataException]::new("Advanced Installer extraction exceeds the maximum expanded byte limit ($MaximumExpandedBytes).")
+      }
 
       # Advanced Installer commonly nests the actual MSI payload inside a dedicated 7z archive.
       # Skip non-MSI archives such as FILES.7z to keep validation and task runs bounded.
       try {
+        $EntryFile = Write-AdvancedInstallerEntry -Path $Installer.Path -Entry $Entry -DestinationPath $EntryWritePath
+        if ($WritesToDisk) { $TotalWritten += [long]$Entry.Size }
         if (Test-AdvancedInstallerNestedArchiveCandidate -Entry $Entry -Path $EntryFile.FullName) {
           $ArchiveInfo = Get-AdvancedInstallerArchiveInfo -Path $EntryFile.FullName
           if ($ArchiveInfo.IsEncrypted) {
             throw "The Advanced Installer payload '$($Entry.Name)' is AES-256 encrypted and cannot be expanded without its authoring password"
           }
           if ($ArchiveInfo.HasMsi) {
+            $RemainingBudget = $MaximumExpandedBytes - $TotalWritten
+            if ($RemainingBudget -le 0) {
+              throw [System.IO.InvalidDataException]::new("Advanced Installer extraction exceeds the maximum expanded byte limit ($MaximumExpandedBytes).")
+            }
+            [long]$NestedWritten = 0
             Expand-AdvancedInstallerArchive -Path $EntryFile.FullName -DestinationPath ([IO.Path]::GetDirectoryName($Target.Path)) `
-              -CollisionAction $CollisionAction | Out-Null
+              -CollisionAction $CollisionAction -MaximumExpandedBytes $RemainingBudget -WrittenBytes ([ref]$NestedWritten) | Out-Null
+            $TotalWritten += $NestedWritten
           } elseif ($CompressedMainWithPackageName) {
             Move-Item -LiteralPath $EntryFile.FullName -Destination $Target.Path -Force
           }

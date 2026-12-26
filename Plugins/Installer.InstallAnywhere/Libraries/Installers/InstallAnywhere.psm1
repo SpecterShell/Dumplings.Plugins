@@ -545,7 +545,7 @@ function New-InstallAnywhereAnalysisContext {
   $ArchiveData = Get-InstallAnywhereArchiveData -Path $Path
   $ProjectXml = Get-InstallAnywhereProjectXml -ArchiveData $ArchiveData
   if ([string]::IsNullOrWhiteSpace($ProjectXml)) { throw 'The InstallAnywhere archive does not expose InstallScript.iap_xml' }
-  $Xml = [xml]$ProjectXml.TrimStart([char]0xFEFF)
+  $Xml = ConvertFrom-InstallerXml -Content $ProjectXml
   $Installer = Get-InstallAnywhereObject -Xml $Xml -ClassName 'com.zerog.ia.installer.Installer'
   $InstallerInfo = Get-InstallAnywhereObject -Xml $Xml -ClassName 'com.zerog.ia.installer.util.InstallerInfoData'
   if (-not $InstallerInfo) { throw 'The InstallAnywhere project does not contain InstallerInfoData' }

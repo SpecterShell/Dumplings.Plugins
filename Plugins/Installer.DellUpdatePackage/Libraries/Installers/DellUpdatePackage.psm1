@@ -27,20 +27,7 @@ function Read-DellUpdatePackageXml {
   #>
   param ([Parameter(Mandatory)][byte[]]$Bytes)
   if ($Bytes.Length -gt 4194304) { throw 'Dell package XML exceeds the 4 MiB limit.' }
-  $Settings = [Xml.XmlReaderSettings]::new()
-  $Settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
-  $Settings.XmlResolver = $null
-  $Settings.MaxCharactersInDocument = 4194304
-  $Stream = [IO.MemoryStream]::new($Bytes, $false)
-  try {
-    $Reader = [Xml.XmlReader]::Create($Stream, $Settings)
-    try {
-      $Document = [Xml.XmlDocument]::new()
-      $Document.XmlResolver = $null
-      $Document.Load($Reader)
-      return , $Document
-    } finally { $Reader.Dispose() }
-  } finally { $Stream.Dispose() }
+  return , (Read-InstallerXmlDocument -Bytes $Bytes -MaximumBytes 4194304 -MaximumCharacters 4194304)
 }
 
 function Get-DellUpdatePackageChildElement {

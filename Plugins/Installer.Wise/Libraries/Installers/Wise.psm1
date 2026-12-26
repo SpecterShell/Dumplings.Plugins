@@ -448,9 +448,18 @@ function Export-WisePayloadRecord {
   .PARAMETER DestinationPath Exact output path.
   #>
   [OutputType([IO.FileInfo])]
-  param ([Parameter(Mandatory)][IO.Stream]$Stream, [Parameter(Mandatory)]$Context, [Parameter(Mandatory)]$Record, [Parameter(Mandatory)][string]$DestinationPath)
+  param (
+    [Parameter(Mandatory)][IO.Stream]$Stream,
+    [Parameter(Mandatory)]$Context,
+    [Parameter(Mandatory)]$Record,
+    [Parameter(Mandatory)][string]$DestinationPath,
+    [ValidateRange(1, [long]::MaxValue)][long]$MaximumBytes = [long]$Script:WiseMaximumPayloadBytes
+  )
 
-  if ($Record.CompressedSize -lt 5 -or $Record.InflatedSize -lt 1 -or $Record.InflatedSize -gt $Script:WiseMaximumPayloadBytes) { throw 'The WiseScript payload record has invalid or excessive sizes.' }
+  $EffectiveLimit = [Math]::Min([long]$Script:WiseMaximumPayloadBytes, $MaximumBytes)
+  if ($Record.CompressedSize -lt 5 -or $Record.InflatedSize -lt 1 -or [long]$Record.InflatedSize -gt $EffectiveLimit) {
+    throw [System.IO.InvalidDataException]::new('The WiseScript payload record has invalid or excessive sizes.')
+  }
   if ($Context.ScriptContext.PayloadDataOffset + $Record.DeflateEnd -gt $Context.ContainerLength) { throw 'The WiseScript payload record exceeds its containing PE.' }
   $AbsoluteOffset = $Context.ContainerOffset + $Context.ScriptContext.PayloadDataOffset + $Record.DeflateStart
   $ResolvedDestination = Resolve-InstallerFileSystemPath -Path $DestinationPath -AllowNonexistent
@@ -460,7 +469,7 @@ function Export-WisePayloadRecord {
   $Compressed = New-BoundedReadStream -Stream $Stream -Offset $AbsoluteOffset -Length ($Record.CompressedSize - 4) -LeaveOpen
   $Output = [IO.File]::Open($ResolvedDestination, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None)
   try {
-    $ActualCrc = [Dumplings.Installers.Wise.WiseDeflateHelper]::DecompressToStreamAndCrc32($Compressed, $Output, [long]$Record.InflatedSize, [long]$Script:WiseMaximumPayloadBytes)
+    $ActualCrc = [Dumplings.Installers.Wise.WiseDeflateHelper]::DecompressToStreamAndCrc32($Compressed, $Output, [long]$Record.InflatedSize, $EffectiveLimit)
   } catch {
     Remove-Item -LiteralPath $ResolvedDestination -Force -ErrorAction SilentlyContinue
     throw
@@ -484,33 +493,78 @@ function Get-WiseNestedMsiEvidence {
   .PARAMETER TemporaryFolder Caller-owned scratch directory.
   #>
   [OutputType([pscustomobject])]
-  param ([Parameter(Mandatory)][IO.Stream]$Stream, [Parameter(Mandatory)]$Context, [Parameter(Mandatory)][string]$TemporaryFolder)
+  param (
+    [Parameter(Mandatory)][IO.Stream]$Stream,
+    [Parameter(Mandatory)]$Context,
+    [Parameter(Mandatory)][string]$TemporaryFolder,
+    [ValidateRange(1, [long]::MaxValue)][long]$MaximumExpandedBytes = [long](Get-InstallerToolkitLimits).ArchiveMaximumExpandedBytes,
+    [string]$DestinationMsiPath
+  )
 
   if (-not $Context.ScriptContext.Script) { return $null }
   $CandidateCount = 0
+  [long]$TotalWritten = 0
+  $BudgetExceeded = $false
   foreach ($Record in $Context.ScriptContext.Script.Files) {
     if ([IO.Path]::GetExtension([string]$Record.ResolvedDestinationPath) -ine '.exe') { continue }
     if (++$CandidateCount -gt 16) { break }
+    $RemainingBudget = $MaximumExpandedBytes - $TotalWritten
+    $DeclaredInflated = $Record.PSObject.Properties['InflatedSize'] ? [long]$Record.InflatedSize : 0L
+    if ($RemainingBudget -le 0 -or $DeclaredInflated -gt $RemainingBudget) {
+      $BudgetExceeded = $true
+      break
+    }
     $CandidatePath = Join-Path $TemporaryFolder ("candidate-{0:D2}.exe" -f $Record.Index)
     $Kept = $false
+    $DebitedCandidate = $false
     try {
-      $null = Export-WisePayloadRecord -Stream $Stream -Context $Context -Record $Record -DestinationPath $CandidatePath
+      $CandidateFile = Export-WisePayloadRecord -Stream $Stream -Context $Context -Record $Record -DestinationPath $CandidatePath -MaximumBytes $RemainingBudget
+      $TotalWritten += [long]$CandidateFile.Length
+      $DebitedCandidate = $true
       $CandidateStream = [IO.File]::Open($CandidatePath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
       try {
         $Layout = Get-PELayout -Stream $CandidateStream
         if (-not $Layout) { continue }
         $Range = Get-WiseSectionMsiRange -Stream $CandidateStream -Layout $Layout -DeferCrcCheck
         if (-not $Range) { continue }
-        $MsiPath = Join-Path $TemporaryFolder 'embedded.msi'
+        if ([long]$Range.Length -gt ($MaximumExpandedBytes - $TotalWritten)) {
+          throw [System.IO.InvalidDataException]::new("Wise installer extraction exceeds the maximum expanded byte limit ($MaximumExpandedBytes).")
+        }
+        $FinalMsiPath = [string]::IsNullOrWhiteSpace($DestinationMsiPath) ? (Join-Path $TemporaryFolder 'embedded.msi') : $DestinationMsiPath
+        $StagedMsiPath = [string]::IsNullOrWhiteSpace($DestinationMsiPath) ? $FinalMsiPath : "$DestinationMsiPath.$([guid]::NewGuid().ToString('N')).tmp"
         Import-WiseDeflateHelper
-        [Dumplings.Installers.Wise.WiseDeflateHelper]::CopyRangeAndVerifyCrc32($CandidateStream, [long]$Range.Offset, [long]$Range.Length, $MsiPath, [Convert]::ToUInt32([string]$Range.Crc32, 16))
+        # Reserve the MSI range bytes before writing so a failed CRC attempt still
+        # counts against the aggregate extraction budget, and stage into a sibling
+        # temp file so a CRC mismatch never destroys an existing overwrite target.
+        $TotalWritten += [long]$Range.Length
+        try {
+          [Dumplings.Installers.Wise.WiseDeflateHelper]::CopyRangeAndVerifyCrc32($CandidateStream, [long]$Range.Offset, [long]$Range.Length, $StagedMsiPath, [Convert]::ToUInt32([string]$Range.Crc32, 16))
+          if ($StagedMsiPath -cne $FinalMsiPath) {
+            Move-Item -LiteralPath $StagedMsiPath -Destination $FinalMsiPath -Force -ErrorAction Stop
+          }
+        } catch {
+          if ($StagedMsiPath -cne $FinalMsiPath) {
+            Remove-Item -LiteralPath $StagedMsiPath -Force -ErrorAction SilentlyContinue
+          }
+          throw
+        }
         $Kept = $true
-        return [pscustomobject]@{ MsiPath = $MsiPath; Range = $Range; PayloadRecord = $Record; LauncherPath = $CandidatePath }
+        return [pscustomobject]@{ MsiPath = $FinalMsiPath; Range = $Range; PayloadRecord = $Record; LauncherPath = $CandidatePath }
       } finally { $CandidateStream.Dispose() }
-    } catch { continue }
+    } catch [System.IO.InvalidDataException] {
+      if ($_.Exception.Message -like '*maximum expanded byte limit*') { throw }
+      if (-not $DebitedCandidate -and $DeclaredInflated -gt 0) { $TotalWritten += $DeclaredInflated }
+      continue
+    } catch {
+      if (-not $DebitedCandidate -and $DeclaredInflated -gt 0) { $TotalWritten += $DeclaredInflated }
+      continue
+    }
     finally {
       if (-not $Kept) { Remove-Item -LiteralPath $CandidatePath -Force -ErrorAction SilentlyContinue }
     }
+  }
+  if ($BudgetExceeded) {
+    throw [System.IO.InvalidDataException]::new("Wise installer extraction exceeds the maximum expanded byte limit ($MaximumExpandedBytes).")
   }
   return $null
 }
@@ -709,12 +763,14 @@ function Expand-WiseInstaller {
   .PARAMETER Path Path to the Wise installer.
   .PARAMETER DestinationPath Output MSI path; a temporary path is used when omitted.
   .PARAMETER CollisionAction Behavior selected only when the output path collides.
+  .PARAMETER MaximumExpandedBytes Maximum aggregate bytes allowed across intermediate and output extraction.
   #>
   [OutputType([IO.FileInfo])]
   param (
     [Parameter(Position = 0, ValueFromPipeline, Mandatory)][string]$Path,
     [string]$DestinationPath,
-    [ValidateSet('Prompt', 'Error', 'Skip', 'Overwrite', 'Rename')][string]$CollisionAction = 'Prompt'
+    [ValidateSet('Prompt', 'Error', 'Skip', 'Overwrite', 'Rename')][string]$CollisionAction = 'Prompt',
+    [ValidateRange(1, [long]::MaxValue)][long]$MaximumExpandedBytes = [long](Get-InstallerToolkitLimits).ArchiveMaximumExpandedBytes
   )
   process {
     $SourcePath = Resolve-InstallerFileSystemPath -Path $Path -PathType Leaf
@@ -733,12 +789,14 @@ function Expand-WiseInstaller {
     try {
       $Context = Get-WiseStructuralContext -Stream $Source -DeferMsiCrcCheck
       if ($Context.MsiRange) {
+        if ([long]$Context.MsiRange.Length -gt $MaximumExpandedBytes) {
+          throw [System.IO.InvalidDataException]::new("Wise installer extraction exceeds the maximum expanded byte limit ($MaximumExpandedBytes).")
+        }
         Import-WiseDeflateHelper
         [Dumplings.Installers.Wise.WiseDeflateHelper]::CopyRangeAndVerifyCrc32($Source, [long]$Context.MsiRange.Offset, [long]$Context.MsiRange.Length, $Target.Path, [Convert]::ToUInt32([string]$Context.MsiRange.Crc32, 16))
       } else {
-        $Nested = Get-WiseNestedMsiEvidence -Stream $Source -Context $Context -TemporaryFolder $Scratch
+        $Nested = Get-WiseNestedMsiEvidence -Stream $Source -Context $Context -TemporaryFolder $Scratch -MaximumExpandedBytes $MaximumExpandedBytes -DestinationMsiPath $Target.Path
         if (-not $Nested) { throw 'The supported WiseScript media does not contain a validated nested MSI.' }
-        Copy-Item -LiteralPath $Nested.MsiPath -Destination $Target.Path -Force
       }
       return Get-Item -LiteralPath $Target.Path -Force
     } finally {

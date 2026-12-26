@@ -311,17 +311,7 @@ function Get-InstallShieldProjectReleaseInfo {
         $Magic = ($Prefix | ForEach-Object { $_.ToString('X2') }) -join ' '
         throw "The InstallShield project uses an unsupported structured representation (magic: $Magic); expected XML or a Windows Installer compound database."
       }
-      $Settings = [Xml.XmlReaderSettings]::new()
-      $Settings.DtdProcessing = [Xml.DtdProcessing]::Ignore
-      $Settings.XmlResolver = $null
-      $Reader = [Xml.XmlReader]::Create($ProjectPath, $Settings)
-      try {
-        $Document = [Xml.XmlDocument]::new()
-        $Document.XmlResolver = $null
-        $Document.Load($Reader)
-      } finally {
-        $Reader.Dispose()
-      }
+      $Document = Read-InstallerXmlDocument -Path $ProjectPath -IgnoreDtd
       if ($Document.DocumentElement.LocalName -ne 'msi') { throw 'The file is not a structured InstallShield XML project database.' }
 
       $SchemaRow = $Document.SelectSingleNode("/*[local-name()='msi']/*[local-name()='table' and @name='InstallShield']/*[local-name()='row'][*[local-name()='td'][1][normalize-space(.)='SchemaVersion']]")

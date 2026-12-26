@@ -1003,25 +1003,7 @@ function Read-InstallShieldXmlDocument {
   if ($File.Length -gt $MaximumBytes) {
     throw "InstallShield XML file '$($File.FullName)' exceeds the $MaximumBytes-byte size limit."
   }
-  $Settings = [System.Xml.XmlReaderSettings]::new()
-  $Settings.DtdProcessing = [System.Xml.DtdProcessing]::Prohibit
-  $Settings.XmlResolver = $null
-  $Settings.MaxCharactersFromEntities = 1024
-  $Settings.MaxCharactersInDocument = $MaximumBytes
-  $Stream = [IO.File]::Open($File.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
-  try {
-    $Reader = [System.Xml.XmlReader]::Create($Stream, $Settings)
-    try {
-      $Document = [xml]::new()
-      $Document.XmlResolver = $null
-      $Document.Load($Reader)
-      return $Document
-    } finally {
-      $Reader.Dispose()
-    }
-  } finally {
-    $Stream.Dispose()
-  }
+  return (Read-InstallerXmlDocument -Path $File.FullName -MaximumBytes $MaximumBytes -MaximumCharacters $MaximumBytes)
 }
 
 function Get-InstallShieldPrerequisiteInfo {

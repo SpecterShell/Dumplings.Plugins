@@ -112,6 +112,8 @@ function Expand-Msp {
     Optional wildcard selecting transform names. All transforms are extracted when omitted.
   .PARAMETER CollisionAction
     Behavior when a destination transform path already exists.
+  .PARAMETER MaximumExpandedBytes
+    Maximum aggregate transform bytes allowed to be extracted from the MSP file.
   #>
   param (
     [Parameter(ParameterSetName = 'Path', Position = 0, ValueFromPipeline, Mandatory, HelpMessage = 'The path to the MSP file')]
@@ -125,7 +127,10 @@ function Expand-Msp {
     [string]$Name = '*',
 
     [ValidateSet('Prompt', 'Error', 'Skip', 'Overwrite', 'Rename')]
-    [string]$CollisionAction = 'Prompt'
+    [string]$CollisionAction = 'Prompt',
+
+    [ValidateRange(1, [long]::MaxValue)]
+    [long]$MaximumExpandedBytes = [long](Get-InstallerToolkitLimits).ArchiveMaximumExpandedBytes
   )
 
   process {
@@ -142,24 +147,43 @@ function Expand-Msp {
       }
       if ($OutputRoot) { $null = New-Item -Path $OutputRoot -ItemType Directory -Force }
       $TemporaryOutputRoot = if ($OutputRoot) { $null } else { New-TempFolder }
+      $StagingRoot = New-TempFolder
       $ReservedPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+      [long]$TotalWritten = 0
       $Index = 0
-      foreach ($Transform in $Transforms) {
-        $Index++
-        if (-not (Test-ExtractionPattern -Path ([string]$Transform) -Pattern $Name)) { continue }
-        if ($OutputRoot) {
-          $LeafName = [IO.Path]::GetFileName([string]$Transform)
-          if ([string]::IsNullOrWhiteSpace($LeafName)) { $LeafName = "Transform$Index.mst" }
-          if ([IO.Path]::GetExtension($LeafName) -ine '.mst') { $LeafName += '.mst' }
-          $Target = Resolve-InstallerExtractionTarget -DestinationPath $OutputRoot -RelativePath $LeafName `
-            -CollisionAction $CollisionAction -ReservedPath $ReservedPaths
-          if (-not $Target.ShouldWrite) { continue }
-          $File = $Target.Path
-        } else {
-          $File = Join-Path $TemporaryOutputRoot "Transform$Index.mst"
+      try {
+        foreach ($Transform in $Transforms) {
+          $Index++
+          if (-not (Test-ExtractionPattern -Path ([string]$Transform) -Pattern $Name)) { continue }
+          if ($OutputRoot) {
+            $LeafName = [IO.Path]::GetFileName([string]$Transform)
+            if ([string]::IsNullOrWhiteSpace($LeafName)) { $LeafName = "Transform$Index.mst" }
+            if ([IO.Path]::GetExtension($LeafName) -ine '.mst') { $LeafName += '.mst' }
+            $Target = Resolve-InstallerExtractionTarget -DestinationPath $OutputRoot -RelativePath $LeafName `
+              -CollisionAction $CollisionAction -ReservedPath $ReservedPaths
+            if (-not $Target.ShouldWrite) { continue }
+            $File = $Target.Path
+          } else {
+            $File = Join-Path $TemporaryOutputRoot "Transform$Index.mst"
+          }
+          if ($TotalWritten -ge $MaximumExpandedBytes) {
+            throw [System.IO.InvalidDataException]::new("MSP transform extraction exceeds the maximum expanded byte limit ($MaximumExpandedBytes).")
+          }
+          # Stage extraction to a scratch file before publishing to $File so Overwrite
+          # never destroys an existing destination file if the transform exceeds the budget.
+          $StagedFile = Join-Path $StagingRoot "StagedTransform$Index.mst"
+          $Database.ExtractTransform($Transform, $StagedFile)
+          $ExtractedFile = Get-Item -LiteralPath $StagedFile -Force
+          if ([long]$ExtractedFile.Length -gt ($MaximumExpandedBytes - $TotalWritten)) {
+            Remove-Item -LiteralPath $StagedFile -Force -ErrorAction SilentlyContinue
+            throw [System.IO.InvalidDataException]::new("MSP transform extraction exceeds the maximum expanded byte limit ($MaximumExpandedBytes).")
+          }
+          Move-Item -LiteralPath $StagedFile -Destination $File -Force -ErrorAction Stop
+          $TotalWritten += [long]$ExtractedFile.Length
+          Write-Output -InputObject (Resolve-InstallerFileSystemPath -Path $File -PathType Leaf)
         }
-        $Database.ExtractTransform($Transform, $File)
-        Write-Output -InputObject (Resolve-InstallerFileSystemPath -Path $File -PathType Leaf)
+      } finally {
+        Remove-Item -LiteralPath $StagingRoot -Recurse -Force -ErrorAction SilentlyContinue
       }
     } finally {
       switch ($PSCmdlet.ParameterSetName) {

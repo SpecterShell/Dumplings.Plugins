@@ -22,9 +22,6 @@
 # Apply default function parameters
 if ($DumplingsDefaultParameterValues) { $PSDefaultParameterValues = $DumplingsDefaultParameterValues }
 
-# Force stop on error
-$ErrorActionPreference = 'Stop'
-
 # Constants
 $QTIFW_MAGIC_COOKIE = [byte[]](0xF8, 0x68, 0xD6, 0x99, 0x1C, 0x0A, 0x63, 0xC2)
 $QTIFW_MAGIC_COOKIE_DAT = [byte[]](0xF9, 0x68, 0xD6, 0x99, 0x1C, 0x0A, 0x63, 0xC2)
@@ -362,7 +359,7 @@ function Get-QtInstallerFrameworkBinaryLayout {
 
   process {
     Import-QtInstallerFrameworkManaged
-    $File = Get-Item -Path $Path -Force
+    $File = Get-Item -Path $Path -Force -ErrorAction Stop
     $OwnsStream = -not $PSBoundParameters.ContainsKey('Stream')
     if ($OwnsStream) {
       $Stream = [System.IO.File]::Open($File.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
@@ -514,22 +511,10 @@ function Read-QtInstallerFrameworkXml {
     [Parameter(Mandatory, ParameterSetName = 'Path')][string]$Path,
     [Parameter(Mandatory)][ValidateRange(1, [long]::MaxValue)][long]$MaximumCharacters
   )
-  $Settings = [Xml.XmlReaderSettings]::new()
-  $Settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
-  $Settings.XmlResolver = $null
-  $Settings.MaxCharactersInDocument = $MaximumCharacters
-  $SourceReader = if ($PSCmdlet.ParameterSetName -eq 'Path') { [IO.File]::OpenRead($Path) } else { [IO.StringReader]::new($Content) }
-  $Reader = $null
-  try {
-    $Reader = [Xml.XmlReader]::Create($SourceReader, $Settings)
-    $Document = [Xml.XmlDocument]::new()
-    $Document.XmlResolver = $null
-    $Document.Load($Reader)
-    return , $Document
-  } finally {
-    if ($Reader) { $Reader.Dispose() }
-    $SourceReader.Dispose()
+  if ($PSCmdlet.ParameterSetName -eq 'Path') {
+    return , (Read-InstallerXmlDocument -Path $Path -MaximumBytes $MaximumCharacters -MaximumCharacters $MaximumCharacters)
   }
+  return , (ConvertFrom-InstallerXml -Content $Content -MaximumCharacters $MaximumCharacters)
 }
 
 function ConvertFrom-QtInstallerFrameworkOperationXml {
@@ -886,7 +871,7 @@ function Get-QtInstallerFrameworkOperation {
   Import-QtInstallerFrameworkManaged
 
   $OwnsStream = -not $PSBoundParameters.ContainsKey('Stream')
-  if ($OwnsStream) { $Stream = [IO.File]::Open((Get-Item -LiteralPath $Path -Force).FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite) }
+  if ($OwnsStream) { $Stream = [IO.File]::Open((Get-Item -LiteralPath $Path -Force -ErrorAction Stop).FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite) }
   try {
     $RawOperations = [Dumplings.InstallerParsers.QtInstallerFramework.QtIfwBinaryReader]::ReadOperations(
       $Stream,
@@ -1501,7 +1486,7 @@ function Read-QtInstallerFrameworkRepositoryManifest {
   $Resolved = Resolve-InstallerFileSystemPath -Path $Path
   $UpdatesPath = if (Test-Path -LiteralPath $Resolved -PathType Container) { Join-Path $Resolved 'Updates.xml' } else { $Resolved }
   $UpdatesPath = Resolve-InstallerFileSystemPath -Path $UpdatesPath -PathType Leaf
-  $File = Get-Item -LiteralPath $UpdatesPath -Force
+  $File = Get-Item -LiteralPath $UpdatesPath -Force -ErrorAction Stop
   if ($File.Length -gt $QTIFW_MAX_XML_SCAN_BYTES) { throw "Qt IFW repository metadata exceeds the $QTIFW_MAX_XML_SCAN_BYTES-byte limit: $UpdatesPath" }
   $Document = Read-QtInstallerFrameworkXml -Path $UpdatesPath -MaximumCharacters $QTIFW_MAX_XML_SCAN_BYTES
   if ($Document.DocumentElement.LocalName -ne 'Updates') { throw "The Qt IFW repository metadata root is not Updates: $UpdatesPath" }
@@ -2479,7 +2464,7 @@ function Get-QtInstallerFrameworkPayloadAvailabilityInfo {
   $EmbeddedArchiveCount = @($Collection | ForEach-Object Resources | Where-Object { [string]$_.Name -match $QTIFW_PACKAGE_ARCHIVE_PATTERN }).Count
   $DeclaredArchives = @($PackageMetadata | ForEach-Object ArchiveReferences)
   $SidecarCandidates = [Collections.Generic.List[string]]::new()
-  $File = Get-Item -LiteralPath $Path -Force
+  $File = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
   foreach ($Candidate in @(
       [IO.Path]::ChangeExtension($File.FullName, '.dat')
     )) {
@@ -2964,7 +2949,7 @@ function Get-QtInstallerFrameworkInterfaceInfo {
       if ($MarkerMatches) { $FoundMarkers.AddRange([string[]]$MarkerMatches) }
     } else {
       $OwnsStream = -not $PSBoundParameters.ContainsKey('Stream')
-      if ($OwnsStream) { $Stream = [System.IO.File]::Open((Get-Item -Path $Path -Force).FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite) }
+      if ($OwnsStream) { $Stream = [System.IO.File]::Open((Get-Item -Path $Path -Force -ErrorAction Stop).FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite) }
       $OriginalPosition = $Stream.Position
       try {
         # CLI literals are compiled into the launcher. Stop at EndOfExecutable so packaged files cannot create false positives.
@@ -3332,7 +3317,7 @@ function Get-QtInstallerFrameworkInfo {
 
   process {
     $Context = Get-QtInstallerFrameworkAnalysisContext -Path $Path
-    $File = Get-Item -LiteralPath $Context.Path -Force
+    $File = Get-Item -LiteralPath $Context.Path -Force -ErrorAction Stop
     $Layout = $Context.Layout
     $FormatInfo = $Context.FormatInfo
     if ($Layout.MagicMarkerName -eq 'Unknown') { throw "Unsupported Qt Installer Framework magic marker: $($Layout.MagicMarker)" }

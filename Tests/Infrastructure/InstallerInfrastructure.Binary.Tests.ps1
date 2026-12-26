@@ -313,4 +313,36 @@ Describe 'Hardware-accelerated SIMD and CRC-32 parity' {
       $Stream.Dispose()
     }
   }
+
+  It 'parses bounded XML from path, stream, bytes, content, and reader while prohibiting DTDs and preserving encodings' {
+    $Utf16Xml = '<?xml version="1.0" encoding="utf-16"?><Root Name="Utf16Ok" />'
+    $Utf16Bytes = [Text.Encoding]::Unicode.GetPreamble() + [Text.Encoding]::Unicode.GetBytes($Utf16Xml)
+    $Utf16Path = Join-Path $TestDrive 'utf16.xml'
+    [IO.File]::WriteAllBytes($Utf16Path, $Utf16Bytes)
+
+    (Read-InstallerXmlDocument -Path $Utf16Path).DocumentElement.GetAttribute('Name') | Should -BeExactly 'Utf16Ok'
+    (Read-InstallerXmlDocument -Bytes $Utf16Bytes).DocumentElement.GetAttribute('Name') | Should -BeExactly 'Utf16Ok'
+
+    $Stream = [IO.MemoryStream]::new($Utf16Bytes, $false)
+    try {
+      (Read-InstallerXmlDocument -Stream $Stream).DocumentElement.GetAttribute('Name') | Should -BeExactly 'Utf16Ok'
+      $Stream.CanRead | Should -BeTrue
+    } finally { $Stream.Dispose() }
+
+    $BomString = ([char]0xFEFF) + '<Root Name="BomOk" />'
+    (ConvertFrom-InstallerXml -Content $BomString).DocumentElement.GetAttribute('Name') | Should -BeExactly 'BomOk'
+
+    $DtdXml = '<!DOCTYPE Root [<!ENTITY a "x">]><Root Name="Dtd" />'
+    { ConvertFrom-InstallerXml -Content $DtdXml } | Should -Throw '*DTD*'
+    (ConvertFrom-InstallerXml -Content $DtdXml -IgnoreDtd).DocumentElement.GetAttribute('Name') | Should -BeExactly 'Dtd'
+
+    { Read-InstallerXmlDocument -Path $Utf16Path -MaximumBytes 16 } | Should -Throw '*size limit*'
+    { Read-InstallerXmlDocument -Bytes $Utf16Bytes -MaximumBytes 16 } | Should -Throw '*size limit*'
+    { ConvertFrom-InstallerXml -Content '<Root Name="TooLong" />' -MaximumCharacters 8 } | Should -Throw '*size limit*'
+
+    $BigStream = [IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes('<Root>' + ('x' * 1024) + '</Root>'), $false)
+    try {
+      { Read-InstallerXmlDocument -Stream $BigStream -MaximumBytes 64 } | Should -Throw '*size limit*'
+    } finally { $BigStream.Dispose() }
+  }
 }

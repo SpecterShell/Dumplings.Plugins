@@ -31,9 +31,6 @@
 # Apply default function parameters
 if ($DumplingsDefaultParameterValues) { $PSDefaultParameterValues = $DumplingsDefaultParameterValues }
 
-# Force stop on error
-$ErrorActionPreference = 'Stop'
-
 # .wixburn field offsets are relative to the section's raw file range.
 $BURN_SECTION_OFFSET_MAGIC = 0
 $BURN_SECTION_OFFSET_VERSION = 4
@@ -261,24 +258,10 @@ function Read-BurnBoundedXmlDocument {
     [ValidateRange(1, 16777216)][int]$MaximumCharacters = 4MB
   )
 
-  $Settings = [Xml.XmlReaderSettings]::new()
-  $Settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
-  $Settings.XmlResolver = $null
-  $Settings.MaxCharactersInDocument = $MaximumCharacters
-
-  $XmlReader = if ($PSCmdlet.ParameterSetName -ceq 'Stream') {
-    [Xml.XmlReader]::Create($Stream, $Settings)
-  } else {
-    [Xml.XmlReader]::Create($Reader, $Settings)
+  if ($PSCmdlet.ParameterSetName -ceq 'Stream') {
+    return (Read-InstallerXmlDocument -Stream $Stream -MaximumBytes $MaximumCharacters -MaximumCharacters $MaximumCharacters)
   }
-  try {
-    $Document = [xml]::new()
-    $Document.XmlResolver = $null
-    $Document.Load($XmlReader)
-    return $Document
-  } finally {
-    $XmlReader.Dispose()
-  }
+  return (ConvertFrom-InstallerXml -Reader $Reader -MaximumCharacters $MaximumCharacters)
 }
 
 function Get-BurnManifest {
@@ -721,15 +704,7 @@ function Get-BurnPartialMsiInfo {
     $UX = $Engine.AttachedContainers[0]
     $Cabinet = New-BoundedReadStream -Stream $View -Offset $UX.Offset -Length $UX.Size -LeaveOpen
     $ManifestStream = Open-CabinetMemberStream -Stream $Cabinet -Name '0' -MaximumBytes $MaximumManifestBytes -MaximumDecodedBytes $MaximumCabinetDecodedBytes
-    $Settings = [Xml.XmlReaderSettings]::new()
-    $Settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
-    $Settings.XmlResolver = $null
-    $Settings.MaxCharactersInDocument = $MaximumManifestBytes
-    $XmlReader = [Xml.XmlReader]::Create($ManifestStream, $Settings)
-    $Manifest = [xml]::new()
-    $Manifest.XmlResolver = $null
-    $Manifest.Load($XmlReader)
-    $XmlReader.Dispose(); $XmlReader = $null
+    $Manifest = Read-InstallerXmlDocument -Stream $ManifestStream -MaximumBytes $MaximumManifestBytes -MaximumCharacters $MaximumManifestBytes
     $ManifestStream.Dispose(); $ManifestStream = $null
     $Cabinet.Dispose(); $Cabinet = $null
     $Mapping = Get-BurnExtractionManifestInfo -Manifest $Manifest -EngineInfo $Engine
@@ -1715,7 +1690,7 @@ function Get-BurnInfo {
     } else { $null }
     $ScopeInfo = Get-BurnScopeInfo -Path $Path
     $Info = [pscustomobject][ordered]@{
-      Path                         = (Get-Item -Path $Path -Force).FullName
+      Path                         = (Get-Item -Path $Path -Force -ErrorAction Stop).FullName
       InstallerType                = 'burn'
       ProductCode                  = $ProductCode
       UpgradeCode                  = $UpgradeCode

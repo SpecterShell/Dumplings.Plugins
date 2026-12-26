@@ -1046,8 +1046,10 @@ function Invoke-InstallShieldExtraction {
       Get-InstallShieldPackageForTheWebCabinet -Stream $Stream -OverlayOffset $DataOffset
     }
     if ($ResolvedPackageForTheWebCabinet) {
+      $PftwMaxExpandedBytes = [Math]::Min([long]$MaximumExpandedBytes, [long]$Script:InstallShieldPackageForTheWebMaximumExpandedBytes)
       $Result = Expand-InstallShieldPackageForTheWebCabinet -Stream $Stream -Cabinet $ResolvedPackageForTheWebCabinet `
-        -DestinationPath $DestinationPath -Name $Name -CollisionAction $CollisionAction -ReservedPath $ReservedPaths
+        -DestinationPath $DestinationPath -Name $Name -CollisionAction $CollisionAction -ReservedPath $ReservedPaths `
+        -MaximumExpandedBytes $PftwMaxExpandedBytes
     } else {
       $Result = $null
     }
@@ -1140,6 +1142,8 @@ function Expand-InstallShieldPackageForTheWebCabinet {
     Existing-file and duplicate-name policy resolved before decompression.
   .PARAMETER ReservedPath
     Case-insensitive target set shared with the outer launcher extraction.
+  .PARAMETER MaximumExpandedBytes
+    Maximum aggregate bytes allowed to be extracted from the cabinet.
   .OUTPUTS
     InstallShield extraction evidence containing the written paths and consumed offset.
   #>
@@ -1161,7 +1165,10 @@ function Expand-InstallShieldPackageForTheWebCabinet {
 
     [Parameter(Mandatory)]
     [AllowEmptyCollection()]
-    [Collections.Generic.ISet[string]]$ReservedPath
+    [Collections.Generic.ISet[string]]$ReservedPath,
+
+    [ValidateRange(1, [long]::MaxValue)]
+    [long]$MaximumExpandedBytes = [long]$Script:InstallShieldPackageForTheWebMaximumExpandedBytes
   )
 
   $TemporaryPath = New-TempFile
@@ -1181,9 +1188,12 @@ function Expand-InstallShieldPackageForTheWebCabinet {
 
     $SelectedEntries = @($Entries | Where-Object { Test-ExtractionPattern -Path $_.FullName.TrimStart('/', '\') -Pattern $Name })
     $ExpandedBytes = [long](($SelectedEntries | Measure-Object -Property Length -Sum).Sum)
+    if ($ExpandedBytes -gt $MaximumExpandedBytes) {
+      throw [System.IO.InvalidDataException]::new("PackageForTheWeb cabinet extraction exceeds the maximum expanded byte limit ($MaximumExpandedBytes).")
+    }
     $ExtractedFiles = @(Export-CabinetEntry -Path $TemporaryCabinetPath -DestinationPath $DestinationPath -Name $Name `
         -CollisionAction $CollisionAction -MaximumEntries $Script:InstallShieldPackageForTheWebMaximumEntries `
-        -MaximumExpandedBytes $Script:InstallShieldPackageForTheWebMaximumExpandedBytes -ReservedPath $ReservedPath)
+        -MaximumExpandedBytes $MaximumExpandedBytes -ReservedPath $ReservedPath)
 
     return [pscustomobject][ordered]@{
       Format         = 'PackageForTheWeb Cabinet'

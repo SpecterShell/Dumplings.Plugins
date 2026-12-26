@@ -323,7 +323,7 @@ function ConvertFrom-Install4jConfigXml {
     [string]$ConfigRoute = 'Auto'
   )
 
-  [xml]$Xml = $Content
+  $Xml = ConvertFrom-InstallerXml -Content $Content
   if (-not $Xml.config) { throw 'The XML document is not an install4j config document' }
 
   $Root = $Xml.config

@@ -179,4 +179,26 @@ Describe 'Wise nested MSI candidate cleanup' {
       }
     }
   }
+
+  It 'enforces caller-supplied MaximumExpandedBytes in Get-WiseNestedMsiEvidence' {
+    InModuleScope Wise {
+      $Scratch = Join-Path $TestDrive 'wise-budget-exceeded'
+      $null = New-Item -Path $Scratch -ItemType Directory -Force
+      $Context = [pscustomobject]@{
+        ScriptContext = [pscustomobject]@{
+          Script = [pscustomobject]@{
+            Files = @(
+              [pscustomobject]@{ Index = 0; ResolvedDestinationPath = 'helper1.exe'; InflatedSize = 2048 }
+            )
+          }
+        }
+      }
+      $Stream = [IO.MemoryStream]::new([byte[]](0), $false)
+      try {
+        { Get-WiseNestedMsiEvidence -Stream $Stream -Context $Context -TemporaryFolder $Scratch -MaximumExpandedBytes 512 } | Should -Throw '*maximum expanded byte limit*'
+      } finally {
+        $Stream.Dispose()
+      }
+    }
+  }
 }

@@ -249,17 +249,11 @@ function ConvertFrom-ChromiumOmahaOfflineManifest {
   )
 
   # OfflineManifest.gup is untrusted embedded XML. Disable DTDs and external entity resolution.
-  $Settings = [Xml.XmlReaderSettings]::new()
-  $Settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
-  $Settings.XmlResolver = $null
-  $Settings.IgnoreComments = $true
-  $TextReader = if ($PSCmdlet.ParameterSetName -eq 'Text') { [IO.StringReader]::new($Text) } else { $null }
-  $Reader = if ($TextReader) { [Xml.XmlReader]::Create($TextReader, $Settings) } else { [Xml.XmlReader]::Create($Path, $Settings) }
-  try {
-    $Document = [Xml.XmlDocument]::new()
-    $Document.XmlResolver = $null
-    $Document.Load($Reader)
-  } finally { $Reader.Dispose(); if ($TextReader) { $TextReader.Dispose() } }
+  $Document = if ($PSCmdlet.ParameterSetName -eq 'Text') {
+    ConvertFrom-InstallerXml -Content $Text -IgnoreComments
+  } else {
+    Read-InstallerXmlDocument -Path $Path -IgnoreComments
+  }
 
   $Application = $null
   # A multi-app response is selected by the signed tag appid; an untagged payload uses its first

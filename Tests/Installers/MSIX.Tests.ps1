@@ -409,4 +409,48 @@ Describe 'MSIX/AppX dependency filtering' {
     $Layout.BundlePayloadTypes | Should -Contain 'msix'
     @($Layout.Diagnostics | Where-Object { $_.Message -like '*bundle manifest could not be parsed*' }).Count | Should -Be 1
   }
+
+  It 'enforces bounded stream/path XML reading, encoding preservation, DTD prohibition, and single direct-child cardinality in Get-AppInstallerInfo' {
+    $ValidUtf16 = @'
+<?xml version="1.0" encoding="utf-16"?>
+<AppInstaller Uri="https://example.invalid/app/test.appinstaller" Version="2.3.4.0" xmlns="http://schemas.microsoft.com/appx/appinstaller/2017/2">
+  <MainPackage Name="Contoso.App" Publisher="CN=Contoso" Version="2.3.4.0" ProcessorArchitecture="x64" Uri="packages/app.msix" />
+</AppInstaller>
+'@
+    $Utf16Bytes = [Text.Encoding]::Unicode.GetPreamble() + [Text.Encoding]::Unicode.GetBytes($ValidUtf16)
+    $AppInstallerPath = Join-Path $TestDrive 'sample.appinstaller'
+    [IO.File]::WriteAllBytes($AppInstallerPath, $Utf16Bytes)
+
+    $FromPath = Get-AppInstallerInfo -Path $AppInstallerPath
+    $FromPath.Version | Should -BeExactly '2.3.4.0'
+    $FromPath.MainKind | Should -BeExactly 'MainPackage'
+    $FromPath.Name | Should -BeExactly 'Contoso.App'
+    $FromPath.Architecture | Should -BeExactly 'x64'
+    $FromPath.InstallerUrl | Should -Match 'packages/app\.msix$'
+
+    Mock Invoke-WebRequest -ModuleName MSIX {
+      [pscustomobject]@{
+        RawContentStream = [IO.MemoryStream]::new($Utf16Bytes, $false)
+        Content          = $Utf16Bytes
+      }
+    }
+    $FromUri = Get-AppInstallerInfo -Uri 'https://example.invalid/app/test.appinstaller'
+    $FromUri.InstallerUrl | Should -BeExactly 'https://example.invalid/app/packages/app.msix'
+    $FromUri.MainKind | Should -BeExactly 'MainPackage'
+
+    $DtdDoc = '<!DOCTYPE AppInstaller [<!ENTITY x "a">]><AppInstaller Version="1.0.0.0"><MainPackage Uri="https://example.invalid/a.msix" /></AppInstaller>'
+    { Get-AppInstallerInfo -Content $DtdDoc } | Should -Throw '*DTD*'
+
+    $MultipleMain = '<AppInstaller Version="1.0.0.0"><MainPackage Uri="https://example.invalid/a.msix" /><MainPackage Uri="https://example.invalid/b.msix" /></AppInstaller>'
+    { Get-AppInstallerInfo -Content $MultipleMain } | Should -Throw '*exactly one MainPackage or MainBundle*'
+
+    $MixedMain = '<AppInstaller Version="1.0.0.0"><MainPackage Uri="https://example.invalid/a.msix" /><MainBundle Uri="https://example.invalid/b.msixbundle" /></AppInstaller>'
+    { Get-AppInstallerInfo -Content $MixedMain } | Should -Throw '*exactly one MainPackage or MainBundle*'
+
+    $NestedMain = '<AppInstaller Version="1.0.0.0"><OptionalPackages><MainPackage Uri="https://example.invalid/nested.msix" /></OptionalPackages></AppInstaller>'
+    { Get-AppInstallerInfo -Content $NestedMain } | Should -Throw '*does not contain MainPackage or MainBundle*'
+
+    $ForeignNsDoc = '<AppInstaller Version="2.0.0.0" xmlns="http://schemas.microsoft.com/appx/appinstaller/2017/2" xmlns:ext="urn:example:ext"><ext:MainPackage Uri="https://example.invalid/spoof.msix" /><MainPackage Uri="https://example.invalid/real.msix" /></AppInstaller>'
+    (Get-AppInstallerInfo -Content $ForeignNsDoc).InstallerUrl | Should -BeExactly 'https://example.invalid/real.msix'
+  }
 }

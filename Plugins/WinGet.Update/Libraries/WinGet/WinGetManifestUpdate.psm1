@@ -243,23 +243,24 @@ function Get-WinGetInstallerMetadataProperty {
   )
 
   foreach ($PropertyName in $Name) {
-    foreach ($ParserOutput in $InputObject) {
+    for ($Index = 0; $Index -lt $InputObject.Count; $Index++) {
+      $ParserOutput = $InputObject[$Index]
       if ($null -eq $ParserOutput) { continue }
       if ($ParserOutput -is [System.Collections.IDictionary]) {
         if ($ParserOutput.Contains($PropertyName)) {
           $Value = $ParserOutput[$PropertyName]
           if ($null -eq $Value -or ($Value -is [string] -and [string]::IsNullOrWhiteSpace($Value))) { continue }
-          return [pscustomobject]@{ Found = $true; Value = $Value }
+          return [pscustomobject]@{ Found = $true; Value = $Value; SourceIndex = $Index }
         }
       } elseif ($ParserOutput.PSObject.Properties.Name -ccontains $PropertyName) {
         $Value = $ParserOutput.$PropertyName
         if ($null -eq $Value -or ($Value -is [string] -and [string]::IsNullOrWhiteSpace($Value))) { continue }
-        return [pscustomobject]@{ Found = $true; Value = $Value }
+        return [pscustomobject]@{ Found = $true; Value = $Value; SourceIndex = $Index }
       }
     }
   }
 
-  [pscustomobject]@{ Found = $false; Value = $null }
+  [pscustomobject]@{ Found = $false; Value = $null; SourceIndex = -1 }
 }
 
 function ConvertTo-WinGetInstallerManifestMetadata {
@@ -306,12 +307,108 @@ function ConvertTo-WinGetInstallerManifestMetadata {
     MinimumOSVersion             = @('MinimumOSVersion')
     Capabilities                 = @('Capabilities')
     RestrictedCapabilities       = @('RestrictedCapabilities')
-    UnresolvedFields             = @('UnresolvedFields')
   }
 
+  $PropertySources = [System.Collections.Generic.Dictionary[string, int]]::new([System.StringComparer]::OrdinalIgnoreCase)
   foreach ($TargetProperty in $PropertyMap.Keys) {
     $Property = Get-WinGetInstallerMetadataProperty -InputObject $InputObject -Name $PropertyMap[$TargetProperty]
-    if ($Property.Found) { $Metadata[$TargetProperty] = $Property.Value }
+    if ($Property.Found) {
+      $Metadata[$TargetProperty] = $Property.Value
+      $PropertySources[$TargetProperty] = $Property.SourceIndex
+    }
+  }
+
+  # Merge UnresolvedFields with source-index provenance instead of taking the
+  # first non-null array (which allows an empty @() on a higher-priority object
+  # to silently erase unresolved markers from a lower-priority object). A
+  # higher-priority object that authoritatively provides a field resolves that
+  # field, while lower-priority warnings remain active for fields they own or
+  # that were not authoritatively resolved upstream.
+  $ObjectUnresolved = [object[]]::new($InputObject.Count)
+  $HasAnyUnresolvedProperty = $false
+  for ($Index = 0; $Index -lt $InputObject.Count; $Index++) {
+    $Set = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $ParserOutput = $InputObject[$Index]
+    if ($null -ne $ParserOutput) {
+      $RawUnresolved = $null
+      if ($ParserOutput -is [System.Collections.IDictionary] -and $ParserOutput.Contains('UnresolvedFields')) {
+        $HasAnyUnresolvedProperty = $true
+        $RawUnresolved = $ParserOutput['UnresolvedFields']
+      } elseif ($ParserOutput.PSObject.Properties.Name -ccontains 'UnresolvedFields') {
+        $HasAnyUnresolvedProperty = $true
+        $RawUnresolved = $ParserOutput.UnresolvedFields
+      }
+      foreach ($Field in @($RawUnresolved)) {
+        if (-not [string]::IsNullOrWhiteSpace([string]$Field)) { $null = $Set.Add([string]$Field) }
+      }
+    }
+    $ObjectUnresolved[$Index] = $Set
+  }
+
+  if ($HasAnyUnresolvedProperty) {
+    $ArpOwnedProperties = @('ProductCode', 'UpgradeCode', 'DisplayName', 'DisplayVersion', 'Publisher', 'AppsAndFeaturesInstallerType')
+    $MergedUnresolved = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    for ($Index = 0; $Index -lt $InputObject.Count; $Index++) {
+      foreach ($Field in $ObjectUnresolved[$Index]) {
+        if ($Field -ieq 'AppsAndFeaturesEntries') {
+          $AuthoritativeArpUpstream = $false
+          foreach ($ArpProperty in $ArpOwnedProperties) {
+            if ($PropertySources.ContainsKey($ArpProperty)) {
+              $OwnerIndex = $PropertySources[$ArpProperty]
+              if ($OwnerIndex -lt $Index -and
+                -not $ObjectUnresolved[$OwnerIndex].Contains('AppsAndFeaturesEntries') -and
+                -not $ObjectUnresolved[$OwnerIndex].Contains($ArpProperty)) {
+                $AuthoritativeArpUpstream = $true
+                break
+              }
+            }
+          }
+          if (-not $AuthoritativeArpUpstream) {
+            $null = $MergedUnresolved.Add('AppsAndFeaturesEntries')
+          } else {
+            # Upstream authoritative evidence (e.g. a selected nested MSI) resolved
+            # its own ARP fields, so keep the parent container open for those
+            # fields while marking any ARP field not resolved upstream as unresolved.
+            foreach ($ArpProperty in $ArpOwnedProperties) {
+              $ResolvedUpstream = $PropertySources.ContainsKey($ArpProperty) -and
+                $PropertySources[$ArpProperty] -lt $Index -and
+                -not $ObjectUnresolved[$PropertySources[$ArpProperty]].Contains('AppsAndFeaturesEntries') -and
+                -not $ObjectUnresolved[$PropertySources[$ArpProperty]].Contains($ArpProperty)
+              if (-not $ResolvedUpstream) {
+                $null = $MergedUnresolved.Add($ArpProperty)
+              }
+            }
+          }
+          continue
+        }
+
+        $MappedProperty = if ($PropertyMap.Contains($Field)) {
+          $Field
+        } elseif ($Field -ieq 'InstallationMetadata.DefaultInstallLocation') {
+          'DefaultInstallLocation'
+        } elseif ($Field -ieq 'AppsAndFeaturesEntries.InstallerType') {
+          'AppsAndFeaturesInstallerType'
+        } elseif ($Field.StartsWith('AppsAndFeaturesEntries.', [System.StringComparison]::OrdinalIgnoreCase)) {
+          $Leaf = $Field.Substring('AppsAndFeaturesEntries.'.Length)
+          $PropertyMap.Contains($Leaf) ? $Leaf : $null
+        } else {
+          $null
+        }
+
+        if ($MappedProperty) {
+          $ResolvedUpstream = $PropertySources.ContainsKey($MappedProperty) -and
+            $PropertySources[$MappedProperty] -lt $Index -and
+            -not $ObjectUnresolved[$PropertySources[$MappedProperty]].Contains($MappedProperty) -and
+            -not $ObjectUnresolved[$PropertySources[$MappedProperty]].Contains($Field)
+          if (-not $ResolvedUpstream) {
+            $null = $MergedUnresolved.Add($Field)
+          }
+        } else {
+          $null = $MergedUnresolved.Add($Field)
+        }
+      }
+    }
+    $Metadata['UnresolvedFields'] = [string[]]@($MergedUnresolved)
   }
 
   $Metadata
@@ -1000,7 +1097,7 @@ function Set-WinGetInstallerManifestMetadata {
 
     foreach ($Field in @('Platform', 'Capabilities', 'RestrictedCapabilities')) {
       if ($LimitFields -and $AvailableFields -cnotcontains $Field) { continue }
-      if (-not $Installer.Contains($Field) -or $InstallerEntry.Contains($Field)) { continue }
+      if (-not $Installer.Contains($Field) -or $InstallerEntry.Contains($Field) -or $UnresolvedFields.Contains($Field)) { continue }
       if ($Metadata.Contains($Field)) {
         $Installer[$Field] = @($Metadata[$Field])
       } else {
@@ -1015,16 +1112,17 @@ function Set-WinGetInstallerManifestMetadata {
   }
 
   $TaskOverridesDefaultInstallLocation = $InstallerEntry.Contains('InstallationMetadata') -and $InstallerEntry.InstallationMetadata -is [System.Collections.IDictionary] -and $InstallerEntry.InstallationMetadata.Contains('DefaultInstallLocation')
-  if ((!$LimitFields -or $AvailableFields -ccontains 'InstallationMetadata.DefaultInstallLocation') -and $Installer.Contains('InstallationMetadata') -and $Installer.InstallationMetadata -is [System.Collections.IDictionary] -and $Installer.InstallationMetadata.Contains('DefaultInstallLocation') -and -not $TaskOverridesDefaultInstallLocation -and -not $UnresolvedFields.Contains('DefaultInstallLocation')) {
+  if ((!$LimitFields -or $AvailableFields -ccontains 'InstallationMetadata.DefaultInstallLocation') -and $Installer.Contains('InstallationMetadata') -and $Installer.InstallationMetadata -is [System.Collections.IDictionary] -and $Installer.InstallationMetadata.Contains('DefaultInstallLocation') -and -not $TaskOverridesDefaultInstallLocation -and -not $UnresolvedFields.Contains('DefaultInstallLocation') -and -not $UnresolvedFields.Contains('InstallationMetadata.DefaultInstallLocation')) {
     if ($Metadata.Contains('DefaultInstallLocation') -and (& $HasScalarValue $Metadata.DefaultInstallLocation)) {
       $Installer.InstallationMetadata.DefaultInstallLocation = $Metadata.DefaultInstallLocation
     }
   }
 
   if (-not $Installer.Contains('AppsAndFeaturesEntries') -or -not $Installer.AppsAndFeaturesEntries -or $InstallerEntry.Contains('AppsAndFeaturesEntries')) { return }
+  if ($UnresolvedFields.Contains('AppsAndFeaturesEntries')) { return }
   if ($LimitFields -and !@($AvailableFields.Where({ $_.StartsWith('AppsAndFeaturesEntries.', [StringComparison]::Ordinal) })).Count) { return }
 
-  $UpgradeCode = $Metadata['UpgradeCode']
+  $UpgradeCode = ($UnresolvedFields.Contains('UpgradeCode') -or $UnresolvedFields.Contains('AppsAndFeaturesEntries.UpgradeCode')) ? $null : $Metadata['UpgradeCode']
   $MatchingEntries = @($Installer.AppsAndFeaturesEntries | Where-Object {
       ($UpgradeCode -and $_['UpgradeCode'] -and $UpgradeCode -ceq $_.UpgradeCode) -or
       ($OldInstaller['ProductCode'] -and $_['ProductCode'] -and $OldInstaller.ProductCode -ceq $_.ProductCode) -or
@@ -1045,7 +1143,7 @@ function Set-WinGetInstallerManifestMetadata {
     UpgradeCode    = 'UpgradeCode'
   }
   foreach ($Entry in $MatchingEntries) {
-    if ((!$LimitFields -or $AvailableFields -ccontains 'AppsAndFeaturesEntries.InstallerType') -and $Metadata.Contains('AppsAndFeaturesInstallerType') -and (& $HasScalarValue $Metadata.AppsAndFeaturesInstallerType)) {
+    if ((!$LimitFields -or $AvailableFields -ccontains 'AppsAndFeaturesEntries.InstallerType') -and -not $UnresolvedFields.Contains('AppsAndFeaturesInstallerType') -and -not $UnresolvedFields.Contains('AppsAndFeaturesEntries.InstallerType') -and $Metadata.Contains('AppsAndFeaturesInstallerType') -and (& $HasScalarValue $Metadata.AppsAndFeaturesInstallerType)) {
       $InheritedInstallerType = [string]($Installer.Contains('NestedInstallerType') ? $Installer['NestedInstallerType'] : $Installer['InstallerType'])
       if ($Metadata.AppsAndFeaturesInstallerType -ceq $InheritedInstallerType) {
         # Remove only values that restate the effective installer type. An authored
@@ -1064,7 +1162,7 @@ function Set-WinGetInstallerManifestMetadata {
       if ($LimitFields -and $AvailableFields -cnotcontains "AppsAndFeaturesEntries.$Field") { continue }
       if (-not $Entry.Contains($Field)) { continue }
       $MetadataField = $AppsAndFeaturesMap[$Field]
-      if ($UnresolvedFields.Contains($MetadataField)) { continue }
+      if ($UnresolvedFields.Contains($MetadataField) -or $UnresolvedFields.Contains("AppsAndFeaturesEntries.$Field")) { continue }
       if ($Metadata.Contains($MetadataField) -and (& $HasScalarValue $Metadata[$MetadataField])) {
         $Entry[$Field] = $Metadata[$MetadataField]
       } else {
