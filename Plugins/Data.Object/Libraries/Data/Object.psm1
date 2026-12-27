@@ -9,7 +9,7 @@ $Script:DumplingsPluginConfiguration = Import-PowerShellDataFile -LiteralPath (J
 function Import-DataObjectHelper {
   if (([System.Management.Automation.PSTypeName]'Dumplings.DataObject.DataObjectHelper').Type) { return }
   $SourcePath = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '../../Source/Managed/DataObjectHelper.cs') -ErrorAction Stop).FullName
-  if (Get-Command -Name 'Import-DumplingsManagedAssembly' -ErrorAction Ignore) {
+  if (Get-Command -Name 'Import-DumplingsManagedAssembly' -CommandType Function, Alias -ErrorAction Ignore) {
     $null = Import-DumplingsManagedAssembly -Name 'Dumplings.DataObject' -Path @($SourcePath) -RequiredType @('Dumplings.DataObject.DataObjectHelper')
     return
   }

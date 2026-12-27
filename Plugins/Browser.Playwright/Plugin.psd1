@@ -5,6 +5,7 @@
   Description       = 'Scoped Playwright browser sessions and task lease cleanup.'
   License           = 'Apache-2.0'
   PowerShellVersion = '7.6'
+  Activation        = 'Lazy'
   Dependencies      = @('Browser.Common')
   Modules           = @('Libraries/Browser/Playwright.psm1')
   Runtime           = 'Runtime.ps1'

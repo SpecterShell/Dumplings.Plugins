@@ -1,4 +1,4 @@
-﻿# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: Apache-2.0
 #Requires -Version 7.6
 
 Import-Module (Join-Path $PSScriptRoot 'Libraries/WinGetPublicationBody.psm1') -Scope Local
@@ -1910,11 +1910,11 @@ function Request-WinGetPublicationClaim {
   $AllowOwners = if ($IsDynamic -and -not [string]::IsNullOrWhiteSpace($ParentTask)) { @($ParentTask) } else { @() }
 
   $TaskName = [string](Get-WinGetPubField $Task 'Name')
-  if (Get-Command -Name 'Request-DumplingsClaim' -ErrorAction Ignore) {
+  if (Get-Command -Name 'Request-DumplingsClaim' -CommandType Function, Alias -ErrorAction Ignore) {
     $Res = Request-DumplingsClaim -Namespace 'winget.destination' -Key $ClaimKey -Owner $TaskName -AllowOwner $AllowOwners
     return $Res
   }
-  if ((Get-Command -Name 'Test-DumplingsCoordinatorRpc' -ErrorAction Ignore) -and (Test-DumplingsCoordinatorRpc)) {
+  if ((Get-Command -Name 'Test-DumplingsCoordinatorRpc' -CommandType Function, Alias -ErrorAction Ignore) -and (Test-DumplingsCoordinatorRpc)) {
     $Res = Invoke-DumplingsCoordinatorRpc -Method 'core.claim.acquire' -Params @{
       Namespace  = 'winget.destination'
       Key        = $ClaimKey
@@ -4025,7 +4025,7 @@ function Resume-DumplingsTaskPublicationPlan {
   foreach ($P in @($BoundList)) { if ($null -ne $P) { $AllPubs.Add($P) } }
   if ($AllPubs.Count -eq 0) { return }
 
-  $Logger = if (Get-Command -Name 'New-DumplingsTaskLogger' -ErrorAction Ignore) {
+  $Logger = if (Get-Command -Name 'New-DumplingsTaskLogger' -CommandType Function, Alias -ErrorAction Ignore) {
     New-DumplingsTaskLogger -Context $Owner
   } else {
     { param($Message, $Level) Write-Verbose "[$Level] $Message" }
@@ -5124,7 +5124,7 @@ function Save-WinGetPublicationReceipt {
   Save-WinGetPublicationStateAtomically -Task $Task -Receipt $Receipt
 }
 
-if (Get-Command -Name Register-DumplingsTaskDeliveryProvider -ErrorAction Ignore) {
+if (Get-Command -Name Register-DumplingsTaskDeliveryProvider -CommandType Function, Alias -ErrorAction Ignore) {
   Register-DumplingsTaskDeliveryProvider -Kind 'Publication' -Handlers @{
     SelectPublications     = {
       param($Publications, $Config)

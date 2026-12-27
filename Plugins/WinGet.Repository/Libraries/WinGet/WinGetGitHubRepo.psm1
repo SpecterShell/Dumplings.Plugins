@@ -918,10 +918,10 @@ function Remove-WinGetGitHubManifests {
 function Get-PullRequestFailureKind {
   param ([System.Management.Automation.ErrorRecord]$Failure)
 
-  if (Get-Command -Name 'Get-NetworkConfirmedRejectionKind' -ErrorAction Ignore) {
+  if (Get-Command -Name 'Get-NetworkConfirmedRejectionKind' -CommandType Function, Alias -ErrorAction Ignore) {
     $ConfirmedKind = Get-NetworkConfirmedRejectionKind -ErrorObject $Failure
     if ($ConfirmedKind) { return $ConfirmedKind }
-  } elseif ((Get-Command -Name 'Test-NetworkRateLimitException' -ErrorAction Ignore) -and (Test-NetworkRateLimitException -ErrorObject $Failure)) {
+  } elseif ((Get-Command -Name 'Test-NetworkRateLimitException' -CommandType Function, Alias -ErrorAction Ignore) -and (Test-NetworkRateLimitException -ErrorObject $Failure)) {
     return 'RateLimited'
   }
   for ($Cause = $Failure.Exception; $null -ne $Cause; $Cause = $Cause.InnerException) {

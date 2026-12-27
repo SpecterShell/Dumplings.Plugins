@@ -42,7 +42,11 @@ function Complete-DumplingsBrowserHookTask {
     # Both pools must see the original invocation result even if one fails completion.
     $TaskWasSuccessful = $Context.Items[$SuccessKey] ?? ($Context.Task.InvocationSucceeded -or $Context.Task.InvocationSkipped)
     $Context.Items[$SuccessKey] = $TaskWasSuccessful
-    $Complete = Get-Command -Name "Complete-Dumplings${Name}Lease" -ErrorAction SilentlyContinue
+    # Check function table directly without firing CommandNotFoundAction so lazy browser
+    # plugins stay unloaded for ordinary tasks while still allowing BrowserCommon Pester mocks.
+    $CompleteName = "Complete-Dumplings${Name}Lease"
+    if (-not ((Test-Path -LiteralPath "Function:\$CompleteName") -or (Test-Path -LiteralPath "Alias:\$CompleteName"))) { return }
+    $Complete = Get-Command -Name $CompleteName -CommandType Alias, Function -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $Complete) { return }
     try {
       $Outcome = & $Complete -OwnerId $OwnerId -Failed:(-not $TaskWasSuccessful)

@@ -164,11 +164,14 @@ function Get-CreateInstallInfo {
   .PARAMETER VolumePath
     Optional directory containing GEA companion volumes. Missing companions preserve metadata
     evidence but prevent payload expansion and payload-derived architecture analysis.
+  .PARAMETER SkipPayloadAnalysis
+    Skip extracting and inspecting installed application payloads for architecture and dependency evidence.
   #>
   [OutputType([pscustomobject])]
   param (
     [Parameter(Position = 0, ValueFromPipeline, Mandatory)][string]$Path,
-    [AllowNull()][string]$VolumePath
+    [AllowNull()][string]$VolumePath,
+    [switch]$SkipPayloadAnalysis
   )
 
   process {
@@ -327,7 +330,7 @@ function Get-CreateInstallInfo {
     $ResolvedUninstallerPath = if ($null -ne $ResolvedUninstallerPathResult -and $ResolvedUninstallerPathResult.UnresolvedMacros.Count -eq 0 -and -not [string]::IsNullOrWhiteSpace([string]$ResolvedUninstallerPathResult.Value)) {
       ([string]$ResolvedUninstallerPathResult.Value).Trim().Trim('"')
     } else { $null }
-    if ($null -ne $InstallFileEvidence -and $Layout.AllVolumesAvailable -and $Layout.PasswordCount -eq 0 -and -not $CompressionMethods.Contains('Unknown')) {
+    if (-not $SkipPayloadAnalysis -and $null -ne $InstallFileEvidence -and $Layout.AllVolumesAvailable -and $Layout.PasswordCount -eq 0 -and -not $CompressionMethods.Contains('Unknown')) {
       try {
         $PayloadAnalysis = Get-CreateInstallPayloadAnalysis -Layout $Layout -InstalledFile $InstallFileEvidence.InstalledFiles -ApplicationPath @($ExtensionEvidence.Calls.Application) -DefaultInstallLocation $DefaultInstallLocation -UninstallerPath $ResolvedUninstallerPath
         foreach ($Diagnostic in $PayloadAnalysis.Diagnostics) { $Diagnostics.Add($Diagnostic) }

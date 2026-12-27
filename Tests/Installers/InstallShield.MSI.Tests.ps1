@@ -1,4 +1,4 @@
-. (Join-Path $PSScriptRoot '..\Support\TestBootstrap.ps1')
+﻿. (Join-Path $PSScriptRoot '..\Support\TestBootstrap.ps1')
 . (Join-Path $PSScriptRoot '..\Support\InstallShieldTestSetup.ps1')
 
 Describe 'InstallShield MSI integration' -Tag Unit {
@@ -235,7 +235,7 @@ Describe 'InstallShield MSI integration' -Tag Unit {
     $InputJson = Join-Path $TestDrive 'installshield-msi-callback-input.json'
     ConvertTo-Json -InputObject @{ BinaryNames = $Static.BinaryNames; ScriptActions = $Actions } -Depth 10 |
       Set-Content -LiteralPath $InputJson -Encoding utf8NoBOM
-    $Result = & (Join-Path $PSHOME 'pwsh.exe') -NoProfile -NonInteractive -Command {
+    $Result = & (Join-Path $PSHOME ($IsWindows ? 'pwsh.exe' : 'pwsh')) -NoProfile -NonInteractive -Command {
       param($HelperPath, $InputPath, $Binary)
       $ErrorActionPreference = 'Stop'
       Import-Module $HelperPath

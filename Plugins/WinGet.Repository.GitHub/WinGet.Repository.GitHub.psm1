@@ -790,7 +790,7 @@ class WinGetGitHubRepositoryClient : IDisposable {
     }
     $Entry = $this.GetForkSyncEntry($this.RepositoryId, $this.Ref)
     $Operation = { $this.ExecuteMergeUpstream($Entry, $Parent, $ParentId) }
-    if (Get-Command Use-Monitor -ErrorAction Ignore) { return (Use-Monitor -InputObject $Entry -ScriptBlock $Operation) }
+    if (Get-Command Use-Monitor -CommandType Function, Alias -ErrorAction Ignore) { return (Use-Monitor -InputObject $Entry -ScriptBlock $Operation) }
     [Threading.Monitor]::Enter($Entry)
     try { return (& $Operation) } finally { [Threading.Monitor]::Exit($Entry) }
   }
@@ -1032,7 +1032,7 @@ class WinGetGitHubRepositoryClient : IDisposable {
       }
       return $this.SyncFork($Entry, $Attempt, $Reference, $Upstream, $BaseCommit, $UpstreamBranch)
     }
-    if (Get-Command Use-Monitor -ErrorAction Ignore) { return (Use-Monitor -InputObject $Entry -ScriptBlock $Operation) }
+    if (Get-Command Use-Monitor -CommandType Function, Alias -ErrorAction Ignore) { return (Use-Monitor -InputObject $Entry -ScriptBlock $Operation) }
     [Threading.Monitor]::Enter($Entry)
     try { return (& $Operation) } finally { [Threading.Monitor]::Exit($Entry) }
   }
@@ -1859,7 +1859,7 @@ function New-WinGetGitHubRepositoryDefinition {
         $Initialize = {
           if (!$Storage.ContainsKey($Key)) { $Storage[$Key] = $Attempts }
         }
-        if (Get-Command Use-Monitor -ErrorAction Ignore) {
+        if (Get-Command Use-Monitor -CommandType Function, Alias -ErrorAction Ignore) {
           Use-Monitor -InputObject $Storage.SyncRoot -ScriptBlock $Initialize
         } else {
           # Standalone Core hosts need not import the runner's synchronization commands.

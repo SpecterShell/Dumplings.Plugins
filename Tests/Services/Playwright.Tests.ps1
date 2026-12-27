@@ -799,6 +799,34 @@ Describe 'Playwright runner lifecycle hooks' {
     $Script:Context.Task.InvocationSkipped | Should -BeFalse
     $Script:Context.Items.Count | Should -Be 0
   }
+
+  It 'clears owner state on ordinary task completion without firing CommandNotFoundAction when browser modules are unloaded' {
+    Remove-Module -Name Playwright -Force -ErrorAction SilentlyContinue
+    Remove-Module -Name WebDriver -Force -ErrorAction SilentlyContinue
+    $OriginalCnf = $ExecutionContext.InvokeCommand.CommandNotFoundAction
+    $CnfHits = [Collections.Generic.List[string]]::new()
+    $ExecutionContext.InvokeCommand.CommandNotFoundAction = {
+      param($CommandName, $EventArgs)
+      $CnfHits.Add($CommandName)
+    }.GetNewClosure()
+    try {
+      $null = Invoke-DumplingsPluginHook -Runtime $Script:PlaywrightPluginRuntime -Name 'task:before' -Context $Script:Context
+      $Global:DumplingsPlaywrightLeaseOwnerId | Should -BeExactly 'DumplingsWok0/Test.Package/invocation'
+      $Script:Context.Items.Contains('PackageModule.Playwright.OwnerId') | Should -BeTrue
+
+      $null = Invoke-DumplingsPluginHook -Runtime $Script:PlaywrightPluginRuntime -Name 'task:after' -Context $Script:Context -Reverse
+
+      @($CnfHits) | Should -HaveCount 0
+      (Get-Module -Name Playwright) | Should -BeNullOrEmpty
+      (Get-Module -Name WebDriver) | Should -BeNullOrEmpty
+      $Script:Context.Items.Count | Should -Be 0
+      (Get-Variable -Name DumplingsPlaywrightLeaseOwnerId -Scope Global -ErrorAction SilentlyContinue) | Should -BeNullOrEmpty
+      (Get-Variable -Name DumplingsWebDriverLeaseOwnerId -Scope Global -ErrorAction SilentlyContinue) | Should -BeNullOrEmpty
+    } finally {
+      $ExecutionContext.InvokeCommand.CommandNotFoundAction = $OriginalCnf
+      $Script:PlaywrightModule = Import-Module $Script:ModulePath -Force -PassThru -DisableNameChecking
+    }
+  }
 }
 
 Describe 'Playwright task integration contract' {

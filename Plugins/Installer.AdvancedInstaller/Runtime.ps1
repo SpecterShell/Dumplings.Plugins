@@ -5,38 +5,46 @@ New-InstallerPipelinePluginDefinition -ManifestPath (Join-Path $PSScriptRoot 'In
   Priority        = 400
   DetectorName    = 'Advanced Installer'
   CandidateNames  = @('Advanced Installer', 'AdvancedInstaller', 'advanced-installer')
-  StructuralProbe = {
-    param($File, $Resources, $Layout, $ParserContexts)
-    # Fast terminal check only (EOF 1 MiB + pre-Certificate 1 MiB with overlap).
-    # Non-terminal layouts fall through to the analyzer's combined single-pass fallback.
+  PreFilter       = {
+    param($File, $Resources, $Layout, $ParserContexts, $ProbeContext)
+    # Fast terminal check BEFORE lazy-loading Installer.AdvancedInstaller.
+    # Non-terminal layouts remain eligible for the analyzer's combined single-pass fallback.
     $Magic = [Text.Encoding]::ASCII.GetBytes('ADVINSTSFX')
     $TailLength = [Math]::Min([long]$File.Length, 1048576L)
-    if ($TailLength -le 0) { return }
+    if ($TailLength -le 0) { return $false }
     $TailStart = [long]$File.Length - $TailLength
-    $Matched = @(Find-BinaryPattern -Path $File.FullName -Pattern $Magic -StartOffset $TailStart -Length $TailLength -Maximum 1 -Reverse).Count -gt 0
-    if (-not $Matched -and $Layout -and $Layout.DataDirectories) {
+    $StreamArg = if ($null -ne $ProbeContext -and $null -ne $ProbeContext.Stream) { @{ Stream = $ProbeContext.Stream } } else { @{ Path = $File.FullName } }
+    if (@(Find-BinaryPattern @StreamArg -Pattern $Magic -StartOffset $TailStart -Length $TailLength -Maximum 1 -Reverse).Count -gt 0) {
+      return $true
+    }
+    $CertOffset = if ($null -ne $ProbeContext) {
+      $ProbeContext.GetCertificateOffset()
+    } elseif ($Layout -and $Layout.DataDirectories) {
       $Cert = $Layout.DataDirectories['Certificate']
-      $CertOffset = ($null -ne $Cert -and [long]$Cert.Offset -gt 0 -and [long]$Cert.Offset -lt [long]$File.Length) ? [long]$Cert.Offset : 0L
-      if ($CertOffset -gt 0) {
-        $CertWindowStart = [Math]::Max(0L, $CertOffset - 1048576L)
-        if ($CertWindowStart -lt $TailStart) {
-          $CertWindowEnd = [Math]::Min([long]$File.Length, $CertOffset + $Magic.Length - 1L)
-          $CertWindowLength = $CertWindowEnd - $CertWindowStart
-          if ($CertWindowLength -ge $Magic.Length) {
-            $Matched = @(Find-BinaryPattern -Path $File.FullName -Pattern $Magic -StartOffset $CertWindowStart -Length $CertWindowLength -Maximum 1 -Reverse).Count -gt 0
-          }
+      ($null -ne $Cert -and [long]$Cert.Offset -gt 0 -and [long]$Cert.Offset -lt [long]$File.Length) ? [long]$Cert.Offset : 0L
+    } else { 0L }
+    if ($CertOffset -gt 0) {
+      $CertWindowStart = [Math]::Max(0L, $CertOffset - 1048576L)
+      if ($CertWindowStart -lt $TailStart) {
+        $CertWindowEnd = [Math]::Min([long]$File.Length, $CertOffset + $Magic.Length - 1L)
+        $CertWindowLength = $CertWindowEnd - $CertWindowStart
+        if ($CertWindowLength -ge $Magic.Length -and
+          @(Find-BinaryPattern @StreamArg -Pattern $Magic -StartOffset $CertWindowStart -Length $CertWindowLength -Maximum 1 -Reverse).Count -gt 0) {
+          return $true
         }
       }
     }
-    if ($Matched) {
-      $FormatInfo = Get-AdvancedInstallerFormatInfo -Path $File.FullName -ErrorAction SilentlyContinue
-      if ($FormatInfo -and $FormatInfo.IsAdvancedInstaller -and $FormatInfo.IsSupported) {
-        [pscustomobject]@{
-          Family         = 'Advanced Installer'
-          Confidence     = 'high'
-          MatchedMarkers = @("$($FormatInfo.FormatProfileId): $($FormatInfo.FooterRoute) + $($FormatInfo.CatalogRoute)")
-          FormatInfo     = $FormatInfo
-        }
+    return $false
+  }
+  StructuralProbe = {
+    param($File, $Resources, $Layout, $ParserContexts, $ProbeContext)
+    $FormatInfo = Get-AdvancedInstallerFormatInfo -Path $File.FullName -ErrorAction SilentlyContinue
+    if ($FormatInfo -and $FormatInfo.IsAdvancedInstaller -and $FormatInfo.IsSupported) {
+      [pscustomobject]@{
+        Family         = 'Advanced Installer'
+        Confidence     = 'high'
+        MatchedMarkers = @("$($FormatInfo.FormatProfileId): $($FormatInfo.FooterRoute) + $($FormatInfo.CatalogRoute)")
+        FormatInfo     = $FormatInfo
       }
     }
   }

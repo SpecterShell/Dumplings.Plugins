@@ -9,7 +9,7 @@ $PropertyListIgnoredNodes = @('#whitespace', '#comment')
 
 function Invoke-DataConversionCachedTypeLoad {
   param ([string]$Name, [string]$SourcePath, [string]$TypeName)
-  if (Get-Command -Name 'Import-DumplingsManagedAssembly' -ErrorAction Ignore) {
+  if (Get-Command -Name 'Import-DumplingsManagedAssembly' -CommandType Function, Alias -ErrorAction Ignore) {
     $null = Import-DumplingsManagedAssembly -Name $Name -Path @($SourcePath) -RequiredType @($TypeName)
     return
   }

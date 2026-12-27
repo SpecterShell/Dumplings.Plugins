@@ -78,9 +78,9 @@ function Import-InstallerVerificationBcl {
     return
   }
   $SourcePath = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '../../Source/Managed/Verification/InstallerVerificationBcl.cs') -ErrorAction Stop).FullName
-  if (Get-Command -Name 'Import-InstallerManagedSource' -ErrorAction Ignore) {
+  if (Get-Command -Name 'Import-InstallerManagedSource' -CommandType Function, Alias -ErrorAction Ignore) {
     $null = Import-InstallerManagedSource -Path @($SourcePath) -TypeName 'Dumplings.Verification.InstallerHashUtility'
-  } elseif (Get-Command -Name 'Import-DumplingsManagedAssembly' -ErrorAction Ignore) {
+  } elseif (Get-Command -Name 'Import-DumplingsManagedAssembly' -CommandType Function, Alias -ErrorAction Ignore) {
     $null = Import-DumplingsManagedAssembly -Name 'Dumplings.InstallerVerificationBcl' -Path @($SourcePath) -RequiredType @('Dumplings.Verification.InstallerHashUtility', 'Dumplings.Verification.PublicKeyVerifier', 'Dumplings.Verification.OpenPgpPacketInspector')
   } else {
     Add-Type -LiteralPath $SourcePath -ErrorAction Stop
@@ -140,9 +140,9 @@ function Import-InstallerVerificationMinisign {
 
   $Refs = [string[]]@($BoundLocation, 'System.Runtime', 'System.Security.Cryptography', 'System.Text.Encoding', 'System.IO.FileSystem')
   $SourcePath = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '../../Source/Managed/Verification/MinisignVerifier.cs') -ErrorAction Stop).FullName
-  if (Get-Command -Name 'Import-InstallerManagedSource' -ErrorAction Ignore) {
+  if (Get-Command -Name 'Import-InstallerManagedSource' -CommandType Function, Alias -ErrorAction Ignore) {
     $null = Import-InstallerManagedSource -Path @($SourcePath) -TypeName 'Dumplings.Verification.MinisignVerifier' -CompilerOptions @('/nowarn:1701') -ReferencedAssemblies $Refs
-  } elseif (Get-Command -Name 'Import-DumplingsManagedAssembly' -ErrorAction Ignore) {
+  } elseif (Get-Command -Name 'Import-DumplingsManagedAssembly' -CommandType Function, Alias -ErrorAction Ignore) {
     $null = Import-DumplingsManagedAssembly -Name 'Dumplings.InstallerVerificationMinisign' -Path @($SourcePath) -RequiredType @('Dumplings.Verification.MinisignVerifier') -CompilerOptions @('/nowarn:1701') -ReferencedAssemblies $Refs
   } else {
     Add-Type -LiteralPath $SourcePath -CompilerOptions @('/nowarn:1701') -ReferencedAssemblies $Refs -ErrorAction Stop

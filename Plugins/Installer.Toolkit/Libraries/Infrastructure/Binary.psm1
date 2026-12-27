@@ -654,4 +654,39 @@ function Find-FirstBinaryPattern {
   return , ([Dumplings.InstallerInfrastructure.PatternSearch]::FindFirstAnyStream($Stream, $Pattern, $StartOffset, $Length, $true))
 }
 
-Export-ModuleMember -Function New-BoundedReadStream, New-InstallerSeekableStream, Read-BinaryBytes, Read-BinaryInteger, Read-BinarySequentialInteger, Find-BinaryPattern, Find-FirstBinaryPattern, Copy-BoundedStream, Copy-BinaryStreamRange, Copy-BinaryXorStream, Get-BinaryCrc32, Test-BinarySequence, Read-InstallerCollisionAction, Resolve-InstallerExtractionTarget, Test-ExtractionPattern, Resolve-UniqueInstallerFile, Read-InstallerXmlDocument, ConvertFrom-InstallerXml
+function Find-InstallerStringWindowPattern {
+  <#
+  .SYNOPSIS
+    Scan up to 5 evenly sampled windows of a file or seekable stream for case-insensitive ASCII and UTF-16LE markers.
+  .PARAMETER Path
+    Local file path.
+  .PARAMETER Stream
+    Caller-owned readable, seekable stream. Its position is restored on return.
+  .PARAMETER Budget
+    Total byte budget across sampled windows.
+  .PARAMETER Pattern
+    Strings to match case-insensitively without deduplicating case variants.
+  #>
+  [CmdletBinding(DefaultParameterSetName = 'Stream')]
+  [OutputType([int[]])]
+  param (
+    [Parameter(Mandatory, ParameterSetName = 'File')][string]$Path,
+    [Parameter(Mandatory, ParameterSetName = 'Stream')][System.IO.Stream]$Stream,
+    [Parameter(Mandatory)][ValidateRange(1, [long]::MaxValue)][long]$Budget,
+    [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Pattern
+  )
+  Assert-InstallerInfrastructureLoaded
+  if ($Pattern.Count -eq 0) { return , ([int[]]@()) }
+  if ($PSCmdlet.ParameterSetName -eq 'File') {
+    $ResolvedPath = (Get-Item -LiteralPath $Path -Force -ErrorAction Stop).FullName
+    $FileStream = [System.IO.File]::Open($ResolvedPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+    try {
+      return , ([Dumplings.InstallerInfrastructure.PatternSearch]::FindAsciiAndUtf16IgnoreCaseWindows($FileStream, $Budget, $Pattern, $false))
+    } finally {
+      $FileStream.Dispose()
+    }
+  }
+  return , ([Dumplings.InstallerInfrastructure.PatternSearch]::FindAsciiAndUtf16IgnoreCaseWindows($Stream, $Budget, $Pattern, $true))
+}
+
+Export-ModuleMember -Function New-BoundedReadStream, New-InstallerSeekableStream, Read-BinaryBytes, Read-BinaryInteger, Read-BinarySequentialInteger, Find-BinaryPattern, Find-FirstBinaryPattern, Find-InstallerStringWindowPattern, Copy-BoundedStream, Copy-BinaryStreamRange, Copy-BinaryXorStream, Get-BinaryCrc32, Test-BinarySequence, Read-InstallerCollisionAction, Resolve-InstallerExtractionTarget, Test-ExtractionPattern, Resolve-UniqueInstallerFile, Read-InstallerXmlDocument, ConvertFrom-InstallerXml

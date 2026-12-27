@@ -104,6 +104,143 @@ function Get-RedirectedUrl {
   (Invoke-WebRequest -Method Head @args).BaseResponse.RequestMessage.RequestUri.AbsoluteUri
 }
 
+$Script:WebPooledNoRedirectHandler = $null
+$Script:WebPooledHandlerLock = [object]::new()
+$Script:WebRedirectStatusCodes = [Collections.Generic.HashSet[int]]::new([int[]]@(301, 302, 303, 307, 308))
+$Script:WebSensitiveRedirectHeaders = [Collections.Generic.HashSet[string]]::new(
+  [string[]]@('Authorization', 'Proxy-Authorization', 'Cookie', 'WWW-Authenticate'),
+  [StringComparer]::OrdinalIgnoreCase
+)
+
+function Get-WebPooledHttpMessageHandler {
+  if ($null -ne $Script:WebPooledNoRedirectHandler) { return $Script:WebPooledNoRedirectHandler }
+  [Threading.Monitor]::Enter($Script:WebPooledHandlerLock)
+  try {
+    if ($null -ne $Script:WebPooledNoRedirectHandler) { return $Script:WebPooledNoRedirectHandler }
+    if (Test-Path -LiteralPath 'Function:\New-DumplingsHttpMessageHandler') {
+      $Script:WebPooledNoRedirectHandler = New-DumplingsHttpMessageHandler `
+        -AllowAutoRedirect $false `
+        -UseCookies $false `
+        -BufferResponseContent $false `
+        -PooledConnectionLifetimeMinutes 10
+    } else {
+      $SocketsHandler = [System.Net.Http.SocketsHttpHandler]::new()
+      $SocketsHandler.AllowAutoRedirect = $false
+      $SocketsHandler.UseCookies = $false
+      $SocketsHandler.PooledConnectionLifetime = [timespan]::FromMinutes(10)
+      $Script:WebPooledNoRedirectHandler = $SocketsHandler
+    }
+    return $Script:WebPooledNoRedirectHandler
+  } finally {
+    [Threading.Monitor]::Exit($Script:WebPooledHandlerLock)
+  }
+}
+
+$ExecutionContext.SessionState.Module.OnRemove += {
+  [Threading.Monitor]::Enter($Script:WebPooledHandlerLock)
+  try {
+    if ($null -ne $Script:WebPooledNoRedirectHandler) {
+      try { $Script:WebPooledNoRedirectHandler.Dispose() } catch { $null = $_ }
+      $Script:WebPooledNoRedirectHandler = $null
+    }
+  } finally {
+    [Threading.Monitor]::Exit($Script:WebPooledHandlerLock)
+  }
+}
+
+function Get-WebUriOrigin {
+  param ([Parameter(Mandatory)][uri]$Uri)
+  $Scheme = $Uri.Scheme.ToLowerInvariant()
+  $HostName = $Uri.IdnHost.ToLowerInvariant()
+  $Port = $Uri.Port
+  return "${Scheme}://${HostName}:${Port}"
+}
+
+function Open-RedirectHttpClient {
+  [System.Net.Http.HttpClient]::new((Get-WebPooledHttpMessageHandler), $false)
+}
+
+function Invoke-WebManualRedirectHop {
+  param (
+    [Parameter(Mandatory)]$HttpClient,
+    [Parameter(Mandatory)][uri]$CurrentUri,
+    [Parameter(Mandatory)][System.Net.Http.HttpMethod]$Method,
+    [AllowNull()][System.Collections.IDictionary]$Headers,
+    [AllowNull()][string]$UserAgent,
+    [Parameter(Mandatory)][bool]$StripSensitiveHeaders,
+    [Parameter(Mandatory)][System.Net.CookieContainer]$Cookies,
+    [System.Threading.CancellationToken]$CancellationToken = [System.Threading.CancellationToken]::None
+  )
+
+  $HttpRequest = [System.Net.Http.HttpRequestMessage]::new($Method, $CurrentUri)
+  $HttpResponse = $null
+  try {
+    $ExplicitCookieValues = [Collections.Generic.List[string]]::new()
+    if ($Headers) {
+      foreach ($Entry in $Headers.GetEnumerator()) {
+        $HeaderName = [string]$Entry.Key
+        if ($StripSensitiveHeaders -and $Script:WebSensitiveRedirectHeaders.Contains($HeaderName)) { continue }
+        if ($HeaderName -ieq 'Cookie') {
+          foreach ($Val in @($Entry.Value)) {
+            if (-not [string]::IsNullOrWhiteSpace([string]$Val)) { $ExplicitCookieValues.Add([string]$Val) }
+          }
+          continue
+        }
+        $null = $HttpRequest.Headers.TryAddWithoutValidation($HeaderName, $Entry.Value)
+      }
+    }
+    $ContainerCookies = $Cookies.GetCookieHeader($CurrentUri)
+    if ($ExplicitCookieValues.Count -gt 0 -or -not [string]::IsNullOrWhiteSpace($ContainerCookies)) {
+      $CookieParts = [Collections.Generic.List[string]]::new()
+      foreach ($Val in $ExplicitCookieValues) { $CookieParts.Add($Val) }
+      if (-not [string]::IsNullOrWhiteSpace($ContainerCookies)) { $CookieParts.Add($ContainerCookies) }
+      $null = $HttpRequest.Headers.TryAddWithoutValidation('Cookie', ($CookieParts -join '; '))
+    }
+    if ($UserAgent) { $null = $HttpRequest.Headers.TryAddWithoutValidation('User-Agent', $UserAgent) }
+
+    $HttpResponse = if ($CancellationToken.CanBeCanceled) {
+      $HttpClient.Send($HttpRequest, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead, $CancellationToken)
+    } else {
+      $HttpClient.Send($HttpRequest, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead)
+    }
+    $HasSetCookie = $false
+    $SetCookieValues = $null
+    if ($HttpResponse.Headers.TryGetValues('Set-Cookie', [ref]$SetCookieValues)) {
+      foreach ($SetCookie in $SetCookieValues) {
+        if (-not [string]::IsNullOrWhiteSpace($SetCookie)) {
+          $HasSetCookie = $true
+          try { $Cookies.SetCookies($CurrentUri, $SetCookie) } catch { $null = $_ }
+        }
+      }
+    }
+
+    $StatusCode = [int]$HttpResponse.StatusCode
+    $NextUri = $null
+    if ($Script:WebRedirectStatusCodes.Contains($StatusCode) -and $HttpResponse.Headers.Location) {
+      $RawLocation = $HttpResponse.Headers.Location
+      $Resolved = if ($RawLocation.IsAbsoluteUri) { $RawLocation } else { [uri]::new($CurrentUri, $RawLocation) }
+      if ($Resolved.Scheme -cnotin 'http', 'https') {
+        throw [InvalidOperationException]::new("Redirect target uses unsupported URI scheme '$($Resolved.Scheme)'.")
+      }
+      if ($CurrentUri.Scheme -ceq 'https' -and $Resolved.Scheme -ceq 'http') {
+        throw [InvalidOperationException]::new("Refusing HTTPS-to-HTTP redirect downgrade from '$($CurrentUri.AbsoluteUri)' to '$($Resolved.AbsoluteUri)'.")
+      }
+      $NextUri = $Resolved
+    }
+
+    return [pscustomobject]@{
+      Request      = $HttpRequest
+      Response     = $HttpResponse
+      NextUri      = $NextUri
+      HasSetCookie = $HasSetCookie
+    }
+  } catch {
+    if ($null -ne $HttpResponse) { $HttpResponse.Dispose() }
+    $HttpRequest.Dispose()
+    throw
+  }
+}
+
 function Get-WebResponseHeader {
   <#
   .SYNOPSIS
@@ -140,40 +277,70 @@ function Get-WebResponseHeader {
   )
 
   process {
-    $HttpClientHandler = [System.Net.Http.HttpClientHandler]@{ AllowAutoRedirect = $true }
-    $HttpClient = [System.Net.Http.HttpClient]::new($HttpClientHandler)
-    $HttpClient.Timeout = $ConnectionTimeoutSeconds ? [timespan]::FromSeconds($ConnectionTimeoutSeconds) : [System.Threading.Timeout]::InfiniteTimeSpan
-    $HttpRequest = [System.Net.Http.HttpRequestMessage]::new($Method, $Uri)
-    $HttpResponse = $null
-
+    $HttpClient = Open-RedirectHttpClient
+    $HttpClient.Timeout = [System.Threading.Timeout]::InfiniteTimeSpan
+    $DeadlineCts = if ($ConnectionTimeoutSeconds -gt 0) {
+      [System.Threading.CancellationTokenSource]::new([timespan]::FromSeconds($ConnectionTimeoutSeconds))
+    } else {
+      $null
+    }
+    $DeadlineToken = if ($null -ne $DeadlineCts) { $DeadlineCts.Token } else { [System.Threading.CancellationToken]::None }
+    $MaxRedirects = 50
     try {
-      if ($Headers) { $Headers.GetEnumerator().ForEach({ $null = $HttpRequest.Headers.TryAddWithoutValidation($_.Key, $_.Value) }) }
-      if ($UserAgent) { $HttpRequest.Headers.Add('User-Agent', $UserAgent) }
+      $CurrentUri = [uri]$Uri
+      if ($CurrentUri.Scheme -cnotin 'http', 'https') {
+        throw [ArgumentException]::new("Unsupported URI scheme '$($CurrentUri.Scheme)'.", 'Uri')
+      }
+      $InitialOrigin = Get-WebUriOrigin -Uri $CurrentUri
+      $LeftInitialOrigin = $false
+      $Cookies = [System.Net.CookieContainer]::new()
+      $CurrentMethod = $Method
+      $RedirectCount = 0
 
-      $HttpResponse = $HttpClient.Send($HttpRequest, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead)
-      $null = $HttpResponse.EnsureSuccessStatusCode()
+      while ($true) {
+        $Hop = Invoke-WebManualRedirectHop -HttpClient $HttpClient -CurrentUri $CurrentUri -Method $CurrentMethod `
+          -Headers $Headers -UserAgent $UserAgent -StripSensitiveHeaders:$LeftInitialOrigin -Cookies $Cookies -CancellationToken $DeadlineToken
+        try {
+          if ($null -ne $Hop.NextUri) {
+            $RedirectCount++
+            if ($RedirectCount -gt $MaxRedirects) {
+              throw [InvalidOperationException]::new("Maximum automatic redirections ($MaxRedirects) exceeded for '$Uri'.")
+            }
+            if ((Get-WebUriOrigin -Uri $Hop.NextUri) -cne $InitialOrigin) {
+              $LeftInitialOrigin = $true
+            }
+            if ([int]$Hop.Response.StatusCode -eq 303 -and $CurrentMethod -ne [System.Net.Http.HttpMethod]::Head) {
+              $CurrentMethod = [System.Net.Http.HttpMethod]::Get
+            }
+            $CurrentUri = $Hop.NextUri
+            continue
+          }
 
-      $ResponseHeaders = [hashtable]::new([StringComparer]::OrdinalIgnoreCase)
-      foreach ($Header in $HttpResponse.Headers) { $ResponseHeaders[$Header.Key] = @($Header.Value) }
-      foreach ($Header in $HttpResponse.Content.Headers) { $ResponseHeaders[$Header.Key] = @($Header.Value) }
-
-      [pscustomobject]@{
-        StatusCode   = [int]($HttpResponse.StatusCode)
-        ReasonPhrase = $HttpResponse.ReasonPhrase
-        RequestUri   = $HttpResponse.RequestMessage.RequestUri.AbsoluteUri
-        Headers      = $ResponseHeaders
+          $null = $Hop.Response.EnsureSuccessStatusCode()
+          $ResponseHeaders = [hashtable]::new([StringComparer]::OrdinalIgnoreCase)
+          foreach ($Header in $Hop.Response.Headers) { $ResponseHeaders[$Header.Key] = @($Header.Value) }
+          foreach ($Header in $Hop.Response.Content.Headers) { $ResponseHeaders[$Header.Key] = @($Header.Value) }
+          $FinalUri = if ($null -ne $Hop.Response.RequestMessage -and $null -ne $Hop.Response.RequestMessage.RequestUri) {
+            $Hop.Response.RequestMessage.RequestUri.AbsoluteUri
+          } else {
+            $CurrentUri.AbsoluteUri
+          }
+          return [pscustomobject]@{
+            StatusCode   = [int]($Hop.Response.StatusCode)
+            ReasonPhrase = $Hop.Response.ReasonPhrase
+            RequestUri   = $FinalUri
+            Headers      = $ResponseHeaders
+          }
+        } finally {
+          $Hop.Response.Dispose()
+          $Hop.Request.Dispose()
+        }
       }
     } finally {
-      if ($HttpResponse) { $HttpResponse.Dispose() }
-      $HttpRequest.Dispose()
+      if ($null -ne $DeadlineCts) { $DeadlineCts.Dispose() }
       $HttpClient.Dispose()
-      $HttpClientHandler.Dispose()
     }
   }
-}
-
-function Open-RedirectHttpClient {
-  [System.Net.Http.HttpClient]::new([System.Net.Http.HttpClientHandler]@{ AllowAutoRedirect = $false })
 }
 
 function Get-RedirectedUrls {
@@ -190,6 +357,8 @@ function Get-RedirectedUrls {
     The user agent string for the web request
   .PARAMETER ConnectionTimeoutSeconds
     The timeout in seconds for the web request
+  .PARAMETER MaximumRedirection
+    Maximum number of redirect hops allowed per input URI
   #>
   [OutputType([string])]
   param (
@@ -208,41 +377,77 @@ function Get-RedirectedUrls {
 
     [Parameter(HelpMessage = 'The timeout in seconds for the web request')]
     [ValidateRange(0, [int]::MaxValue)]
-    [int]$ConnectionTimeoutSeconds
+    [int]$ConnectionTimeoutSeconds,
+
+    [Parameter(HelpMessage = 'Maximum number of redirect hops allowed per input URI')]
+    [ValidateRange(1, 50)]
+    [int]$MaximumRedirection = 10
   )
 
   begin {
     $HttpClient = $null
     $HttpClient = Open-RedirectHttpClient
-    $HttpClient.Timeout = $ConnectionTimeoutSeconds ? [timespan]::FromSeconds($ConnectionTimeoutSeconds) : [System.Threading.Timeout]::InfiniteTimeSpan
+    $HttpClient.Timeout = [System.Threading.Timeout]::InfiniteTimeSpan
   }
 
   process {
-    $ShouldContinue = $true
+    $CurrentUri = [uri]$Uri
+    if ($CurrentUri.Scheme -cnotin 'http', 'https') {
+      throw [ArgumentException]::new("Unsupported URI scheme '$($CurrentUri.Scheme)'.", 'Uri')
+    }
+    $DeadlineCts = if ($ConnectionTimeoutSeconds -gt 0) {
+      [System.Threading.CancellationTokenSource]::new([timespan]::FromSeconds($ConnectionTimeoutSeconds))
+    } else {
+      $null
+    }
+    $DeadlineToken = if ($null -ne $DeadlineCts) { $DeadlineCts.Token } else { [System.Threading.CancellationToken]::None }
+    $InitialOrigin = Get-WebUriOrigin -Uri $CurrentUri
+    $LeftInitialOrigin = $false
+    $Cookies = [System.Net.CookieContainer]::new()
+    $CurrentMethod = $Method
     $HasRedirected = $false
-    do {
-      $HttpRequest = [System.Net.Http.HttpRequestMessage]::new($Method, $Uri)
-      $HttpResponse = $null
-      try {
-        if ($Headers) { $Headers.GetEnumerator().ForEach({ $null = $HttpRequest.Headers.TryAddWithoutValidation($_.Key, $_.Value) }) }
-        if ($UserAgent) { $HttpRequest.Headers.Add('User-Agent', $UserAgent) }
+    $RedirectCount = 0
 
-        $HttpResponse = $HttpClient.Send($HttpRequest, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead)
-
-        if ($HttpResponse.Headers.Contains('Location') -and $HttpResponse.Headers.Location.AbsoluteUri -ne $Uri) {
-          $Uri = $HttpResponse.Headers.Location.AbsoluteUri
-          $HasRedirected = $true
-          Write-Output -InputObject $Uri
-        } else {
-          $ShouldContinue = $false
-          # Return the original URI only if it did not redirect.
-          if (-not $HasRedirected) { Write-Output -InputObject $Uri }
+    try {
+      while ($true) {
+        $Hop = Invoke-WebManualRedirectHop -HttpClient $HttpClient -CurrentUri $CurrentUri -Method $CurrentMethod `
+          -Headers $Headers -UserAgent $UserAgent -StripSensitiveHeaders:$LeftInitialOrigin -Cookies $Cookies -CancellationToken $DeadlineToken
+        $NextUri = $null
+        $StatusCode = 0
+        try {
+          $NextUri = $Hop.NextUri
+          $StatusCode = [int]$Hop.Response.StatusCode
+        } finally {
+          $Hop.Response.Dispose()
+          $Hop.Request.Dispose()
         }
-      } finally {
-        if ($null -ne $HttpResponse) { $HttpResponse.Dispose() }
-        $HttpRequest.Dispose()
+
+        if ($null -ne $NextUri) {
+          $RedirectCount++
+          if ($RedirectCount -gt $MaximumRedirection) {
+            throw [InvalidOperationException]::new("Maximum redirections ($MaximumRedirection) exceeded for '$Uri'.")
+          }
+          if ((Get-WebUriOrigin -Uri $NextUri) -cne $InitialOrigin) {
+            $LeftInitialOrigin = $true
+          }
+          if ($StatusCode -eq 303 -and $CurrentMethod -ne [System.Net.Http.HttpMethod]::Head) {
+            $CurrentMethod = [System.Net.Http.HttpMethod]::Get
+          }
+          $ChangedUri = $NextUri.AbsoluteUri -cne $CurrentUri.AbsoluteUri
+          $CurrentUri = $NextUri
+          if ($ChangedUri) {
+            $HasRedirected = $true
+            Write-Output -InputObject $CurrentUri.AbsoluteUri
+          }
+        } else {
+          # Return the original URI only if it did not redirect.
+          if (-not $HasRedirected) { Write-Output -InputObject $CurrentUri.AbsoluteUri }
+          break
+        }
       }
-    } while ($ShouldContinue)
+    } finally {
+      if ($null -ne $DeadlineCts) { $DeadlineCts.Dispose() }
+    }
   }
 
   clean {
@@ -422,7 +627,7 @@ function New-HttpRangeStream {
   $Address = $Uri -is [uri] ? $Uri.OriginalString : $Uri
   $SourcePath = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '../../Source/Managed/Networking/HttpRangeStream.cs') -ErrorAction Stop).FullName
   if (-not ([System.Management.Automation.PSTypeName]'Dumplings.Networking.HttpRangeStream').Type) {
-    if (Get-Command -Name 'Import-DumplingsManagedAssembly' -ErrorAction Ignore) {
+    if (Get-Command -Name 'Import-DumplingsManagedAssembly' -CommandType Function, Alias -ErrorAction Ignore) {
       $null = Import-DumplingsManagedAssembly -Name 'Dumplings.Networking.HttpRangeStream' -Path @($SourcePath) -RequiredType @('Dumplings.Networking.HttpRangeStream')
     } else {
       $Mutex = [System.Threading.Mutex]::new($false, 'Local\Dumplings-HttpRangeStream-Loader')

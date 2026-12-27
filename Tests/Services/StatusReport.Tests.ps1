@@ -1,4 +1,4 @@
-#Requires -Version 7.6
+﻿#Requires -Version 7.6
 . (Join-Path $PSScriptRoot '..\Support\TestBootstrap.ps1')
 
 $Script:TaskBaseModulePath = Join-Path $Script:DumplingsModuleRoot 'Plugins\Task.Base\Task.Base.psm1'
@@ -1158,5 +1158,72 @@ Describe 'Status history merging, compaction, streaks, and sanitization' -Tag Un
     $ByPlan['abcdef123456'].status | Should -BeExactly 'Prepared'
     $ByPlan['fedcba654321'].version | Should -BeExactly '1.5'
     $ByPlan['fedcba654321'].status | Should -BeExactly 'Unknown'
+  }
+
+  It 'invalidates cached status secrets on nested, case-only, and env-var mutations and merges ExtraSecrets longest-first' {
+    $PrevSecret = Get-Variable -Name DumplingsSecret -Scope Global -ErrorAction Ignore
+    $PrevEnv = $env:TG_BOT_TOKEN
+    try {
+      $Nested = @{ Token = 'NestedAlpha12345' }
+      $Global:DumplingsSecret = @{ Group = $Nested; Items = @('ListBeta67890') }
+      $env:TG_BOT_TOKEN = 'EnvGamma11111'
+
+      (Protect-DumplingsStatusText -Text 'a=NestedAlpha12345 b=ListBeta67890 c=EnvGamma11111') |
+        Should -BeExactly 'a=<redacted> b=<redacted> c=<redacted>'
+
+      # Nested in-place mutation must invalidate cache immediately
+      $Nested['Token'] = 'NestedDelta54321'
+      (Protect-DumplingsStatusText -Text 'new=NestedDelta54321') | Should -BeExactly 'new=<redacted>'
+
+      # Case-only mutation must invalidate cache immediately (exact ordinal comparison)
+      $Nested['Token'] = 'nesteddelta54321'
+      (Protect-DumplingsStatusText -Text 'case=nesteddelta54321') | Should -BeExactly 'case=<redacted>'
+
+      # Env-var mutation must invalidate cache immediately
+      $env:TG_BOT_TOKEN = 'EnvEpsilon99999'
+      (Protect-DumplingsStatusText -Text 'env=EnvEpsilon99999') | Should -BeExactly 'env=<redacted>'
+
+      # ExtraSecrets longer than base secret must be redacted longest-first without leaking suffix
+      $Global:DumplingsSecret = @{ Base = 'SecretBase123' }
+      $Redacted = Protect-DumplingsStatusText -Text 'val=SecretBase123ExtendedSuffix' -ExtraSecrets @('SecretBase123ExtendedSuffix')
+      $Redacted | Should -BeExactly 'val=<redacted>'
+    } finally {
+      if ($PrevSecret) { $Global:DumplingsSecret = $PrevSecret.Value }
+      else { Remove-Variable -Name DumplingsSecret -Scope Global -ErrorAction Ignore }
+      if ($null -eq $PrevEnv) { Remove-Item Env:TG_BOT_TOKEN -ErrorAction Ignore }
+      else { $env:TG_BOT_TOKEN = $PrevEnv }
+    }
+  }
+
+  It 'enforces tight MaxRecordBytes with 16 PendingPublications rows and many empty log/status elements' {
+    $Rows16 = @(foreach ($i in 1..16) {
+        [ordered]@{
+          planKey           = ('a' * 10) + $i.ToString('x2')
+          packageIdentifier = "Vendor.Package$i"
+          version           = "10.20.$i"
+          snapshotId        = [long]9000000000 + $i
+          kind              = 'InPlaceUpdate'
+          status            = 'Prepared'
+          pullRequestNumber = 500000 + $i
+        }
+      })
+    $CappedRows = ConvertTo-NormalizedTaskStatusRecord -Record ([ordered]@{
+        Identifier              = 'Vendor.Package'
+        Version                 = '10.20.16'
+        PendingPublicationCount = 16
+        PendingPublications     = $Rows16
+      }) -MaxRecordBytes 1500
+    $CappedRows.PendingPublicationCount | Should -Be 16
+    $CappedRows.PendingPublications.Count | Should -BeLessThan 16
+    [Text.Encoding]::UTF8.GetByteCount((ConvertTo-Json -InputObject $CappedRows -Depth 6 -Compress)) | Should -BeLessOrEqual 1500
+
+    $EmptyStrings = @(1..400 | ForEach-Object { '' })
+    $CappedEmpty = ConvertTo-NormalizedTaskStatusRecord -Record ([ordered]@{
+        Identifier = 'Vendor.Empty'
+        Statuses   = $EmptyStrings
+        Logs       = $EmptyStrings
+        Error      = ('e' * 200)
+      }) -LogLimit 400 -MaxRecordBytes 1024
+    [Text.Encoding]::UTF8.GetByteCount((ConvertTo-Json -InputObject $CappedEmpty -Depth 6 -Compress)) | Should -BeLessOrEqual 1024
   }
 }

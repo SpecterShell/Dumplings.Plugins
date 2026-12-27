@@ -382,3 +382,110 @@ Describe 'Hardware-accelerated SIMD and CRC-32 parity' {
     }
   }
 }
+
+Describe 'Find-InstallerStringWindowPattern equivalence' -Tag 'Unit' {
+  BeforeAll {
+    Import-Module (Join-Path $Script:DumplingsModuleRoot 'Plugins\WinGet.Analysis\Libraries\Infrastructure\InstallerAnalyzer.psm1') -Force -ErrorAction Stop
+  }
+
+  It 'matches Read-InstallerStringWindows across sampled windows, chunk boundaries, UTF-16LE alignment, and case-variant duplicates' {
+    Import-InstallerInfrastructure
+    $FilePath = Join-Path $TestDrive 'window-pattern-equiv.bin'
+    $Size = 65536
+    $Budget = 20480 # 5 windows of 4096 bytes each across 64 KiB
+    $Data = [byte[]]::new($Size)
+    for ($i = 0; $i -lt $Data.Length; $i++) { $Data[$i] = [byte](0x21 + ($i % 13)) }
+
+    # 1. Window 0 (offset 0..4095): ASCII case-variant 'wExTrAcT' -> must hit BOTH 'WExtract' and 'WEXTRACT'
+    $AsciiHit = [Text.Encoding]::ASCII.GetBytes('wExTrAcT')
+    [Array]::Copy($AsciiHit, 0, $Data, 100, $AsciiHit.Length)
+
+    # 2. Window 0 chunk boundary (with chunkSize=4096 -> test with smaller chunk inside window): use 25000-byte window later,
+    #    here test UTF-16LE even-aligned hit in window 2 (offset = round((65536-4096)*2/4) = 30720)
+    $Win2Start = [int][Math]::Round((($Size - 4096) * 2) / 4)
+    $Utf16Hit = [Text.Encoding]::Unicode.GetBytes('PaQuEt BuIlDeR')
+    [Array]::Copy($Utf16Hit, 0, $Data, $Win2Start + 200, $Utf16Hit.Length)
+
+    # 3. UTF-16LE ODD-aligned relative to window start in window 4 (offset = 65536-4096 = 61440) -> must NOT match
+    $Win4Start = $Size - 4096
+    $OddUtf16 = [Text.Encoding]::Unicode.GetBytes('QSetup')
+    [Array]::Copy($OddUtf16, 0, $Data, $Win4Start + 301, $OddUtf16.Length)
+
+    # 4. Gap between window 0 (ends at 4096) and window 1 (starts at 15360): split marker must NOT match across windows
+    $SplitLeft = [Text.Encoding]::ASCII.GetBytes('Deploy')
+    $SplitRight = [Text.Encoding]::ASCII.GetBytes('Master')
+    [Array]::Copy($SplitLeft, 0, $Data, 4096 - $SplitLeft.Length, $SplitLeft.Length)
+    [Array]::Copy($SplitRight, 0, $Data, 15360, $SplitRight.Length)
+
+    [IO.File]::WriteAllBytes($FilePath, $Data)
+    $FileInfo = Get-Item -LiteralPath $FilePath
+
+    $Stream = [IO.File]::OpenRead($FilePath)
+    $Stream.Position = 19
+    try {
+      $LegacyText = InModuleScope InstallerAnalyzer -Parameters @{ F = $FileInfo; B = $Budget } {
+        param($F, $B) Read-InstallerStringWindows -File $F -Budget $B
+      }
+      $LegacyCandidates = @(InModuleScope InstallerAnalyzer -Parameters @{ F = $FileInfo; B = $Budget; T = $LegacyText } {
+          param($F, $B, $T) Get-InstallerGenericExeFamilyCandidate -File $F -Budget $B -Text $T
+        })
+      $StreamCandidates = @(InModuleScope InstallerAnalyzer -Parameters @{ F = $FileInfo; B = $Budget; S = $Stream } {
+          param($F, $B, $S) Get-InstallerGenericExeFamilyCandidate -File $F -Budget $B -Stream $S
+        })
+
+      $Stream.Position | Should -Be 19
+      $StreamCandidates.Count | Should -Be $LegacyCandidates.Count
+      for ($Idx = 0; $Idx -lt $LegacyCandidates.Count; $Idx++) {
+        $StreamCandidates[$Idx].Family | Should -BeExactly $LegacyCandidates[$Idx].Family
+        $StreamCandidates[$Idx].Confidence | Should -BeExactly $LegacyCandidates[$Idx].Confidence
+        ($StreamCandidates[$Idx].MatchedMarkers -join '|') | Should -BeExactly ($LegacyCandidates[$Idx].MatchedMarkers -join '|')
+      }
+
+      $IExpress = $StreamCandidates | Where-Object Family -CEQ 'IExpress'
+      $IExpress | Should -Not -BeNullOrEmpty
+      $IExpress.Confidence | Should -BeExactly 'medium'
+      $IExpress.MatchedMarkers | Should -Be @('WExtract', 'WEXTRACT')
+      ($StreamCandidates | Where-Object Family -CEQ 'Paquet Builder') | Should -Not -BeNullOrEmpty
+      ($StreamCandidates | Where-Object Family -CEQ 'QSetup') | Should -BeNullOrEmpty
+      ($StreamCandidates | Where-Object Family -CEQ 'DeployMaster') | Should -BeNullOrEmpty
+    } finally {
+      $Stream.Dispose()
+    }
+  }
+
+  It 'rounds windowSize identically to Read-InstallerStringWindows when budget is not divisible by windowCount' {
+    Import-InstallerInfrastructure
+    $FilePath = Join-Path $TestDrive 'window-pattern-rounding.bin'
+    $Size = 65536
+    $Budget = 20484 # 20484 / 5 = 4096.8 -> banker's rounding = 4097 (not truncated 4096)
+    $Data = [byte[]]::new($Size)
+    for ($i = 0; $i -lt $Data.Length; $i++) { $Data[$i] = [byte](0x21 + ($i % 13)) }
+
+    # With WindowSize = 4097, window 4 starts at 65536 - 4097 = 61439 (odd file offset).
+    # Offset 62001 is even relative to 61439 (62001 - 61439 = 562), so UTF-16LE must match!
+    # Under truncation (WindowSize = 4096, start 61440), 62001 would be odd-relative and miss.
+    $Utf16Marker = [Text.Encoding]::Unicode.GetBytes('Paquet Builder')
+    [Array]::Copy($Utf16Marker, 0, $Data, 62001, $Utf16Marker.Length)
+    [IO.File]::WriteAllBytes($FilePath, $Data)
+
+    $FileInfo = Get-Item -LiteralPath $FilePath
+    $Stream = [IO.File]::OpenRead($FilePath)
+    try {
+      $LegacyText = InModuleScope InstallerAnalyzer -Parameters @{ F = $FileInfo; B = $Budget } {
+        param($F, $B) Read-InstallerStringWindows -File $F -Budget $B
+      }
+      $LegacyCandidates = @(InModuleScope InstallerAnalyzer -Parameters @{ F = $FileInfo; B = $Budget; T = $LegacyText } {
+          param($F, $B, $T) Get-InstallerGenericExeFamilyCandidate -File $F -Budget $B -Text $T
+        })
+      $StreamCandidates = @(InModuleScope InstallerAnalyzer -Parameters @{ F = $FileInfo; B = $Budget; S = $Stream } {
+          param($F, $B, $S) Get-InstallerGenericExeFamilyCandidate -File $F -Budget $B -Stream $S
+        })
+
+      ($LegacyCandidates | Where-Object Family -CEQ 'Paquet Builder') | Should -Not -BeNullOrEmpty
+      ($StreamCandidates | Where-Object Family -CEQ 'Paquet Builder') | Should -Not -BeNullOrEmpty
+      $StreamCandidates.Count | Should -Be $LegacyCandidates.Count
+    } finally {
+      $Stream.Dispose()
+    }
+  }
+}

@@ -67,17 +67,19 @@ function Open-AdvancedInstallerArchive {
     architecture, and falls back to managed cross-platform SharpCompress 7z decoding on
     non-Windows hosts (or when -ManagedFallback is requested).
   #>
+  [CmdletBinding(DefaultParameterSetName = 'Path')]
   param(
-    [Parameter(Mandatory)][string]$Path,
+    [Parameter(Mandatory, ParameterSetName = 'Path')][string]$Path,
+    [Parameter(Mandatory, ParameterSetName = 'Stream')][System.IO.Stream]$Stream,
     [switch]$ManagedFallback
   )
   $Assets = Join-Path $PSScriptRoot '../../Assets'
   $Architecture = [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString().ToLowerInvariant()
-  $ResolvedArchivePath = Resolve-InstallerFileSystemPath -Path $Path -PathType Leaf
+  $ResolvedArchivePath = if ($PSCmdlet.ParameterSetName -eq 'Path') { Resolve-InstallerFileSystemPath -Path $Path -PathType Leaf } else { $null }
   $Source = Join-Path $PSScriptRoot '../../Source/Managed/AdvancedInstaller7z/Archive.cs'
   $null = Import-InstallerManagedSource -Path $Source -TypeName 'Dumplings.AdvancedInstaller.SevenZipArchive' -CompilerOptions '/unsafe'
 
-  if (-not $ManagedFallback) {
+  if ($PSCmdlet.ParameterSetName -eq 'Path' -and -not $ManagedFallback) {
     $NativeCandidates = [Collections.Generic.List[string]]::new()
     if ($IsWindows -and $Architecture -cin 'x64', 'x86', 'arm64') {
       $NativeCandidates.Add((Join-Path $Assets "Native/$Architecture/AdvancedInstaller7z.dll"))
@@ -103,7 +105,13 @@ function Open-AdvancedInstallerArchive {
   # Cross-platform managed fallback using SharpCompress 7z archive reader.
   Import-InstallerArchiveDependency
   try {
-    $ManagedArchive = [SharpCompress.Archives.SevenZip.SevenZipArchive]::Open($ResolvedArchivePath)
+    $ManagedArchive = if ($PSCmdlet.ParameterSetName -eq 'Stream') {
+      $ReaderOptions = [SharpCompress.Readers.ReaderOptions]::new()
+      $ReaderOptions.LeaveStreamOpen = $true
+      [SharpCompress.Archives.SevenZip.SevenZipArchive]::Open($Stream, $ReaderOptions)
+    } else {
+      [SharpCompress.Archives.SevenZip.SevenZipArchive]::Open($ResolvedArchivePath)
+    }
   } catch {
     if ($_.Exception.Message -match '(?i)encrypt|password|crypt') {
       throw [IO.InvalidDataException]::new('The Advanced Installer 7z header is AES-256 encrypted.', $_.Exception)
@@ -513,10 +521,14 @@ function Expand-AdvancedInstallerArchive {
   .PARAMETER WrittenBytes
     Optional reference receiving the aggregate bytes written by this call.
   #>
+  [CmdletBinding(DefaultParameterSetName = 'Path')]
   [OutputType([string])]
   param (
-    [Parameter(Mandatory, HelpMessage = 'The path to the extracted archive')]
+    [Parameter(Mandatory, ParameterSetName = 'Path', HelpMessage = 'The path to the extracted archive')]
     [string]$Path,
+
+    [Parameter(Mandatory, ParameterSetName = 'Stream', HelpMessage = 'A seekable stream containing the nested 7z archive')]
+    [System.IO.Stream]$Stream,
 
     [Parameter(Mandatory, HelpMessage = 'The directory where the archive contents should be written')]
     [string]$DestinationPath,
@@ -534,7 +546,11 @@ function Expand-AdvancedInstallerArchive {
 
   $DestinationPath = Resolve-InstallerFileSystemPath -Path $DestinationPath -AllowNonexistent
   $null = New-Item -Path $DestinationPath -ItemType Directory -Force
-  $Archive = Open-AdvancedInstallerArchive -Path $Path
+  $Archive = if ($PSCmdlet.ParameterSetName -eq 'Stream') {
+    Open-AdvancedInstallerArchive -Stream $Stream
+  } else {
+    Open-AdvancedInstallerArchive -Path $Path
+  }
   try {
     $Reserved = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     [long]$Remaining = $MaximumExpandedBytes
@@ -567,15 +583,23 @@ function Get-AdvancedInstallerArchiveInfo {
   .PARAMETER Path
     The path to the extracted archive
   #>
+  [CmdletBinding(DefaultParameterSetName = 'Path')]
   [OutputType([pscustomobject])]
   param (
-    [Parameter(Mandatory, HelpMessage = 'The path to the extracted archive')]
-    [string]$Path
+    [Parameter(Mandatory, ParameterSetName = 'Path', HelpMessage = 'The path to the extracted archive')]
+    [string]$Path,
+
+    [Parameter(Mandatory, ParameterSetName = 'Stream', HelpMessage = 'A seekable stream containing the nested 7z archive')]
+    [System.IO.Stream]$Stream
   )
 
   $Archive = $null
   try {
-    $Archive = Open-AdvancedInstallerArchive -Path $Path
+    $Archive = if ($PSCmdlet.ParameterSetName -eq 'Stream') {
+      Open-AdvancedInstallerArchive -Stream $Stream
+    } else {
+      Open-AdvancedInstallerArchive -Path $Path
+    }
     $EntryCount = 0
     $EncryptedEntryCount = 0
     $HasMsi = $false
@@ -612,6 +636,29 @@ function Get-AdvancedInstallerArchiveInfo {
   }
 }
 
+function Test-AdvancedInstallerIsApplicationFilesArchive {
+  param ([Parameter(Mandatory)][psobject]$Entry)
+
+  $PayloadRoute = $Script:AdvancedInstallerCatalog.PayloadRoutes['selector-v1']
+  $HasSelector = $null -ne $Entry.PSObject.Properties['SelectorType'] -and
+  $null -ne $Entry.PSObject.Properties['SelectorGroup'] -and
+  $null -ne $Entry.SelectorType -and
+  $null -ne $Entry.SelectorGroup
+
+  if ($HasSelector) {
+    foreach ($FilesSelector in @($PayloadRoute.ArchiveFilesSelectors)) {
+      $SelectorPair = if ($FilesSelector -is [System.Collections.IDictionary]) {
+        @([int]$FilesSelector.SelectorType, [int]$FilesSelector.SelectorGroup)
+      } else {
+        [object[]]$FilesSelector
+      }
+      if (Test-AdvancedInstallerPayloadSelector -Entry $Entry -Selector $SelectorPair) { return $true }
+    }
+    return $false
+  }
+  return [System.IO.Path]::GetFileName($Entry.Name) -ieq 'FILES.7z'
+}
+
 function Test-AdvancedInstallerNestedArchiveCandidate {
   <#
   .SYNOPSIS
@@ -643,14 +690,7 @@ function Test-AdvancedInstallerNestedArchiveCandidate {
 
     # Selectors (3, 6) (classic/external role 6) and (8, 6) (modern embedded) carry compressed
     # application files (for example FILES.7z or <prefix>-FILES.7z) rather than MSI databases.
-    foreach ($FilesSelector in @($PayloadRoute.ArchiveFilesSelectors)) {
-      $SelectorPair = if ($FilesSelector -is [System.Collections.IDictionary]) {
-        @([int]$FilesSelector.SelectorType, [int]$FilesSelector.SelectorGroup)
-      } else {
-        [object[]]$FilesSelector
-      }
-      if (Test-AdvancedInstallerPayloadSelector -Entry $Entry -Selector $SelectorPair) { return $false }
-    }
+    if (Test-AdvancedInstallerIsApplicationFilesArchive -Entry $Entry) { return $false }
   } elseif ([System.IO.Path]::GetFileName($Entry.Name) -ieq 'FILES.7z') {
     # Minimal synthetic entries without selector metadata still avoid expanding FILES.7z.
     return $false
@@ -2342,7 +2382,9 @@ function Expand-AdvancedInstaller {
     [string]$CollisionAction = 'Prompt',
 
     [ValidateRange(1, [long]::MaxValue)]
-    [long]$MaximumExpandedBytes = [long](Get-InstallerToolkitLimits).ArchiveMaximumExpandedBytes
+    [long]$MaximumExpandedBytes = [long](Get-InstallerToolkitLimits).ArchiveMaximumExpandedBytes,
+
+    [switch]$MsiOnly
   )
 
   process {
@@ -2359,12 +2401,23 @@ function Expand-AdvancedInstaller {
     $null = New-Item -Path $DestinationPath -ItemType Directory -Force
     $ReservedPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     [long]$TotalWritten = 0
+    $PayloadRoute = $Script:AdvancedInstallerCatalog.PayloadRoutes['selector-v1']
 
     # Export catalog entries by their declared names. Only archives that actually contain MSI
     # databases are expanded; large application-file archives remain opaque. Outer writes and
     # nested MSI archive expansion share the same MaximumExpandedBytes budget.
     foreach ($Entry in $Installer.Files) {
       if (-not (Test-ExtractionPattern -Path $Entry.Name -Pattern $Name)) { continue }
+      $IsArchiveMsiSelector = $null -ne $Entry.PSObject.Properties['SelectorType'] -and
+      $null -ne $Entry.PSObject.Properties['SelectorGroup'] -and
+      $null -ne $Entry.SelectorType -and
+      $null -ne $Entry.SelectorGroup -and
+      (Test-AdvancedInstallerPayloadSelector -Entry $Entry -Selector ([object[]]$PayloadRoute.ArchiveMsiSelector))
+      $EntryExt = [IO.Path]::GetExtension($Entry.Name)
+      if ($MsiOnly) {
+        if (Test-AdvancedInstallerIsApplicationFilesArchive -Entry $Entry) { continue }
+        if (-not $IsArchiveMsiSelector -and $EntryExt -ine '.msi' -and $EntryExt -ine '.7z') { continue }
+      }
       $CanExtractProperty = $Entry.PSObject.Properties['CanExtract']
       if ($CanExtractProperty -and -not [bool]$CanExtractProperty.Value) {
         if ($Entry.PSObject.Properties['MissingExternal'] -and $Entry.MissingExternal) {
@@ -2373,7 +2426,8 @@ function Expand-AdvancedInstaller {
         throw "The Advanced Installer payload '$($Entry.Name)' uses unsupported transform flag '$($Entry.EncodingFlag)'"
       }
       $DeclaredTargetPath = Resolve-SafeExtractionPath -DestinationPath $DestinationPath -RelativePath $Entry.Name
-      $ExternalSourceIsTarget = $Entry.PSObject.Properties['IsExternal'] -and $Entry.IsExternal -and $Entry.SourcePath -eq $DeclaredTargetPath
+      $IsExternalEntry = $Entry.PSObject.Properties['IsExternal'] -and [bool]$Entry.IsExternal
+      $ExternalSourceIsTarget = $IsExternalEntry -and $Entry.SourcePath -eq $DeclaredTargetPath
       $Target = if ($ExternalSourceIsTarget) {
         [pscustomobject]@{ Path = $DeclaredTargetPath; ShouldWrite = $true }
       } else {
@@ -2382,8 +2436,74 @@ function Expand-AdvancedInstaller {
       }
       if (-not $Target.ShouldWrite) { continue }
       $CompressedMainWithPackageName = $Entry.SelectorType -eq 3 -and $Entry.SelectorGroup -eq 7 -and [IO.Path]::GetExtension($Target.Path) -ine '.7z'
-      $EntryWritePath = $CompressedMainWithPackageName ? "$($Target.Path).$([guid]::NewGuid().ToString('N')).7z" : $Target.Path
-      $WritesToDisk = -not ($ExternalSourceIsTarget -and -not $CompressedMainWithPackageName)
+      $IsNestedArchiveEntry = $IsArchiveMsiSelector -or ($EntryExt -ieq '.7z' -and -not (Test-AdvancedInstallerIsApplicationFilesArchive -Entry $Entry))
+
+      # Under -MsiOnly, inspect external archives in place or stream oversized embedded 7z entries
+      # directly from the bootstrapper so >2 GiB archives do not copy non-MSI blobs to disk.
+      if ($MsiOnly -and $IsNestedArchiveEntry) {
+        $RemainingBudget = $MaximumExpandedBytes - $TotalWritten
+        if ($IsExternalEntry -and -not [string]::IsNullOrWhiteSpace([string]$Entry.SourcePath) -and (Test-Path -LiteralPath $Entry.SourcePath -PathType Leaf)) {
+          $ArchiveInfo = Get-AdvancedInstallerArchiveInfo -Path $Entry.SourcePath
+          if ($ArchiveInfo.IsEncrypted) {
+            throw "The Advanced Installer payload '$($Entry.Name)' is AES-256 encrypted and cannot be expanded without its authoring password"
+          }
+          if ($null -eq $ArchiveInfo.HasMsi) {
+            throw "Failed to inspect the Advanced Installer nested archive '$($Entry.Name)'."
+          }
+          if ($ArchiveInfo.HasMsi) {
+            if ($RemainingBudget -le 0) {
+              throw [System.IO.InvalidDataException]::new("Advanced Installer extraction exceeds the maximum expanded byte limit ($MaximumExpandedBytes).")
+            }
+            [long]$NestedWritten = 0
+            Expand-AdvancedInstallerArchive -Path $Entry.SourcePath -DestinationPath ([IO.Path]::GetDirectoryName($Target.Path)) `
+              -Name '*.msi' -CollisionAction $CollisionAction -MaximumExpandedBytes $RemainingBudget -WrittenBytes ([ref]$NestedWritten) | Out-Null
+            $TotalWritten += $NestedWritten
+          }
+          continue
+        }
+        if (-not $IsExternalEntry -and [long]$Entry.Size -ge $RemainingBudget -and $Entry.EncodingFlag -in 0, 2 -and $null -ne $Entry.Offset -and [long]$Entry.Offset -ge 0) {
+          $RawStream = [IO.File]::Open($Installer.Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+          $SubStream = $null
+          $DecodedStream = $null
+          try {
+            $SubStream = New-BoundedReadStream -Stream $RawStream -Offset ([long]$Entry.Offset) -Length ([long]$Entry.Size) -LeaveOpen
+            $ArchiveStream = if ($Entry.EncodingFlag -eq 2) {
+              $null = Import-InstallerManagedSource -Path (Join-Path $PSScriptRoot '../../Source/Managed/AdvancedInstallerMsi/PrefixXorStream.cs') `
+                -TypeName 'Dumplings.AdvancedInstaller.PrefixXorStream'
+              $DecodedStream = [Dumplings.AdvancedInstaller.PrefixXorStream]::new($SubStream, [int][Math]::Min([long]$Entry.Size, $ADVANCED_INSTALLER_XOR_HEADER_SIZE))
+              $DecodedStream
+            } else {
+              $SubStream
+            }
+            $ArchiveInfo = Get-AdvancedInstallerArchiveInfo -Stream $ArchiveStream
+            if ($ArchiveInfo.IsEncrypted) {
+              throw "The Advanced Installer payload '$($Entry.Name)' is AES-256 encrypted and cannot be expanded without its authoring password"
+            }
+            if ($null -eq $ArchiveInfo.HasMsi) {
+              throw "Failed to inspect the Advanced Installer nested archive '$($Entry.Name)'."
+            }
+            if ($ArchiveInfo.HasMsi) {
+              if ($RemainingBudget -le 0) {
+                throw [System.IO.InvalidDataException]::new("Advanced Installer extraction exceeds the maximum expanded byte limit ($MaximumExpandedBytes).")
+              }
+              $ArchiveStream.Position = 0
+              [long]$NestedWritten = 0
+              Expand-AdvancedInstallerArchive -Stream $ArchiveStream -DestinationPath ([IO.Path]::GetDirectoryName($Target.Path)) `
+                -Name '*.msi' -CollisionAction $CollisionAction -MaximumExpandedBytes $RemainingBudget -WrittenBytes ([ref]$NestedWritten) | Out-Null
+              $TotalWritten += $NestedWritten
+            }
+            continue
+          } finally {
+            if ($DecodedStream) { $DecodedStream.Dispose() }
+            if ($SubStream) { $SubStream.Dispose() }
+            $RawStream.Dispose()
+          }
+        }
+      }
+
+      $EntryWritePath = ($CompressedMainWithPackageName -or ($MsiOnly -and $IsNestedArchiveEntry)) ? "$($Target.Path).$([guid]::NewGuid().ToString('N')).7z" : $Target.Path
+      $CleanupTempArchive = $CompressedMainWithPackageName -or ($MsiOnly -and $IsNestedArchiveEntry)
+      $WritesToDisk = -not ($ExternalSourceIsTarget -and -not $CleanupTempArchive)
       if ($WritesToDisk -and [long]$Entry.Size -gt ($MaximumExpandedBytes - $TotalWritten)) {
         throw [System.IO.InvalidDataException]::new("Advanced Installer extraction exceeds the maximum expanded byte limit ($MaximumExpandedBytes).")
       }
@@ -2392,27 +2512,33 @@ function Expand-AdvancedInstaller {
       # Skip non-MSI archives such as FILES.7z to keep validation and task runs bounded.
       try {
         $EntryFile = Write-AdvancedInstallerEntry -Path $Installer.Path -Entry $Entry -DestinationPath $EntryWritePath
-        if ($WritesToDisk) { $TotalWritten += [long]$Entry.Size }
+        $EntryTempReserve = ($WritesToDisk -and $MsiOnly -and $IsNestedArchiveEntry) ? [long]$Entry.Size : 0L
+        if ($WritesToDisk -and $EntryTempReserve -eq 0L) { $TotalWritten += [long]$Entry.Size }
         if (Test-AdvancedInstallerNestedArchiveCandidate -Entry $Entry -Path $EntryFile.FullName) {
           $ArchiveInfo = Get-AdvancedInstallerArchiveInfo -Path $EntryFile.FullName
           if ($ArchiveInfo.IsEncrypted) {
             throw "The Advanced Installer payload '$($Entry.Name)' is AES-256 encrypted and cannot be expanded without its authoring password"
           }
+          if ($MsiOnly -and $null -eq $ArchiveInfo.HasMsi) {
+            throw "Failed to inspect the Advanced Installer nested archive '$($Entry.Name)'."
+          }
           if ($ArchiveInfo.HasMsi) {
-            $RemainingBudget = $MaximumExpandedBytes - $TotalWritten
+            $RemainingBudget = $MaximumExpandedBytes - $TotalWritten - $EntryTempReserve
             if ($RemainingBudget -le 0) {
               throw [System.IO.InvalidDataException]::new("Advanced Installer extraction exceeds the maximum expanded byte limit ($MaximumExpandedBytes).")
             }
             [long]$NestedWritten = 0
+            $ExpandName = $MsiOnly ? '*.msi' : '*'
             Expand-AdvancedInstallerArchive -Path $EntryFile.FullName -DestinationPath ([IO.Path]::GetDirectoryName($Target.Path)) `
-              -CollisionAction $CollisionAction -MaximumExpandedBytes $RemainingBudget -WrittenBytes ([ref]$NestedWritten) | Out-Null
+              -Name $ExpandName -CollisionAction $CollisionAction -MaximumExpandedBytes $RemainingBudget -WrittenBytes ([ref]$NestedWritten) | Out-Null
             $TotalWritten += $NestedWritten
           } elseif ($CompressedMainWithPackageName) {
             Move-Item -LiteralPath $EntryFile.FullName -Destination $Target.Path -Force
+            if ($EntryTempReserve -gt 0L) { $TotalWritten += $EntryTempReserve }
           }
         }
       } finally {
-        if ($CompressedMainWithPackageName -and (Test-Path -LiteralPath $EntryWritePath -PathType Leaf)) {
+        if ($CleanupTempArchive -and (Test-Path -LiteralPath $EntryWritePath -PathType Leaf)) {
           Remove-Item -LiteralPath $EntryWritePath -Force -ErrorAction SilentlyContinue
         }
       }
@@ -2553,9 +2679,9 @@ function Get-AdvancedInstallerMsiInfo {
     $ExpandedPath = New-AdvancedInstallerTempFolder
 
     try {
-      # Expansion recovers all catalog paths, then selection metadata chooses the one runtime MSI.
-      # The MSI parser is applied only after that choice to avoid reversing the bootstrapper logic.
-      Expand-AdvancedInstaller -Installer $Installer -DestinationPath $ExpandedPath -CollisionAction Rename | Out-Null
+      # Expansion recovers only MSI-relevant catalog paths (skipping large application-file
+      # archives and non-MSI blobs), then selection metadata chooses the one runtime MSI.
+      Expand-AdvancedInstaller -Installer $Installer -DestinationPath $ExpandedPath -CollisionAction Rename -MsiOnly | Out-Null
       $MsiFiles = @(Get-ChildItem -Path $ExpandedPath -Filter '*.msi' -Recurse -File | Sort-Object -Property FullName)
       $MsiFile = Resolve-AdvancedInstallerMsiFile -Installer $Installer -Item $MsiFiles -ExtractionPath $ExpandedPath -Pattern $Name -Architecture $Architecture -NameWasSpecified $NameWasSpecified
       if (-not (Get-Command -Name 'Get-MsiInstallerInfo' -ListImported -ErrorAction Ignore)) {

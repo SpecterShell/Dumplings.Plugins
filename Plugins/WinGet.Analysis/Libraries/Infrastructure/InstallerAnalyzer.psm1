@@ -736,6 +736,10 @@ function Get-InstallerGenericExeFamilyCandidate {
     The installer file
   .PARAMETER Budget
     The scan byte budget
+  .PARAMETER Text
+    A previously collected bounded string scan
+  .PARAMETER Stream
+    Optional caller-owned readable, seekable stream to avoid reopening the file
   #>
   [OutputType([pscustomobject[]])]
   param (
@@ -746,10 +750,11 @@ function Get-InstallerGenericExeFamilyCandidate {
     [int64]$Budget,
 
     [Parameter(HelpMessage = 'A previously collected bounded string scan')]
-    [AllowEmptyString()][string]$Text
+    [AllowEmptyString()][string]$Text,
+
+    [AllowNull()][System.IO.Stream]$Stream
   )
 
-  if (-not $PSBoundParameters.ContainsKey('Text')) { $Text = Read-InstallerStringWindows -File $File -Budget $Budget }
   $Families = @(
     @{ Name = 'Advanced Installer'; Patterns = @('Advanced Installer', 'aicustact', 'AI_SETUPEXEPATH') },
     @{ Name = 'InstallShield'; Patterns = @('InstallShield', 'ISSetup.dll', 'InstallScript', 'setup.inx', 'ISScript') },
@@ -779,6 +784,40 @@ function Get-InstallerGenericExeFamilyCandidate {
     @{ Name = 'Qt Installer Framework'; Patterns = @('Qt Installer Framework', 'org.qtproject.ifw', 'installerbase', 'MaintenanceTool') }
   )
 
+  if (-not $PSBoundParameters.ContainsKey('Text') -and (Get-Command -Name 'Find-InstallerStringWindowPattern' -CommandType Function, Alias -ErrorAction Ignore)) {
+    $FlatPatterns = [Collections.Generic.List[string]]::new()
+    $FamilyRanges = [object[]]::new($Families.Count)
+    for ($FamilyIndex = 0; $FamilyIndex -lt $Families.Count; $FamilyIndex++) {
+      $StartIdx = $FlatPatterns.Count
+      foreach ($Pat in $Families[$FamilyIndex].Patterns) { $FlatPatterns.Add([string]$Pat) }
+      $FamilyRanges[$FamilyIndex] = [pscustomobject]@{ Start = $StartIdx; End = $FlatPatterns.Count - 1 }
+    }
+    $HitIndices = if ($null -ne $Stream) {
+      Find-InstallerStringWindowPattern -Stream $Stream -Budget $Budget -Pattern $FlatPatterns.ToArray()
+    } else {
+      Find-InstallerStringWindowPattern -Path $File.FullName -Budget $Budget -Pattern $FlatPatterns.ToArray()
+    }
+    if ($HitIndices.Count -eq 0) { return }
+    $HitSet = [Collections.Generic.HashSet[int]]::new([int[]]$HitIndices)
+    for ($FamilyIndex = 0; $FamilyIndex -lt $Families.Count; $FamilyIndex++) {
+      $Range = $FamilyRanges[$FamilyIndex]
+      $MatchedMarkers = [Collections.Generic.List[string]]::new()
+      for ($PatIdx = $Range.Start; $PatIdx -le $Range.End; $PatIdx++) {
+        if ($HitSet.Contains($PatIdx)) { $MatchedMarkers.Add($FlatPatterns[$PatIdx]) }
+      }
+      if ($MatchedMarkers.Count -gt 0) {
+        $Confidence = if ($MatchedMarkers.Count -gt 1) { 'medium' } else { 'low' }
+        [pscustomobject]@{
+          Family         = $Families[$FamilyIndex].Name
+          Confidence     = $Confidence
+          MatchedMarkers = $MatchedMarkers.ToArray()
+        }
+      }
+    }
+    return
+  }
+
+  if (-not $PSBoundParameters.ContainsKey('Text')) { $Text = Read-InstallerStringWindows -File $File -Budget $Budget }
   foreach ($Family in $Families) {
     $MatchedMarkers = Test-InstallerTextPattern -Text $Text -Patterns $Family.Patterns
     if ($MatchedMarkers.Count -gt 0) {
@@ -809,7 +848,8 @@ function Get-InstallerStructuralExeFamilyCandidate {
     [Parameter(Mandatory)][IO.FileInfo]$File,
     [Collections.IDictionary]$ParserContexts,
     [psobject]$ProbeContext,
-    [psobject]$VersionInfo
+    [psobject]$VersionInfo,
+    [AllowNull()][Collections.Generic.HashSet[string]]$ConfirmedOuterFamilies
   )
 
   $OwnsProbeContext = $null -eq $ProbeContext
@@ -822,6 +862,11 @@ function Get-InstallerStructuralExeFamilyCandidate {
     $Layout = $ProbeContext.GetLayout()
     $Stream = $ProbeContext.Stream
     $HasClrHeader = $ProbeContext.HasClrHeader()
+    $OverlayOffset = $ProbeContext.GetOverlayOffset()
+    $CertOffset = $ProbeContext.GetCertificateOffset()
+    $HasOverlay = ($OverlayOffset -gt 0 -and $OverlayOffset -lt $File.Length)
+    $PreCertEnd = if ($CertOffset -gt 0 -and $CertOffset -lt $File.Length) { $CertOffset } else { $File.Length }
+    $PreCertOverlayBytes = if ($OverlayOffset -gt 0 -and $PreCertEnd -gt $OverlayOffset) { $PreCertEnd - $OverlayOffset } else { 0L }
 
     $WixBurnSection = if ($Layout) { $Layout.Sections | Where-Object { $_.Name -ceq '.wixburn' } | Select-Object -First 1 } else { $null }
     if ($WixBurnSection -and $Seen.Add('Burn')) {
@@ -831,6 +876,7 @@ function Get-InstallerStructuralExeFamilyCandidate {
         $BurnHeader = Read-BinaryBytes -Stream $Stream -Offset ([long]$WixBurnSection.RawOffset) -Count 8
         if ([BitConverter]::ToUInt32($BurnHeader, 0) -eq 0x00F14300u -and [BitConverter]::ToUInt32($BurnHeader, 4) -eq 2u) {
           $HasConfirmedOuterContainer = $true
+          if ($null -ne $ConfirmedOuterFamilies) { $null = $ConfirmedOuterFamilies.Add('Burn') }
         }
       }
       [pscustomobject]@{ Family = 'Burn'; Confidence = 'high'; MatchedMarkers = @('.wixburn PE section') }
@@ -863,6 +909,7 @@ function Get-InstallerStructuralExeFamilyCandidate {
         $HasValidSize = ($InnoVersion -eq 1u -and [long]$InnoOffsetTableResource.Size -ge 44) -or ($InnoVersion -eq 2u -and [long]$InnoOffsetTableResource.Size -ge 64)
         if ($HasValidSize -and (Test-BinarySequence -Left $InnoId -Right $ExpectedInnoId)) {
           $HasConfirmedOuterContainer = $true
+          if ($null -ne $ConfirmedOuterFamilies) { $null = $ConfirmedOuterFamilies.Add('Inno Setup') }
         }
       }
       [pscustomobject]@{ Family = 'Inno Setup'; Confidence = 'high'; MatchedMarkers = @('RCDATA/11111 loader offset table') }
@@ -887,6 +934,11 @@ function Get-InstallerStructuralExeFamilyCandidate {
             if (-not [string]::IsNullOrWhiteSpace([string]$CName)) { $null = $PipelineProbedFamilies.Add([string]$CName) }
           }
         }
+        # Evaluate unwrapped PreFilter before invoking the lazy-wrapped StructuralProbe
+        # so non-matching PEs never trigger demand-loading of heavy parser plugins.
+        if ($Entry.PSObject.Properties['PreFilter'] -and $Entry.PreFilter -is [scriptblock]) {
+          if (-not (& $Entry.PreFilter $File $Resources $Layout $ParserContexts $ProbeContext)) { continue }
+        }
         $ProbeHit = & $Entry.StructuralProbe $File $Resources $Layout $ParserContexts $ProbeContext
         foreach ($Candidate in @($ProbeHit)) {
           if ($null -ne $Candidate -and $Candidate.Family) {
@@ -896,8 +948,10 @@ function Get-InstallerStructuralExeFamilyCandidate {
               $Candidate.FormatInfo.IsAdvancedInstaller -and
               $Candidate.FormatInfo.IsSupported) {
               $ConfirmedOuter.Value = $true
+              if ($null -ne $ConfirmedOuterFamilies) { $null = $ConfirmedOuterFamilies.Add('Advanced Installer') }
             } elseif ($Candidate.PSObject.Properties['IsExclusiveOuterContainer'] -and $Candidate.IsExclusiveOuterContainer) {
               $ConfirmedOuter.Value = $true
+              if ($null -ne $ConfirmedOuterFamilies) { $null = $ConfirmedOuterFamilies.Add([string]$Candidate.Family) }
             }
             if ($Seen.Add([string]$Candidate.Family)) {
               $Candidate
@@ -917,31 +971,44 @@ function Get-InstallerStructuralExeFamilyCandidate {
       $ManagedConfig = try { Get-PEManagedResourceInfo -Stream $Stream -Layout $Layout -Name @('ZeroInstall.EmbeddedConfig.txt', 'ZeroInstall.config.ini', 'ZeroInstall.BootstrapConfig.ini') -MaximumResources 16384 -MaximumResourceBytes 1048576 -ErrorAction SilentlyContinue | Select-Object -First 1 } catch { $null }
       if ($ManagedConfig -and $Seen.Add('Zero Install')) {
         $HasConfirmedOuterContainer = $true
+        if ($null -ne $ConfirmedOuterFamilies) { $null = $ConfirmedOuterFamilies.Add('Zero Install') }
         [pscustomobject]@{ Family = 'Zero Install'; Confidence = 'high'; MatchedMarkers = @("CLR ManifestResource $($ManagedConfig.Name)") }
-      } elseif ((Get-Command -Name Test-ZeroInstallInstaller -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-ZeroInstallInstaller' -Arguments @{ Path = $File.FullName }) -and $Seen.Add('Zero Install')) {
+      } elseif ((Get-Command -Name Test-ZeroInstallInstaller -CommandType Function, Alias -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-ZeroInstallInstaller' -Arguments @{ Path = $File.FullName }) -and $Seen.Add('Zero Install')) {
         # The 2.11.0-2.11.5 bootstrapper predates customizable resources. Its
         # exact CLR type identity is the structural record used by the family probe.
         $HasConfirmedOuterContainer = $true
+        if ($null -ne $ConfirmedOuterFamilies) { $null = $ConfirmedOuterFamilies.Add('Zero Install') }
         [pscustomobject]@{ Family = 'Zero Install'; Confidence = 'high'; MatchedMarkers = @('CLR type ZeroInstall.Bootstrap.BootstrapProcess') }
       }
 
       # MicaSetup detection requires both its managed host model and the WPF payload
       # stream. This rejects ordinary WPF applications and native Kachina installers.
-      if (-not $HasConfirmedOuterContainer -and (Get-Command -Name Test-MicaSetupInstaller -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-MicaSetupInstaller' -Arguments @{ Path = $File.FullName }) -and $Seen.Add('MicaSetup')) {
+      if (-not $HasConfirmedOuterContainer -and (Get-Command -Name Test-MicaSetupInstaller -CommandType Function, Alias -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-MicaSetupInstaller' -Arguments @{ Path = $File.FullName }) -and $Seen.Add('MicaSetup')) {
         $HasConfirmedOuterContainer = $true
+        if ($null -ne $ConfirmedOuterFamilies) { $null = $ConfirmedOuterFamilies.Add('MicaSetup') }
         [pscustomobject]@{ Family = 'MicaSetup'; Confidence = 'high'; MatchedMarkers = @('CLR MicaSetup configuration host + WPF resources/setups/publish.7z') }
       }
     }
 
-    # dotNetInstaller requires exactly one bounded CUSTOM/RES_CONFIGURATION
-    # resource whose XML root is configurations. The focused probe does not stage
-    # cabinets, so this remains cheap and rejects marker-only application files.
-    if (-not $HasConfirmedOuterContainer -and (Get-Command -Name Test-DotNetInstaller -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-DotNetInstaller' -Arguments @{ Path = $File.FullName; Resource = $Resources }) -and $Seen.Add('dotNetInstaller')) {
+    # dotNetInstaller requires CUSTOM/RES_CONFIGURATION; check already-read resources
+    # inline before calling Get-Command so unrelated PEs do not load the lazy plugin.
+    $HasDotNetInstallerResource = $false
+    if (-not $HasConfirmedOuterContainer -and $null -ne $Resources) {
+      foreach ($ResEntry in $Resources) {
+        if ($ResEntry.TypeName -ceq 'CUSTOM' -and $ResEntry.Name -ceq 'RES_CONFIGURATION') {
+          $HasDotNetInstallerResource = $true
+          break
+        }
+      }
+    }
+    if (-not $HasConfirmedOuterContainer -and $HasDotNetInstallerResource -and (Get-Command -Name Test-DotNetInstaller -CommandType Function, Alias -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-DotNetInstaller' -Arguments @{ Path = $File.FullName; Resource = $Resources }) -and $Seen.Add('dotNetInstaller')) {
       $HasConfirmedOuterContainer = $true
+      if ($null -ne $ConfirmedOuterFamilies) { $null = $ConfirmedOuterFamilies.Add('dotNetInstaller') }
       [pscustomobject]@{ Family = 'dotNetInstaller'; Confidence = 'high'; MatchedMarkers = @('CUSTOM/RES_CONFIGURATION + configurations XML root') }
     }
 
-    $DellDetected = if ($HasConfirmedOuterContainer -or -not (Get-Command -Name Test-DellUpdatePackage -ErrorAction Ignore)) {
+    # Dell Update Package requires at least 32 bytes of overlay before any Authenticode certificate.
+    $DellDetected = if ($HasConfirmedOuterContainer -or $PreCertOverlayBytes -lt 32 -or -not (Get-Command -Name Test-DellUpdatePackage -CommandType Function, Alias -ErrorAction Ignore)) {
       $false
     } elseif ($null -ne $ParserContexts) {
       # Keep the complete validated container alive through the parser call. No
@@ -952,27 +1019,35 @@ function Get-InstallerStructuralExeFamilyCandidate {
     } else { Invoke-AnalyzerFamilyCommand -Name 'Test-DellUpdatePackage' -Arguments @{ Path = $File.FullName } }
     if ($DellDetected -and $Seen.Add('Dell Update Package')) {
       $HasConfirmedOuterContainer = $true
+      if ($null -ne $ConfirmedOuterFamilies) { $null = $ConfirmedOuterFamilies.Add('Dell Update Package') }
       [pscustomobject]@{ Family = 'Dell Update Package'; Confidence = 'high'; MatchedMarkers = @('DUPFramework PE identity + bounded ZIP/7z overlay + MUPDefinition') }
     }
 
-    # Astrum detection validates a generation-specific footer, source-backed legacy runtime identity,
-    # protected configuration, and complete payload catalog rather than relying on marker strings.
-    if (-not $HasConfirmedOuterContainer -and (Get-Command -Name Test-AstrumInstallWizard -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-AstrumInstallWizard' -Arguments @{ Path = $File.FullName }) -and $Seen.Add('Astrum InstallWizard')) {
+    # Astrum detection validates a post-section footer/tiny-wrapper, protected configuration,
+    # and complete payload catalog; PEs without an overlay cannot match.
+    if (-not $HasConfirmedOuterContainer -and $HasOverlay -and (Get-Command -Name Test-AstrumInstallWizard -CommandType Function, Alias -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-AstrumInstallWizard' -Arguments @{ Path = $File.FullName }) -and $Seen.Add('Astrum InstallWizard')) {
       $HasConfirmedOuterContainer = $true
+      if ($null -ne $ConfirmedOuterFamilies) { $null = $ConfirmedOuterFamilies.Add('Astrum InstallWizard') }
       [pscustomobject]@{ Family = 'Astrum InstallWizard'; Confidence = 'high'; MatchedMarkers = @('Astrum 1.x/2.x footer + protected configuration + bounded payload catalog') }
     }
 
-    # TigerSetup has a CRC-protected footer and hashed, schema-aware metadata.
-    if (-not $HasConfirmedOuterContainer -and (Get-Command -Name Test-TigerSetupInstaller -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-TigerSetupInstaller' -Arguments @{ Path = $File.FullName }) -and $Seen.Add('TigerSetup')) {
+    # TigerSetup has a CRC-protected overlay footer and hashed metadata.
+    if (-not $HasConfirmedOuterContainer -and $HasOverlay -and (Get-Command -Name Test-TigerSetupInstaller -CommandType Function, Alias -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-TigerSetupInstaller' -Arguments @{ Path = $File.FullName }) -and $Seen.Add('TigerSetup')) {
       $HasConfirmedOuterContainer = $true
+      if ($null -ne $ConfirmedOuterFamilies) { $null = $ConfirmedOuterFamilies.Add('TigerSetup') }
       [pscustomobject]@{ Family = 'TigerSetup'; Confidence = 'high'; MatchedMarkers = @('PE + TigerSetup generation-specific footer/layout + hashed metadata') }
     }
 
-    # CreateInstall projects may contain no GEA payload and may omit all product-name
-    # markers. The compiled GE4 program and referenced MAINVAR table are the authoritative structure,
-    # so run the bounded Boolean probe rather than relying on the heuristic text scan.
-    if (-not $HasConfirmedOuterContainer -and (Get-Command -Name Test-CreateInstall -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-CreateInstall' -Arguments @{ Path = $File.FullName }) -and $Seen.Add('CreateInstall')) {
+    # CreateInstall Gentee launcher requires a .gentee PE section (case-insensitive).
+    $HasGenteeSection = $false
+    if (-not $HasConfirmedOuterContainer -and $null -ne $Layout -and $null -ne $Layout.Sections) {
+      foreach ($Sec in $Layout.Sections) {
+        if ($Sec.Name -ieq '.gentee') { $HasGenteeSection = $true; break }
+      }
+    }
+    if (-not $HasConfirmedOuterContainer -and $HasGenteeSection -and (Get-Command -Name Test-CreateInstall -CommandType Function, Alias -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-CreateInstall' -Arguments @{ Path = $File.FullName }) -and $Seen.Add('CreateInstall')) {
       $HasConfirmedOuterContainer = $true
+      if ($null -ne $ConfirmedOuterFamilies) { $null = $ConfirmedOuterFamilies.Add('CreateInstall') }
       [pscustomobject]@{ Family = 'CreateInstall'; Confidence = 'high'; MatchedMarkers = @('.gentee GE4 program + referenced MAINVAR table') }
     }
 
@@ -982,13 +1057,11 @@ function Get-InstallerStructuralExeFamilyCandidate {
       [pscustomobject]@{ Family = 'Qt Installer Framework'; Confidence = 'high'; MatchedMarkers = @('Qt IFW magic cookie') }
     }
 
-    # Fast terminal check for Advanced Installer footers (unsigned EOF window or
-    # window immediately preceding a large Authenticode certificate table).
-    $AdvancedInstallerEnabled = (Get-EnabledInstallerFamilyRegistry).ByName.ContainsKey('Advanced Installer') -and (Get-Command -Name Get-AdvancedInstallerFormatInfo -ErrorAction Ignore)
+    # Fast terminal check for Advanced Installer footers BEFORE calling Get-Command on the lazy plugin.
+    $AdvancedInstallerRegistered = (Get-EnabledInstallerFamilyRegistry).ByName.ContainsKey('Advanced Installer')
     $AdvancedInstallerMagic = [Text.Encoding]::ASCII.GetBytes('ADVINSTSFX')
     $AdvancedInstallerTailHit = $false
-    if (-not $HasConfirmedOuterContainer -and -not $PipelineProbedFamilies.Contains('Advanced Installer') -and $AdvancedInstallerEnabled -and $TailLength -gt 0) {
-      $CertOffset = $ProbeContext.GetCertificateOffset()
+    if (-not $HasConfirmedOuterContainer -and -not $PipelineProbedFamilies.Contains('Advanced Installer') -and $AdvancedInstallerRegistered -and $TailLength -gt 0) {
       $TailStart = $File.Length - $TailLength
       if (@(Find-BinaryPattern -Stream $Stream -Pattern $AdvancedInstallerMagic -StartOffset $TailStart -Length $TailLength -Maximum 1 -Reverse).Count -gt 0) {
         $AdvancedInstallerTailHit = $true
@@ -1003,10 +1076,11 @@ function Get-InstallerStructuralExeFamilyCandidate {
           }
         }
       }
-      if ($AdvancedInstallerTailHit) {
+      if ($AdvancedInstallerTailHit -and (Get-Command -Name Get-AdvancedInstallerFormatInfo -CommandType Function, Alias -ErrorAction Ignore)) {
         $FormatInfo = Invoke-AnalyzerFamilyCommand -Name 'Get-AdvancedInstallerFormatInfo' -Arguments @{ Path = $File.FullName; ErrorAction = 'SilentlyContinue' }
         if ($FormatInfo -and $FormatInfo.IsAdvancedInstaller -and $FormatInfo.IsSupported) {
           $HasConfirmedOuterContainer = $true
+          if ($null -ne $ConfirmedOuterFamilies) { $null = $ConfirmedOuterFamilies.Add('Advanced Installer') }
           if ($Seen.Add('Advanced Installer')) {
             [pscustomobject]@{
               Family         = 'Advanced Installer'
@@ -1027,8 +1101,9 @@ function Get-InstallerStructuralExeFamilyCandidate {
       # protected password/configuration, bounded archive, and compiled catalog.
       # The direct-MSI route additionally requires AKInstallerMSI Summary
       # Information from the nested database.
-      if ((Get-Command -Name Test-AKInstaller -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-AKInstaller' -Arguments @{ Path = $File.FullName; Stream = $Stream; Layout = $Layout }) -and $Seen.Add('AKInstaller')) {
+      if ((Get-Command -Name Test-AKInstaller -CommandType Function, Alias -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-AKInstaller' -Arguments @{ Path = $File.FullName; Stream = $Stream; Layout = $Layout }) -and $Seen.Add('AKInstaller')) {
         $HasConfirmedOuterContainer = $true
+        if ($null -ne $ConfirmedOuterFamilies) { $null = $ConfirmedOuterFamilies.Add('AKInstaller') }
         [pscustomobject]@{ Family = 'AKInstaller'; Confidence = 'high'; MatchedMarkers = @('AKInstaller classic/legacy/modern footer and catalog or AKInstallerMSI nested database identity') }
       }
 
@@ -1039,9 +1114,10 @@ function Get-InstallerStructuralExeFamilyCandidate {
       }
 
       # Kachina is a native Tauri executable with a validated JSON-bearing TLV
-      # stream. Route it before generic heuristics when no active pipeline handled it.
-      if (-not $HasConfirmedOuterContainer -and -not $PipelineProbedFamilies.Contains('Kachina') -and (Get-Command -Name Test-KachinaInstaller -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-KachinaInstaller' -Arguments @{ Path = $File.FullName; Stream = $Stream; Layout = $Layout }) -and $Seen.Add('Kachina')) {
+      # stream in the PE overlay. Route it before generic heuristics when no active pipeline handled it.
+      if (-not $HasConfirmedOuterContainer -and $HasOverlay -and -not $PipelineProbedFamilies.Contains('Kachina') -and (Get-Command -Name Test-KachinaInstaller -CommandType Function, Alias -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-KachinaInstaller' -Arguments @{ Path = $File.FullName; Stream = $Stream; Layout = $Layout }) -and $Seen.Add('Kachina')) {
         $HasConfirmedOuterContainer = $true
+        if ($null -ne $ConfirmedOuterFamilies) { $null = $ConfirmedOuterFamilies.Add('Kachina') }
         [pscustomobject]@{ Family = 'Kachina'; Confidence = 'high'; MatchedMarkers = @('PE overlay Kachina TLV stream + compiled configuration') }
       }
 
@@ -1050,7 +1126,7 @@ function Get-InstallerStructuralExeFamilyCandidate {
         # and InstallBuilder project.xml) into one single-pass SIMD stream scan.
         $NsisSignature = [byte[]](0xEF, 0xBE, 0xAD, 0xDE) + [Text.Encoding]::ASCII.GetBytes('NullsoftInst')
         $InstallBuilderProjectMarker = [Text.Encoding]::ASCII.GetBytes('project.xml')
-        $CheckAiFallback = $AdvancedInstallerEnabled -and -not $AdvancedInstallerTailHit
+        $CheckAiFallback = $AdvancedInstallerRegistered -and -not $AdvancedInstallerTailHit
         $ScanPatterns = if ($CheckAiFallback) {
           [byte[][]]@($NsisSignature, $InstallBuilderProjectMarker, $AdvancedInstallerMagic)
         } else {
@@ -1062,11 +1138,12 @@ function Get-InstallerStructuralExeFamilyCandidate {
           [pscustomobject]@{ Family = 'NSIS/Nullsoft'; Confidence = 'high'; MatchedMarkers = @('DEADBEEF + NullsoftInst') }
         }
 
-        if ($CheckAiFallback -and $PatternHits[2] -ge 0) {
+        if ($CheckAiFallback -and $PatternHits[2] -ge 0 -and (Get-Command -Name Get-AdvancedInstallerFormatInfo -CommandType Function, Alias -ErrorAction Ignore)) {
           # ADVINSTSFX can occur in unrelated payload bytes. Classification requires the GPL parser to
           # validate the complete footer, catalog records, payload ranges, and selected format profile.
           $FormatInfo = Invoke-AnalyzerFamilyCommand -Name 'Get-AdvancedInstallerFormatInfo' -Arguments @{ Path = $File.FullName; ErrorAction = 'SilentlyContinue' }
           if ($FormatInfo -and $FormatInfo.IsAdvancedInstaller -and $FormatInfo.IsSupported -and $Seen.Add('Advanced Installer')) {
+            if ($null -ne $ConfirmedOuterFamilies) { $null = $ConfirmedOuterFamilies.Add('Advanced Installer') }
             [pscustomobject]@{
               Family         = 'Advanced Installer'
               Confidence     = 'high'
@@ -1283,7 +1360,9 @@ function Get-InstallerWrapperDiagnostic {
     [AllowEmptyCollection()][object[]]$ParserRuns,
 
     [Parameter(HelpMessage = 'A previously collected bounded string scan')]
-    [AllowEmptyString()][string]$Text
+    [AllowEmptyString()][string]$Text,
+
+    [AllowNull()][System.IO.Stream]$Stream
   )
 
   $OuterInstallers = @($ParserRuns | Where-Object {
@@ -1291,8 +1370,7 @@ function Get-InstallerWrapperDiagnostic {
     })
   if ($OuterInstallers.Count -eq 0) { return }
 
-  if (-not $PSBoundParameters.ContainsKey('Text')) { $Text = Read-InstallerStringWindows -File $File -Budget $Budget }
-  $MsiPayloadMarkers = Test-InstallerTextPattern -Text $Text -Patterns @(
+  $MsiMarkerList = @(
     '.msi',
     '.msp',
     '.msu',
@@ -1303,13 +1381,13 @@ function Get-InstallerWrapperDiagnostic {
     'UpgradeCode',
     'MsiPackage'
   )
-  $NestedExeMarkers = Test-InstallerTextPattern -Text $Text -Patterns @(
+  $NestedExeMarkerList = @(
     'setup.exe',
     'installer.exe',
     'install.exe',
     'bootstrapper.exe'
   )
-  $LaunchMarkers = Test-InstallerTextPattern -Text $Text -Patterns @(
+  $LaunchMarkerList = @(
     'ExecWait',
     'ShellExec',
     'nsExec::Exec',
@@ -1319,6 +1397,26 @@ function Get-InstallerWrapperDiagnostic {
     'Filename:',
     'runascurrentuser'
   )
+
+  if (-not $PSBoundParameters.ContainsKey('Text') -and (Get-Command -Name 'Find-InstallerStringWindowPattern' -CommandType Function, Alias -ErrorAction Ignore)) {
+    $AllWrapperMarkers = [string[]]@($MsiMarkerList + $NestedExeMarkerList + $LaunchMarkerList)
+    $WrapperHits = if ($null -ne $Stream) {
+      Find-InstallerStringWindowPattern -Stream $Stream -Budget $Budget -Pattern $AllWrapperMarkers
+    } else {
+      Find-InstallerStringWindowPattern -Path $File.FullName -Budget $Budget -Pattern $AllWrapperMarkers
+    }
+    $HitSet = [Collections.Generic.HashSet[int]]::new([int[]]$WrapperHits)
+    $MsiEnd = $MsiMarkerList.Count
+    $NestedEnd = $MsiEnd + $NestedExeMarkerList.Count
+    $MsiPayloadMarkers = @(for ($i = 0; $i -lt $MsiEnd; $i++) { if ($HitSet.Contains($i)) { $AllWrapperMarkers[$i] } })
+    $NestedExeMarkers = @(for ($i = $MsiEnd; $i -lt $NestedEnd; $i++) { if ($HitSet.Contains($i)) { $AllWrapperMarkers[$i] } })
+    $LaunchMarkers = @(for ($i = $NestedEnd; $i -lt $AllWrapperMarkers.Count; $i++) { if ($HitSet.Contains($i)) { $AllWrapperMarkers[$i] } })
+  } else {
+    if (-not $PSBoundParameters.ContainsKey('Text')) { $Text = Read-InstallerStringWindows -File $File -Budget $Budget }
+    $MsiPayloadMarkers = Test-InstallerTextPattern -Text $Text -Patterns $MsiMarkerList
+    $NestedExeMarkers = Test-InstallerTextPattern -Text $Text -Patterns $NestedExeMarkerList
+    $LaunchMarkers = Test-InstallerTextPattern -Text $Text -Patterns $LaunchMarkerList
+  }
 
   foreach ($OuterInstaller in $OuterInstallers) {
     $Metadata = $OuterInstaller.Result.Metadata
@@ -1797,7 +1895,9 @@ function Invoke-InstallerExeParser {
 
     [AllowEmptyString()][string]$CommandLine = '',
     [ValidateSet('user', 'machine')][string]$Scope,
-    [Collections.IDictionary]$ParserContexts
+    [Collections.IDictionary]$ParserContexts,
+    [bool]$SkipPayloadAnalysis = $false,
+    [AllowNull()][Collections.Generic.HashSet[string]]$HandledFamilies
   )
 
   $AnalyzerInstallerPath = $InstallerPath
@@ -1812,7 +1912,9 @@ function Invoke-InstallerExeParser {
     }
   }
 
-  $HandledFamilies = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+  if ($null -eq $HandledFamilies) {
+    $HandledFamilies = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+  }
 
   function Test-InstallerCandidateFamily {
     param (
@@ -1821,13 +1923,16 @@ function Invoke-InstallerExeParser {
       [string]$CommandName
     )
     if ($HandledFamilies.Contains($Family)) { return $false }
+    if ($RouteByCandidates) {
+      if (-not $CandidateFamilies.Contains($Family)) { return $false }
+      $Rank = @{ low = 0; medium = 1; high = 2 }
+      if ($Rank[[string]$CandidateByFamily[$Family].Confidence] -lt $Rank[$MinimumConfidence]) { return $false }
+    }
     if ($Family -in 'Setup Factory', 'Inno Setup', 'NSIS/Nullsoft', 'Advanced Installer', 'Qt Installer Framework' -and
       !(Get-EnabledInstallerFamilyRegistry).ByName.ContainsKey($Family)) { return $false }
-    if ($CommandName -and -not (Get-Command -Name $CommandName -ErrorAction Ignore)) { return $false }
-    if (-not $RouteByCandidates) { return $true }
-    if (-not $CandidateFamilies.Contains($Family)) { return $false }
-    $Rank = @{ low = 0; medium = 1; high = 2 }
-    return $Rank[[string]$CandidateByFamily[$Family].Confidence] -ge $Rank[$MinimumConfidence]
+    if ($CommandName -and -not (Get-Command -Name $CommandName -CommandType Function, Alias -ErrorAction Ignore)) { return $false }
+    $null = $HandledFamilies.Add($Family)
+    return $true
   }
 
   function ConvertTo-GenericExeParserEvidence {
@@ -1900,11 +2005,20 @@ function Invoke-InstallerExeParser {
       if ($RouteByCandidates) {
         foreach ($CandidateName in $Names) {
           if ([string]::IsNullOrWhiteSpace([string]$CandidateName)) { continue }
-          if ($CandidateFamilies.Contains([string]$CandidateName) -and $Rank[[string]$CandidateByFamily[[string]$CandidateName].Confidence] -ge $Rank[$MinConfidence]) {
+          if (-not $HandledFamilies.Contains([string]$CandidateName) -and $CandidateFamilies.Contains([string]$CandidateName) -and $Rank[[string]$CandidateByFamily[[string]$CandidateName].Confidence] -ge $Rank[$MinConfidence]) {
             $Matched = $true
             break
           }
         }
+      } else {
+        $AlreadyHandled = $false
+        foreach ($CandidateName in $Names) {
+          if (-not [string]::IsNullOrWhiteSpace([string]$CandidateName) -and $HandledFamilies.Contains([string]$CandidateName)) {
+            $AlreadyHandled = $true
+            break
+          }
+        }
+        if ($AlreadyHandled) { $Matched = $false }
       }
       if (-not $Matched) { continue }
       foreach ($CandidateName in $Names) {
@@ -2176,7 +2290,9 @@ function Invoke-InstallerExeParser {
 
     if (Test-InstallerCandidateFamily -Family 'CreateInstall' -CommandName Get-CreateInstallInfo) {
       Invoke-InstallerDetector -Name 'CreateInstall' -ScriptBlock {
-        ConvertTo-GenericExeParserEvidence -Family 'CreateInstall' -Info (Invoke-AnalyzerFamilyCommand -Name 'Get-CreateInstallInfo' -Arguments @{ Path = $AnalyzerInstallerPath })
+        $CreateInstallArguments = @{ Path = $AnalyzerInstallerPath }
+        if ($SkipPayloadAnalysis) { $CreateInstallArguments.SkipPayloadAnalysis = $true }
+        ConvertTo-GenericExeParserEvidence -Family 'CreateInstall' -Info (Invoke-AnalyzerFamilyCommand -Name 'Get-CreateInstallInfo' -Arguments $CreateInstallArguments)
       }
     }
 
@@ -2491,6 +2607,8 @@ function Invoke-InstallerAnalysisCore {
     Virtual command line for NSIS simulation and Dell vendor argument routing.
   .PARAMETER Scope
     Optional installation scope ('user' or 'machine') forwarded to scope-aware parsers such as NSIS.
+  .PARAMETER SkipAuthenticode
+    Skip outer PE/package Authenticode signature inspection. MSIX/AppX packages still retain mandatory signature validation inside Invoke-InstallerMsixAnalysis.
   #>
   [OutputType([pscustomobject])]
   param (
@@ -2506,14 +2624,20 @@ function Invoke-InstallerAnalysisCore {
 
     [AllowEmptyString()][string]$CommandLine = '',
 
-    [ValidateSet('user', 'machine')][string]$Scope
+    [ValidateSet('user', 'machine')][string]$Scope,
+
+    [switch]$SkipHash,
+    [switch]$SkipAuthenticode,
+    [switch]$SkipPortableEvidence,
+    [switch]$SkipPayloadAnalysis,
+    [switch]$SkipHeuristicOnConfirmedContainer
   )
 
   process {
     $Installer = Get-Item -LiteralPath $Path -Force
     $Extension = $Installer.Extension.ToLowerInvariant()
     $FileType = Get-InstallerFileTypeEvidence -File $Installer
-    $AuthenticodeEvidence = Get-InstallerAuthenticodeEvidence -Path $Installer.FullName
+    $AuthenticodeEvidence = if ($SkipAuthenticode) { $null } else { Get-InstallerAuthenticodeEvidence -Path $Installer.FullName }
     $AuthenticodeSigner = if ($null -ne $AuthenticodeEvidence -and $null -ne $AuthenticodeEvidence.SignerCertificate) {
       $AuthenticodeEvidence.SignerCertificate.Subject
     } else {
@@ -2523,7 +2647,7 @@ function Invoke-InstallerAnalysisCore {
       Path                   = $Installer.FullName
       FileName               = $Installer.Name
       Length                 = $Installer.Length
-      Sha256                 = (Get-FileHash -LiteralPath $Installer.FullName -Algorithm SHA256).Hash
+      Sha256                 = if ($SkipHash) { $null } else { (Get-FileHash -LiteralPath $Installer.FullName -Algorithm SHA256).Hash }
       Extension              = $Extension
       DetectedFileType       = $FileType
       AuthenticodeSigner     = $AuthenticodeSigner
@@ -2591,38 +2715,91 @@ function Invoke-InstallerAnalysisCore {
         $ParserContexts = @{}
         $ProbeContext = New-InstallerProbeContext -Path $Installer.FullName
         try {
-          $ScanText = Read-InstallerStringWindows -File $Installer -Budget $ScanBytes
-          $StructuralCandidates = @(Get-InstallerStructuralExeFamilyCandidate -File $Installer -ParserContexts $ParserContexts -ProbeContext $ProbeContext -VersionInfo $Analysis.VersionInfo | ForEach-Object {
+          $ConfirmedOuterFamilies = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+          $StructuralCandidates = @(Get-InstallerStructuralExeFamilyCandidate -File $Installer -ParserContexts $ParserContexts -ProbeContext $ProbeContext -VersionInfo $Analysis.VersionInfo -ConfirmedOuterFamilies $ConfirmedOuterFamilies | ForEach-Object {
               # These structures identify the outer container by format. The raw
               # NSIS signature and InstallBuilder project marker remain routes until
               # their parsers validate surrounding offsets and records.
               $OuterContainer = $_.Family -cin @('Burn', 'Inno Setup', 'Dell Update Package', 'AKInstaller', 'Astrum InstallWizard', 'TigerSetup', 'Kachina', 'MicaSetup', 'CreateInstall', 'Zero Install', 'Qt Installer Framework', 'Advanced Installer')
               ConvertTo-InstallerFamilyEvidence -Candidate $_ -EvidenceKind Structural -IsOuterContainer:$OuterContainer
             })
-          $HeuristicCandidates = @(Get-InstallerGenericExeFamilyCandidate -File $Installer -Budget $ScanBytes -Text $ScanText | ForEach-Object {
-              ConvertTo-InstallerFamilyEvidence -Candidate $_ -EvidenceKind Heuristic
-            })
-          $AllCandidates = @(
-            $StructuralCandidates
-            $HeuristicCandidates
-          )
-          $FamilyCandidates = @($AllCandidates | Group-Object Family | ForEach-Object { $_.Group | Sort-Object { if ($_.Confidence -eq 'high') { 0 } elseif ($_.Confidence -eq 'medium') { 1 } else { 2 } } | Select-Object -First 1 })
-          $ExeParserArguments = @{
-            InstallerPath      = $Installer.FullName
-            ExtractEmbeddedMsi = $ExtractEmbeddedMsi.IsPresent
-            FamilyCandidates   = $FamilyCandidates
-            CommandLine        = $CommandLine
-            ParserContexts     = $ParserContexts
+
+          $AttemptedFamilies = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+          $FamilyCandidates = $null
+          $ParserRuns = @()
+
+          if ($SkipHeuristicOnConfirmedContainer -and $ConfirmedOuterFamilies.Count -gt 0) {
+            $StructuralGrouped = @($StructuralCandidates | Group-Object Family | ForEach-Object { $_.Group | Sort-Object { if ($_.Confidence -eq 'high') { 0 } elseif ($_.Confidence -eq 'medium') { 1 } else { 2 } } | Select-Object -First 1 })
+            $FirstPassArgs = @{
+              InstallerPath       = $Installer.FullName
+              ExtractEmbeddedMsi  = $ExtractEmbeddedMsi.IsPresent
+              FamilyCandidates    = $StructuralGrouped
+              CommandLine         = $CommandLine
+              ParserContexts      = $ParserContexts
+              SkipPayloadAnalysis = $SkipPayloadAnalysis.IsPresent
+              HandledFamilies     = $AttemptedFamilies
+            }
+            if (-not [string]::IsNullOrWhiteSpace($Scope)) { $FirstPassArgs.Scope = $Scope }
+            $ParserRuns = @(Invoke-InstallerExeParser @FirstPassArgs)
+            $ConfirmedSucceeded = $false
+            foreach ($Run in $ParserRuns) {
+              if (-not ($Run.Success -and $Run.Result)) { continue }
+              $RunFamily = if ($Run.Result.PSObject.Properties['Family'] -and -not [string]::IsNullOrWhiteSpace([string]$Run.Result.Family)) {
+                [string]$Run.Result.Family
+              } else { [string]$Run.Name }
+              if ($ConfirmedOuterFamilies.Contains($RunFamily)) {
+                $ConfirmedSucceeded = $true
+                break
+              }
+            }
+            if ($ConfirmedSucceeded) {
+              $FamilyCandidates = $StructuralGrouped
+            } else {
+              $HeuristicCandidates = @(Get-InstallerGenericExeFamilyCandidate -File $Installer -Budget $ScanBytes -Stream $ProbeContext.Stream | ForEach-Object {
+                  ConvertTo-InstallerFamilyEvidence -Candidate $_ -EvidenceKind Heuristic
+                })
+              $AllCandidates = @($StructuralCandidates; $HeuristicCandidates)
+              $FamilyCandidates = @($AllCandidates | Group-Object Family | ForEach-Object { $_.Group | Sort-Object { if ($_.Confidence -eq 'high') { 0 } elseif ($_.Confidence -eq 'medium') { 1 } else { 2 } } | Select-Object -First 1 })
+              $FallbackArgs = @{
+                InstallerPath       = $Installer.FullName
+                ExtractEmbeddedMsi  = $ExtractEmbeddedMsi.IsPresent
+                FamilyCandidates    = $FamilyCandidates
+                CommandLine         = $CommandLine
+                ParserContexts      = $ParserContexts
+                SkipPayloadAnalysis = $SkipPayloadAnalysis.IsPresent
+                HandledFamilies     = $AttemptedFamilies
+              }
+              if (-not [string]::IsNullOrWhiteSpace($Scope)) { $FallbackArgs.Scope = $Scope }
+              $ParserRuns = @($ParserRuns + @(Invoke-InstallerExeParser @FallbackArgs))
+            }
+          } else {
+            $HeuristicCandidates = @(Get-InstallerGenericExeFamilyCandidate -File $Installer -Budget $ScanBytes -Stream $ProbeContext.Stream | ForEach-Object {
+                ConvertTo-InstallerFamilyEvidence -Candidate $_ -EvidenceKind Heuristic
+              })
+            $AllCandidates = @(
+              $StructuralCandidates
+              $HeuristicCandidates
+            )
+            $FamilyCandidates = @($AllCandidates | Group-Object Family | ForEach-Object { $_.Group | Sort-Object { if ($_.Confidence -eq 'high') { 0 } elseif ($_.Confidence -eq 'medium') { 1 } else { 2 } } | Select-Object -First 1 })
+            $ExeParserArguments = @{
+              InstallerPath       = $Installer.FullName
+              ExtractEmbeddedMsi  = $ExtractEmbeddedMsi.IsPresent
+              FamilyCandidates    = $FamilyCandidates
+              CommandLine         = $CommandLine
+              ParserContexts      = $ParserContexts
+              SkipPayloadAnalysis = $SkipPayloadAnalysis.IsPresent
+              HandledFamilies     = $AttemptedFamilies
+            }
+            if (-not [string]::IsNullOrWhiteSpace($Scope)) { $ExeParserArguments.Scope = $Scope }
+            $ParserRuns = @(Invoke-InstallerExeParser @ExeParserArguments)
           }
-          if (-not [string]::IsNullOrWhiteSpace($Scope)) { $ExeParserArguments.Scope = $Scope }
-          $ParserRuns = @(Invoke-InstallerExeParser @ExeParserArguments)
           $Analysis.ParserResults += $ParserRuns
           $ResolvedFamilies = Resolve-InstallerFamilyEvidence -Candidates $FamilyCandidates -ParserResults $ParserRuns
           $Analysis.DetectedFamilies += @($ResolvedFamilies.DetectedFamilies)
           $Analysis.RoutingHints += @($ResolvedFamilies.RoutingHints)
           $Analysis.RejectedCandidates += @($ResolvedFamilies.RejectedCandidates)
-          $Analysis.Diagnostics += @(Get-InstallerWrapperDiagnostic -File $Installer -Budget $ScanBytes -ParserRuns $ParserRuns -Text $ScanText)
-          if (-not ($ParserRuns.Success -contains $true)) {
+          $Analysis.Diagnostics += @(Get-InstallerWrapperDiagnostic -File $Installer -Budget $ScanBytes -ParserRuns $ParserRuns -Stream $ProbeContext.Stream)
+          if (-not $SkipPortableEvidence -and -not ($ParserRuns.Success -contains $true)) {
             $Analysis.PortableEvidence = try { Get-InstallerPortableEvidence -Path $Installer.FullName } catch { $null }
           }
           if ($Analysis.PortableEvidence -and $Analysis.PortableEvidence.RecommendedPackageDependencyIds.Count -gt 0) {
@@ -2718,6 +2895,8 @@ function Get-InstallerAnalysis {
     Virtual command line for NSIS simulation and Dell vendor argument routing.
   .PARAMETER Scope
     Optional installation scope ('user' or 'machine') forwarded to scope-aware parsers such as NSIS.
+  .PARAMETER SkipAuthenticode
+    Skip outer PE/package Authenticode signature inspection. MSIX/AppX packages still retain mandatory signature validation inside Invoke-InstallerMsixAnalysis.
   #>
   [OutputType([pscustomobject])]
   param (
@@ -2725,10 +2904,25 @@ function Get-InstallerAnalysis {
     [ValidateRange(4096, 268435456)][int64]$ScanBytes = ([int64]$script:AnalysisConfiguration['ScanBytes']),
     [switch]$ExtractEmbeddedMsi,
     [AllowEmptyString()][string]$CommandLine = '',
-    [ValidateSet('user', 'machine')][string]$Scope
+    [ValidateSet('user', 'machine')][string]$Scope,
+    [switch]$SkipHash,
+    [switch]$SkipAuthenticode,
+    [switch]$SkipPortableEvidence,
+    [switch]$SkipPayloadAnalysis,
+    [switch]$SkipHeuristicOnConfirmedContainer
   )
   process {
-    $CoreArguments = @{ Path = $Path; ScanBytes = $ScanBytes; ExtractEmbeddedMsi = $ExtractEmbeddedMsi.IsPresent; CommandLine = $CommandLine }
+    $CoreArguments = @{
+      Path                              = $Path
+      ScanBytes                         = $ScanBytes
+      ExtractEmbeddedMsi                = $ExtractEmbeddedMsi.IsPresent
+      CommandLine                       = $CommandLine
+      SkipHash                          = $SkipHash.IsPresent
+      SkipAuthenticode                  = $SkipAuthenticode.IsPresent
+      SkipPortableEvidence              = $SkipPortableEvidence.IsPresent
+      SkipPayloadAnalysis               = $SkipPayloadAnalysis.IsPresent
+      SkipHeuristicOnConfirmedContainer = $SkipHeuristicOnConfirmedContainer.IsPresent
+    }
     if (-not [string]::IsNullOrWhiteSpace($Scope)) { $CoreArguments.Scope = $Scope }
     Invoke-InstallerAnalysisCore @CoreArguments
   }

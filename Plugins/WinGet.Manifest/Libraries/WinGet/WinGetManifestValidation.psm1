@@ -9,9 +9,9 @@ Set-StrictMode -Version 3
 
 if (-not ([System.Management.Automation.PSTypeName]'Dumplings.WinGet.ManifestLocale').Type) {
   $SourcePath = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '../../Source/Managed/WinGetManifestFast.cs') -ErrorAction Stop).FullName
-  if (Get-Command -Name 'Import-DumplingsManagedAssembly' -ErrorAction Ignore) {
+  if (Get-Command -Name 'Import-DumplingsManagedAssembly' -CommandType Function, Alias -ErrorAction Ignore) {
     $null = Import-DumplingsManagedAssembly -Name 'Dumplings.WinGetManifestFast' -Path @($SourcePath) -RequiredType @('Dumplings.WinGet.ManifestLocale')
-  } elseif (Get-Command -Name 'Import-InstallerManagedSource' -ErrorAction Ignore) {
+  } elseif (Get-Command -Name 'Import-InstallerManagedSource' -CommandType Function, Alias -ErrorAction Ignore) {
     $null = Import-InstallerManagedSource -Path @($SourcePath) -TypeName 'Dumplings.WinGet.ManifestLocale'
   } else {
     $Mutex = [System.Threading.Mutex]::new($false, 'Local\Dumplings-WinGetManifestFast-Loader')

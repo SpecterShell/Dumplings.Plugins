@@ -18,13 +18,13 @@ Describe 'Unified service plugin store' {
   }
 
   It 'uses canonical module owners and paths from checkout' {
-    $Output = & (Join-Path $PSHOME 'pwsh.exe') -NoProfile -File $Probe -Root $Root -Store (Join-Path $Root 'Modules/Dumplings.Plugins') -Work $Work -Plugin ($Selected -join ',') 2>&1
+    $Output = & (Join-Path $PSHOME ($IsWindows ? 'pwsh.exe' : 'pwsh')) -NoProfile -File $Probe -Root $Root -Store (Join-Path $Root 'Modules/Dumplings.Plugins') -Work $Work -Plugin ($Selected -join ',') 2>&1
     $LASTEXITCODE | Should -Be 0 -Because ($Output | Out-String)
   }
 
   It 'uses the same paths and worker behavior after relocating a store' {
     $Stage = & (Join-Path $Root 'Utilities/Testing/New-DumplingsPluginStage.ps1') -Plugin $Selected -Destination (Join-Path $Work 'Relocated')
-    $Output = & (Join-Path $PSHOME 'pwsh.exe') -NoProfile -File $Probe -Root $Root -Store $Stage.FullName -Work $Work -Plugin ($Selected -join ',') -Staged 2>&1
+    $Output = & (Join-Path $PSHOME ($IsWindows ? 'pwsh.exe' : 'pwsh')) -NoProfile -File $Probe -Root $Root -Store $Stage.FullName -Work $Work -Plugin ($Selected -join ',') -Staged 2>&1
     $LASTEXITCODE | Should -Be 0 -Because ($Output | Out-String)
   }
 }

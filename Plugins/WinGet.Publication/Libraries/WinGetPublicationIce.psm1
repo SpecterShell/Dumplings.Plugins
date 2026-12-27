@@ -264,7 +264,7 @@ function Submit-PublicationIceFollowup {
   $Writer = $Publication.Writer
   $Pulls = $Publication.PullRequest
   $Identity = $Writer.GetIdentity()
-  $IceLogger = if (Get-Command -Name 'New-DumplingsTaskLogger' -ErrorAction Ignore) {
+  $IceLogger = if (Get-Command -Name 'New-DumplingsTaskLogger' -CommandType Function, Alias -ErrorAction Ignore) {
     New-DumplingsTaskLogger -Context $Context
   } else {
     { param($Msg, $Lvl) if ($Lvl -ceq 'Warning') { Write-Warning $Msg } else { Write-Verbose "[$Lvl] $Msg" } }
@@ -470,7 +470,7 @@ function Submit-DumplingsPublicationIceMetadata {
   return 'Delivered'
 }
 
-if (Get-Command -Name Register-DumplingsTaskDeliveryProvider -ErrorAction Ignore) {
+if (Get-Command -Name Register-DumplingsTaskDeliveryProvider -CommandType Function, Alias -ErrorAction Ignore) {
   Register-DumplingsTaskDeliveryProvider -Kind 'Publication' -Handlers @{
     GetIceBinding     = { param($Publication) WinGetPublicationIce\Get-WinGetPublicationIceBinding -Publication $Publication -ErrorAction Stop }
     SubmitIceMetadata = { param($Context, $Item, $Values) WinGetPublicationIce\Submit-DumplingsPublicationIceMetadata -Context $Context -Item $Item -Values $Values -ErrorAction Stop }

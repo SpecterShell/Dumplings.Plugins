@@ -53,7 +53,7 @@ function Import-NetworkHttpAssembly {
     (Get-Item -LiteralPath (Join-Path $PSScriptRoot '../../Source/Managed/Http/NetworkRateLimiter.cs') -ErrorAction Stop).FullName
     (Get-Item -LiteralPath (Join-Path $PSScriptRoot '../../Source/Managed/Http/HttpResilienceHandler.cs') -ErrorAction Stop).FullName
   )
-  if (Get-Command -Name 'Import-DumplingsManagedAssembly' -ErrorAction Ignore) {
+  if (Get-Command -Name 'Import-DumplingsManagedAssembly' -CommandType Function, Alias -ErrorAction Ignore) {
     $null = Import-DumplingsManagedAssembly -Name 'Dumplings.NetworkHttp' -Path $SourcePaths -RequiredType $RequiredTypes
     $Script:NetworkHttpAssemblyLoaded = $true
     return
@@ -332,7 +332,7 @@ function Test-UseNetworkCoordinatorRpc {
   param ([AllowNull()]$ExplicitLimiter)
 
   if ($null -ne $ExplicitLimiter) { return $false }
-  return [bool]((Get-Command -Name 'Test-DumplingsCoordinatorRpc' -ErrorAction Ignore) -and (Test-DumplingsCoordinatorRpc))
+  return [bool]((Get-Command -Name 'Test-DumplingsCoordinatorRpc' -CommandType Function, Alias -ErrorAction Ignore) -and (Test-DumplingsCoordinatorRpc))
 }
 
 function Wait-NetworkDelay {
@@ -686,20 +686,17 @@ function Disable-WebSessionNativeRetry {
   }
 }
 
-function New-DumplingsHttpClient {
+function New-DumplingsHttpMessageHandler {
   <#
   .SYNOPSIS
-    Create a configured HttpClient backed by SocketsHttpHandler and HttpResilienceHandler.
+    Create a configured HttpResilienceHandler backed by SocketsHttpHandler with Dumplings rate limiting.
   .DESCRIPTION
-    Applies SocketsHttpHandler connection lifetime rotation (PooledConnectionLifetime) and wraps
-    requests in HttpResilienceHandler for per-host admission (runner-wide NetworkRateLimiter in
-    ThreadJob mode or direct Coordinator IPC pipe in ProcessWorker mode), redirect handling at
-    the admission boundary, bounded response buffering within the concurrency lease, shared cooldown
-    publication on 429/503, bounded idempotent retries (GET/HEAD/OPTIONS), and wait-cap enforcement.
+    Preserves worker identity, Coordinator RPC admission in ProcessWorker mode, and runner-wide
+    NetworkRateLimiter selection in ThreadJob/inline mode so callers such as Network.Web can pool
+    the handler safely without duplicating Network.Http admission setup.
   #>
-  [OutputType([Net.Http.HttpClient])]
+  [OutputType([Net.Http.HttpMessageHandler])]
   param (
-    [ValidateRange(1, 3600)][int]$TimeoutSeconds = 100,
     [ValidateRange(1, [long]::MaxValue)][long]$MaxResponseContentBufferSize = 1MB,
     [bool]$AllowAutoRedirect = $true,
     [bool]$UseCookies = $true,
@@ -763,7 +760,58 @@ function New-DumplingsHttpClient {
     [Dumplings.Networking.LocalNetworkAdmissionBackend]::new((Get-NetworkRateLimiter))
   }
 
-  $ResilienceHandler = [Dumplings.Networking.HttpResilienceHandler]::new($BaseHandler, $Backend, $Options)
+  return [Dumplings.Networking.HttpResilienceHandler]::new($BaseHandler, $Backend, $Options)
+}
+
+function New-DumplingsHttpClient {
+  <#
+  .SYNOPSIS
+    Create a configured HttpClient backed by SocketsHttpHandler and HttpResilienceHandler.
+  .DESCRIPTION
+    Applies SocketsHttpHandler connection lifetime rotation (PooledConnectionLifetime) and wraps
+    requests in HttpResilienceHandler for per-host admission (runner-wide NetworkRateLimiter in
+    ThreadJob mode or direct Coordinator IPC pipe in ProcessWorker mode), redirect handling at
+    the admission boundary, bounded response buffering within the concurrency lease, shared cooldown
+    publication on 429/503, bounded idempotent retries (GET/HEAD/OPTIONS), and wait-cap enforcement.
+  #>
+  [OutputType([Net.Http.HttpClient])]
+  param (
+    [ValidateRange(1, 3600)][int]$TimeoutSeconds = 100,
+    [ValidateRange(1, [long]::MaxValue)][long]$MaxResponseContentBufferSize = 1MB,
+    [bool]$AllowAutoRedirect = $true,
+    [bool]$UseCookies = $true,
+    [bool]$BufferResponseContent = $true,
+    [ValidateRange(1, 1440)][int]$PooledConnectionLifetimeMinutes = 10,
+    [ValidateRange(0, 10)][int]$MaxRetryCount = 2,
+    [ValidateRange(0, 60)][double]$RetryIntervalSec = 2.0,
+    [ValidateRange(0, 3600)][int]$MaximumRetryDelaySeconds = 30,
+    [ValidateRange(0, 7200)][int]$MaximumTotalRetryDelaySeconds = 60,
+    [ValidateRange(0, 1024)][int]$PerHostMaxConcurrency = 4,
+    [ValidateRange(0, 600)][double]$PerHostMinimumIntervalSeconds = 0.0,
+    [int]$LeaseDurationSeconds = -1,
+    [AllowNull()][Net.Http.HttpMessageHandler]$InnerHandler,
+    [AllowNull()]$Limiter,
+    [AllowNull()]$AdmissionBackend
+  )
+
+  $HandlerParams = @{
+    MaxResponseContentBufferSize    = $MaxResponseContentBufferSize
+    AllowAutoRedirect               = $AllowAutoRedirect
+    UseCookies                      = $UseCookies
+    BufferResponseContent           = $BufferResponseContent
+    PooledConnectionLifetimeMinutes = $PooledConnectionLifetimeMinutes
+    MaxRetryCount                   = $MaxRetryCount
+    RetryIntervalSec                = $RetryIntervalSec
+    MaximumRetryDelaySeconds        = $MaximumRetryDelaySeconds
+    MaximumTotalRetryDelaySeconds   = $MaximumTotalRetryDelaySeconds
+    PerHostMaxConcurrency           = $PerHostMaxConcurrency
+    PerHostMinimumIntervalSeconds   = $PerHostMinimumIntervalSeconds
+    LeaseDurationSeconds            = $LeaseDurationSeconds
+    InnerHandler                    = $InnerHandler
+    Limiter                         = $Limiter
+    AdmissionBackend                = $AdmissionBackend
+  }
+  $ResilienceHandler = New-DumplingsHttpMessageHandler @HandlerParams
   $Client = [Net.Http.HttpClient]::new($ResilienceHandler, $true)
   $Client.Timeout = [timespan]::FromSeconds($TimeoutSeconds)
   $Client.MaxResponseContentBufferSize = $MaxResponseContentBufferSize
@@ -788,4 +836,5 @@ Export-ModuleMember -Function `
   Test-NetworkRateLimitException, `
   Test-NetworkPermissionDeniedException, `
   Disable-WebSessionNativeRetry, `
+  New-DumplingsHttpMessageHandler, `
   New-DumplingsHttpClient

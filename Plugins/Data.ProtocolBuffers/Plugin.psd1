@@ -5,6 +5,7 @@
   Description       = 'Decode Protocol Buffers wire data.'
   License           = 'Apache-2.0'
   PowerShellVersion = '7.6'
+  Activation        = 'Lazy'
   Dependencies      = @()
   Modules           = @('Libraries/Data/ProtocolBuffers.psm1')
 }

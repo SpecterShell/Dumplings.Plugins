@@ -1139,6 +1139,135 @@ Describe 'WinGet installer analyzer content detection' {
   }
 }
 
+Describe 'Batch 2 analyzer lazy-loading gates, lightweight switches, and heuristic deferral' -Tag 'Unit' {
+  It 'does not suppress heuristic fallback on an unvalidated .wixburn decoy under -SkipHeuristicOnConfirmedContainer' {
+    $DecoyPath = Join-Path $TestDrive 'batch2-decoy-burn.exe'
+    $Header = [byte[]]::new(0x600)
+    $Header[0] = 0x4D; $Header[1] = 0x5A
+    [BitConverter]::GetBytes([uint32]0x80).CopyTo($Header, 0x3C)
+    $Header[0x80] = 0x50; $Header[0x81] = 0x45
+    [BitConverter]::GetBytes([uint16]0x8664).CopyTo($Header, 0x84)
+    [BitConverter]::GetBytes([uint16]2).CopyTo($Header, 0x86)
+    [BitConverter]::GetBytes([uint16]0xF0).CopyTo($Header, 0x94)
+    [BitConverter]::GetBytes([uint16]0x0022).CopyTo($Header, 0x96)
+    [BitConverter]::GetBytes([uint16]0x020B).CopyTo($Header, 0x98)
+    [BitConverter]::GetBytes([uint32]16).CopyTo($Header, 0x98 + 0x6C)
+    $Sec0 = 0x98 + 0xF0
+    [Text.Encoding]::ASCII.GetBytes('.text').CopyTo($Header, $Sec0)
+    [BitConverter]::GetBytes([uint32]0x200).CopyTo($Header, $Sec0 + 8)
+    [BitConverter]::GetBytes([uint32]0x1000).CopyTo($Header, $Sec0 + 12)
+    [BitConverter]::GetBytes([uint32]0x200).CopyTo($Header, $Sec0 + 16)
+    [BitConverter]::GetBytes([uint32]0x400).CopyTo($Header, $Sec0 + 20)
+    $Sec1 = $Sec0 + 40
+    [Text.Encoding]::ASCII.GetBytes('.wixburn').CopyTo($Header, $Sec1)
+    [BitConverter]::GetBytes([uint32]0x200).CopyTo($Header, $Sec1 + 8)
+    [BitConverter]::GetBytes([uint32]0x2000).CopyTo($Header, $Sec1 + 12)
+    [BitConverter]::GetBytes([uint32]0x200).CopyTo($Header, $Sec1 + 16)
+    [BitConverter]::GetBytes([uint32]0x400).CopyTo($Header, $Sec1 + 20)
+    $Overlay = [Text.Encoding]::ASCII.GetBytes("`0InstallForge Setup`0installforge.net`0")
+    $FullBytes = [byte[]]::new($Header.Length + $Overlay.Length)
+    [Array]::Copy($Header, 0, $FullBytes, 0, $Header.Length)
+    [Array]::Copy($Overlay, 0, $FullBytes, $Header.Length, $Overlay.Length)
+    [IO.File]::WriteAllBytes($DecoyPath, $FullBytes)
+
+    $Light = Get-WinGetInstallerAnalysis -Path $DecoyPath -SkipHash -SkipAuthenticode -SkipPortableEvidence -SkipHeuristicOnConfirmedContainer -SkipProjection
+    $Light.Sha256 | Should -BeNullOrEmpty
+    $Light.AuthenticodeEvidence | Should -BeNullOrEmpty
+    $Light.PortableEvidence | Should -BeNullOrEmpty
+    $Light.PSObject.Properties['SuggestedManifestFields'] | Should -BeNullOrEmpty
+    # Decoy .wixburn failed magic validation so heuristic InstallForge candidate MUST still be surfaced!
+    @($Light.RoutingHints.Family) + @($Light.RejectedCandidates.Family) | Should -Contain 'InstallForge'
+  }
+
+  It 'computes Get-WinGetParserResultSuggestion only once per parser result in Add-WinGetInstallerProjection' {
+    InModuleScope WinGetAnalysis {
+      $Calls = 0
+      Mock Get-WinGetParserResultSuggestion {
+        $script:Calls++
+        [pscustomobject]@{
+          ManifestFields     = [pscustomobject]@{ InstallerType = 'inno' }
+          ManifestVariants   = @()
+          SuggestedNextSteps = @('step-1')
+        }
+      }
+      $ParserObj = [pscustomobject]@{ Family = 'Inno Setup'; InstallerType = 'inno' }
+      $FakeAnalysis = [pscustomobject]@{
+        ParserResults      = @([pscustomobject]@{ Name = 'Inno'; Success = $true; Result = $ParserObj })
+        DetectedFamilies   = @([pscustomobject]@{ Family = 'Inno Setup'; ParserName = 'Inno' })
+        RoutingHints       = @()
+        PortableEvidence   = $null
+        SuggestedNextSteps = @()
+      }
+      $Projected = Add-WinGetInstallerProjection -InputObject $FakeAnalysis
+      $Projected.DetectedFamilies[0].SuggestedManifestFields.InstallerType | Should -BeExactly 'inno'
+      Should -Invoke Get-WinGetParserResultSuggestion -Times 1 -Exactly
+    }
+  }
+
+  It 'keeps unrelated Lazy installer plugins unloaded when analyzing a plain PE in a cold activated worker' {
+    $RepoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../../..'))
+    $PresetPath = Join-Path $RepoRoot 'Preset.yaml'
+    if (-not (Test-Path -LiteralPath $PresetPath -PathType Leaf)) {
+      Set-ItResult -Skipped -Because 'Superproject Preset.yaml is unavailable.'
+      return
+    }
+    $PlainPe = Join-Path $TestDrive 'batch2-plain-pe.exe'
+    $Header = [byte[]]::new(0x600)
+    $Header[0] = 0x4D; $Header[1] = 0x5A
+    [BitConverter]::GetBytes([uint32]0x80).CopyTo($Header, 0x3C)
+    $Header[0x80] = 0x50; $Header[0x81] = 0x45
+    [BitConverter]::GetBytes([uint16]0x8664).CopyTo($Header, 0x84)
+    [BitConverter]::GetBytes([uint16]1).CopyTo($Header, 0x86)
+    [BitConverter]::GetBytes([uint16]0xF0).CopyTo($Header, 0x94)
+    [BitConverter]::GetBytes([uint16]0x0022).CopyTo($Header, 0x96)
+    [BitConverter]::GetBytes([uint16]0x020B).CopyTo($Header, 0x98)
+    [BitConverter]::GetBytes([uint32]16).CopyTo($Header, 0x98 + 0x6C)
+    $Sec0 = 0x98 + 0xF0
+    [Text.Encoding]::ASCII.GetBytes('.text').CopyTo($Header, $Sec0)
+    [BitConverter]::GetBytes([uint32]0x200).CopyTo($Header, $Sec0 + 8)
+    [BitConverter]::GetBytes([uint32]0x1000).CopyTo($Header, $Sec0 + 12)
+    [BitConverter]::GetBytes([uint32]0x200).CopyTo($Header, $Sec0 + 16)
+    [BitConverter]::GetBytes([uint32]0x400).CopyTo($Header, $Sec0 + 20)
+    [IO.File]::WriteAllBytes($PlainPe, $Header)
+
+    $Pwsh = Join-Path $PSHOME ($IsWindows ? 'pwsh.exe' : 'pwsh')
+    $ProbeOut = & $Pwsh -NoProfile -NonInteractive -Command {
+      param($Root, $PePath)
+      $ErrorActionPreference = 'Stop'
+      Import-Module powershell-yaml -ErrorAction Stop
+      foreach ($Lib in 'AssemblyCache', 'Synchronization', 'Execution', 'Logging', 'Framework', 'PluginStore') {
+        Import-Module (Join-Path $Root "Core/Libraries/$Lib.psm1") -Global -ErrorAction Stop
+      }
+      $Plan = Get-DumplingsPluginLoadPlan -Path (Join-Path $Root 'Preset.yaml')
+      $Loaded = . (Join-Path $Root 'Core/Libraries/Import-DumplingsPluginLoadPlan.ps1') -Plan $Plan -ActivationFilter Worker -AllowLazy $true -PassThru
+      $LazyMap = $Loaded.LazyCommands
+      $Loader = $Loaded.LoadPlugin
+      $Resolving = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+      $ExecutionContext.InvokeCommand.CommandNotFoundAction = {
+        param($CmdName, $EventArgs)
+        $Target = $null
+        if ($LazyMap.TryGetValue($CmdName, [ref]$Target) -and $Resolving.Add($CmdName)) {
+          try {
+            & $Loader $Target
+            $EventArgs.Command = Get-Command -Name $CmdName -CommandType Function, Alias -ErrorAction Ignore | Select-Object -First 1
+          } finally { $null = $Resolving.Remove($CmdName) }
+        }
+      }.GetNewClosure()
+      try {
+        $null = Get-InstallerAnalysis -Path $PePath -SkipHash -SkipAuthenticode -SkipPortableEvidence -SkipHeuristicOnConfirmedContainer
+        $MustStayUnloaded = @('Kachina', 'AdvancedInstaller', 'CreateInstall', 'DellUpdatePackage', 'AstrumInstallWizard', 'TigerSetup', 'MicaSetup', 'ZeroInstall', 'Inno', 'NSIS', 'InstallBuilder')
+        $Leaked = @($MustStayUnloaded | Where-Object { $null -ne (Get-Module -Name $_) })
+        [pscustomobject]@{ Leaked = ($Leaked -join ',') } | ConvertTo-Json -Compress
+      } finally {
+        if ($Loaded.Runtime) { $Loaded.Runtime.Dispose() }
+      }
+    } -args $RepoRoot, $PlainPe
+    $LASTEXITCODE | Should -Be 0
+    $Parsed = ($ProbeOut | Select-Object -Last 1) | ConvertFrom-Json
+    $Parsed.Leaked | Should -BeNullOrEmpty
+  }
+}
+
 AfterAll {
   if ($Script:InstallerPresetEnabled) { Disable-InstallerParserPreset }
 }

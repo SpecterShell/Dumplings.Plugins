@@ -56,7 +56,7 @@ function Import-MessageQueueBroker {
 
   if (([System.Management.Automation.PSTypeName]'Dumplings.Messaging.MessageQueueDeferredReaper').Type) { return }
   $SourcePath = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..' '..' 'Source' 'Managed' 'Messaging' 'MessageQueueBroker.cs') -ErrorAction Stop).FullName
-  if (Get-Command -Name 'Import-DumplingsManagedAssembly' -ErrorAction Ignore) {
+  if (Get-Command -Name 'Import-DumplingsManagedAssembly' -CommandType Function, Alias -ErrorAction Ignore) {
     $null = Import-DumplingsManagedAssembly -Name 'Dumplings.MessageQueueBroker' -Path @($SourcePath) -RequiredType @('Dumplings.Messaging.MessageQueueBroker', 'Dumplings.Messaging.MessageQueueDeferredReaper')
     return
   }
@@ -117,7 +117,7 @@ function New-MessageQueueRuntime {
     if ($null -ne $Snap) { $TransportConfigs[$TModName] = $Snap }
   }
   $Policies = @{}
-  if (Get-Command -Name 'Get-NetworkHttpPolicy' -ErrorAction Ignore) {
+  if (Get-Command -Name 'Get-NetworkHttpPolicy' -CommandType Function, Alias -ErrorAction Ignore) {
     foreach ($PName in @('telegram.account', 'telegram.chat', 'telegram.group', 'matrix.account', 'matrix.target')) {
       $Policies[$PName] = Get-NetworkHttpPolicy -Name $PName
     }
@@ -223,7 +223,7 @@ function Start-MessageQueueTargetWorker {
   try {
     if ($Runtime.Workers.ContainsKey($TargetId)) { return }
     if ($Runtime.Stopped -or -not $Runtime.Broker.IsAccepting) { throw 'The message queue is stopping' }
-    if ($null -eq $Runtime.NetworkLimiter -and (Get-Command -Name 'Get-NetworkRateLimiter' -ErrorAction Ignore)) {
+    if ($null -eq $Runtime.NetworkLimiter -and (Get-Command -Name 'Get-NetworkRateLimiter' -CommandType Function, Alias -ErrorAction Ignore)) {
       $Runtime.NetworkLimiter = if ($null -ne $Runtime.Storage) {
         Get-NetworkRateLimiter -Storage $Runtime.Storage
       } else {
@@ -359,7 +359,7 @@ function Add-MessageQueueRequest {
     [Parameter(Mandatory)][System.Collections.IDictionary]$Payload
   )
 
-  if ((Get-Command -Name Test-DumplingsCoordinatorRpc -ErrorAction Ignore) -and (Test-DumplingsCoordinatorRpc)) {
+  if ((Get-Command -Name Test-DumplingsCoordinatorRpc -CommandType Function, Alias -ErrorAction Ignore) -and (Test-DumplingsCoordinatorRpc)) {
     $PlainPayload = [ordered]@{}
     foreach ($Entry in $Payload.GetEnumerator()) { $PlainPayload[[string]$Entry.Key] = $Entry.Value }
     $Response = Invoke-DumplingsCoordinatorRpc -Method 'messaging.enqueue' -Params @{

@@ -5,6 +5,7 @@
   Description       = 'Expose installer helpers used by task scripts.'
   License           = 'Apache-2.0'
   PowerShellVersion = '7.6'
+  Activation        = 'Lazy'
   Dependencies      = @(
     'Data.Object', 'Installer.AKInstaller', 'Installer.Burn'
     'Installer.DotNetInstaller', 'Installer.InstallBuilder', 'Installer.MSI'

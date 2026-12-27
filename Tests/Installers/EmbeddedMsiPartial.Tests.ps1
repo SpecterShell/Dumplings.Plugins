@@ -35,7 +35,7 @@ Describe 'Wrapper-owned MSI byte ranges' -Skip:(-not $IsWindows) {
   It 'maps the relocated standalone Advanced Installer export without installing an MSI reader' {
     if (!(Test-Path -LiteralPath $Cjwdev -PathType Leaf)) { Set-ItResult -Skipped -Because "Missing fixture: $Zip"; return }
     $Toolkit = Join-Path $Root 'Plugins/Installer.Toolkit/Libraries/Infrastructure/InstallerFamilyRegistry.psm1'
-    $output = & (Join-Path $PSHOME 'pwsh.exe') -NoProfile -NonInteractive -Command {
+    $output = & (Join-Path $PSHOME ($IsWindows ? 'pwsh.exe' : 'pwsh')) -NoProfile -NonInteractive -Command {
       param($Toolkit, $Manifest, $Fixture)
       $ErrorActionPreference = 'Stop'
       Import-Module $Toolkit

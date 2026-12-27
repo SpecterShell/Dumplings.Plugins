@@ -808,4 +808,110 @@ Describe 'AdvancedInstaller extraction budget and cleanup boundaries' -Tag 'Unit
       @(Get-ChildItem -LiteralPath $FailOutDir -Filter '*.7z' -File -ErrorAction SilentlyContinue) | Should -HaveCount 0
     }
   }
+
+  It 'skips oversized application-file archives and non-MSI blobs under -MsiOnly while retaining MSI and (3,7) entries' {
+    $SourceFile = Join-Path $TestDrive 'ai-msionly-source.bin'
+    $MsiPayload = [Text.Encoding]::ASCII.GetBytes('FAKE-MSI-BYTES-OK')
+    [IO.File]::WriteAllBytes($SourceFile, $MsiPayload)
+    $OutDir = Join-Path $TestDrive 'ai-msionly-out'
+    $FakeInstaller = [pscustomobject]@{
+      Path  = $SourceFile
+      Files = @(
+        [pscustomobject]@{ Name = 'ABCDEF0\FILES.7z'; Offset = 0L; Size = 3000000000L; XorLength = 0; SelectorType = 8; SelectorGroup = 6; EncodingFlag = 0; CanExtract = $true }
+        [pscustomobject]@{ Name = 'ABCDEF0\disk1.cab'; Offset = 0L; Size = 3000000000L; XorLength = 0; SelectorType = 1; SelectorGroup = 0; EncodingFlag = 0; CanExtract = $true }
+        [pscustomobject]@{ Name = 'ABCDEF0\app.msi'; Offset = 0L; Size = [long]$MsiPayload.Length; XorLength = 0; SelectorType = 1; SelectorGroup = 0; EncodingFlag = 0; CanExtract = $true }
+      )
+    }
+
+    Expand-AdvancedInstaller -Installer $FakeInstaller -DestinationPath $OutDir -CollisionAction Overwrite -MaximumExpandedBytes 1024 -MsiOnly | Out-Null
+    Test-Path -LiteralPath (Join-Path $OutDir 'ABCDEF0\app.msi') -PathType Leaf | Should -BeTrue
+    Test-Path -LiteralPath (Join-Path $OutDir 'ABCDEF0\FILES.7z') | Should -BeFalse
+    Test-Path -LiteralPath (Join-Path $OutDir 'ABCDEF0\disk1.cab') | Should -BeFalse
+
+    # Verify nested archive extraction under -MsiOnly requests ONLY '*.msi' members (not large non-MSI members)
+    InModuleScope AdvancedInstaller {
+      $NestedSource = Join-Path $TestDrive 'ai-msionly-nested.bin'
+      [IO.File]::WriteAllBytes($NestedSource, [byte[]](0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C, 0, 0))
+      $NestedOut = Join-Path $TestDrive 'ai-msionly-nested-out'
+      $CapturedName = $null
+      Mock Get-AdvancedInstallerArchiveInfo {
+        [pscustomobject]@{ IsEncrypted = $false; HasMsi = $true; EntryCount = 2; EncryptedEntryCount = 0 }
+      }
+      Mock Expand-AdvancedInstallerArchive {
+        param($Path, $DestinationPath, $Name, $CollisionAction, $MaximumExpandedBytes, [ref]$WrittenBytes)
+        $script:CapturedName = $Name
+        if ($null -ne $WrittenBytes) { $WrittenBytes.Value = 32L }
+        return $DestinationPath
+      }
+      $NestedInstaller = [pscustomobject]@{
+        Path  = $NestedSource
+        Files = @(
+          [pscustomobject]@{ Name = 'PKG\app.msi'; Offset = 0L; Size = 8L; XorLength = 0; SelectorType = 3; SelectorGroup = 7; EncodingFlag = 0; CanExtract = $true }
+        )
+      }
+      Expand-AdvancedInstaller -Installer $NestedInstaller -DestinationPath $NestedOut -CollisionAction Overwrite -MaximumExpandedBytes 1024 -MsiOnly | Out-Null
+      $script:CapturedName | Should -BeExactly '*.msi'
+    }
+  }
+
+  It 'streams oversized XOR-encoded archives directly and enforces peak disk budget for temp archives under -MsiOnly' {
+    InModuleScope AdvancedInstaller {
+      $XorSource = Join-Path $TestDrive 'ai-msionly-xor-stream.bin'
+      $RawHeader = [byte[]](0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C, 0x00, 0x04, 0xAA, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x33, 0x44)
+      $Encoded = [byte[]]::new(256)
+      for ($i = 0; $i -lt $RawHeader.Length; $i++) { $Encoded[$i] = $RawHeader[$i] -bxor 0xFF }
+      [IO.File]::WriteAllBytes($XorSource, $Encoded)
+      $StreamOut = Join-Path $TestDrive 'ai-msionly-xor-out'
+
+      $script:DecodedFirstBytes = $null
+      $script:ExpandedBudget = $null
+      Mock Get-AdvancedInstallerArchiveInfo {
+        param([IO.Stream]$Stream)
+        $Buf = [byte[]]::new(6)
+        $null = $Stream.Read($Buf, 0, 6)
+        $script:DecodedFirstBytes = [BitConverter]::ToString($Buf)
+        [pscustomobject]@{ IsEncrypted = $false; HasMsi = $true; EntryCount = 1; EncryptedEntryCount = 0 }
+      }
+      Mock Expand-AdvancedInstallerArchive {
+        param([IO.Stream]$Stream, $DestinationPath, $Name, $CollisionAction, $MaximumExpandedBytes, [ref]$WrittenBytes)
+        $script:ExpandedBudget = $MaximumExpandedBytes
+        if ($null -ne $WrittenBytes) { $WrittenBytes.Value = 64L }
+        return $DestinationPath
+      }
+
+      $XorInstaller = [pscustomobject]@{
+        Path  = $XorSource
+        Files = @(
+          [pscustomobject]@{ Name = 'PKG\payload.7z'; Offset = 0L; Size = 256L; XorLength = 256; SelectorType = 3; SelectorGroup = 7; EncodingFlag = 2; CanExtract = $true }
+        )
+      }
+      # Archive size (256) >= MaximumExpandedBytes (128), so -MsiOnly must take the zero-copy PrefixXorStream path.
+      Expand-AdvancedInstaller -Installer $XorInstaller -DestinationPath $StreamOut -CollisionAction Overwrite -MaximumExpandedBytes 128 -MsiOnly | Out-Null
+      $script:DecodedFirstBytes | Should -BeExactly '37-7A-BC-AF-27-1C'
+      $script:ExpandedBudget | Should -Be 128
+
+      # Temp-copy path (Entry.Size < MaximumExpandedBytes): remaining budget must reserve Entry.Size while temp .7z exists on disk.
+      $TempSource = Join-Path $TestDrive 'ai-msionly-temp-budget.bin'
+      [IO.File]::WriteAllBytes($TempSource, [byte[]]::new(60))
+      $TempOut = Join-Path $TestDrive 'ai-msionly-temp-out'
+      $script:TempNestedBudget = $null
+      Mock Get-AdvancedInstallerArchiveInfo {
+        [pscustomobject]@{ IsEncrypted = $false; HasMsi = $true; EntryCount = 1; EncryptedEntryCount = 0 }
+      }
+      Mock Expand-AdvancedInstallerArchive {
+        param($Path, $DestinationPath, $Name, $CollisionAction, $MaximumExpandedBytes, [ref]$WrittenBytes)
+        $script:TempNestedBudget = $MaximumExpandedBytes
+        if ($null -ne $WrittenBytes) { $WrittenBytes.Value = 20L }
+        return $DestinationPath
+      }
+      $TempInstaller = [pscustomobject]@{
+        Path  = $TempSource
+        Files = @(
+          [pscustomobject]@{ Name = 'PKG\nested.7z'; Offset = 0L; Size = 60L; XorLength = 0; SelectorType = 3; SelectorGroup = 7; EncodingFlag = 0; CanExtract = $true }
+        )
+      }
+      Expand-AdvancedInstaller -Installer $TempInstaller -DestinationPath $TempOut -CollisionAction Overwrite -MaximumExpandedBytes 100 -MsiOnly | Out-Null
+      $script:TempNestedBudget | Should -Be 40
+    }
+  }
 }

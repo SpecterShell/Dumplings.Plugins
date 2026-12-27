@@ -81,7 +81,7 @@ Describe 'Installer family sibling layout' {
         [ordered]@{ Applicability = $Result.Applicability; DiagnosticKind = $Result.DiagnosticKind; DiagnosticMessage = $Result.DiagnosticMessage; HasResult = $null -ne $Result.Result } |
           ConvertTo-Json -Compress
       }
-      $Output = @(& (Join-Path $PSHOME 'pwsh.exe') -NoProfile -NonInteractive -CommandWithArgs $Inspect.ToString() $Stage $Owner $InputPath $Operation)
+      $Output = @(& (Join-Path $PSHOME ($IsWindows ? 'pwsh.exe' : 'pwsh')) -NoProfile -NonInteractive -CommandWithArgs $Inspect.ToString() $Stage $Owner $InputPath $Operation)
       if ($LASTEXITCODE) { throw "Staged $Owner $Operation failed (exit $LASTEXITCODE)." }
       $Output[-1] | ConvertFrom-Json
     }

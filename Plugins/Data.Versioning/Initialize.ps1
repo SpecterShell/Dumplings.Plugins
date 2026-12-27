@@ -3,7 +3,7 @@
 & {
   $SourcePath = (Get-Item -LiteralPath (Join-Path $PSScriptRoot 'Source/Managed/Versioning/Versioning.cs') -ErrorAction Stop).FullName
   if (-not ([System.Management.Automation.PSTypeName]'Dumplings.Versioning.WinGetVersion').Type) {
-    if (Get-Command -Name 'Import-DumplingsManagedAssembly' -ErrorAction Ignore) {
+    if (Get-Command -Name 'Import-DumplingsManagedAssembly' -CommandType Function, Alias -ErrorAction Ignore) {
       $null = Import-DumplingsManagedAssembly -Name 'Dumplings.Versioning' -Path @($SourcePath) -RequiredType @('Dumplings.Versioning.WinGetVersion', 'Dumplings.Versioning.ChunkVersion')
     } else {
       $Mutex = [System.Threading.Mutex]::new($false, 'Local\Dumplings-Versioning-Loader')

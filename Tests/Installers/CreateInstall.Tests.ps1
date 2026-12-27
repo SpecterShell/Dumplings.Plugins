@@ -1270,3 +1270,82 @@ Describe 'CreateInstall static parser' {
     }
   }
 }
+
+Describe 'CreateInstall SkipPayloadAnalysis switch' -Tag 'Unit' {
+  It 'skips Get-CreateInstallPayloadAnalysis when -SkipPayloadAnalysis is supplied' {
+    InModuleScope CreateInstall {
+      Import-CreateInstallLzgeDecoder
+      $DummyPath = Join-Path $TestDrive 'ci-skip-payload.exe'
+      [IO.File]::WriteAllBytes($DummyPath, [byte[]](0x4D, 0x5A, 0, 0))
+      Mock Get-PERequestedExecutionLevel { 'requireAdministrator' }
+      Mock Get-PEArchitectureInfo { [pscustomobject]@{ RecommendedWinGetArchitectures = @('x86'); Diagnostics = @() } }
+      Mock Get-CreateInstallGenteeProgram {
+        [pscustomobject]@{
+          Layout      = [pscustomobject]@{ HeaderOffset = 0L; RuntimeSize = 0; ProgramSize = 0 }
+          Bytes       = [byte[]]@()
+          Records     = @()
+          Diagnostics = @()
+        }
+      }
+      Mock Get-CreateInstallArchiveLayout {
+        [pscustomobject]@{
+          Path                = $DummyPath
+          AllVolumesAvailable = $true
+          PasswordCount       = 0
+          MajorVersion        = 2
+          BlockSize           = 65536L
+          SummarySize         = 0L
+          DataSegments        = $null
+          Entries             = @()
+          Diagnostics         = @()
+        }
+      }
+      Mock Get-CreateInstallProjectVariableEvidence {
+        [pscustomobject]@{
+          Variables   = [ordered]@{ progname = 'DemoApp'; ver = '1.2.3'; compname = 'DemoCo'; setuppath = '%ProgramFiles%\DemoApp' }
+          Diagnostics = @()
+        }
+      }
+      Mock Get-CreateInstallInstallFileEvidence {
+        [pscustomobject]@{
+          Calls          = @()
+          InstalledFiles = @([pscustomobject]@{ ArchiveIndex = 0; ArchivePath = 'app.exe'; InstalledPath = '%ProgramFiles%\DemoApp\app.exe'; Size = 64L; IsConditional = $false })
+          Diagnostics    = @()
+        }
+      }
+      Mock Get-CreateInstallUninstallEvidence { [pscustomobject]@{ Calls = @(); Diagnostics = @() } }
+      Mock Get-CreateInstallExtensionEvidence { [pscustomobject]@{ Calls = @(); RegistryWrites = @(); Diagnostics = @() } }
+      Mock Get-CreateInstallRegistryEvidence { [pscustomobject]@{ Calls = @(); RegistryWrites = @(); ConditionalRegistryWrites = @(); Diagnostics = @() } }
+      Mock Get-CreateInstallShortcutEvidence { [pscustomobject]@{ Calls = @(); Diagnostics = @() } }
+      Mock Get-CreateInstallRunEvidence { [pscustomobject]@{ Calls = @(); Diagnostics = @() } }
+      Mock Get-CreateInstallEnvironmentEvidence { [pscustomobject]@{ EnvironmentChanges = @(); Diagnostics = @() } }
+      Mock Get-CreateInstallPrerequisiteEvidence { [pscustomobject]@{ PrerequisiteChecks = @(); Diagnostics = @() } }
+      Mock Get-CreateInstallServiceEvidence { [pscustomobject]@{ Services = @(); Diagnostics = @() } }
+      Mock Get-CreateInstallRegistrationEvidence { [pscustomobject]@{ Registrations = @(); Diagnostics = @() } }
+      Mock Get-CreateInstallScheduledTaskEvidence { [pscustomobject]@{ ScheduledTasks = @(); Diagnostics = @() } }
+      Mock Get-CreateInstallFileOperationEvidence { [pscustomobject]@{ FileOperations = @(); Diagnostics = @() } }
+      Mock Get-CreateInstallDownloadEvidence { [pscustomobject]@{ Downloads = @(); Diagnostics = @() } }
+      Mock Get-CreateInstallArchiveOperationEvidence { [pscustomobject]@{ ArchiveOperations = @(); Diagnostics = @() } }
+      Mock Get-CreateInstallConfigurationEvidence { [pscustomobject]@{ ConfigurationChanges = @(); Diagnostics = @() } }
+      Mock Get-CreateInstallPayloadAnalysis {
+        [pscustomobject]@{
+          PayloadFiles      = @()
+          Architectures     = @('x64')
+          Dependencies      = @()
+          NestedInstallers  = @()
+          Diagnostics       = @()
+        }
+      }
+
+      $Skipped = Get-CreateInstallInfo -Path $DummyPath -SkipPayloadAnalysis
+      $Skipped.DisplayName | Should -BeExactly 'DemoApp'
+      $Skipped.DisplayVersion | Should -BeExactly '1.2.3'
+      $Skipped.PayloadArchitectures | Should -BeNullOrEmpty
+      Should -Invoke Get-CreateInstallPayloadAnalysis -Times 0 -Exactly
+
+      $Default = Get-CreateInstallInfo -Path $DummyPath
+      $Default.DisplayName | Should -BeExactly 'DemoApp'
+      Should -Invoke Get-CreateInstallPayloadAnalysis -Times 1 -Exactly
+    }
+  }
+}

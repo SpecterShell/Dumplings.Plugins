@@ -86,7 +86,7 @@ try {
   if (Get-Command New-BoundedReadStream -ErrorAction Ignore) { throw 'Private dependency leaked globally' }
 } finally { $Stream.Dispose() }
 '@ | Set-Content -LiteralPath $ScriptPath -Encoding utf8NoBOM
-    $Output = & (Join-Path $PSHOME 'pwsh.exe') -NoProfile -File $ScriptPath -ModulePath (Join-Path $PSScriptRoot '..\..\Plugins\Content.Text\Libraries\Data\Text.psm1')
+    $Output = & (Join-Path $PSHOME ($IsWindows ? 'pwsh.exe' : 'pwsh')) -NoProfile -File $ScriptPath -ModulePath (Join-Path $PSScriptRoot '..\..\Plugins\Content.Text\Libraries\Data\Text.psm1')
     $LASTEXITCODE | Should -Be 0
     $Output | Should -BeExactly 'standalone'
   }

@@ -7,7 +7,7 @@ $Script:DumplingsPluginConfiguration = Import-PowerShellDataFile -LiteralPath (J
 function Import-YamlSchemaEngine {
   if (([System.Management.Automation.PSTypeName]'Dumplings.YamlSchema.YamlSchemaEngine').Type) { return }
   $SourcePath = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '../../Source/Managed/YamlSchemaEngine.cs') -ErrorAction Stop).FullName
-  if (Get-Command -Name 'Import-DumplingsManagedAssembly' -ErrorAction Ignore) {
+  if (Get-Command -Name 'Import-DumplingsManagedAssembly' -CommandType Function, Alias -ErrorAction Ignore) {
     $null = Import-DumplingsManagedAssembly -Name 'Dumplings.YamlSchema' -Path @($SourcePath) -RequiredType @('Dumplings.YamlSchema.YamlSchemaEngine')
     return
   }

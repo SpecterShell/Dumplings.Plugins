@@ -4,7 +4,7 @@
 BeforeAll {
   . (Join-Path $PSScriptRoot '..\Support\TestBootstrap.ps1')
   $Script:WaitScript = Join-Path $Script:DumplingsRepositoryRoot '.agents\skills\analyze-winget-installer\scripts\Wait-WinGetVMProcess.ps1'
-  $Script:PowerShellPath = Join-Path $PSHOME 'pwsh.exe'
+  $Script:PowerShellPath = Join-Path $PSHOME ($IsWindows ? 'pwsh.exe' : 'pwsh')
 
   function Start-ControlledWaitTestProcess {
     [CmdletBinding(SupportsShouldProcess)]

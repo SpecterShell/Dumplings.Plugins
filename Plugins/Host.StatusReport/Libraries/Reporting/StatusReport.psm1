@@ -595,6 +595,32 @@ function ConvertTo-NormalizedTaskStatusRecord {
     PendingPublications     = [object[]]$PendingPubList.ToArray()
   }
 
+  # Conservative upper-bound UTF-8 JSON byte estimate. Every UTF-16 char expands to at most
+  # 6 ASCII bytes in JSON (\uXXXX), every array item adds quotes+comma (4 bytes even when empty),
+  # and each PendingPublications row adds 7 named properties + numeric/null widths (~240 bytes)
+  # plus its string payloads. Only invoke ConvertTo-Json when this upper bound exceeds MaxRecordBytes.
+  [long]$EstimatedUpperBytes = 450L
+  foreach ($ScalarField in 'Identifier', 'Version', 'RealVersion', 'PackageVersion', 'Error', 'ErrorCategory', 'Worker', 'SubmissionStatus') {
+    $ScalarVal = $Normalized[$ScalarField]
+    if ($ScalarVal -is [string]) { $EstimatedUpperBytes += 6L * $ScalarVal.Length }
+  }
+  foreach ($StatusItem in $StatusList) {
+    $EstimatedUpperBytes += 4L + (6L * $StatusItem.Length)
+  }
+  foreach ($LogItem in $LogsList) {
+    $EstimatedUpperBytes += 4L + (6L * $LogItem.Length)
+  }
+  foreach ($PubRow in $PendingPubList) {
+    $EstimatedUpperBytes += 240L
+    foreach ($PubField in 'planKey', 'packageIdentifier', 'version', 'kind', 'status') {
+      $PubVal = $PubRow[$PubField]
+      if ($PubVal -is [string]) { $EstimatedUpperBytes += 6L * $PubVal.Length }
+    }
+  }
+  if ($EstimatedUpperBytes -le $MaxRecordBytes) {
+    return $Normalized
+  }
+
   $MeasureRecordBytes = {
     $Utf8.GetByteCount((ConvertTo-Json -InputObject $Normalized -Depth 6 -Compress))
   }
@@ -783,7 +809,7 @@ function Register-DumplingsTaskStatus {
   $Normalized = ConvertTo-NormalizedTaskStatusRecord -Record $RawRecord -LogLimit $LogLimit -TextLimit $TextLimit -ErrorLimit $ErrorLimit -MaxRecordBytes $MaxRecordBytes
 
   (Get-DumplingsTaskStatusStore -Storage $Storage)[$TaskName] = $Normalized
-  if ((Get-Command -Name Test-DumplingsCoordinatorRpc -ErrorAction Ignore) -and (Test-DumplingsCoordinatorRpc)) {
+  if ((Test-Path -LiteralPath 'Function:\Test-DumplingsCoordinatorRpc') -and (Test-DumplingsCoordinatorRpc)) {
     $null = Invoke-DumplingsCoordinatorRpc -Method 'status.record-task' -Params @{
       TaskName = $TaskName
       Record   = $Normalized

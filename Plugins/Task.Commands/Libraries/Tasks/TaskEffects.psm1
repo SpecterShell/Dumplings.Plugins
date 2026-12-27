@@ -7,7 +7,26 @@
 $Script:TaskDeliveryProviderRegistry = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
 $Script:DumplingsPluginConfiguration = Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot '../../Defaults.psd1')
 
-function Add-DumplingsSecretVariants {
+$Script:NotificationRedactionRegexOpts = [Text.RegularExpressions.RegexOptions]::Compiled -bor [Text.RegularExpressions.RegexOptions]::CultureInvariant
+$Script:NotificationRedactionRegexOptsIgnoreCase = $Script:NotificationRedactionRegexOpts -bor [Text.RegularExpressions.RegexOptions]::IgnoreCase
+$Script:NotificationHexEscapeRegex = [regex]::new('%[0-9A-F]{2}', $Script:NotificationRedactionRegexOpts)
+$Script:NotificationCredKeyRegex = [regex]::new('secret|token|key|pass|pwd|auth|cookie|cred|bearer|private|webhook|pin', $Script:NotificationRedactionRegexOptsIgnoreCase)
+$Script:NotificationRedactionRules = @(
+  @{ Regex = [regex]::new('\bbot\d+:[A-Za-z0-9_-]{16,}\b', $Script:NotificationRedactionRegexOpts); Replacement = 'bot<redacted>' }
+  @{ Regex = [regex]::new('\b(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,})\b', $Script:NotificationRedactionRegexOpts); Replacement = '<redacted>' }
+  @{ Regex = [regex]::new('\b(Bearer\s+)\S+', $Script:NotificationRedactionRegexOptsIgnoreCase); Replacement = '$1<redacted>' }
+)
+$Script:NotificationSecretEnvNames = @('GH_DUMPLINGS_TOKEN', 'GITHUB_TOKEN', 'TG_BOT_TOKEN', 'MT_BOT_TOKEN')
+$Script:NotificationSecretLengthComparer = [Comparison[string]] {
+  param([string]$Left, [string]$Right)
+  $Cmp = $Right.Length.CompareTo($Left.Length)
+  if ($Cmp -ne 0) { return $Cmp }
+  return [StringComparer]::Ordinal.Compare($Left, $Right)
+}
+$Script:NotificationCachedRawSecrets = $null
+$Script:NotificationCachedSortedVariants = [string[]]@()
+
+function Add-DumplingsSecretVariant {
   param (
     [Parameter(Mandatory)][string]$Value,
     [Parameter(Mandatory)][AllowEmptyCollection()][Collections.Generic.HashSet[string]]$Collected
@@ -17,41 +36,41 @@ function Add-DumplingsSecretVariants {
   $UriEscaped = [Uri]::EscapeDataString($Value)
   if ($UriEscaped -cne $Value) {
     $null = $Collected.Add($UriEscaped)
-    $UriEscapedLower = [regex]::Replace($UriEscaped, '%[0-9A-F]{2}', { param($m) $m.Value.ToLowerInvariant() })
+    $UriEscapedLower = $Script:NotificationHexEscapeRegex.Replace($UriEscaped, { param($m) $m.Value.ToLowerInvariant() })
     if ($UriEscapedLower -cne $UriEscaped) { $null = $Collected.Add($UriEscapedLower) }
   }
   $FormEncoded = [Net.WebUtility]::UrlEncode($Value)
   if ($FormEncoded -cne $Value) {
     $null = $Collected.Add($FormEncoded)
-    $FormEncodedLower = [regex]::Replace($FormEncoded, '%[0-9A-F]{2}', { param($m) $m.Value.ToLowerInvariant() })
+    $FormEncodedLower = $Script:NotificationHexEscapeRegex.Replace($FormEncoded, { param($m) $m.Value.ToLowerInvariant() })
     if ($FormEncodedLower -cne $FormEncoded) { $null = $Collected.Add($FormEncodedLower) }
   }
 }
 
-function Get-DumplingsSecretStrings {
+function Add-DumplingsRawSecretString {
   param (
     $Node,
-    [Collections.Generic.HashSet[string]]$Collected,
+    [Collections.Generic.List[string]]$Collected,
     [string]$KeyName = '',
     [bool]$UnderCredentialKey = $false
   )
 
   if ($null -eq $Node) { return }
-  $IsCredKey = $UnderCredentialKey -or ($KeyName -imatch 'secret|token|key|pass|pwd|auth|cookie|cred|bearer|private|webhook|pin')
+  $IsCredKey = $UnderCredentialKey -or ($KeyName.Length -gt 0 -and $Script:NotificationCredKeyRegex.IsMatch($KeyName))
   if ($Node -is [string]) {
     $Trimmed = $Node.Trim()
     if ([string]::IsNullOrEmpty($Trimmed)) { return }
     if ($Trimmed -iin @('true', 'false', 'null', 'none')) { return }
     $MinLen = if ($IsCredKey) { 3 } else { 12 }
     if ($Trimmed.Length -ge $MinLen) {
-      Add-DumplingsSecretVariants -Value $Trimmed -Collected $Collected
+      $Collected.Add($Trimmed)
     }
     return
   }
   if ($IsCredKey -and ($Node -is [int] -or $Node -is [long] -or $Node -is [decimal] -or $Node -is [double] -or $Node -is [uint32] -or $Node -is [uint64])) {
     $NumText = [Convert]::ToString($Node, [Globalization.CultureInfo]::InvariantCulture)
     if (-not [string]::IsNullOrWhiteSpace($NumText) -and $NumText.Length -ge 3) {
-      Add-DumplingsSecretVariants -Value $NumText -Collected $Collected
+      $Collected.Add($NumText)
     }
     return
   }
@@ -59,16 +78,57 @@ function Get-DumplingsSecretStrings {
     # Use GetEnumerator() rather than .Values so a key literally named 'Values' cannot shadow enumeration.
     foreach ($Entry in $Node.GetEnumerator()) {
       $ChildKey = [string]$Entry.Key
-      $ChildCred = $UnderCredentialKey -or ($ChildKey -imatch 'secret|token|key|pass|pwd|auth|cookie|cred|bearer|private|webhook|pin')
-      Get-DumplingsSecretStrings -Node $Entry.Value -Collected $Collected -KeyName $ChildKey -UnderCredentialKey $ChildCred
+      $ChildCred = $UnderCredentialKey -or ($ChildKey.Length -gt 0 -and $Script:NotificationCredKeyRegex.IsMatch($ChildKey))
+      Add-DumplingsRawSecretString -Node $Entry.Value -Collected $Collected -KeyName $ChildKey -UnderCredentialKey $ChildCred
     }
     return
   }
   if ($Node -is [Collections.IEnumerable]) {
     foreach ($Item in $Node) {
-      Get-DumplingsSecretStrings -Node $Item -Collected $Collected -KeyName $KeyName -UnderCredentialKey $UnderCredentialKey
+      Add-DumplingsRawSecretString -Node $Item -Collected $Collected -KeyName $KeyName -UnderCredentialKey $UnderCredentialKey
     }
   }
+}
+
+function Get-DumplingsCachedNotificationSecretVariant {
+  $RawList = [Collections.Generic.List[string]]::new()
+  $SecretVar = Get-Variable -Name DumplingsSecret -Scope Global -ErrorAction Ignore
+  if ($SecretVar -and $null -ne $SecretVar.Value) {
+    Add-DumplingsRawSecretString -Node $SecretVar.Value -Collected $RawList
+  }
+  foreach ($EnvName in $Script:NotificationSecretEnvNames) {
+    $Val = [Environment]::GetEnvironmentVariable($EnvName)
+    if (-not [string]::IsNullOrWhiteSpace($Val) -and $Val.Length -ge 3) {
+      $RawList.Add($Val)
+    }
+  }
+
+  $CachedRaw = $Script:NotificationCachedRawSecrets
+  $MatchesCache = ($null -ne $CachedRaw) -and ($CachedRaw.Length -eq $RawList.Count)
+  if ($MatchesCache) {
+    for ($i = 0; $i -lt $CachedRaw.Length; $i++) {
+      if (-not [StringComparer]::Ordinal.Equals($CachedRaw[$i], $RawList[$i])) {
+        $MatchesCache = $false
+        break
+      }
+    }
+  }
+  if ($MatchesCache) {
+    return , $Script:NotificationCachedSortedVariants
+  }
+
+  $Variants = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  foreach ($Raw in $RawList) {
+    Add-DumplingsSecretVariant -Value $Raw -Collected $Variants
+  }
+  $Sorted = [string[]]::new($Variants.Count)
+  if ($Variants.Count -gt 0) {
+    $Variants.CopyTo($Sorted)
+    [Array]::Sort($Sorted, $Script:NotificationSecretLengthComparer)
+  }
+  $Script:NotificationCachedRawSecrets = $RawList.ToArray()
+  $Script:NotificationCachedSortedVariants = $Sorted
+  return , $Sorted
 }
 
 function Protect-DumplingsNotificationText {
@@ -81,26 +141,15 @@ function Protect-DumplingsNotificationText {
   if ([string]::IsNullOrEmpty($Text)) { return '' }
   $Sanitized = $Text
 
-  $Secrets = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-  $SecretVar = Get-Variable -Name DumplingsSecret -Scope Global -ErrorAction Ignore
-  if ($SecretVar -and $null -ne $SecretVar.Value) {
-    Get-DumplingsSecretStrings -Node $SecretVar.Value -Collected $Secrets
-  }
-  foreach ($EnvName in 'GH_DUMPLINGS_TOKEN', 'GITHUB_TOKEN', 'TG_BOT_TOKEN', 'MT_BOT_TOKEN') {
-    $Val = [Environment]::GetEnvironmentVariable($EnvName)
-    if (-not [string]::IsNullOrWhiteSpace($Val) -and $Val.Length -ge 3) {
-      Add-DumplingsSecretVariants -Value $Val -Collected $Secrets
-    }
-  }
-  foreach ($Secret in @($Secrets | Sort-Object Length -Descending)) {
+  foreach ($Secret in (Get-DumplingsCachedNotificationSecretVariant)) {
     if ($Sanitized.Contains($Secret, [StringComparison]::Ordinal)) {
       $Sanitized = $Sanitized.Replace($Secret, '<redacted>')
     }
   }
 
-  $Sanitized = [regex]::Replace($Sanitized, '\bbot\d+:[A-Za-z0-9_-]{16,}\b', 'bot<redacted>')
-  $Sanitized = [regex]::Replace($Sanitized, '\b(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,})\b', '<redacted>')
-  $Sanitized = [regex]::Replace($Sanitized, '(?i)\b(Bearer\s+)\S+', '$1<redacted>')
+  foreach ($Rule in $Script:NotificationRedactionRules) {
+    $Sanitized = $Rule.Regex.Replace($Sanitized, $Rule.Replacement)
+  }
 
   if ($MaximumLength -gt 0 -and $Sanitized.Length -gt $MaximumLength) {
     $Sanitized = $Sanitized.Substring(0, $MaximumLength) + '...[truncated]'
@@ -192,7 +241,7 @@ function Get-TaskEffectField {
 function Write-TaskEffectConsole {
   param ($Message, [string]$Level = 'Log')
 
-  if (Get-Command Write-Log -ErrorAction Ignore) { $null = Write-Log -Object $Message -Level $Level }
+  if (Get-Command -Name Write-Log -CommandType Function, Alias -ErrorAction Ignore) { $null = Write-Log -Object $Message -Level $Level }
   else { Write-Information -MessageData $Message -InformationAction Continue }
 }
 
@@ -509,7 +558,7 @@ function New-DumplingsTaskLogger {
   [OutputType([scriptblock])]
   param ([Parameter(Mandatory)]$Context, [switch]$NoNotify)
 
-  $WriteTaskLog = Get-Command Write-DumplingsTaskLog -CommandType Function
+  $WriteTaskLog = Get-Command Write-DumplingsTaskLog -CommandType Alias, Function | Select-Object -First 1
   $Binding = @{ Context = $Context; NoNotify = $NoNotify }
   { param($Message, $Level) & $WriteTaskLog @Binding -Message $Message -Level $Level }.GetNewClosure()
 }
@@ -645,7 +694,7 @@ function Sync-DumplingsRemoteTicketState {
   if ($null -eq $Ticket) { return }
   if (-not ($Ticket.PSObject.Properties['IsRemote'] -and [bool]$Ticket.IsRemote)) { return }
   if ($Ticket.PSObject.Properties['IsCompleted'] -and [bool]$Ticket.IsCompleted) { return }
-  if (-not ((Get-Command -Name 'Test-DumplingsCoordinatorRpc' -ErrorAction Ignore) -and (Test-DumplingsCoordinatorRpc))) { return }
+  if (-not ((Get-Command -Name 'Test-DumplingsCoordinatorRpc' -CommandType Function, Alias -ErrorAction Ignore) -and (Test-DumplingsCoordinatorRpc))) { return }
   try {
     $StateRes = Invoke-DumplingsCoordinatorRpc -Method 'messaging.ticket-state' -Params @{ RequestId = $Ticket.RequestId.ToString() } -TimeoutMilliseconds 2000
     if ($null -eq $StateRes) {
@@ -1236,7 +1285,7 @@ function Invoke-DumplingsTaskUncaughtErrorNotification {
   }
 }
 
-if (Get-Command -Name Register-InstallerSignatureHostAdapter -ErrorAction Ignore) {
+if (Get-Command -Name Register-InstallerSignatureHostAdapter -CommandType Function, Alias -ErrorAction Ignore) {
   Register-InstallerSignatureHostAdapter `
     -LoggerFactory { param($Task) New-DumplingsTaskLogger -Context $Task } `
     -GetTaskData { param($Task) Get-DumplingsTaskData -Context $Task } `

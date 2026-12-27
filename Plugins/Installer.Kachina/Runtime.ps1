@@ -7,6 +7,12 @@ New-InstallerPipelinePluginDefinition -ManifestPath (Join-Path $PSScriptRoot 'In
   DetectorName    = 'Kachina'
   CandidateNames  = @('Kachina', 'Kachina Installer', 'kachina')
   ProbePhase      = 'Overlay'
+  PreFilter       = {
+    param($File, $Resources, $Layout, $ParserContexts, $ProbeContext)
+    if ($null -eq $ProbeContext) { return $true }
+    $OverlayOffset = $ProbeContext.GetOverlayOffset()
+    return ($OverlayOffset -gt 0 -and $OverlayOffset -lt $File.Length)
+  }
   StructuralProbe = {
     param($File, $Resources, $Layout, $ParserContexts, $ProbeContext)
     $ProbeArgs = @{ Path = $File.FullName }

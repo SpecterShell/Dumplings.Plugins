@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MIT
 using System;
 using System.Buffers;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
 
 namespace Dumplings.InstallerInfrastructure
 {
@@ -249,6 +252,191 @@ namespace Dumplings.InstallerInfrastructure
             {
                 if (restorePosition && stream.Position != original) stream.Position = original;
                 ArrayPool<byte>.Shared.Return(buffer);
+            }
+        }
+
+        private static readonly ConcurrentDictionary<string, SearchValues<string>> TextSearchValuesCache =
+            new ConcurrentDictionary<string, SearchValues<string>>(StringComparer.Ordinal);
+
+        private static SearchValues<string> GetCachedTextSearchValues(string[] patterns)
+        {
+            var keyBuilder = new StringBuilder(patterns.Length * 16);
+            for (int i = 0; i < patterns.Length; i++)
+            {
+                string p = patterns[i];
+                if (p == null) { keyBuilder.Append("-1;"); }
+                else { keyBuilder.Append(p.Length).Append(':').Append(p).Append(';'); }
+            }
+            string cacheKey = keyBuilder.ToString();
+            if (TextSearchValuesCache.TryGetValue(cacheKey, out SearchValues<string> cached))
+            {
+                return cached;
+            }
+            var nonEmpty = new List<string>(patterns.Length);
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < patterns.Length; i++)
+            {
+                string p = patterns[i];
+                if (!string.IsNullOrEmpty(p) && seen.Add(p)) nonEmpty.Add(p);
+            }
+            SearchValues<string> created = SearchValues.Create(CollectionsMarshal.AsSpan(nonEmpty), StringComparison.OrdinalIgnoreCase);
+            if (TextSearchValuesCache.Count < 32)
+            {
+                TextSearchValuesCache.TryAdd(cacheKey, created);
+            }
+            return created;
+        }
+
+        /// <summary>
+        /// Scan up to 5 evenly sampled windows within <paramref name="budget"/> bytes of a seekable stream,
+        /// matching each supplied string case-insensitively against both ASCII and window-aligned UTF-16LE bytes.
+        /// Preserves duplicate/case-variant patterns independently and restores stream position when requested.
+        /// </summary>
+        public static int[] FindAsciiAndUtf16IgnoreCaseWindows(Stream stream, long budget, string[] patterns, bool restorePosition)
+        {
+            if (stream == null) throw new ArgumentNullException(nameof(stream));
+            if (!stream.CanRead || !stream.CanSeek) throw new ArgumentException("The stream must be readable and seekable.", nameof(stream));
+            if (patterns == null || patterns.Length == 0 || budget <= 0 || stream.Length <= 0) return Array.Empty<int>();
+
+            long fileLength = stream.Length;
+            int windowCount = Math.Min(5, Math.Max(1, (int)Math.Ceiling((double)fileLength / Math.Max(1.0, (double)budget / 5.0))));
+            long windowSize = Math.Max(2048L, (long)Math.Round((double)budget / windowCount));
+            windowSize = Math.Min(windowSize, fileLength);
+
+            var offsets = new SortedSet<long>();
+            if (windowCount == 1 || fileLength <= windowSize)
+            {
+                offsets.Add(0L);
+            }
+            else
+            {
+                for (int i = 0; i < windowCount; i++)
+                {
+                    long off = (long)Math.Round(((double)(fileLength - windowSize) * i) / (windowCount - 1));
+                    offsets.Add(off);
+                }
+            }
+
+            bool[] matched = new bool[patterns.Length];
+            int remaining = 0;
+            int maxUtf16Bytes = 0;
+            for (int i = 0; i < patterns.Length; i++)
+            {
+                string pat = patterns[i];
+                if (string.IsNullOrEmpty(pat))
+                {
+                    matched[i] = true;
+                    continue;
+                }
+                remaining++;
+                int utf16Len = pat.Length * 2;
+                if (utf16Len > maxUtf16Bytes) maxUtf16Bytes = utf16Len;
+            }
+            if (remaining == 0)
+            {
+                var all = new int[patterns.Length];
+                for (int i = 0; i < patterns.Length; i++) all[i] = i;
+                return all;
+            }
+
+            SearchValues<string> searchValues = GetCachedTextSearchValues(patterns);
+            long original = stream.Position;
+            int chunkSize = (int)Math.Min(defaultChunkSize, windowSize);
+            int carryMax = Math.Max(0, maxUtf16Bytes - 1);
+            if ((carryMax & 1) != 0) carryMax++;
+            int bufSize = chunkSize + carryMax;
+            byte[] buffer = ArrayPool<byte>.Shared.Rent(bufSize);
+            char[] charBuffer = ArrayPool<char>.Shared.Rent(bufSize);
+
+            try
+            {
+                foreach (long windowStart in offsets)
+                {
+                    if (remaining == 0) break;
+                    long windowEvenEnd = windowSize - (windowSize & 1L);
+                    long consumed = 0;
+                    int carryLength = 0;
+                    stream.Position = windowStart;
+
+                    while (consumed < windowSize && remaining > 0)
+                    {
+                        int requested = (int)Math.Min(chunkSize, windowSize - consumed);
+                        int read = stream.Read(buffer, carryLength, requested);
+                        if (read <= 0) break;
+
+                        int chunkLen = carryLength + read;
+                        long chunkBaseInWindow = consumed - carryLength;
+
+                        // 1) ASCII pass: decode into pooled charBuffer and use hardware-vectorized SearchValues<string>
+                        int asciiChars = Encoding.ASCII.GetChars(buffer, 0, chunkLen, charBuffer, 0);
+                        ReadOnlySpan<char> asciiSpan = charBuffer.AsSpan(0, asciiChars);
+                        int firstAsciiHit = asciiSpan.IndexOfAny(searchValues);
+                        if (firstAsciiHit >= 0)
+                        {
+                            RecordMatchesInCharSpan(asciiSpan.Slice(firstAsciiHit), patterns, matched, ref remaining);
+                        }
+
+                        // 2) UTF-16LE pass (even-aligned relative to windowStart): zero-copy cast on little-endian hosts
+                        if (remaining > 0)
+                        {
+                            int utf16Start = ((chunkBaseInWindow & 1L) == 0) ? 0 : 1;
+                            long maxEndInChunk = Math.Min(chunkLen, windowEvenEnd - chunkBaseInWindow);
+                            int utf16ByteLen = (int)maxEndInChunk - utf16Start;
+                            if (utf16ByteLen >= 2)
+                            {
+                                utf16ByteLen -= (utf16ByteLen & 1);
+                                ReadOnlySpan<char> utf16Span;
+                                if (BitConverter.IsLittleEndian)
+                                {
+                                    utf16Span = MemoryMarshal.Cast<byte, char>(buffer.AsSpan(utf16Start, utf16ByteLen));
+                                }
+                                else
+                                {
+                                    int uChars = Encoding.Unicode.GetChars(buffer, utf16Start, utf16ByteLen, charBuffer, 0);
+                                    utf16Span = charBuffer.AsSpan(0, uChars);
+                                }
+                                int firstUtf16Hit = utf16Span.IndexOfAny(searchValues);
+                                if (firstUtf16Hit >= 0)
+                                {
+                                    RecordMatchesInCharSpan(utf16Span.Slice(firstUtf16Hit), patterns, matched, ref remaining);
+                                }
+                            }
+                        }
+
+                        consumed += read;
+                        carryLength = (int)Math.Min(carryMax, chunkLen);
+                        if (carryLength > 0)
+                        {
+                            Buffer.BlockCopy(buffer, chunkLen - carryLength, buffer, 0, carryLength);
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                if (restorePosition && stream.Position != original) stream.Position = original;
+                ArrayPool<char>.Shared.Return(charBuffer);
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+
+            var hits = new List<int>(patterns.Length - remaining);
+            for (int i = 0; i < matched.Length; i++)
+            {
+                if (matched[i]) hits.Add(i);
+            }
+            return hits.ToArray();
+        }
+
+        private static void RecordMatchesInCharSpan(ReadOnlySpan<char> span, string[] patterns, bool[] matched, ref int remaining)
+        {
+            for (int i = 0; i < patterns.Length && remaining > 0; i++)
+            {
+                if (matched[i]) continue;
+                if (span.IndexOf(patterns[i], StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    matched[i] = true;
+                    remaining--;
+                }
             }
         }
 

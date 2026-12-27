@@ -16,9 +16,9 @@ function Initialize-TaskStateYamlCommands {
   if ($YamlStreamType) {
     if (-not ([System.Management.Automation.PSTypeName]'Dumplings.Tasks.TaskYamlFast').Type) {
       $SourcePath = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '../../Source/Managed/Tasks/TaskYamlFast.cs') -ErrorAction Stop).FullName
-      if (Get-Command -Name 'Import-DumplingsManagedAssembly' -ErrorAction Ignore) {
+      if (Get-Command -Name 'Import-DumplingsManagedAssembly' -CommandType Function, Alias -ErrorAction Ignore) {
         $null = Import-DumplingsManagedAssembly -Name 'Dumplings.TaskYamlFast' -Path @($SourcePath) -RequiredType @('Dumplings.Tasks.TaskYamlFast')
-      } elseif (Get-Command -Name 'Import-InstallerManagedSource' -ErrorAction Ignore) {
+      } elseif (Get-Command -Name 'Import-InstallerManagedSource' -CommandType Function, Alias -ErrorAction Ignore) {
         $null = Import-InstallerManagedSource -Path @($SourcePath) -TypeName 'Dumplings.Tasks.TaskYamlFast'
       } else {
         $Mutex = [System.Threading.Mutex]::new($false, 'Local\Dumplings-TaskYamlFast-Loader')

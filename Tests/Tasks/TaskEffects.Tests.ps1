@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+﻿# SPDX-License-Identifier: Apache-2.0
 #Requires -Version 7.6
 
 Describe 'Explicit task effects without class methods' -Tag Unit, Offline {
@@ -1256,6 +1256,40 @@ Describe 'Explicit task effects without class methods' -Tag Unit, Offline {
     $Task.MessageEnabled = $false
     Submit-DumplingsTaskManifest -Context $Task -SubmissionOptions @{ IgnorePRCheck = $true }
     Should -Invoke Send-QueuedTelegramMessage -ModuleName TaskEffects -Times 0 -Exactly
+  }
+
+  It 'invalidates cached task notification secrets on nested, case-only, and env-var mutations' {
+    $HadPrevSecret = $null -ne (Get-Variable -Name DumplingsSecret -Scope Global -ErrorAction Ignore)
+    $PrevSecretValue = if ($HadPrevSecret) { $Global:DumplingsSecret } else { $null }
+    $PrevGhToken = $env:GITHUB_TOKEN
+    try {
+      $Inner = @{ ApiKey = 'TaskKeyAlpha+1' }
+      $Global:DumplingsSecret = @{ Nested = $Inner; ShortApiKey = 'x7q' }
+      $env:GITHUB_TOKEN = 'EnvTokAlpha999'
+
+      $R1 = InModuleScope TaskEffects { Protect-DumplingsNotificationText -Text 'a=TaskKeyAlpha+1 b=x7q c=EnvTokAlpha999' }
+      $R1 | Should -BeExactly 'a=<redacted> b=<redacted> c=<redacted>'
+
+      # Nested mutation
+      $Inner['ApiKey'] = 'TaskKeyBeta+2'
+      $R2 = InModuleScope TaskEffects { Protect-DumplingsNotificationText -Text 'a=TaskKeyBeta+2 enc=TaskKeyBeta%2b2' }
+      $R2 | Should -BeExactly 'a=<redacted> enc=<redacted>'
+
+      # Case-only mutation
+      $Inner['ApiKey'] = 'taskkeybeta+2'
+      $R3 = InModuleScope TaskEffects { Protect-DumplingsNotificationText -Text 'a=taskkeybeta+2' }
+      $R3 | Should -BeExactly 'a=<redacted>'
+
+      # Env-var mutation
+      $env:GITHUB_TOKEN = 'EnvTokGamma888'
+      $R4 = InModuleScope TaskEffects { Protect-DumplingsNotificationText -Text 'c=EnvTokGamma888' }
+      $R4 | Should -BeExactly 'c=<redacted>'
+    } finally {
+      if ($HadPrevSecret) { $Global:DumplingsSecret = $PrevSecretValue }
+      else { Remove-Variable -Name DumplingsSecret -Scope Global -ErrorAction Ignore }
+      if ($null -eq $PrevGhToken) { Remove-Item Env:GITHUB_TOKEN -ErrorAction Ignore }
+      else { $env:GITHUB_TOKEN = $PrevGhToken }
+    }
   }
 
   AfterAll {

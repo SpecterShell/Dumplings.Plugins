@@ -5,7 +5,29 @@
 # history merging. Has zero external plugin dependencies so CI deployment jobs can
 # import this module directly without activating task runtimes.
 
-function Add-StatusSecretVariants {
+$Script:StatusRedactionRegexOpts = [Text.RegularExpressions.RegexOptions]::Compiled -bor [Text.RegularExpressions.RegexOptions]::CultureInvariant
+$Script:StatusRedactionRegexOptsIgnoreCase = $Script:StatusRedactionRegexOpts -bor [Text.RegularExpressions.RegexOptions]::IgnoreCase
+$Script:StatusRedactionRules = @(
+  @{ Regex = [regex]::new('\b(Authorization\s*[:=]\s*(?:Bearer|Basic|Token)\s+)(?!<redacted>|\[REDACTED\])(?:"[^"]*"|''[^'']*''|[^\s,;''"&)}\]]+)', $Script:StatusRedactionRegexOptsIgnoreCase); Replacement = '$1<redacted>' }
+  @{ Regex = [regex]::new('(https?://)([^/\s@]+)@', $Script:StatusRedactionRegexOptsIgnoreCase); Replacement = '$1<redacted>@' }
+  @{ Regex = [regex]::new('([?&](?:access_token|refresh_token|id_token|token|sig|signature|key|apikey|api_key|secret|auth|auth_token|password|client_secret|private_token|session|session_id|sas|sv|se|sp|sr|x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|x-goog-credential|x-goog-security-token)=)(?!<redacted>|\[REDACTED\])[^&#\s"'')\]}]+', $Script:StatusRedactionRegexOptsIgnoreCase); Replacement = '$1<redacted>' }
+  @{ Regex = [regex]::new('\b((?:password|passwd|pwd|secret|client_secret|token|access_token|refresh_token|id_token|auth_token|private_token|api_key|apikey|authorization)\s*[:=]\s*)(?!<redacted>|\[REDACTED\]|(?:Bearer|Basic|Token)\s+(?:<redacted>|\[REDACTED\]))(?:"[^"]*"|''[^'']*''|[^\s,;''"&)}\]]+)', $Script:StatusRedactionRegexOptsIgnoreCase); Replacement = '$1<redacted>' }
+  @{ Regex = [regex]::new('(?<![A-Za-z0-9])bot\d+:[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])', $Script:StatusRedactionRegexOpts); Replacement = 'bot<redacted>' }
+  @{ Regex = [regex]::new('(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,})(?![A-Za-z0-9_])', $Script:StatusRedactionRegexOpts); Replacement = '<redacted>' }
+  @{ Regex = [regex]::new('(?<![A-Za-z0-9])syt_[A-Za-z0-9_=-]{16,}(?![A-Za-z0-9_=-])', $Script:StatusRedactionRegexOpts); Replacement = '<redacted>' }
+  @{ Regex = [regex]::new('\b((?:Bearer|Basic|Token)\s+)(?![:=]|<redacted>|\[REDACTED\])(?:"[^"]*"|''[^'']*''|[^\s,;''"&)}\]]+)', $Script:StatusRedactionRegexOptsIgnoreCase); Replacement = '$1<redacted>' }
+)
+$Script:StatusSecretEnvNames = @('GH_DUMPLINGS_TOKEN', 'GITHUB_TOKEN', 'TG_BOT_TOKEN', 'MT_BOT_TOKEN', 'DUMPLINGS_SECRET')
+$Script:StatusSecretLengthComparer = [Comparison[string]] {
+  param([string]$Left, [string]$Right)
+  $Cmp = $Right.Length.CompareTo($Left.Length)
+  if ($Cmp -ne 0) { return $Cmp }
+  return [StringComparer]::Ordinal.Compare($Left, $Right)
+}
+$Script:StatusCachedRawSecrets = $null
+$Script:StatusCachedSortedVariants = [string[]]@()
+
+function Add-StatusSecretVariant {
   param (
     [string]$Value,
     [System.Collections.Generic.HashSet[string]]$Collected
@@ -17,29 +39,72 @@ function Add-StatusSecretVariants {
   if ($Escaped -cne $Value -and $Escaped.Length -ge 6) { $null = $Collected.Add($Escaped) }
 }
 
-function Get-StatusSecretStrings {
+function Add-StatusRawSecretString {
   param (
     [object]$Node,
-    [System.Collections.Generic.HashSet[string]]$Collected,
+    [System.Collections.Generic.List[string]]$Collected,
     [int]$Depth = 0
   )
 
   if ($null -eq $Node -or $Depth -gt 8) { return }
   if ($Node -is [string]) {
-    Add-StatusSecretVariants -Value $Node -Collected $Collected
+    if (-not [string]::IsNullOrWhiteSpace($Node) -and $Node.Length -ge 6) {
+      $Collected.Add($Node)
+    }
     return
   }
   if ($Node -is [Collections.IDictionary]) {
     foreach ($Entry in $Node.GetEnumerator()) {
-      Get-StatusSecretStrings -Node $Entry.Value -Collected $Collected -Depth ($Depth + 1)
+      Add-StatusRawSecretString -Node $Entry.Value -Collected $Collected -Depth ($Depth + 1)
     }
     return
   }
   if ($Node -is [Collections.IEnumerable]) {
     foreach ($Item in $Node) {
-      Get-StatusSecretStrings -Node $Item -Collected $Collected -Depth ($Depth + 1)
+      Add-StatusRawSecretString -Node $Item -Collected $Collected -Depth ($Depth + 1)
     }
   }
+}
+
+function Get-StatusCachedBaseSecretVariant {
+  $RawList = [Collections.Generic.List[string]]::new()
+  $SecretVar = Get-Variable -Name DumplingsSecret -Scope Global -ErrorAction Ignore
+  if ($SecretVar -and $null -ne $SecretVar.Value) {
+    Add-StatusRawSecretString -Node $SecretVar.Value -Collected $RawList
+  }
+  foreach ($EnvName in $Script:StatusSecretEnvNames) {
+    $Val = [Environment]::GetEnvironmentVariable($EnvName)
+    if (-not [string]::IsNullOrWhiteSpace($Val) -and $Val.Length -ge 6) {
+      $RawList.Add($Val)
+    }
+  }
+
+  $CachedRaw = $Script:StatusCachedRawSecrets
+  $MatchesCache = ($null -ne $CachedRaw) -and ($CachedRaw.Length -eq $RawList.Count)
+  if ($MatchesCache) {
+    for ($i = 0; $i -lt $CachedRaw.Length; $i++) {
+      if (-not [StringComparer]::Ordinal.Equals($CachedRaw[$i], $RawList[$i])) {
+        $MatchesCache = $false
+        break
+      }
+    }
+  }
+  if ($MatchesCache) {
+    return , $Script:StatusCachedSortedVariants
+  }
+
+  $Variants = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  foreach ($Raw in $RawList) {
+    Add-StatusSecretVariant -Value $Raw -Collected $Variants
+  }
+  $Sorted = [string[]]::new($Variants.Count)
+  if ($Variants.Count -gt 0) {
+    $Variants.CopyTo($Sorted)
+    [Array]::Sort($Sorted, $Script:StatusSecretLengthComparer)
+  }
+  $Script:StatusCachedRawSecrets = $RawList.ToArray()
+  $Script:StatusCachedSortedVariants = $Sorted
+  return , $Sorted
 }
 
 function Protect-DumplingsStatusText {
@@ -64,37 +129,33 @@ function Protect-DumplingsStatusText {
   if ([string]::IsNullOrEmpty($Text)) { return '' }
   $Sanitized = $Text
 
-  $Secrets = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-  $SecretVar = Get-Variable -Name DumplingsSecret -Scope Global -ErrorAction Ignore
-  if ($SecretVar -and $null -ne $SecretVar.Value) {
-    Get-StatusSecretStrings -Node $SecretVar.Value -Collected $Secrets
-  }
-  foreach ($EnvName in 'GH_DUMPLINGS_TOKEN', 'GITHUB_TOKEN', 'TG_BOT_TOKEN', 'MT_BOT_TOKEN', 'DUMPLINGS_SECRET') {
-    $Val = [Environment]::GetEnvironmentVariable($EnvName)
-    if (-not [string]::IsNullOrWhiteSpace($Val)) {
-      Add-StatusSecretVariants -Value $Val -Collected $Secrets
-    }
-  }
-  if ($ExtraSecrets) {
+  $BaseSecrets = Get-StatusCachedBaseSecretVariant
+  $EffectiveSecrets = if ($ExtraSecrets -and $ExtraSecrets.Count -gt 0) {
+    $Merged = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($BaseItem in $BaseSecrets) { $null = $Merged.Add($BaseItem) }
     foreach ($SecretItem in $ExtraSecrets) {
-      Add-StatusSecretVariants -Value $SecretItem -Collected $Secrets
+      Add-StatusSecretVariant -Value $SecretItem -Collected $Merged
     }
+    $MergedArray = [string[]]::new($Merged.Count)
+    if ($Merged.Count -gt 0) {
+      $Merged.CopyTo($MergedArray)
+      [Array]::Sort($MergedArray, $Script:StatusSecretLengthComparer)
+    }
+    $MergedArray
+  } else {
+    $BaseSecrets
   }
-  foreach ($Secret in @($Secrets | Sort-Object Length -Descending)) {
+
+  foreach ($Secret in $EffectiveSecrets) {
     if ($Sanitized.Contains($Secret, [StringComparison]::Ordinal)) {
       $Sanitized = $Sanitized.Replace($Secret, '<redacted>')
     }
   }
 
   # Well-known token, URL credential, and key-value patterns (preserving already-redacted placeholders)
-  $Sanitized = [regex]::Replace($Sanitized, '(?i)\b(Authorization\s*[:=]\s*(?:Bearer|Basic|Token)\s+)(?!<redacted>|\[REDACTED\])(?:"[^"]*"|''[^'']*''|[^\s,;''"&)}\]]+)', '$1<redacted>')
-  $Sanitized = [regex]::Replace($Sanitized, '(?i)(https?://)([^/\s@]+)@', '$1<redacted>@')
-  $Sanitized = [regex]::Replace($Sanitized, '(?i)([?&](?:access_token|refresh_token|id_token|token|sig|signature|key|apikey|api_key|secret|auth|auth_token|password|client_secret|private_token|session|session_id|sas|sv|se|sp|sr|x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|x-goog-credential|x-goog-security-token)=)(?!<redacted>|\[REDACTED\])[^&#\s"'')\]}]+', '$1<redacted>')
-  $Sanitized = [regex]::Replace($Sanitized, '(?i)\b((?:password|passwd|pwd|secret|client_secret|token|access_token|refresh_token|id_token|auth_token|private_token|api_key|apikey|authorization)\s*[:=]\s*)(?!<redacted>|\[REDACTED\]|(?:Bearer|Basic|Token)\s+(?:<redacted>|\[REDACTED\]))(?:"[^"]*"|''[^'']*''|[^\s,;''"&)}\]]+)', '$1<redacted>')
-  $Sanitized = [regex]::Replace($Sanitized, '(?<![A-Za-z0-9])bot\d+:[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])', 'bot<redacted>')
-  $Sanitized = [regex]::Replace($Sanitized, '(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,})(?![A-Za-z0-9_])', '<redacted>')
-  $Sanitized = [regex]::Replace($Sanitized, '(?<![A-Za-z0-9])syt_[A-Za-z0-9_=-]{16,}(?![A-Za-z0-9_=-])', '<redacted>')
-  $Sanitized = [regex]::Replace($Sanitized, '(?i)\b((?:Bearer|Basic|Token)\s+)(?![:=]|<redacted>|\[REDACTED\])(?:"[^"]*"|''[^'']*''|[^\s,;''"&)}\]]+)', '$1<redacted>')
+  foreach ($Rule in $Script:StatusRedactionRules) {
+    $Sanitized = $Rule.Regex.Replace($Sanitized, $Rule.Replacement)
+  }
 
   if ($MaximumLength -gt 0 -and $Sanitized.Length -gt $MaximumLength) {
     $Sanitized = $Sanitized.Substring(0, $MaximumLength) + '...[truncated]'

@@ -19,7 +19,7 @@ function Read-DumplingsTaskDictionary {
     return $data
   } catch {
     $message = "Failed to load task data from '${Path}': $($_.Exception.Message)"
-    if ($log = Get-Command -Name Write-Log -ErrorAction Ignore) { & $log -Object $message -Level Warning }
+    if ($log = Get-Command -Name Write-Log -CommandType Alias, Function -ErrorAction Ignore | Select-Object -First 1) { & $log -Object $message -Level Warning }
     else { Write-Warning $message }
   }
 }

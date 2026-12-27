@@ -55,7 +55,7 @@ class WinGetLocalRepositoryReader : IDisposable {
       $Self.StalenessChecked = $true
       return $true
     }
-    $ShouldCheck = if (Get-Command Use-Monitor -ErrorAction Ignore) {
+    $ShouldCheck = if (Get-Command Use-Monitor -CommandType Function, Alias -ErrorAction Ignore) {
       Use-Monitor -InputObject $this.StalenessLock -ScriptBlock $Claim
     } else {
       [Threading.Monitor]::Enter($this.StalenessLock)

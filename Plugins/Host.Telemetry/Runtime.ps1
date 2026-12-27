@@ -58,7 +58,7 @@ $TelegramSinkSourcePath = Join-Path $PSScriptRoot 'Source/Managed/Telemetry/Tele
     if ($Enabled) {
       if ($null -ne $PriorPerformance) {
         $Recorder = $PriorPerformance
-      } elseif (Get-Command -Name New-DumplingsPerformanceRecorder -ErrorAction Ignore) {
+      } elseif (Get-Command -Name New-DumplingsPerformanceRecorder -CommandType Function, Alias -ErrorAction Ignore) {
         $Recorder = New-DumplingsPerformanceRecorder
       }
       if ($null -ne $Recorder) {
@@ -84,7 +84,7 @@ $TelegramSinkSourcePath = Join-Path $PSScriptRoot 'Source/Managed/Telemetry/Tele
         }
       }
       if (-not $AllTypesLoaded) {
-        if (Get-Command -Name 'Import-DumplingsManagedAssembly' -ErrorAction Ignore) {
+        if (Get-Command -Name 'Import-DumplingsManagedAssembly' -CommandType Function, Alias -ErrorAction Ignore) {
           Import-DumplingsManagedAssembly `
             -Name 'Dumplings.Host.Telemetry' `
             -Path $ManagedSources `
@@ -118,7 +118,7 @@ $TelegramSinkSourcePath = Join-Path $PSScriptRoot 'Source/Managed/Telemetry/Tele
       if ($null -eq $Recorder) { return }
       if ($Recorder.PSObject.Methods['RecordTiming']) {
         $Recorder.RecordTiming($Name, $ElapsedMilliseconds)
-      } elseif (Get-Command -Name Add-DumplingsPerformanceTiming -ErrorAction Ignore) {
+      } elseif (Get-Command -Name Add-DumplingsPerformanceTiming -CommandType Function, Alias -ErrorAction Ignore) {
         Add-DumplingsPerformanceTiming -Recorder $Recorder -Name $Name -ElapsedMilliseconds $ElapsedMilliseconds
       }
     }.GetNewClosure()

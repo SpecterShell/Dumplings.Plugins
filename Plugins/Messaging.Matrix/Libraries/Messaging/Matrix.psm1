@@ -192,7 +192,7 @@ function Invoke-MatrixApi {
     $TotalDelay = 0.0
 
     $ExplicitNetworkLimiter = if ($RateLimitContext -and $RateLimitContext.PSObject.Properties['NetworkLimiter']) { $RateLimitContext.NetworkLimiter } else { $null }
-    $UseNetworkLimiter = ($null -ne (Get-Command -Name 'Request-NetworkRateLimitLease' -ErrorAction Ignore)) -and
+    $UseNetworkLimiter = ($null -ne (Get-Command -Name 'Request-NetworkRateLimitLease' -CommandType Function, Alias -ErrorAction Ignore)) -and
       ($null -ne $ExplicitNetworkLimiter -or $null -eq $RateLimitContext)
 
     $CancellationToken = if ($RateLimitContext -and $RateLimitContext.PSObject.Properties['CancellationToken'] -and $null -ne $RateLimitContext.CancellationToken) {
@@ -358,7 +358,7 @@ function Invoke-MatrixApi {
         $RequestedDelay = $null
         if ($__MatrixRespHeaders -and $__MatrixRespHeaders['Retry-After']) {
           $RawHdr = @($__MatrixRespHeaders['Retry-After'])[0]
-          if (Get-Command -Name 'Resolve-HttpRetryAfterSeconds' -ErrorAction Ignore) {
+          if (Get-Command -Name 'Resolve-HttpRetryAfterSeconds' -CommandType Function, Alias -ErrorAction Ignore) {
             $NowUtc = if ($null -ne $ExplicitNetworkLimiter) { $ExplicitNetworkLimiter.Clock.UtcNow } else { [datetimeoffset]::UtcNow }
             $ParsedHdr = Resolve-HttpRetryAfterSeconds -HeaderValue ([string]$RawHdr) -UtcNow $NowUtc
             if ($null -ne $ParsedHdr -and [double]::IsFinite($ParsedHdr) -and $ParsedHdr -ge 0.0) {
@@ -838,7 +838,7 @@ function Send-MatrixMessage {
   }
 }
 
-if (Get-Command -Name Register-MessageQueueTransport -ErrorAction Ignore) {
+if (Get-Command -Name Register-MessageQueueTransport -CommandType Function, Alias -ErrorAction Ignore) {
   $MatrixModulePaths = [Collections.Generic.List[string]]::new()
   foreach ($DepMod in @('Text', 'HTML', 'Web')) {
     $Loaded = Get-Module -Name $DepMod | Select-Object -First 1

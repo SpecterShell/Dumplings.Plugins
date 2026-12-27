@@ -568,7 +568,7 @@ function Get-WinGetKnownInstallerManifestInfo {
     }
     switch ($InstallerType) {
       { $_ -cin @('msi', 'wix') } {
-        $Registry = if (Get-Command Get-EnabledInstallerFamilyRegistry -ErrorAction Ignore) { Get-EnabledInstallerFamilyRegistry }
+        $Registry = if (Get-Command Get-EnabledInstallerFamilyRegistry -CommandType Function, Alias -ErrorAction Ignore) { Get-EnabledInstallerFamilyRegistry }
         if ($Registry -and $Registry.ByName.ContainsKey('msi')) {
           $Selected = Invoke-InstallerFamilyOperation -Registry $Registry -Path $Path -Family msi -Operation Inspect
           if ($Selected.Applicability -cne 'match' -or $Selected.DiagnosticKind) {
@@ -911,7 +911,9 @@ function Get-WinGetGenericInstallerManifestInfo {
   $Diagnostics = [System.Collections.Generic.List[object]]::new()
   if (-not $Analysis) {
     try {
-      $Analysis = Get-WinGetInstallerAnalysis -Path $Path -CommandLine $CommandLine
+      $Analysis = Get-WinGetInstallerAnalysis -Path $Path -CommandLine $CommandLine `
+        -SkipHash -SkipAuthenticode -SkipPortableEvidence -SkipPayloadAnalysis `
+        -SkipHeuristicOnConfirmedContainer -SkipProjection
     } catch {
       $Diagnostics.Add((New-InstallerDiagnostic -Id 'WinGetManifestUpdate.GenericExe.DetectionFailed' -Source 'WinGetManifestUpdate' -Message "Failed to detect the generic EXE installer family: $($_.Exception.Message)" -Kind Incomplete -Areas Detection, Metadata -AffectedFields ProductCode, AppsAndFeaturesEntries, DefaultInstallLocation))
       return [pscustomobject]@{ ParserName = 'Generic EXE'; InputObject = @(); Diagnostics = $Diagnostics.ToArray() }
@@ -1373,7 +1375,7 @@ function Update-WinGetInstallerPartialMetadata {
     if ($null -ne $TransferEvidence) { $BindArgs.TransferEvidence = $TransferEvidence }
     $BoundObserved = if ($Operation.PartialBinder) {
       @(& $Operation.PartialBinder @BindArgs)
-    } elseif (Get-Command Resolve-WinGetPartialArtifactBinding -ErrorAction Ignore) {
+    } elseif (Get-Command Resolve-WinGetPartialArtifactBinding -CommandType Function, Alias -ErrorAction Ignore) {
       @(Invoke-UpdateFamilyCommand -Name 'Resolve-WinGetPartialArtifactBinding' -Arguments $BindArgs)
     } else {
       throw 'Binding prior partial observations requires a WinGet.Update.Partial service exposing BindArtifact or WinGet.Analysis.Partial.'
@@ -1614,7 +1616,7 @@ function Get-WinGetInstallerReleaseDate {
 
 function Invoke-UpdateFamilyCommand {
   param ([Parameter(Mandatory)][string]$Name, [Collections.IDictionary]$Arguments = @{} )
-  $Cmd = Get-Command -Name $Name -ErrorAction Stop | Select-Object -First 1
+  $Cmd = Get-Command -Name $Name -CommandType Alias, Function -ErrorAction Stop | Select-Object -First 1
   & $Cmd @Arguments
 }
 

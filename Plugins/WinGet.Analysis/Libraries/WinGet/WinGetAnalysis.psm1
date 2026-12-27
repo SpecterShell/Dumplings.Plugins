@@ -1244,8 +1244,10 @@ function Add-WinGetInstallerProjection {
   param ([Parameter(Mandatory)][object]$InputObject)
 
   $PrimarySuggestion = $null
+  $SuggestionByResult = [Collections.Generic.Dictionary[object, object]]::new([Collections.Generic.ReferenceEqualityComparer]::Instance)
   foreach ($ParserRun in @($InputObject.ParserResults | Where-Object { $_.Success -and $_.Result })) {
     $Suggestion = Get-WinGetParserResultSuggestion -Result $ParserRun.Result
+    $SuggestionByResult[$ParserRun.Result] = $Suggestion
     if (-not $PrimarySuggestion) { $PrimarySuggestion = $Suggestion }
     $ParserRun.Result | Add-Member -NotePropertyName SuggestedManifestFields -NotePropertyValue $Suggestion.ManifestFields -Force
     $ParserRun.Result | Add-Member -NotePropertyName SuggestedManifestVariants -NotePropertyValue @($Suggestion.ManifestVariants) -Force
@@ -1260,7 +1262,16 @@ function Add-WinGetInstallerProjection {
           [string](Get-WinGetSuggestionPropertyValue -InputObject $_.Result -Name Family) -ceq $FamilyEvidence.Family
         )
       } | Select-Object -First 1)[0]
-    $Suggestion = if ($ParserRun) { Get-WinGetParserResultSuggestion -Result $ParserRun.Result } else { Get-WinGetInstallerFamilySuggestion -Family $FamilyEvidence.Family }
+    $Suggestion = if ($ParserRun) {
+      $CachedSuggestion = $null
+      if ($SuggestionByResult.TryGetValue($ParserRun.Result, [ref]$CachedSuggestion)) {
+        $CachedSuggestion
+      } else {
+        Get-WinGetParserResultSuggestion -Result $ParserRun.Result
+      }
+    } else {
+      Get-WinGetInstallerFamilySuggestion -Family $FamilyEvidence.Family
+    }
     if (-not $PrimarySuggestion) { $PrimarySuggestion = $Suggestion }
     $FamilyEvidence | Add-Member -NotePropertyName SuggestedManifestFields -NotePropertyValue $Suggestion.ManifestFields -Force
     $FamilyEvidence | Add-Member -NotePropertyName SuggestedManifestVariants -NotePropertyValue @($Suggestion.ManifestVariants) -Force
@@ -1302,6 +1313,8 @@ function Get-WinGetInstallerAnalysis {
     Virtual command line for NSIS simulation and Dell vendor argument routing.
   .PARAMETER Scope
     Optional installation scope ('user' or 'machine') forwarded to scope-aware parsers such as NSIS.
+  .PARAMETER SkipAuthenticode
+    Skip outer PE/package Authenticode signature inspection. MSIX/AppX packages still retain mandatory signature validation inside Invoke-InstallerMsixAnalysis.
   .OUTPUTS
     Analyzer evidence with SuggestedManifestFields, SuggestedManifestVariants,
     and SuggestedNextSteps. Variants contain Name, ManifestFields and Evidence.
@@ -1314,12 +1327,29 @@ function Get-WinGetInstallerAnalysis {
     [ValidateRange(4096, 268435456)][int64]$ScanBytes = 16777216,
     [switch]$ExtractEmbeddedMsi,
     [AllowEmptyString()][string]$CommandLine = '',
-    [ValidateSet('user', 'machine')][string]$Scope
+    [ValidateSet('user', 'machine')][string]$Scope,
+    [switch]$SkipHash,
+    [switch]$SkipAuthenticode,
+    [switch]$SkipPortableEvidence,
+    [switch]$SkipPayloadAnalysis,
+    [switch]$SkipHeuristicOnConfirmedContainer,
+    [switch]$SkipProjection
   )
   process {
-    $AnalysisArguments = @{ Path = $Path; ScanBytes = $ScanBytes; ExtractEmbeddedMsi = $ExtractEmbeddedMsi.IsPresent; CommandLine = $CommandLine }
+    $AnalysisArguments = @{
+      Path                              = $Path
+      ExtractEmbeddedMsi                = $ExtractEmbeddedMsi.IsPresent
+      CommandLine                       = $CommandLine
+      SkipHash                          = $SkipHash.IsPresent
+      SkipAuthenticode                  = $SkipAuthenticode.IsPresent
+      SkipPortableEvidence              = $SkipPortableEvidence.IsPresent
+      SkipPayloadAnalysis               = $SkipPayloadAnalysis.IsPresent
+      SkipHeuristicOnConfirmedContainer = $SkipHeuristicOnConfirmedContainer.IsPresent
+    }
+    if ($PSBoundParameters.ContainsKey('ScanBytes')) { $AnalysisArguments.ScanBytes = $ScanBytes }
     if (-not [string]::IsNullOrWhiteSpace($Scope)) { $AnalysisArguments.Scope = $Scope }
     $Result = Get-InstallerAnalysis @AnalysisArguments
+    if ($SkipProjection) { return $Result }
     Add-WinGetInstallerProjection -InputObject $Result
   }
 }

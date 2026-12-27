@@ -123,7 +123,7 @@ function Initialize-GitHubApiRequest {
   $BoundParameters['MaximumRetryCount'] = 0
   $CallerWebSession = $BoundParameters['WebSession']
   if ($null -ne $CallerWebSession) {
-    if (Get-Command -Name 'Disable-WebSessionNativeRetry' -ErrorAction Ignore) {
+    if (Get-Command -Name 'Disable-WebSessionNativeRetry' -CommandType Function, Alias -ErrorAction Ignore) {
       Disable-WebSessionNativeRetry -WebSession $CallerWebSession
     } elseif ($CallerWebSession -is [Microsoft.PowerShell.Commands.WebRequestSession] -and $CallerWebSession.MaximumRetryCount -gt 0) {
       $CallerWebSession.MaximumRetryCount = 0
@@ -466,7 +466,7 @@ function Get-GitHubRateLimitBucketPlan {
     [Parameter(Mandatory)][Collections.IDictionary]$Classification
   )
 
-  if (-not (Get-Command -Name 'Get-NetworkHttpPolicy' -ErrorAction Ignore)) { return $null }
+  if (-not (Get-Command -Name 'Get-NetworkHttpPolicy' -CommandType Function, Alias -ErrorAction Ignore)) { return $null }
 
   $GlobalPolicy = Get-NetworkHttpPolicy -Name 'github.global'
   $ResourceName = [string]$Classification['Resource']
@@ -567,7 +567,7 @@ function Resolve-GitHubHeaderRateLimitSeconds {
 
   $ParsedRetryAfter = $null
   if (-not [string]::IsNullOrWhiteSpace($RetryAfter)) {
-    if (Get-Command -Name 'Resolve-HttpRetryAfterSeconds' -ErrorAction Ignore) {
+    if (Get-Command -Name 'Resolve-HttpRetryAfterSeconds' -CommandType Function, Alias -ErrorAction Ignore) {
       $ParsedRetryAfter = Resolve-HttpRetryAfterSeconds -HeaderValue $RetryAfter -UtcNow $NowUtc
     } else {
       $ParsedVal = 0.0
@@ -584,7 +584,7 @@ function Resolve-GitHubHeaderRateLimitSeconds {
     if ([long]::TryParse($RateLimitReset.Trim(), [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$Epoch)) {
       try { $ResetUtc = [DateTimeOffset]::FromUnixTimeSeconds($Epoch) } catch {}
     }
-    if (Get-Command -Name 'Resolve-HttpRateLimitResetSeconds' -ErrorAction Ignore) {
+    if (Get-Command -Name 'Resolve-HttpRateLimitResetSeconds' -CommandType Function, Alias -ErrorAction Ignore) {
       $ParsedResetSeconds = Resolve-HttpRateLimitResetSeconds -HeaderValue $RateLimitReset -UtcNow $NowUtc
     } elseif ($null -ne $ResetUtc) {
       $ParsedResetSeconds = [Math]::Max(0.0, [Math]::Ceiling(($ResetUtc - $NowUtc).TotalSeconds))
@@ -1002,7 +1002,7 @@ function Complete-GitHubAttemptLease {
   $CooldownBuckets = if ($CooldownInfo) { [string[]]@($CooldownInfo['BucketIds']) } else { @() }
   $CooldownSec = if ($CooldownInfo) { $CooldownInfo['CooldownSeconds'] } else { $null }
   if ($null -eq $Lease -and $CooldownBuckets.Count -eq 0) { return $true }
-  if (-not (Get-Command -Name 'Complete-NetworkRateLimitLease' -ErrorAction Ignore)) { return $false }
+  if (-not (Get-Command -Name 'Complete-NetworkRateLimitLease' -CommandType Function, Alias -ErrorAction Ignore)) { return $false }
 
   if ($PreserveOriginalError) {
     try {
@@ -1482,7 +1482,7 @@ function Invoke-GitHubApi {
           # (e.g. unauthenticated IP limit or cross-origin redirect).
           if (-not $CompletionSucceeded -or @($CooldownInfo.BucketIds).Count -eq 0) { throw $Ex }
           $RequestedSec = if ($null -ne $CooldownInfo.CooldownSeconds) { [double]$CooldownInfo.CooldownSeconds } else { 60.0 }
-          $BudgetOk = if (Get-Command -Name 'Test-NetworkRetryDelayBudget' -ErrorAction Ignore) {
+          $BudgetOk = if (Get-Command -Name 'Test-NetworkRetryDelayBudget' -CommandType Function, Alias -ErrorAction Ignore) {
             Test-NetworkRetryDelayBudget -DelaySeconds $RequestedSec -UsedSeconds $UsedBudgetSec -MaximumSeconds $MaxReadDelaySec -MaximumTotalSeconds $MaxReadTotalSec
           } else {
             $RequestedSec -le $MaxReadDelaySec -and ($UsedBudgetSec + $RequestedSec) -le $MaxReadTotalSec
@@ -1493,7 +1493,7 @@ function Invoke-GitHubApi {
         }
         if ($RetryKind -ceq 'Transient') {
           $BackoffSec = [double]([Math]::Max(1, $CallerRetryInterval) * ($Attempt + 1))
-          $BudgetOk = if (Get-Command -Name 'Test-NetworkRetryDelayBudget' -ErrorAction Ignore) {
+          $BudgetOk = if (Get-Command -Name 'Test-NetworkRetryDelayBudget' -CommandType Function, Alias -ErrorAction Ignore) {
             Test-NetworkRetryDelayBudget -DelaySeconds $BackoffSec -UsedSeconds $UsedBudgetSec -MaximumSeconds $MaxReadDelaySec -MaximumTotalSeconds $MaxReadTotalSec
           } else {
             $BackoffSec -le $MaxReadDelaySec -and ($UsedBudgetSec + $BackoffSec) -le $MaxReadTotalSec
