@@ -126,7 +126,7 @@ function New-TempFile {
   #>
   [OutputType([string])]
 
-  $Parent = (Test-Path -Path Variable:\DumplingsCache) -and (Test-Path -Path $Global:DumplingsCache) ? $Global:DumplingsCache : [System.IO.Path]::GetTempPath()
+  $Parent = (Test-Path -Path Variable:\DumplingsCache) -and -not [string]::IsNullOrWhiteSpace($Global:DumplingsCache) -and (Test-Path -LiteralPath $Global:DumplingsCache -PathType Container) ? $Global:DumplingsCache : [System.IO.Path]::GetTempPath()
   $Path = (New-Item -Path $Parent -Name (New-Guid).Guid -ItemType File -Force).FullName
   return $Path
 }
@@ -140,7 +140,7 @@ function New-TempFolder {
   #>
   [OutputType([string])]
 
-  $Parent = (Test-Path -Path Variable:\DumplingsCache) -and (Test-Path -Path $Global:DumplingsCache) ? $Global:DumplingsCache : [System.IO.Path]::GetTempPath()
+  $Parent = (Test-Path -Path Variable:\DumplingsCache) -and -not [string]::IsNullOrWhiteSpace($Global:DumplingsCache) -and (Test-Path -LiteralPath $Global:DumplingsCache -PathType Container) ? $Global:DumplingsCache : [System.IO.Path]::GetTempPath()
   $Path = (New-Item -Path $Parent -Name (New-Guid).Guid -ItemType Directory -Force).FullName
   return $Path
 }

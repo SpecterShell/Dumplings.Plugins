@@ -2,6 +2,24 @@
 
 if (-not $Script:DumplingsTestFixtureHashCache) { $Script:DumplingsTestFixtureHashCache = @{} }
 
+function Reset-DumplingsTestPluginSelection {
+  <#
+  .SYNOPSIS
+    Dispose any active runtime previously created by Import-TestPluginSelection.ps1 in this session.
+  #>
+  $Prior = Get-Variable -Name DumplingsTestSelectionRuntime -Scope Global -ValueOnly -ErrorAction SilentlyContinue
+  try {
+    if ($null -ne $Prior) {
+      $Global:DumplingsTestSelectionRuntime = $null
+      $Prior.Dispose()
+    }
+  } finally {
+    if (Get-Command -Name Set-DumplingsActivePluginLoader -ErrorAction Ignore) {
+      $null = Set-DumplingsActivePluginLoader -Loader $null -SelectedIds $null
+    }
+  }
+}
+
 function Get-DumplingsTestLayout {
   <#
   .SYNOPSIS

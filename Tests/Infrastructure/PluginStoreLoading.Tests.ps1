@@ -10,8 +10,20 @@ Describe 'Explicit plugin store loading' -Tag Unit {
     $Script:DumplingsRepositoryRoot = [IO.Path]::GetFullPath((Join-Path $Script:DumplingsModulesRoot '..'))
     . (Join-Path $Script:DumplingsTestRoot 'Support\TestFixture.ps1')
     $Selection = Join-Path $PSScriptRoot '../Support/Import-TestPluginSelection.ps1'
-    $SelectedPlugins = 'WinGet.Authoring', 'WinGet.Inventory', 'WinGet.Update', 'Messaging.Matrix', 'Data.ProtocolBuffers', 'Content.Html', 'Content.Format', 'Network.GitHub'
+    $SelectedPlugins = @(
+      'WinGet.Authoring', 'WinGet.Inventory', 'WinGet.Update', 'Messaging.Matrix'
+      'Data.ProtocolBuffers', 'Content.Html', 'Content.Format', 'Network.GitHub'
+      'Installer.NSIS', 'Installer.Inno', 'Installer.MSIX', 'Installer.Burn'
+      'Installer.DotNetInstaller', 'Installer.IExpress', 'Installer.SevenZipSfx'
+      'Installer.WinRarSfx', 'Installer.PE'
+    )
     . $Selection -Plugin $SelectedPlugins
+  }
+
+  AfterAll {
+    if (Get-Command -Name Reset-DumplingsTestPluginSelection -ErrorAction Ignore) {
+      Reset-DumplingsTestPluginSelection
+    }
   }
 
   It 'provides a catalog marker without a root module or automatic entry point' {
@@ -33,8 +45,9 @@ Describe 'Explicit plugin store loading' -Tag Unit {
   }
 
   It 'resolves help for plugin commands visible after selection' {
+    $PluginsPrefix = (Join-Path $Script:DumplingsModuleRoot 'Plugins') + [IO.Path]::DirectorySeparatorChar
     $CommandNames = Get-Command -ListImported -CommandType Function | Where-Object {
-      $_.Module.Path -like "$Script:DumplingsModuleRoot\Plugins\*.psm1"
+      $_.Module.Path -and $_.Module.Path.StartsWith($PluginsPrefix, [StringComparison]::OrdinalIgnoreCase) -and $_.Module.Path.EndsWith('.psm1', [StringComparison]::OrdinalIgnoreCase)
     } | Select-Object -ExpandProperty Name -Unique
     $CommandNames | Should -Contain 'Get-WinGetInstallerAnalysis'
     $Failures = foreach ($Name in $CommandNames) {
@@ -156,6 +169,12 @@ Describe 'Provider-neutral installer analysis projection' -Tag Unit {
     $Script:DumplingsRepositoryRoot = [IO.Path]::GetFullPath((Join-Path $Script:DumplingsModulesRoot '..'))
     . (Join-Path $Script:DumplingsTestRoot 'Support\TestFixture.ps1')
     . (Join-Path $PSScriptRoot '../Support/Import-TestPluginSelection.ps1') -Plugin WinGet.Analysis
+  }
+
+  AfterAll {
+    if (Get-Command -Name Reset-DumplingsTestPluginSelection -ErrorAction Ignore) {
+      Reset-DumplingsTestPluginSelection
+    }
   }
 
   It 'keeps generic evidence free of WinGet family defaults' {

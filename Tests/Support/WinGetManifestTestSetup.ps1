@@ -31,6 +31,8 @@ BeforeDiscovery {
 }
 
 BeforeAll {
+  . (Join-Path $PSScriptRoot 'TestFixture.ps1')
+  Reset-DumplingsTestPluginSelection
   # Parser fixtures deliberately contain incomplete executable bytes. Signature
   # behavior has its own suite and must not depend on the host's trust providers.
   Mock Get-InstallerSignatureObservation -ModuleName InstallerSignature {

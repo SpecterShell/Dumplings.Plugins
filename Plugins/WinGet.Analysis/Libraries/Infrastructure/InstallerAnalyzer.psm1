@@ -433,9 +433,103 @@ function Get-InstallerPeTypeEvidence {
   }
 }
 
+$Script:AnalyzerLazyFamilyOwners = @{
+  'ConvertTo-MSIXManifestAssociationInfo' = 'Installer.MSIX'
+  'ConvertTo-MSIXManifestDependencyInfo'  = 'Installer.MSIX'
+  'Get-ActualInstallerInfo'               = 'Installer.ActualInstaller'
+  'Get-AdvancedInstallerFormatInfo'       = 'Installer.AdvancedInstaller'
+  'Get-AdvancedInstallerInfo'             = 'Installer.AdvancedInstaller'
+  'Get-AdvancedInstallerMsiInfo'          = 'Installer.AdvancedInstaller'
+  'Get-AKInstallerInfo'                   = 'Installer.AKInstaller'
+  'Get-AstrumInstallWizardInfo'           = 'Installer.AstrumInstallWizard'
+  'Get-BurnBootstrapperApplicationData'   = 'Installer.Burn'
+  'Get-BurnEngineInfo'                    = 'Installer.Burn'
+  'Get-BurnManifest'                      = 'Installer.Burn'
+  'Get-BurnStub'                          = 'Installer.Burn'
+  'Get-ChromiumSetupInfo'                 = 'Installer.ChromiumSetup'
+  'Get-CreateInstallInfo'                 = 'Installer.CreateInstall'
+  'Get-DellUpdatePackageInfo'             = 'Installer.DellUpdatePackage'
+  'Get-DeployMasterInfo'                  = 'Installer.DeployMaster'
+  'Get-DotNetInstallerInfo'               = 'Installer.DotNetInstaller'
+  'Get-IExpressInfo'                      = 'Installer.IExpress'
+  'Get-InnoInfo'                          = 'Installer.Inno'
+  'Get-Install4jInfo'                     = 'Installer.Install4j'
+  'Get-InstallAnywhereInfo'               = 'Installer.InstallAnywhere'
+  'Get-InstallAwareInfo'                  = 'Installer.InstallAware'
+  'Get-InstallBuilderInfo'                = 'Installer.InstallBuilder'
+  'Get-InstallForgeInfo'                  = 'Installer.InstallForge'
+  'Get-InstallMateInfo'                   = 'Installer.InstallMate'
+  'Get-InstallShieldInfo'                 = 'Installer.InstallShield'
+  'Get-InstallShieldMsiInfo'              = 'Installer.InstallShield'
+  'Get-KachinaInfo'                       = 'Installer.Kachina'
+  'Get-MicaSetupInfo'                     = 'Installer.MicaSetup'
+  'Get-MsiInstallerInfo'                  = 'Installer.MSI'
+  'Get-MSIXManifestXmlList'               = 'Installer.MSIX'
+  'Get-MSIXPackageTypeInfo'               = 'Installer.MSIX'
+  'Get-MSIXPublisherHash'                 = 'Installer.MSIX'
+  'Get-MSIXSignatureHash'                 = 'Installer.MSIX'
+  'Get-NSISInfo'                          = 'Installer.NSIS'
+  'Get-PaquetBuilderInfo'                 = 'Installer.PaquetBuilder'
+  'Get-PEDependencyInfo'                  = 'Installer.PE'
+  'Get-QSetupInfo'                        = 'Installer.QSetup'
+  'Get-QtInstallerFrameworkFormatInfo'    = 'Installer.QtInstallerFramework'
+  'Get-QtInstallerFrameworkInfo'          = 'Installer.QtInstallerFramework'
+  'Get-SetupFactoryInfo'                  = 'Installer.SetupFactory'
+  'Get-SevenZipSfxInfo'                   = 'Installer.SevenZipSfx'
+  'Get-SquirrelInfo'                      = 'Installer.Squirrel'
+  'Get-TauriExecutableInfo'               = 'Provider.Tauri'
+  'Get-TigerSetupInfo'                    = 'Installer.TigerSetup'
+  'Get-WinRarSfxInfo'                     = 'Installer.WinRarSfx'
+  'Get-WiseInfo'                          = 'Installer.Wise'
+  'Get-ZeroInstallInfo'                   = 'Installer.ZeroInstall'
+  'Read-FamilyNameFromMSIX'               = 'Installer.MSIX'
+  'Read-ProductVersionFromMSIX'           = 'Installer.MSIX'
+  'Test-AKInstaller'                      = 'Installer.AKInstaller'
+  'Test-AstrumInstallWizard'              = 'Installer.AstrumInstallWizard'
+  'Test-CreateInstall'                    = 'Installer.CreateInstall'
+  'Test-DellUpdatePackage'                = 'Installer.DellUpdatePackage'
+  'Test-DotNetInstaller'                  = 'Installer.DotNetInstaller'
+  'Test-KachinaInstaller'                 = 'Installer.Kachina'
+  'Test-MicaSetupInstaller'               = 'Installer.MicaSetup'
+  'Test-TigerSetupInstaller'              = 'Installer.TigerSetup'
+  'Test-ZeroInstallInstaller'             = 'Installer.ZeroInstall'
+}
+
+function Test-AnalyzerFamilyCommandAvailable {
+  param ([Parameter(Mandatory)][string]$Name)
+  $OwnerPluginId = $Script:AnalyzerLazyFamilyOwners[$Name]
+  if ($OwnerPluginId -and
+    (Get-Command -Name 'Test-DumplingsPluginLoaderActive' -CommandType Function, Alias -ErrorAction Ignore) -and
+    (Test-DumplingsPluginLoaderActive)) {
+    if (Get-Command -Name 'Test-DumplingsPluginSelected' -CommandType Function, Alias -ErrorAction Ignore) {
+      return (Test-DumplingsPluginSelected -Id $OwnerPluginId)
+    }
+  }
+  return ($null -ne (Get-Command -Name $Name -CommandType Alias, Function -ErrorAction Ignore))
+}
+
 function Invoke-AnalyzerFamilyCommand {
   param ([Parameter(Mandatory)][string]$Name, [Collections.IDictionary]$Arguments = @{} )
-  $Cmd = Get-Command -Name $Name -ErrorAction Stop | Select-Object -First 1
+  $OwnerPluginId = $Script:AnalyzerLazyFamilyOwners[$Name]
+  if ($OwnerPluginId -and
+    (Get-Command -Name 'Test-DumplingsPluginLoaderActive' -CommandType Function, Alias -ErrorAction Ignore) -and
+    (Test-DumplingsPluginLoaderActive)) {
+    if (Get-Command -Name 'Test-DumplingsPluginSelected' -CommandType Function, Alias -ErrorAction Ignore) {
+      if (-not (Test-DumplingsPluginSelected -Id $OwnerPluginId)) {
+        throw "Cannot load plugin '$OwnerPluginId' outside the active selection."
+      }
+      $Cmd = Get-Command -Name $Name -ListImported -CommandType Alias, Function -ErrorAction Ignore | Select-Object -First 1
+      if ($null -eq $Cmd) {
+        Import-DumplingsPlugin -Id $OwnerPluginId
+        $Cmd = Get-Command -Name $Name -CommandType Alias, Function -ErrorAction Stop | Select-Object -First 1
+      }
+    } else {
+      Import-DumplingsPlugin -Id $OwnerPluginId
+      $Cmd = Get-Command -Name $Name -CommandType Alias, Function -ErrorAction Stop | Select-Object -First 1
+    }
+    return (& $Cmd @Arguments)
+  }
+  $Cmd = Get-Command -Name $Name -CommandType Alias, Function -ErrorAction Stop | Select-Object -First 1
   & $Cmd @Arguments
 }
 
@@ -466,7 +560,11 @@ function Get-InstallerPortableEvidence {
       }
     })
   $ArchitectureInfo = Get-PEArchitectureInfo -Path $Path -RelatedFile $RelatedPEFiles
-  $DependencyInfo = Get-PEDependencyInfo -Path $Path -RelatedFile $RelatedFile
+  $DependencyInfo = if (Test-AnalyzerFamilyCommandAvailable -Name 'Get-PEDependencyInfo') {
+    Invoke-AnalyzerFamilyCommand -Name 'Get-PEDependencyInfo' -Arguments @{ Path = $Path; RelatedFile = $RelatedFile }
+  } else {
+    $null
+  }
 
   # Gate the complete Tauri asset scan with one bounded pass over immutable PE
   # data. The dedicated legacy section is itself sufficient source evidence.
@@ -507,7 +605,8 @@ function Get-InstallerPortableEvidence {
     }
   }
   $Diagnostics = [Collections.Generic.List[object]]::new()
-  foreach ($Diagnostic in @($ArchitectureInfo.Diagnostics) + @($DependencyInfo.Diagnostics) + @($TauriExecutableInfo.Diagnostics) + $TauriDiagnostics.ToArray()) {
+  $DependencyDiagnostics = if ($null -ne $DependencyInfo) { @($DependencyInfo.Diagnostics) } else { @() }
+  foreach ($Diagnostic in @($ArchitectureInfo.Diagnostics) + $DependencyDiagnostics + @($TauriExecutableInfo.Diagnostics) + $TauriDiagnostics.ToArray()) {
     if ($null -ne $Diagnostic) { $Diagnostics.Add($Diagnostic) }
   }
   [pscustomobject]@{
@@ -516,8 +615,8 @@ function Get-InstallerPortableEvidence {
     TauriExecutableInfo             = $TauriExecutableInfo
     RecommendedWinGetArchitecture   = $ArchitectureInfo.RecommendedWinGetArchitecture
     RecommendedWinGetArchitectures  = $ArchitectureInfo.RecommendedWinGetArchitectures
-    RecommendedPackageDependencies  = $DependencyInfo.RecommendedPackageDependencies
-    RecommendedPackageDependencyIds = $DependencyInfo.RecommendedPackageDependencyIds
+    RecommendedPackageDependencies  = @(if ($null -ne $DependencyInfo) { $DependencyInfo.RecommendedPackageDependencies })
+    RecommendedPackageDependencyIds = @(if ($null -ne $DependencyInfo) { $DependencyInfo.RecommendedPackageDependencyIds })
     Diagnostics                     = @(Merge-InstallerDiagnostics -Diagnostic $Diagnostics.ToArray())
   }
 }
@@ -973,7 +1072,7 @@ function Get-InstallerStructuralExeFamilyCandidate {
         $HasConfirmedOuterContainer = $true
         if ($null -ne $ConfirmedOuterFamilies) { $null = $ConfirmedOuterFamilies.Add('Zero Install') }
         [pscustomobject]@{ Family = 'Zero Install'; Confidence = 'high'; MatchedMarkers = @("CLR ManifestResource $($ManagedConfig.Name)") }
-      } elseif ((Get-Command -Name Test-ZeroInstallInstaller -CommandType Function, Alias -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-ZeroInstallInstaller' -Arguments @{ Path = $File.FullName }) -and $Seen.Add('Zero Install')) {
+      } elseif ((Test-AnalyzerFamilyCommandAvailable -Name 'Test-ZeroInstallInstaller') -and (Invoke-AnalyzerFamilyCommand -Name 'Test-ZeroInstallInstaller' -Arguments @{ Path = $File.FullName }) -and $Seen.Add('Zero Install')) {
         # The 2.11.0-2.11.5 bootstrapper predates customizable resources. Its
         # exact CLR type identity is the structural record used by the family probe.
         $HasConfirmedOuterContainer = $true
@@ -983,7 +1082,7 @@ function Get-InstallerStructuralExeFamilyCandidate {
 
       # MicaSetup detection requires both its managed host model and the WPF payload
       # stream. This rejects ordinary WPF applications and native Kachina installers.
-      if (-not $HasConfirmedOuterContainer -and (Get-Command -Name Test-MicaSetupInstaller -CommandType Function, Alias -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-MicaSetupInstaller' -Arguments @{ Path = $File.FullName }) -and $Seen.Add('MicaSetup')) {
+      if (-not $HasConfirmedOuterContainer -and (Test-AnalyzerFamilyCommandAvailable -Name 'Test-MicaSetupInstaller') -and (Invoke-AnalyzerFamilyCommand -Name 'Test-MicaSetupInstaller' -Arguments @{ Path = $File.FullName }) -and $Seen.Add('MicaSetup')) {
         $HasConfirmedOuterContainer = $true
         if ($null -ne $ConfirmedOuterFamilies) { $null = $ConfirmedOuterFamilies.Add('MicaSetup') }
         [pscustomobject]@{ Family = 'MicaSetup'; Confidence = 'high'; MatchedMarkers = @('CLR MicaSetup configuration host + WPF resources/setups/publish.7z') }
@@ -1001,14 +1100,14 @@ function Get-InstallerStructuralExeFamilyCandidate {
         }
       }
     }
-    if (-not $HasConfirmedOuterContainer -and $HasDotNetInstallerResource -and (Get-Command -Name Test-DotNetInstaller -CommandType Function, Alias -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-DotNetInstaller' -Arguments @{ Path = $File.FullName; Resource = $Resources }) -and $Seen.Add('dotNetInstaller')) {
+    if (-not $HasConfirmedOuterContainer -and $HasDotNetInstallerResource -and (Test-AnalyzerFamilyCommandAvailable -Name 'Test-DotNetInstaller') -and (Invoke-AnalyzerFamilyCommand -Name 'Test-DotNetInstaller' -Arguments @{ Path = $File.FullName; Resource = $Resources }) -and $Seen.Add('dotNetInstaller')) {
       $HasConfirmedOuterContainer = $true
       if ($null -ne $ConfirmedOuterFamilies) { $null = $ConfirmedOuterFamilies.Add('dotNetInstaller') }
       [pscustomobject]@{ Family = 'dotNetInstaller'; Confidence = 'high'; MatchedMarkers = @('CUSTOM/RES_CONFIGURATION + configurations XML root') }
     }
 
     # Dell Update Package requires at least 32 bytes of overlay before any Authenticode certificate.
-    $DellDetected = if ($HasConfirmedOuterContainer -or $PreCertOverlayBytes -lt 32 -or -not (Get-Command -Name Test-DellUpdatePackage -CommandType Function, Alias -ErrorAction Ignore)) {
+    $DellDetected = if ($HasConfirmedOuterContainer -or $PreCertOverlayBytes -lt 32 -or -not (Test-AnalyzerFamilyCommandAvailable -Name 'Test-DellUpdatePackage')) {
       $false
     } elseif ($null -ne $ParserContexts) {
       # Keep the complete validated container alive through the parser call. No
@@ -1025,14 +1124,14 @@ function Get-InstallerStructuralExeFamilyCandidate {
 
     # Astrum detection validates a post-section footer/tiny-wrapper, protected configuration,
     # and complete payload catalog; PEs without an overlay cannot match.
-    if (-not $HasConfirmedOuterContainer -and $HasOverlay -and (Get-Command -Name Test-AstrumInstallWizard -CommandType Function, Alias -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-AstrumInstallWizard' -Arguments @{ Path = $File.FullName }) -and $Seen.Add('Astrum InstallWizard')) {
+    if (-not $HasConfirmedOuterContainer -and $HasOverlay -and (Test-AnalyzerFamilyCommandAvailable -Name 'Test-AstrumInstallWizard') -and (Invoke-AnalyzerFamilyCommand -Name 'Test-AstrumInstallWizard' -Arguments @{ Path = $File.FullName }) -and $Seen.Add('Astrum InstallWizard')) {
       $HasConfirmedOuterContainer = $true
       if ($null -ne $ConfirmedOuterFamilies) { $null = $ConfirmedOuterFamilies.Add('Astrum InstallWizard') }
       [pscustomobject]@{ Family = 'Astrum InstallWizard'; Confidence = 'high'; MatchedMarkers = @('Astrum 1.x/2.x footer + protected configuration + bounded payload catalog') }
     }
 
     # TigerSetup has a CRC-protected overlay footer and hashed metadata.
-    if (-not $HasConfirmedOuterContainer -and $HasOverlay -and (Get-Command -Name Test-TigerSetupInstaller -CommandType Function, Alias -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-TigerSetupInstaller' -Arguments @{ Path = $File.FullName }) -and $Seen.Add('TigerSetup')) {
+    if (-not $HasConfirmedOuterContainer -and $HasOverlay -and (Test-AnalyzerFamilyCommandAvailable -Name 'Test-TigerSetupInstaller') -and (Invoke-AnalyzerFamilyCommand -Name 'Test-TigerSetupInstaller' -Arguments @{ Path = $File.FullName }) -and $Seen.Add('TigerSetup')) {
       $HasConfirmedOuterContainer = $true
       if ($null -ne $ConfirmedOuterFamilies) { $null = $ConfirmedOuterFamilies.Add('TigerSetup') }
       [pscustomobject]@{ Family = 'TigerSetup'; Confidence = 'high'; MatchedMarkers = @('PE + TigerSetup generation-specific footer/layout + hashed metadata') }
@@ -1045,7 +1144,7 @@ function Get-InstallerStructuralExeFamilyCandidate {
         if ($Sec.Name -ieq '.gentee') { $HasGenteeSection = $true; break }
       }
     }
-    if (-not $HasConfirmedOuterContainer -and $HasGenteeSection -and (Get-Command -Name Test-CreateInstall -CommandType Function, Alias -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-CreateInstall' -Arguments @{ Path = $File.FullName }) -and $Seen.Add('CreateInstall')) {
+    if (-not $HasConfirmedOuterContainer -and $HasGenteeSection -and (Test-AnalyzerFamilyCommandAvailable -Name 'Test-CreateInstall') -and (Invoke-AnalyzerFamilyCommand -Name 'Test-CreateInstall' -Arguments @{ Path = $File.FullName }) -and $Seen.Add('CreateInstall')) {
       $HasConfirmedOuterContainer = $true
       if ($null -ne $ConfirmedOuterFamilies) { $null = $ConfirmedOuterFamilies.Add('CreateInstall') }
       [pscustomobject]@{ Family = 'CreateInstall'; Confidence = 'high'; MatchedMarkers = @('.gentee GE4 program + referenced MAINVAR table') }
@@ -1076,7 +1175,7 @@ function Get-InstallerStructuralExeFamilyCandidate {
           }
         }
       }
-      if ($AdvancedInstallerTailHit -and (Get-Command -Name Get-AdvancedInstallerFormatInfo -CommandType Function, Alias -ErrorAction Ignore)) {
+      if ($AdvancedInstallerTailHit -and (Test-AnalyzerFamilyCommandAvailable -Name 'Get-AdvancedInstallerFormatInfo')) {
         $FormatInfo = Invoke-AnalyzerFamilyCommand -Name 'Get-AdvancedInstallerFormatInfo' -Arguments @{ Path = $File.FullName; ErrorAction = 'SilentlyContinue' }
         if ($FormatInfo -and $FormatInfo.IsAdvancedInstaller -and $FormatInfo.IsSupported) {
           $HasConfirmedOuterContainer = $true
@@ -1101,7 +1200,7 @@ function Get-InstallerStructuralExeFamilyCandidate {
       # protected password/configuration, bounded archive, and compiled catalog.
       # The direct-MSI route additionally requires AKInstallerMSI Summary
       # Information from the nested database.
-      if ((Get-Command -Name Test-AKInstaller -CommandType Function, Alias -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-AKInstaller' -Arguments @{ Path = $File.FullName; Stream = $Stream; Layout = $Layout }) -and $Seen.Add('AKInstaller')) {
+      if ((Test-AnalyzerFamilyCommandAvailable -Name 'Test-AKInstaller') -and (Invoke-AnalyzerFamilyCommand -Name 'Test-AKInstaller' -Arguments @{ Path = $File.FullName; Stream = $Stream; Layout = $Layout }) -and $Seen.Add('AKInstaller')) {
         $HasConfirmedOuterContainer = $true
         if ($null -ne $ConfirmedOuterFamilies) { $null = $ConfirmedOuterFamilies.Add('AKInstaller') }
         [pscustomobject]@{ Family = 'AKInstaller'; Confidence = 'high'; MatchedMarkers = @('AKInstaller classic/legacy/modern footer and catalog or AKInstallerMSI nested database identity') }
@@ -1115,7 +1214,7 @@ function Get-InstallerStructuralExeFamilyCandidate {
 
       # Kachina is a native Tauri executable with a validated JSON-bearing TLV
       # stream in the PE overlay. Route it before generic heuristics when no active pipeline handled it.
-      if (-not $HasConfirmedOuterContainer -and $HasOverlay -and -not $PipelineProbedFamilies.Contains('Kachina') -and (Get-Command -Name Test-KachinaInstaller -CommandType Function, Alias -ErrorAction Ignore) -and (Invoke-AnalyzerFamilyCommand -Name 'Test-KachinaInstaller' -Arguments @{ Path = $File.FullName; Stream = $Stream; Layout = $Layout }) -and $Seen.Add('Kachina')) {
+      if (-not $HasConfirmedOuterContainer -and $HasOverlay -and -not $PipelineProbedFamilies.Contains('Kachina') -and (Test-AnalyzerFamilyCommandAvailable -Name 'Test-KachinaInstaller') -and (Invoke-AnalyzerFamilyCommand -Name 'Test-KachinaInstaller' -Arguments @{ Path = $File.FullName; Stream = $Stream; Layout = $Layout }) -and $Seen.Add('Kachina')) {
         $HasConfirmedOuterContainer = $true
         if ($null -ne $ConfirmedOuterFamilies) { $null = $ConfirmedOuterFamilies.Add('Kachina') }
         [pscustomobject]@{ Family = 'Kachina'; Confidence = 'high'; MatchedMarkers = @('PE overlay Kachina TLV stream + compiled configuration') }
@@ -1138,7 +1237,7 @@ function Get-InstallerStructuralExeFamilyCandidate {
           [pscustomobject]@{ Family = 'NSIS/Nullsoft'; Confidence = 'high'; MatchedMarkers = @('DEADBEEF + NullsoftInst') }
         }
 
-        if ($CheckAiFallback -and $PatternHits[2] -ge 0 -and (Get-Command -Name Get-AdvancedInstallerFormatInfo -CommandType Function, Alias -ErrorAction Ignore)) {
+        if ($CheckAiFallback -and $PatternHits[2] -ge 0 -and (Test-AnalyzerFamilyCommandAvailable -Name 'Get-AdvancedInstallerFormatInfo')) {
           # ADVINSTSFX can occur in unrelated payload bytes. Classification requires the GPL parser to
           # validate the complete footer, catalog records, payload ranges, and selected format profile.
           $FormatInfo = Invoke-AnalyzerFamilyCommand -Name 'Get-AdvancedInstallerFormatInfo' -Arguments @{ Path = $File.FullName; ErrorAction = 'SilentlyContinue' }
@@ -1930,7 +2029,7 @@ function Invoke-InstallerExeParser {
     }
     if ($Family -in 'Setup Factory', 'Inno Setup', 'NSIS/Nullsoft', 'Advanced Installer', 'Qt Installer Framework' -and
       !(Get-EnabledInstallerFamilyRegistry).ByName.ContainsKey($Family)) { return $false }
-    if ($CommandName -and -not (Get-Command -Name $CommandName -CommandType Function, Alias -ErrorAction Ignore)) { return $false }
+    if ($CommandName -and -not (Test-AnalyzerFamilyCommandAvailable -Name $CommandName)) { return $false }
     $null = $HandledFamilies.Add($Family)
     return $true
   }

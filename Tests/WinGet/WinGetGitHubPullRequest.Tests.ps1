@@ -40,7 +40,7 @@ Describe 'New-WinGetGitHubPullRequest' -Tag Unit {
     Mock Start-Sleep -ModuleName WinGetGitHubRepo {}
   }
 
-  It 'preflights the exact fork and base, accepts a new PR, and keeps the configured POST retry value' {
+  It 'preflights the exact fork and base, accepts a new PR, and enforces zero retries on POST' {
     Mock Invoke-GitHubApi -ModuleName WinGetGitHubRepo {
       if ($Script:ListCalls -ne 1) { throw 'Expected the lookup to run before POST' }
       $Script:PR
@@ -56,7 +56,7 @@ Describe 'New-WinGetGitHubPullRequest' -Tag Unit {
       }
     }
     Should -Invoke Invoke-GitHubApi -ModuleName WinGetGitHubRepo -Exactly -Times 1 -ParameterFilter {
-      $Method -eq 'Post' -and $MaximumRetryCount -eq 4 -and $Body.head -ceq 'writer:updates/new'
+      $Method -eq 'Post' -and $MaximumRetryCount -eq 0 -and $Body.head -ceq 'writer:updates/new'
     }
     Should -Invoke Invoke-GitHubApi -ModuleName WinGetGitHubRepo -Exactly -Times 1 -ParameterFilter { $Uri.Query }
     Should -Invoke Invoke-GitHubApi -ModuleName WinGetGitHubRepo -Exactly -Times 0 -ParameterFilter { $Uri.AbsolutePath -eq '/user' }

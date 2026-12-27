@@ -6,8 +6,7 @@
   License           = 'Apache-2.0'
   PowerShellVersion = '7.6'
   Dependencies      = @(
-    'Installer.Burn', 'Installer.DotNetInstaller', 'Installer.InstallShield'
-    'Installer.MSIX', 'Network.InstallerTracking', 'Network.Web'
+    'Network.InstallerTracking', 'Network.Web'
     'WinGet.Analysis', 'WinGet.Download', 'WinGet.Manifest'
   )
   Modules           = @('Libraries/WinGet/WinGetManifestUpdate.psm1')

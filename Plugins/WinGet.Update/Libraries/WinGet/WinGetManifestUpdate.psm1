@@ -575,7 +575,7 @@ function Get-WinGetKnownInstallerManifestInfo {
             throw "The selected MSI plugin could not inspect this installer: $($Selected.DiagnosticMessage)"
           }
           $Info = $Selected.Result
-        } else { $Info = Get-MsiInstallerInfo -Path $Path }
+        } else { $Info = Invoke-UpdateFamilyCommand -Name 'Get-MsiInstallerInfo' -Arguments @{ Path = $Path } }
         return [pscustomobject]@{
           ParserName            = 'Windows Installer'
           DetectedInstallerType = (& $InstallerTypeFor $Info)
@@ -584,7 +584,7 @@ function Get-WinGetKnownInstallerManifestInfo {
         }
       }
       'burn' {
-        $Info = Get-BurnInfo -Path $Path
+        $Info = Invoke-UpdateFamilyCommand -Name 'Get-BurnInfo' -Arguments @{ Path = $Path }
         return [pscustomobject]@{ ParserName = 'Burn'; DetectedInstallerType = (& $InstallerTypeFor $Info); InputObject = @($Info); Diagnostics = (& $DiagnosticsFor $Info) }
       }
       'nullsoft' {
@@ -609,7 +609,7 @@ function Get-WinGetKnownInstallerManifestInfo {
         return [pscustomobject]@{ ParserName = 'Inno Setup'; DetectedInstallerType = (& $InstallerTypeFor $Info); InputObject = @($Info); Diagnostics = (& $DiagnosticsFor $Info) }
       }
       { $_ -cin @('msix', 'appx') } {
-        $Info = Get-MSIXInfo -Path $Path -InstallerTypeHint $InstallerType
+        $Info = Invoke-UpdateFamilyCommand -Name 'Get-MSIXInfo' -Arguments @{ Path = $Path; InstallerTypeHint = $InstallerType }
         return [pscustomobject]@{ ParserName = 'MSIX/AppX'; DetectedInstallerType = (& $InstallerTypeFor $Info); InputObject = @($Info); Diagnostics = (& $DiagnosticsFor $Info) }
       }
     }
@@ -977,7 +977,7 @@ function Get-WinGetGenericInstallerManifestInfo {
       $SelectionArguments = @{ Info = $Metadata }
       if ($Architecture) { $SelectionArguments.Architecture = $Architecture }
       if ($InstallerLocale) { $SelectionArguments.InstallerLocale = $InstallerLocale }
-      $Selection = Get-DotNetInstallerNestedMsiSelection @SelectionArguments
+      $Selection = Invoke-UpdateFamilyCommand -Name 'Get-DotNetInstallerNestedMsiSelection' -Arguments $SelectionArguments
       if ($Selection.Status -ceq 'Selected') {
         $VisibilityProperty = $Selection.Selected.PSObject.Properties['WritesAppsAndFeaturesEntry']
         $Visibility = $null -eq $VisibilityProperty ? $null : $VisibilityProperty.Value
@@ -1025,7 +1025,7 @@ function Get-WinGetGenericInstallerManifestInfo {
   if ($InstallShieldCandidate) {
     $TemporaryPath = New-TempFolder
     try {
-      $Info = Get-InstallShieldInfo -Path $Path -DestinationPath $TemporaryPath
+      $Info = Invoke-UpdateFamilyCommand -Name 'Get-InstallShieldInfo' -Arguments @{ Path = $Path; DestinationPath = $TemporaryPath }
       if ($Info.Variant -ceq 'Advanced UI') {
         return [pscustomobject]@{
           ParserName      = 'InstallShield Advanced UI'
@@ -1037,7 +1037,7 @@ function Get-WinGetGenericInstallerManifestInfo {
       }
 
       if ($Info.HasMsi) {
-        $MsiInfo = Get-InstallShieldMsiInfo -Installer $Info
+        $MsiInfo = Invoke-UpdateFamilyCommand -Name 'Get-InstallShieldMsiInfo' -Arguments @{ Installer = $Info }
         return [pscustomobject]@{
           ParserName      = 'InstallShield'
           InputObject     = @($MsiInfo, $Info)
@@ -1615,9 +1615,15 @@ function Get-WinGetInstallerReleaseDate {
 }
 
 $Script:WinGetUpdateLazyFamilyOwners = @{
-  'Get-NSISInfo'                 = 'Installer.NSIS'
-  'Get-InnoInfo'                 = 'Installer.Inno'
-  'Get-AdvancedInstallerMsiInfo' = 'Installer.AdvancedInstaller'
+  'Get-NSISInfo'                          = 'Installer.NSIS'
+  'Get-InnoInfo'                          = 'Installer.Inno'
+  'Get-AdvancedInstallerMsiInfo'          = 'Installer.AdvancedInstaller'
+  'Get-MsiInstallerInfo'                  = 'Installer.MSI'
+  'Get-BurnInfo'                          = 'Installer.Burn'
+  'Get-MSIXInfo'                          = 'Installer.MSIX'
+  'Get-DotNetInstallerNestedMsiSelection' = 'Installer.DotNetInstaller'
+  'Get-InstallShieldInfo'                 = 'Installer.InstallShield'
+  'Get-InstallShieldMsiInfo'              = 'Installer.InstallShield'
 }
 
 function Invoke-UpdateFamilyCommand {
@@ -1626,7 +1632,20 @@ function Invoke-UpdateFamilyCommand {
   if ($OwnerPluginId -and
     (Get-Command -Name 'Test-DumplingsPluginLoaderActive' -CommandType Function, Alias -ErrorAction Ignore) -and
     (Test-DumplingsPluginLoaderActive)) {
-    Import-DumplingsPlugin -Id $OwnerPluginId
+    if (Get-Command -Name 'Test-DumplingsPluginSelected' -CommandType Function, Alias -ErrorAction Ignore) {
+      if (-not (Test-DumplingsPluginSelected -Id $OwnerPluginId)) {
+        throw "Cannot load plugin '$OwnerPluginId' outside the active selection."
+      }
+      $Cmd = Get-Command -Name $Name -ListImported -CommandType Alias, Function -ErrorAction Ignore | Select-Object -First 1
+      if ($null -eq $Cmd) {
+        Import-DumplingsPlugin -Id $OwnerPluginId
+        $Cmd = Get-Command -Name $Name -CommandType Alias, Function -ErrorAction Stop | Select-Object -First 1
+      }
+    } else {
+      Import-DumplingsPlugin -Id $OwnerPluginId
+      $Cmd = Get-Command -Name $Name -CommandType Alias, Function -ErrorAction Stop | Select-Object -First 1
+    }
+    return (& $Cmd @Arguments)
   }
   $Cmd = Get-Command -Name $Name -CommandType Alias, Function -ErrorAction Stop | Select-Object -First 1
   & $Cmd @Arguments

@@ -15,7 +15,7 @@ BeforeAll {
 
   function New-TestPartialBurn {
     param(
-      [byte[]]$Msi, [switch]$MsZip, [switch]$Lzx, [switch]$BadChecksum, [switch]$WrongSize,
+      [byte[]]$Msi, [switch]$MsZip, [switch]$Quantum, [switch]$Lzx, [switch]$BadChecksum, [switch]$WrongSize,
       [string]$RootElement = 'BurnManifest', [string]$AdditionalContainer = '', [string]$SelectedPathXml = 'selected.msi'
     )
     $Decoy = [Text.Encoding]::ASCII.GetBytes('This is not the selected MSI.')
@@ -36,7 +36,7 @@ BeforeAll {
         }
         @{ Data = $Block; ExpandedLength = $Count }
       })
-    $Compression = if ($MsZip) { 1 } elseif ($Lzx) { 0x1503 } else { 0 }
+    $Compression = if ($MsZip) { 1 } elseif ($Quantum) { 2 } elseif ($Lzx) { 0x1503 } else { 0 }
     $Cab = New-TestCabinet -Folders @(@{ Compression = $Compression; Blocks = $Blocks }) -Files @(
       @{ Name = 'a0'; Length = $Decoy.Length; Offset = 0; Folder = 0 }
       @{ Name = 'a3'; Length = $Msi.Length; Offset = $Decoy.Length; Folder = 0 }
@@ -343,11 +343,12 @@ Describe 'Burn selected partial MSI' -Tag Unit {
     @{ Case = 'detached MSI'; Reason = 'Unsupported'; Pattern = '*detached*'; Spools = 1 }
     @{ Case = 'external MSI'; Reason = 'Unsupported'; Pattern = '*external*'; Spools = 1 }
     @{ Case = 'nonexact payload ID'; Reason = 'Malformed'; Pattern = '*ID is absent or ambiguous*'; Spools = 1 }
-    @{ Case = 'solid LZX folder'; Reason = 'Unsupported'; Pattern = '*stored and MSZIP*'; Spools = 2 }
+    @{ Case = 'unsupported Quantum folder'; Reason = 'Unsupported'; Pattern = '*stored, MSZIP, and LZX*'; Spools = 2 }
+    @{ Case = 'malformed LZX folder'; Reason = 'Malformed'; Pattern = '*LZX*'; Spools = 2 }
     @{ Case = 'bad CFDATA checksum'; Reason = 'Malformed'; Pattern = '*checksum*'; Spools = 2 }
     @{ Case = 'manifest size mismatch'; Reason = 'Malformed'; Pattern = '*disagrees with the manifest size*'; Spools = 1 }
   ) {
-    $Fixture = New-TestPartialBurn -Msi $MsiBytes -Lzx:($Case -eq 'solid LZX folder') -BadChecksum:($Case -eq 'bad CFDATA checksum') -WrongSize:($Case -eq 'manifest size mismatch')
+    $Fixture = New-TestPartialBurn -Msi $MsiBytes -Quantum:($Case -eq 'unsupported Quantum folder') -Lzx:($Case -eq 'malformed LZX folder') -BadChecksum:($Case -eq 'bad CFDATA checksum') -WrongSize:($Case -eq 'manifest size mismatch')
     switch ($Case) {
       'spool disabled' { $Options.MaximumSpoolBytes = 0 }
       'spool too small' { $Options.MaximumSpoolBytes-- }

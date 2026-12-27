@@ -6,6 +6,7 @@ $PipelineDefinition = New-InstallerPipelinePluginDefinition -ManifestPath (Join-
   Priority = 10
 }
 $BaseApply = $PipelineDefinition.Apply
+$BaselineDefaults = Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot 'Defaults.psd1') -ErrorAction Stop
 
 @{
   Provides = $PipelineDefinition.Provides
@@ -21,7 +22,16 @@ $BaseApply = $PipelineDefinition.Apply
       }
     }.GetNewClosure()
 
-    $HasOverrides = $null -ne $Config -and $Config.Count -gt 0
+    $HasOverrides = $false
+    if ($null -ne $Config) {
+      foreach ($Key in $BaselineDefaults.Keys) {
+        if ($Key -ceq 'Reader') { continue }
+        if ($Config.Contains($Key) -and $null -ne $Config[$Key] -and $Config[$Key] -ne $BaselineDefaults[$Key]) {
+          $HasOverrides = $true
+          break
+        }
+      }
+    }
     if ($HasOverrides) {
       $null = $Context.Effect({
           param($EffectContext)

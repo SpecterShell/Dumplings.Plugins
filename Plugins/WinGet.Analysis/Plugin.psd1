@@ -5,7 +5,7 @@
   Description       = 'Analyze installer files and project WinGet manifest suggestions.'
   License           = 'Apache-2.0'
   PowerShellVersion = '7.6'
-  Dependencies      = @('Content.Text', 'Data.Object', 'Installer.PE', 'Installer.Toolkit', 'WinGet.Manifest')
+  Dependencies      = @('Content.Text', 'Data.Object', 'Installer.Toolkit', 'WinGet.Manifest')
   Modules           = @('Libraries/Infrastructure/InstallerAnalyzer.psm1', 'Libraries/WinGet/WinGetAnalysis.psm1')
   Runtime           = 'Runtime.ps1'
   Defaults          = 'Defaults.psd1'

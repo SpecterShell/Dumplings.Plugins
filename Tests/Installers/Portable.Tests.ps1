@@ -9,7 +9,7 @@ BeforeAll {
   Import-Module (Join-Path $Script:DumplingsModuleRoot 'Plugins\Installer.Toolkit\Libraries\Infrastructure\Runtime.psm1') -Force
   Import-Module (Join-Path $Script:DumplingsModuleRoot 'Plugins\Installer.Toolkit\Libraries\Infrastructure\Binary.psm1') -Force
   Import-Module (Join-Path $Script:DumplingsModuleRoot 'Plugins\Installer.Toolkit\Libraries\Infrastructure\FileSystem.psm1') -Force
-  . (Join-Path $PSScriptRoot '../Support/Import-TestPluginSelection.ps1') -Plugin WinGet.Analysis
+  . (Join-Path $PSScriptRoot '../Support/Import-TestPluginSelection.ps1') -Plugin WinGet.Analysis, Installer.PE
 
   $Script:PortableFixtureDirectory = Join-Path $TestDrive 'Portable'
   if (Test-Path -LiteralPath $Script:PortableFixtureDirectory) {

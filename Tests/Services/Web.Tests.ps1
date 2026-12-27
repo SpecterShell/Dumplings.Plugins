@@ -4,7 +4,9 @@
 
 BeforeAll {
   $Script:DumplingsModuleRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
-  Import-Module (Join-Path $Script:DumplingsModuleRoot 'Plugins\Network.Web\Libraries\Networking\Web.psm1') -Force
+  if (-not (Get-Module -Name Web)) {
+    Import-Module (Join-Path $Script:DumplingsModuleRoot 'Plugins\Network.Web\Libraries\Networking\Web.psm1') -Global -ErrorAction Stop
+  }
 }
 
 Describe 'Get-EmbeddedLinks array contract' -Tag Unit {

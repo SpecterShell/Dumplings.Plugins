@@ -946,27 +946,7 @@ Describe 'Explicit task effects without class methods' -Tag Unit, Offline {
         MessageEnabled            = $false
         MessageSessionGeneration  = 0L
       }
-      $Upd = [pscustomobject]@{
-        Completed             = $false
-        Accepted              = $true
-        NeedsMetadata         = $true
-        ShouldWrite           = $true
-        ShouldMessage         = $true
-        ShouldSubmit          = $true
-        StatusFlags           = @('Updated')
-        CheckedVersion        = '2.0'
-        CheckedUrls           = @($InstUrl)
-        CheckedTracking       = $null
-        CandidateState        = Copy-Object $Ctx.CurrentState
-        LastState             = Copy-Object $Ctx.LastState
-        LogEntries            = @()
-        LogOffset             = 0
-        TrackingOwner         = $null
-        Files                 = [ordered]@{}
-        FileEvidence          = [ordered]@{}
-        ResolvedVerifications = [ordered]@{}
-      }
-      $Ctx | Add-Member -NotePropertyName PendingTaskUpdate -NotePropertyValue $Upd -Force
+      $Upd = Get-DumplingsTaskUpdate -Context $Ctx -CurrentState $Ctx.CurrentState
       return @{ Context = $Ctx; Update = $Upd }
     }
 

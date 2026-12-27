@@ -199,11 +199,21 @@ Describe 'Declarative Lazy plugin Exports parity and checkout Import-DumplingsPl
     }
     $Pwsh = Join-Path $PSHOME ($IsWindows ? 'pwsh.exe' : 'pwsh')
     $DummyExe = Join-Path $TestDrive 'cold-dummy.exe'
-    [IO.File]::WriteAllBytes($DummyExe, [byte[]](0x4D, 0x5A, 0x00, 0x00))
+    # Minimal valid PE32+ (x64) stub so Get-PEArchitectureInfo succeeds while installer parsers reject it cleanly.
+    $PeBytes = [byte[]]::new(0x180)
+    $PeBytes[0] = 0x4D; $PeBytes[1] = 0x5A # MZ
+    $PeBytes[0x3C] = 0x40 # e_lfanew = 0x40
+    $PeBytes[0x40] = 0x50; $PeBytes[0x41] = 0x45; $PeBytes[0x42] = 0x00; $PeBytes[0x43] = 0x00 # PE\0\0
+    $PeBytes[0x44] = 0x64; $PeBytes[0x45] = 0x86 # Machine = AMD64 (0x8664)
+    $PeBytes[0x46] = 0x00; $PeBytes[0x47] = 0x00 # NumberOfSections = 0
+    $PeBytes[0x54] = 0xF0; $PeBytes[0x55] = 0x00 # SizeOfOptionalHeader = 0xF0
+    $PeBytes[0x56] = 0x22; $PeBytes[0x57] = 0x00 # Characteristics = EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+    $PeBytes[0x58] = 0x0B; $PeBytes[0x59] = 0x02 # OptionalHeader Magic = PE32+ (0x020B)
+    [IO.File]::WriteAllBytes($DummyExe, $PeBytes)
 
-    # Case 1: Full Preset.yaml (includes Presets/gpl-parsers.yaml) -> NSIS and Inno start unloaded,
-    # then Invoke-UpdateFamilyCommand (via Get-WinGetKnownInstallerManifestInfo) demand-loads them cleanly;
-    # Burn and MSIX are already available through WinGet.Update's declared dependencies.
+    # Case 1: Full Preset.yaml (includes Presets/parsers.yaml + Presets/gpl-parsers.yaml) ->
+    # ZERO Lazy plugins are promoted to Eager; NSIS, Inno, Burn, MSIX, MSI, InstallShield,
+    # DotNetInstaller, and PE start unloaded, then demand-load cleanly through Update & Analysis.
     $OutWithGpl = & $Pwsh -NoProfile -NonInteractive -Command {
       param($Root, $ExePath)
       $ErrorActionPreference = 'Stop'
@@ -212,29 +222,55 @@ Describe 'Declarative Lazy plugin Exports parity and checkout Import-DumplingsPl
         Import-Module (Join-Path $Root "Core/Libraries/$Lib.psm1") -Global -ErrorAction Stop
       }
       $Plan = Get-DumplingsPluginLoadPlan -Path (Join-Path $Root 'Preset.yaml')
+      $PromotedLazy = @($Plan.Entries | Where-Object {
+          $_.Metadata -and $_.Metadata['Activation'] -ceq 'Lazy' -and $_.Activation -cne 'Lazy'
+        } | ForEach-Object Id)
       $Loaded = . (Join-Path $Root 'Core/Libraries/Import-DumplingsPluginLoadPlan.ps1') -Plan $Plan -ActivationFilter Worker -AllowLazy $true -PassThru
       $Prev = Set-DumplingsActivePluginLoader -Loader $Loaded.LoadPlugin -SelectedIds $Loaded.SelectedIds
       try {
-        $NsisBefore = $null -ne (Get-Module -Name NSIS)
-        $InnoBefore = $null -ne (Get-Module -Name Inno)
-        $BurnLoaded = $null -ne (Get-Command -Name Get-BurnInfo -CommandType Function -ErrorAction Ignore)
-        $MsixLoaded = $null -ne (Get-Command -Name Get-MSIXInfo -CommandType Function -ErrorAction Ignore)
-        $Mod = Get-Module WinGetManifestUpdate
+        $UnloadedBefore = @(
+          foreach ($ModName in @('NSIS', 'Inno', 'Burn', 'MSIX', 'MSI', 'InstallShield', 'DotNetInstaller', 'PEDependency')) {
+            if ($null -ne (Get-Module -Name $ModName)) { $ModName }
+          }
+        )
+        $UpdateMod = Get-Module WinGetManifestUpdate
         $NsisErr = $null
-        try { $null = & $Mod { param($P) Get-WinGetKnownInstallerManifestInfo -Path $P -InstallerType nullsoft } $ExePath } catch { $NsisErr = $_.Exception.Message }
+        try { $null = & $UpdateMod { param($P) Get-WinGetKnownInstallerManifestInfo -Path $P -InstallerType nullsoft } $ExePath } catch { $NsisErr = $_.Exception.Message }
         $InnoErr = $null
-        try { $null = & $Mod { param($P) Get-WinGetKnownInstallerManifestInfo -Path $P -InstallerType inno } $ExePath } catch { $InnoErr = $_.Exception.Message }
-        $NsisAfter = $null -ne (Get-Module -Name NSIS)
-        $InnoAfter = $null -ne (Get-Module -Name Inno)
+        try { $null = & $UpdateMod { param($P) Get-WinGetKnownInstallerManifestInfo -Path $P -InstallerType inno } $ExePath } catch { $InnoErr = $_.Exception.Message }
+        $BurnErr = $null
+        try { $null = & $UpdateMod { param($P) Get-WinGetKnownInstallerManifestInfo -Path $P -InstallerType burn } $ExePath } catch { $BurnErr = $_.Exception.Message }
+        $MsixErr = $null
+        try { $null = & $UpdateMod { param($P) Get-WinGetKnownInstallerManifestInfo -Path $P -InstallerType msix } $ExePath } catch { $MsixErr = $_.Exception.Message }
+
+        # Analyzer availability helper recognizes selected Lazy parsers without importing them,
+        # and Invoke-AnalyzerFamilyCommand demand-loads Installer.PE on first call.
+        $AnalysisMod = Get-Module InstallerAnalyzer
+        $PeAvail = & $AnalysisMod { Test-AnalyzerFamilyCommandAvailable -Name 'Get-PEDependencyInfo' }
+        $PeLoadedBeforeCall = $null -ne (Get-Module -Name PEDependency)
+        $DellAvail = & $AnalysisMod { Test-AnalyzerFamilyCommandAvailable -Name 'Get-DellUpdatePackageInfo' }
+        $DellLoadedBeforeCall = $null -ne (Get-Module -Name DellUpdatePackage)
+        $PeErr = $null
+        try { $null = & $AnalysisMod { param($P) Invoke-AnalyzerFamilyCommand -Name 'Get-PEDependencyInfo' -Arguments @{ Path = $P } } $ExePath } catch { $PeErr = $_.Exception.Message }
+        $PeLoadedAfterCall = $null -ne (Get-Module -Name PEDependency)
+
         [pscustomobject]@{
-          NsisBefore = $NsisBefore
-          InnoBefore = $InnoBefore
-          BurnLoaded = $BurnLoaded
-          MsixLoaded = $MsixLoaded
-          NsisAfter  = $NsisAfter
-          InnoAfter  = $InnoAfter
-          NsisErr    = $NsisErr
-          InnoErr    = $InnoErr
+          PromotedLazy         = $PromotedLazy
+          UnexpectedLoaded     = $UnloadedBefore
+          NsisAfter            = $null -ne (Get-Module -Name NSIS)
+          InnoAfter            = $null -ne (Get-Module -Name Inno)
+          BurnAfter            = $null -ne (Get-Module -Name Burn)
+          MsixAfter            = $null -ne (Get-Module -Name MSIX)
+          NsisErr              = $NsisErr
+          InnoErr              = $InnoErr
+          BurnErr              = $BurnErr
+          MsixErr              = $MsixErr
+          PeAvail              = $PeAvail
+          PeLoadedBeforeCall   = $PeLoadedBeforeCall
+          DellAvail            = $DellAvail
+          DellLoadedBeforeCall = $DellLoadedBeforeCall
+          PeLoadedAfterCall    = $PeLoadedAfterCall
+          PeErr                = $PeErr
         } | ConvertTo-Json -Compress
       } finally {
         $null = Set-DumplingsActivePluginLoader -Loader ($Prev ? $Prev.Loader : $null) -SelectedIds ($Prev ? $Prev.SelectedIds : $null)
@@ -243,17 +279,26 @@ Describe 'Declarative Lazy plugin Exports parity and checkout Import-DumplingsPl
     } -args $RepoRoot, $DummyExe
     $LASTEXITCODE | Should -Be 0
     $GplRes = ($OutWithGpl | Select-Object -Last 1) | ConvertFrom-Json
-    $GplRes.NsisBefore | Should -BeFalse
-    $GplRes.InnoBefore | Should -BeFalse
-    $GplRes.BurnLoaded | Should -BeTrue
-    $GplRes.MsixLoaded | Should -BeTrue
+    @($GplRes.PromotedLazy) | Should -BeNullOrEmpty
+    @($GplRes.UnexpectedLoaded) | Should -BeNullOrEmpty
     $GplRes.NsisAfter | Should -BeTrue
     $GplRes.InnoAfter | Should -BeTrue
+    $GplRes.BurnAfter | Should -BeTrue
+    $GplRes.MsixAfter | Should -BeTrue
     $GplRes.NsisErr | Should -Not -Match 'not recognized|outside the active selection'
     $GplRes.InnoErr | Should -Not -Match 'not recognized|outside the active selection'
+    $GplRes.BurnErr | Should -Not -Match 'not recognized|outside the active selection'
+    $GplRes.MsixErr | Should -Not -Match 'not recognized|outside the active selection'
+    $GplRes.PeAvail | Should -BeTrue
+    $GplRes.PeLoadedBeforeCall | Should -BeFalse
+    $GplRes.DellAvail | Should -BeTrue
+    $GplRes.DellLoadedBeforeCall | Should -BeFalse
+    $GplRes.PeLoadedAfterCall | Should -BeTrue
+    $GplRes.PeErr | Should -Not -Match 'not recognized|outside the active selection'
 
-    # Case 2: Permissive preset WITHOUT gpl-parsers.yaml -> even if NSIS.psm1 is preloaded in the session,
-    # Invoke-UpdateFamilyCommand validates the active preset via Import-DumplingsPlugin first and rejects Installer.NSIS.
+    # Case 2: Minimal preset WITHOUT gpl-parsers.yaml or Installer.PE ->
+    # 1) Preloaded decoy Get-NSISInfo is rejected by BOTH Update and Analysis (selection checked first).
+    # 2) Analysis without Installer.PE preserves portable architecture evidence and degrades PE dependency fields cleanly.
     $NoGplPreset = Join-Path $TestDrive 'no-gpl-preset.yaml'
     $RelStore = [IO.Path]::GetRelativePath((Split-Path -Parent $NoGplPreset), (Join-Path $RepoRoot 'Modules\Dumplings.Plugins')).Replace("'", "''")
     Set-Content -LiteralPath $NoGplPreset -Value @(
@@ -277,13 +322,33 @@ Describe 'Declarative Lazy plugin Exports parity and checkout Import-DumplingsPl
       try {
         # Preload a decoy Get-NSISInfo to prove managed workers enforce active-preset selection BEFORE lookup.
         function Global:Get-NSISInfo { 'decoy-bypass' }
-        $BlockedErr = $null
+        $UpdateBlockedErr = $null
         try {
           $null = & (Get-Module WinGetManifestUpdate) { param($P) Get-WinGetKnownInstallerManifestInfo -Path $P -InstallerType nullsoft } $ExePath
         } catch {
-          $BlockedErr = $_.Exception.Message
+          $UpdateBlockedErr = $_.Exception.Message
         }
-        [pscustomobject]@{ BlockedErr = $BlockedErr } | ConvertTo-Json -Compress
+        $AnalysisMod = Get-Module InstallerAnalyzer
+        $AnalysisNsisAvail = & $AnalysisMod { Test-AnalyzerFamilyCommandAvailable -Name 'Get-NSISInfo' }
+        $AnalysisBlockedErr = $null
+        try {
+          $null = & $AnalysisMod { param($P) Invoke-AnalyzerFamilyCommand -Name 'Get-NSISInfo' -Arguments @{ Path = $P } } $ExePath
+        } catch {
+          $AnalysisBlockedErr = $_.Exception.Message
+        }
+        $PeAvail = & $AnalysisMod { Test-AnalyzerFamilyCommandAvailable -Name 'Get-PEDependencyInfo' }
+        $PortableRes = & $AnalysisMod { param($P) Get-InstallerPortableEvidence -Path $P } $ExePath
+        [pscustomobject]@{
+          UpdateBlockedErr   = $UpdateBlockedErr
+          AnalysisNsisAvail  = $AnalysisNsisAvail
+          AnalysisBlockedErr = $AnalysisBlockedErr
+          PeAvail            = $PeAvail
+          HasArchInfo        = $null -ne $PortableRes.ArchitectureInfo
+          DepInfoIsNull      = $null -eq $PortableRes.DependencyInfo
+          RecDepsIsArray     = $PortableRes.RecommendedPackageDependencies -is [array]
+          RecDepIdsIsArray   = $PortableRes.RecommendedPackageDependencyIds -is [array]
+          RecDepCount        = $PortableRes.RecommendedPackageDependencies.Count
+        } | ConvertTo-Json -Compress
       } finally {
         $null = Set-DumplingsActivePluginLoader -Loader ($Prev ? $Prev.Loader : $null) -SelectedIds ($Prev ? $Prev.SelectedIds : $null)
         if ($Loaded.Runtime) { $Loaded.Runtime.Dispose() }
@@ -291,6 +356,103 @@ Describe 'Declarative Lazy plugin Exports parity and checkout Import-DumplingsPl
     } -args $RepoRoot, $NoGplPreset, $DummyExe
     $LASTEXITCODE | Should -Be 0
     $NoGplRes = ($OutNoGpl | Select-Object -Last 1) | ConvertFrom-Json
-    $NoGplRes.BlockedErr | Should -Match 'outside the active selection'
+    $NoGplRes.UpdateBlockedErr | Should -Match 'outside the active selection'
+    $NoGplRes.AnalysisNsisAvail | Should -BeFalse
+    $NoGplRes.AnalysisBlockedErr | Should -Match 'outside the active selection'
+    $NoGplRes.PeAvail | Should -BeFalse
+    $NoGplRes.HasArchInfo | Should -BeTrue
+    $NoGplRes.DepInfoIsNull | Should -BeTrue
+    $NoGplRes.RecDepsIsArray | Should -BeTrue
+    $NoGplRes.RecDepIdsIsArray | Should -BeTrue
+    $NoGplRes.RecDepCount | Should -Be 0
+  }
+
+  It 'keeps WinGet.Update and WinGet.Analysis lazy-owner maps bidirectionally synced with AST call sites and Plugin.psd1 Exports' {
+    $PluginsRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\Plugins'))
+    $LazyExportsByOwner = @{}
+    foreach ($Manifest in Get-ChildItem -LiteralPath $PluginsRoot -Filter 'Plugin.psd1' -Recurse -File) {
+      $Data = Import-PowerShellDataFile -LiteralPath $Manifest.FullName
+      if ($Data['Activation'] -ceq 'Lazy' -and $Data.Contains('Exports')) {
+        $Set = [Collections.Generic.HashSet[string]]::new([string[]]@($Data.Exports), [StringComparer]::Ordinal)
+        $LazyExportsByOwner[[string]$Data.Id] = $Set
+      }
+    }
+
+    $Targets = @(
+      @{
+        Path     = Join-Path $PluginsRoot 'WinGet.Update\Libraries\WinGet\WinGetManifestUpdate.psm1'
+        MapVar   = 'WinGetUpdateLazyFamilyOwners'
+        GateCmds = @('Invoke-UpdateFamilyCommand')
+        SkipCmds = @('Resolve-WinGetPartialArtifactBinding') # Owned by Eager WinGet.Analysis.Partial
+      }
+      @{
+        Path     = Join-Path $PluginsRoot 'WinGet.Analysis\Libraries\Infrastructure\InstallerAnalyzer.psm1'
+        MapVar   = 'AnalyzerLazyFamilyOwners'
+        GateCmds = @('Invoke-AnalyzerFamilyCommand', 'Test-AnalyzerFamilyCommandAvailable', 'Test-InstallerCandidateFamily')
+        SkipCmds = @()
+      }
+    )
+
+    $Errors = [Collections.Generic.List[string]]::new()
+    foreach ($Target in $Targets) {
+      $ParseErrors = $null
+      $Ast = [System.Management.Automation.Language.Parser]::ParseFile($Target.Path, [ref]$null, [ref]$ParseErrors)
+      @($ParseErrors) | Should -BeNullOrEmpty
+
+      # Extract static hashtable literal assigned to $Script:<MapVar>
+      $Assign = $Ast.Find({
+          param($n)
+          $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+          $n.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
+          $n.Left.VariablePath.UserPath -ceq "Script:$($Target.MapVar)"
+        }, $true)
+      $Assign | Should -Not -BeNullOrEmpty -Because "Expected `$Script:$($Target.MapVar) in $($Target.Path)"
+      $HashAst = $Assign.Right.Find({ param($n) $n -is [System.Management.Automation.Language.HashtableAst] }, $true)
+      $Map = @{}
+      foreach ($Pair in $HashAst.KeyValuePairs) {
+        $K = $Pair.Item1.SafeGetValue()
+        $V = $Pair.Item2.PipelineElements[0].Expression.SafeGetValue()
+        $Map[[string]$K] = [string]$V
+      }
+
+      # Direction 1: Every map entry must point to a real Lazy plugin exporting that command.
+      foreach ($Entry in $Map.GetEnumerator()) {
+        if (-not $LazyExportsByOwner.ContainsKey($Entry.Value)) {
+          $Errors.Add("$($Target.MapVar): '$($Entry.Key)' -> '$($Entry.Value)' is not a Lazy plugin with Exports")
+        } elseif (-not $LazyExportsByOwner[$Entry.Value].Contains($Entry.Key)) {
+          $Errors.Add("$($Target.MapVar): '$($Entry.Key)' is not exported by Lazy plugin '$($Entry.Value)'")
+        }
+      }
+
+      # Direction 2: Every literal command dispatched via GateCmds must exist in the map (unless explicitly non-Lazy).
+      $Dispatched = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+      foreach ($CmdAst in $Ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true)) {
+        $Callee = $CmdAst.GetCommandName()
+        if ($Callee -cnotin $Target.GateCmds) { continue }
+        $Elements = $CmdAst.CommandElements
+        for ($i = 1; $i -lt $Elements.Count - 1; $i++) {
+          if ($Elements[$i] -is [System.Management.Automation.Language.CommandParameterAst] -and
+            $Elements[$i].ParameterName -cin @('Name', 'CommandName')) {
+            $ValAst = $Elements[$i + 1]
+            if ($ValAst -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+              $null = $Dispatched.Add([string]$ValAst.Value)
+            }
+          }
+        }
+      }
+      foreach ($CmdName in $Dispatched) {
+        if ($CmdName -cin $Target.SkipCmds) { continue }
+        if (-not $Map.ContainsKey($CmdName)) {
+          $Errors.Add("$($Target.MapVar): dispatched command '$CmdName' is missing from owner map")
+        }
+      }
+      # Direction 3: No dead/unused entries left in the owner map.
+      foreach ($Key in $Map.Keys) {
+        if (-not $Dispatched.Contains($Key)) {
+          $Errors.Add("$($Target.MapVar): mapped command '$Key' is never dispatched in $(Split-Path -Leaf $Target.Path)")
+        }
+      }
+    }
+    $Errors | Should -BeNullOrEmpty
   }
 }

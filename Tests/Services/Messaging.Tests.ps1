@@ -3,7 +3,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 BeforeDiscovery {
-  Import-Module (Join-Path $Script:DumplingsModuleRoot 'Plugins\Network.Web\Libraries\Networking\Web.psm1') -Force
+  if (-not (Get-Module -Name Web)) {
+    Import-Module (Join-Path $Script:DumplingsModuleRoot 'Plugins\Network.Web\Libraries\Networking\Web.psm1') -Global -ErrorAction Stop
+  }
   Import-Module (Join-Path $Script:DumplingsModuleRoot 'Plugins\Content.Text\Libraries\Data\Text.psm1') -Force
   Import-Module (Join-Path $Script:DumplingsModuleRoot 'Plugins\Content.Html\Libraries\Data\HTML.psm1') -Force
   Import-Module (Join-Path $Script:DumplingsModuleRoot 'Plugins\Messaging.Core\Libraries\Messaging\Messaging.psm1') -Force
