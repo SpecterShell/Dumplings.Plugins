@@ -189,4 +189,108 @@ Describe 'Declarative Lazy plugin Exports parity and checkout Import-DumplingsPl
       $Shell2.Dispose()
     }
   }
+
+  It 'demand-loads Lazy GPL parsers in Invoke-UpdateFamilyCommand when selected and blocks them when excluded from the active preset' {
+    $RepoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..\..'))
+    if (-not (Test-Path -LiteralPath (Join-Path $RepoRoot 'Preset.yaml') -PathType Leaf) -or
+      -not (Test-Path -LiteralPath (Join-Path $RepoRoot 'Core\Libraries\PluginStore.psm1') -PathType Leaf)) {
+      Set-ItResult -Skipped -Because 'Requires superproject checkout with Preset.yaml and Core/'
+      return
+    }
+    $Pwsh = Join-Path $PSHOME ($IsWindows ? 'pwsh.exe' : 'pwsh')
+    $DummyExe = Join-Path $TestDrive 'cold-dummy.exe'
+    [IO.File]::WriteAllBytes($DummyExe, [byte[]](0x4D, 0x5A, 0x00, 0x00))
+
+    # Case 1: Full Preset.yaml (includes Presets/gpl-parsers.yaml) -> NSIS and Inno start unloaded,
+    # then Invoke-UpdateFamilyCommand (via Get-WinGetKnownInstallerManifestInfo) demand-loads them cleanly;
+    # Burn and MSIX are already available through WinGet.Update's declared dependencies.
+    $OutWithGpl = & $Pwsh -NoProfile -NonInteractive -Command {
+      param($Root, $ExePath)
+      $ErrorActionPreference = 'Stop'
+      Import-Module powershell-yaml -ErrorAction Stop
+      foreach ($Lib in 'AssemblyCache', 'Synchronization', 'Execution', 'Logging', 'Framework', 'PluginStore') {
+        Import-Module (Join-Path $Root "Core/Libraries/$Lib.psm1") -Global -ErrorAction Stop
+      }
+      $Plan = Get-DumplingsPluginLoadPlan -Path (Join-Path $Root 'Preset.yaml')
+      $Loaded = . (Join-Path $Root 'Core/Libraries/Import-DumplingsPluginLoadPlan.ps1') -Plan $Plan -ActivationFilter Worker -AllowLazy $true -PassThru
+      $Prev = Set-DumplingsActivePluginLoader -Loader $Loaded.LoadPlugin -SelectedIds $Loaded.SelectedIds
+      try {
+        $NsisBefore = $null -ne (Get-Module -Name NSIS)
+        $InnoBefore = $null -ne (Get-Module -Name Inno)
+        $BurnLoaded = $null -ne (Get-Command -Name Get-BurnInfo -CommandType Function -ErrorAction Ignore)
+        $MsixLoaded = $null -ne (Get-Command -Name Get-MSIXInfo -CommandType Function -ErrorAction Ignore)
+        $Mod = Get-Module WinGetManifestUpdate
+        $NsisErr = $null
+        try { $null = & $Mod { param($P) Get-WinGetKnownInstallerManifestInfo -Path $P -InstallerType nullsoft } $ExePath } catch { $NsisErr = $_.Exception.Message }
+        $InnoErr = $null
+        try { $null = & $Mod { param($P) Get-WinGetKnownInstallerManifestInfo -Path $P -InstallerType inno } $ExePath } catch { $InnoErr = $_.Exception.Message }
+        $NsisAfter = $null -ne (Get-Module -Name NSIS)
+        $InnoAfter = $null -ne (Get-Module -Name Inno)
+        [pscustomobject]@{
+          NsisBefore = $NsisBefore
+          InnoBefore = $InnoBefore
+          BurnLoaded = $BurnLoaded
+          MsixLoaded = $MsixLoaded
+          NsisAfter  = $NsisAfter
+          InnoAfter  = $InnoAfter
+          NsisErr    = $NsisErr
+          InnoErr    = $InnoErr
+        } | ConvertTo-Json -Compress
+      } finally {
+        $null = Set-DumplingsActivePluginLoader -Loader ($Prev ? $Prev.Loader : $null) -SelectedIds ($Prev ? $Prev.SelectedIds : $null)
+        if ($Loaded.Runtime) { $Loaded.Runtime.Dispose() }
+      }
+    } -args $RepoRoot, $DummyExe
+    $LASTEXITCODE | Should -Be 0
+    $GplRes = ($OutWithGpl | Select-Object -Last 1) | ConvertFrom-Json
+    $GplRes.NsisBefore | Should -BeFalse
+    $GplRes.InnoBefore | Should -BeFalse
+    $GplRes.BurnLoaded | Should -BeTrue
+    $GplRes.MsixLoaded | Should -BeTrue
+    $GplRes.NsisAfter | Should -BeTrue
+    $GplRes.InnoAfter | Should -BeTrue
+    $GplRes.NsisErr | Should -Not -Match 'not recognized|outside the active selection'
+    $GplRes.InnoErr | Should -Not -Match 'not recognized|outside the active selection'
+
+    # Case 2: Permissive preset WITHOUT gpl-parsers.yaml -> even if NSIS.psm1 is preloaded in the session,
+    # Invoke-UpdateFamilyCommand validates the active preset via Import-DumplingsPlugin first and rejects Installer.NSIS.
+    $NoGplPreset = Join-Path $TestDrive 'no-gpl-preset.yaml'
+    $RelStore = [IO.Path]::GetRelativePath((Split-Path -Parent $NoGplPreset), (Join-Path $RepoRoot 'Modules\Dumplings.Plugins')).Replace("'", "''")
+    Set-Content -LiteralPath $NoGplPreset -Value @(
+      '- id: store'
+      '  name: core:plugin-store'
+      '  config:'
+      "    path: '$RelStore'"
+      '- id: update'
+      '  name: WinGet.Update'
+    )
+    $OutNoGpl = & $Pwsh -NoProfile -NonInteractive -Command {
+      param($Root, $Preset, $ExePath)
+      $ErrorActionPreference = 'Stop'
+      Import-Module powershell-yaml -ErrorAction Stop
+      foreach ($Lib in 'AssemblyCache', 'Synchronization', 'Execution', 'Logging', 'Framework', 'PluginStore') {
+        Import-Module (Join-Path $Root "Core/Libraries/$Lib.psm1") -Global -ErrorAction Stop
+      }
+      $Plan = Get-DumplingsPluginLoadPlan -Path $Preset
+      $Loaded = . (Join-Path $Root 'Core/Libraries/Import-DumplingsPluginLoadPlan.ps1') -Plan $Plan -ActivationFilter Worker -AllowLazy $true -PassThru
+      $Prev = Set-DumplingsActivePluginLoader -Loader $Loaded.LoadPlugin -SelectedIds $Loaded.SelectedIds
+      try {
+        # Preload a decoy Get-NSISInfo to prove managed workers enforce active-preset selection BEFORE lookup.
+        function Global:Get-NSISInfo { 'decoy-bypass' }
+        $BlockedErr = $null
+        try {
+          $null = & (Get-Module WinGetManifestUpdate) { param($P) Get-WinGetKnownInstallerManifestInfo -Path $P -InstallerType nullsoft } $ExePath
+        } catch {
+          $BlockedErr = $_.Exception.Message
+        }
+        [pscustomobject]@{ BlockedErr = $BlockedErr } | ConvertTo-Json -Compress
+      } finally {
+        $null = Set-DumplingsActivePluginLoader -Loader ($Prev ? $Prev.Loader : $null) -SelectedIds ($Prev ? $Prev.SelectedIds : $null)
+        if ($Loaded.Runtime) { $Loaded.Runtime.Dispose() }
+      }
+    } -args $RepoRoot, $NoGplPreset, $DummyExe
+    $LASTEXITCODE | Should -Be 0
+    $NoGplRes = ($OutNoGpl | Select-Object -Last 1) | ConvertFrom-Json
+    $NoGplRes.BlockedErr | Should -Match 'outside the active selection'
+  }
 }

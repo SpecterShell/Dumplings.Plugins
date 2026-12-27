@@ -1240,25 +1240,14 @@ Describe 'Batch 2 analyzer lazy-loading gates, lightweight switches, and heurist
       }
       $Plan = Get-DumplingsPluginLoadPlan -Path (Join-Path $Root 'Preset.yaml')
       $Loaded = . (Join-Path $Root 'Core/Libraries/Import-DumplingsPluginLoadPlan.ps1') -Plan $Plan -ActivationFilter Worker -AllowLazy $true -PassThru
-      $LazyMap = $Loaded.LazyCommands
-      $Loader = $Loaded.LoadPlugin
-      $Resolving = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-      $ExecutionContext.InvokeCommand.CommandNotFoundAction = {
-        param($CmdName, $EventArgs)
-        $Target = $null
-        if ($LazyMap.TryGetValue($CmdName, [ref]$Target) -and $Resolving.Add($CmdName)) {
-          try {
-            & $Loader $Target
-            $EventArgs.Command = Get-Command -Name $CmdName -CommandType Function, Alias -ErrorAction Ignore | Select-Object -First 1
-          } finally { $null = $Resolving.Remove($CmdName) }
-        }
-      }.GetNewClosure()
+      $PrevLoader = Set-DumplingsActivePluginLoader -Loader $Loaded.LoadPlugin -SelectedIds $Loaded.SelectedIds
       try {
         $null = Get-InstallerAnalysis -Path $PePath -SkipHash -SkipAuthenticode -SkipPortableEvidence -SkipHeuristicOnConfirmedContainer
         $MustStayUnloaded = @('Kachina', 'AdvancedInstaller', 'CreateInstall', 'DellUpdatePackage', 'AstrumInstallWizard', 'TigerSetup', 'MicaSetup', 'ZeroInstall', 'Inno', 'NSIS', 'InstallBuilder')
         $Leaked = @($MustStayUnloaded | Where-Object { $null -ne (Get-Module -Name $_) })
         [pscustomobject]@{ Leaked = ($Leaked -join ',') } | ConvertTo-Json -Compress
       } finally {
+        $null = Set-DumplingsActivePluginLoader -Loader ($PrevLoader ? $PrevLoader.Loader : $null) -SelectedIds ($PrevLoader ? $PrevLoader.SelectedIds : $null)
         if ($Loaded.Runtime) { $Loaded.Runtime.Dispose() }
       }
     } -args $RepoRoot, $PlainPe

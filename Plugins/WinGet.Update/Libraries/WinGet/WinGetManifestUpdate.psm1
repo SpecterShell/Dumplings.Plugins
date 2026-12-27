@@ -1614,8 +1614,20 @@ function Get-WinGetInstallerReleaseDate {
   return $Parsed.ToUniversalTime().ToString('yyyy-MM-dd')
 }
 
+$Script:WinGetUpdateLazyFamilyOwners = @{
+  'Get-NSISInfo'                 = 'Installer.NSIS'
+  'Get-InnoInfo'                 = 'Installer.Inno'
+  'Get-AdvancedInstallerMsiInfo' = 'Installer.AdvancedInstaller'
+}
+
 function Invoke-UpdateFamilyCommand {
   param ([Parameter(Mandatory)][string]$Name, [Collections.IDictionary]$Arguments = @{} )
+  $OwnerPluginId = $Script:WinGetUpdateLazyFamilyOwners[$Name]
+  if ($OwnerPluginId -and
+    (Get-Command -Name 'Test-DumplingsPluginLoaderActive' -CommandType Function, Alias -ErrorAction Ignore) -and
+    (Test-DumplingsPluginLoaderActive)) {
+    Import-DumplingsPlugin -Id $OwnerPluginId
+  }
   $Cmd = Get-Command -Name $Name -CommandType Alias, Function -ErrorAction Stop | Select-Object -First 1
   & $Cmd @Arguments
 }
