@@ -611,10 +611,13 @@ function Invoke-NSISUserInfoPluginCall {
   .DESCRIPTION
     UserInfo reads the process token and pushes its result onto the NSIS stack.
     A requireAdministrator PE necessarily runs with an administrator token once
-    its code starts, so GetAccountType deterministically returns Admin. Account
-    membership under asInvoker or highestAvailable remains runtime-dependent;
-    those calls retain the simulator's previous no-op behavior rather than
-    being derived from the parser host or a requested manifest scope.
+    its code starts, so GetAccountType deterministically returns Admin for every
+    target scope. On an explicit machine-scope installation route (TargetScope
+    = 'machine'), static analysis models an elevated launch token (aligned with
+    UAC.dll on the machine route) without consulting the parser host or implying
+    that an asInvoker installer can self-elevate. Account membership on user or
+    untargeted routes under asInvoker or highestAvailable remains
+    runtime-dependent and retains the simulator's no-op behavior.
   .PARAMETER State
     The mutable NSIS execution state whose stack receives the plug-in result
   .PARAMETER FunctionName
@@ -629,7 +632,11 @@ function Invoke-NSISUserInfoPluginCall {
     [string]$FunctionName
   )
 
-  if ($FunctionName -ieq 'GetName' -and $State.Metadata.RequestedExecutionLevel -eq 'requireAdministrator') {
+  $IsElevated = ($State.Metadata.RequestedExecutionLevel -ieq 'requireAdministrator') -or
+    ($State.TargetScope -ieq 'machine')
+  if (-not $IsElevated) { return $false }
+
+  if ($FunctionName -ieq 'GetName') {
     # The caller normally uses GetName only to establish that UserInfo can read
     # the token. Return a stable, nonempty symbolic value so scripts that test
     # the result follow the supported Windows path without leaking the parser
@@ -639,10 +646,9 @@ function Invoke-NSISUserInfoPluginCall {
   }
 
   if ($FunctionName -notin @('GetAccountType', 'GetOriginalAccountType')) { return $false }
-  if ($State.Metadata.RequestedExecutionLevel -ne 'requireAdministrator') { return $false }
 
-  # NSIS calls the plug-in only after Windows has granted the requested
-  # elevated token. Rejecting UAC means installer code never executes.
+  # Static metadata analysis models an elevated Administrator token for
+  # requireAdministrator PEs and explicit machine-scope installation routes.
   $State.Stack.Add('Admin')
   return $true
 }

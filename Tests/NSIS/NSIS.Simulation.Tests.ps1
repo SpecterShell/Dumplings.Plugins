@@ -1924,4 +1924,258 @@ Describe 'NSIS command simulation' -Tag Unit {
     $Result.MbOver.Value[65535] | Should -Be ([char]0x3042)
     @($Result.MbOver.Diagnostics | Where-Object { $_ -like '*expansion budget*' }).Count | Should -Be 1
   }
+
+  It 'Should maintain PowerShell and C# VM stack parity for UserInfo.dll on elevated and machine-scope routes' {
+    $Module = Get-DumplingsInProcessTestModule NSIS
+    $Matrix = & $Module {
+      Import-NSISManagedEngine
+      $StringBytes = [Collections.Generic.List[byte]]::new()
+      $StringBytes.AddRange([byte[]](0, 0))
+      function Add-Str([string]$Text) {
+        $Offset = [int]($StringBytes.Count / 2)
+        $StringBytes.AddRange([Text.Encoding]::Unicode.GetBytes($Text + [char]0))
+        return $Offset
+      }
+      function New-Op([int]$Opcode, [int[]]$Operands = @()) {
+        $Full = [int[]]@($Opcode) + $Operands
+        while ($Full.Count -lt 7) { $Full += 0 }
+        $Raw = [uint32[]]::new(7)
+        for ($k = 0; $k -lt 7; $k++) { $Raw[$k] = [BitConverter]::ToUInt32([BitConverter]::GetBytes($Full[$k]), 0) }
+        [pscustomobject]@{ Opcode = $Opcode; RawOpcode = $Opcode; LayoutOpcode = $Opcode; Raw = $Raw; Values = $Full }
+      }
+
+      $SLib = Add-Str '$PLUGINSDIR\UserInfo.dll'
+      $FnOffsets = @{
+        GetAccountType         = Add-Str 'GetAccountType'
+        GetOriginalAccountType = Add-Str 'GetOriginalAccountType'
+        GetName                = Add-Str 'GetName'
+      }
+      $StrBytesArr = $StringBytes.ToArray()
+      $Out = [Collections.Generic.List[object]]::new()
+
+      foreach ($Level in @('requireAdministrator', 'highestAvailable', 'asInvoker')) {
+        foreach ($Scope in @('machine', 'user', '')) {
+          foreach ($Fn in @('GetAccountType', 'GetOriginalAccountType', 'GetName')) {
+            # PowerShell handler parity check with sentinel
+            $PsStack = [Collections.Generic.List[string]]::new()
+            $PsStack.Add('__sentinel__')
+            $PsState = [pscustomobject]@{
+              TargetScope = $Scope
+              Stack       = $PsStack
+              Metadata    = [ordered]@{ RequestedExecutionLevel = $Level }
+            }
+            $PsHandled = Invoke-NSISUserInfoPluginCall -State $PsState -FunctionName $Fn
+
+            # C# VM parity check with sentinel
+            $VmEntries = @(
+              (New-Op $Script:NSIS_OPCODE_REGISTER_DLL @($SLib, $FnOffsets[$Fn], 0, 0, 1, 0))
+              (New-Op $Script:NSIS_OPCODE_RETURN @())
+            )
+            $Table = [Dumplings.InstallerParsers.NSIS.NsisCommandTable]::FromEntries([object[]]$VmEntries, $false)
+            $VmStack = [Collections.Generic.List[string]]::new()
+            $VmStack.Add('__sentinel__')
+            $VmState = [pscustomobject]@{
+              Path                       = 'synth-userinfo.exe'
+              StringsBlock               = $StrBytesArr
+              AnsiEncoding               = [Text.Encoding]::ASCII
+              LanguageTable              = $null
+              VersionInfo                = [pscustomobject]@{
+                Unicode = $true; IsV3 = $true; IsNsisBi = $false; Type = 'NSIS3'
+                StringRoute = 'nsis3-unicode'; VariableRoute = 'current'; CatalogProfileId = 'nsis3-standard'
+              }
+              CommandTable               = $Table
+              Variables                  = @{}
+              UnknownVariables           = [Collections.Generic.HashSet[int]]::new()
+              ExecFlags                  = @{}
+              Stack                      = $VmStack
+              Metadata                   = [ordered]@{ RequestedExecutionLevel = $Level; DefaultInstallLocation = $null; UnresolvedFields = @() }
+              TargetScope                = $Scope
+              TargetArchitecture         = ''
+              RegistryWrites             = [Collections.Generic.List[object]]::new()
+              IniFiles                   = @{}
+              IniWrites                  = [Collections.Generic.List[object]]::new()
+              CreatedShortcuts           = [Collections.Generic.List[object]]::new()
+              Files                      = [Collections.Generic.List[string]]::new()
+              ExecutedPayloads           = [Collections.Generic.List[object]]::new()
+              Diagnostics                = [Collections.Generic.List[string]]::new()
+              ConditionalReasons         = [Collections.Generic.HashSet[string]]::new()
+              FileSystem                 = @{}
+              Environment                = @{}
+              Registry                   = @{}
+              FileSystemComplete         = $true
+              ShellVarContext            = 'HKCU'
+              CommandLine                = ''
+              HasUnknownControlFlow      = $false
+            }
+            $null = [Dumplings.InstallerParsers.NSIS.NsisVm]::ExecuteCodeSegment($VmState, $Table, 0, 100, 1000, $false, $false)
+
+            $Out.Add([pscustomobject]@{
+                Level     = $Level
+                Scope     = $Scope
+                Fn        = $Fn
+                PsHandled = $PsHandled
+                PsStack   = @($PsState.Stack)
+                VmStack   = @($VmState.Stack)
+              })
+          }
+        }
+      }
+      $Out.ToArray()
+    }
+
+    foreach ($Row in $Matrix) {
+      $ExpectElevated = ($Row.Level -ceq 'requireAdministrator') -or ($Row.Scope -ceq 'machine')
+      $ExpectedValue = if ($Row.Fn -ceq 'GetName') { '<current-user>' } else { 'Admin' }
+      $ExpectedStack = if ($ExpectElevated) { @('__sentinel__', $ExpectedValue) } else { @('__sentinel__') }
+      $Row.PsHandled | Should -Be $ExpectElevated -Because "$($Row.Level)/$($Row.Scope)/$($Row.Fn)"
+      $Row.PsStack | Should -Be $ExpectedStack -Because "PS stack for $($Row.Level)/$($Row.Scope)/$($Row.Fn)"
+      $Row.VmStack | Should -Be $ExpectedStack -Because "C# VM stack for $($Row.Level)/$($Row.Scope)/$($Row.Fn)"
+    }
+  }
+
+  It 'Should resolve MultiUser.nsh highestAvailable installers using UserInfo::GetAccountType for both user and machine scopes without false InitOverrideProbe warnings' {
+    $Module = Get-DumplingsInProcessTestModule NSIS
+    $SyntheticPath = Join-Path $TestDrive 'synth-kde-multiuser.exe'
+    [IO.File]::WriteAllBytes($SyntheticPath, [byte[]](0x4D, 0x5A))
+    Mock Get-PERequestedExecutionLevel -ModuleName NSISSimulation { 'highestAvailable' }
+
+    $Result = & $Module {
+      param([string]$SyntheticPath)
+      Import-NSISManagedEngine
+      $StringBytes = [Collections.Generic.List[byte]]::new()
+      $StringBytes.AddRange([byte[]](0, 0))
+      function Add-Str([string]$Text) {
+        $Offset = [int]($StringBytes.Count / 2)
+        $StringBytes.AddRange([Text.Encoding]::Unicode.GetBytes($Text + [char]0))
+        return $Offset
+      }
+      function Add-VarRef([int]$VarIdx) {
+        $Offset = [int]($StringBytes.Count / 2)
+        $StringBytes.AddRange([byte[]](3, 0, (0x80 -bor $VarIdx), 0x80, 0, 0))
+        return $Offset
+      }
+      function New-Op([int]$Opcode, [int[]]$Operands = @()) {
+        $Full = [int[]]@($Opcode) + $Operands
+        while ($Full.Count -lt 7) { $Full += 0 }
+        $Raw = [uint32[]]::new(7)
+        for ($k = 0; $k -lt 7; $k++) { $Raw[$k] = [BitConverter]::ToUInt32([BitConverter]::GetBytes($Full[$k]), 0) }
+        [pscustomobject]@{ Opcode = $Opcode; RawOpcode = $Opcode; LayoutOpcode = $Opcode; Raw = $Raw; Values = $Full }
+      }
+
+      $SLibUserInfo = Add-Str '$PLUGINSDIR\UserInfo.dll'
+      $SGetAcct = Add-Str 'GetAccountType'
+      $SAdmin = Add-Str 'Admin'
+      $SPower = Add-Str 'Power'
+      $SAllUsers = Add-Str 'AllUsers'
+      $SCurrentUser = Add-Str 'CurrentUser'
+      $SCmdAll = Add-Str "`"$SyntheticPath`" /S /AllUsers"
+      $SCmdUser = Add-Str "`"$SyntheticPath`" /S /CurrentUser"
+      $SZero = Add-Str '0'
+      $SOne = Add-Str '1'
+      $SMachineDir = Add-Str '%ProgramFiles%\CraftApp'
+      $SUserDir = Add-Str '%LocalAppData%\Programs\CraftApp'
+      $SUninstKey = Add-Str 'Software\Microsoft\Windows\CurrentVersion\Uninstall\CraftApp'
+      $SDisplayNameKey = Add-Str 'DisplayName'
+      $SDisplayNameVal = Add-Str 'CraftApp'
+      $SDisplayVerKey = Add-Str 'DisplayVersion'
+      $SDisplayVerVal = Add-Str '27.03.70'
+      $SUninstStrKey = Add-Str 'UninstallString'
+      $SUninstStrVal = Add-Str '"$INSTDIR\uninstall.exe"'
+
+      # Var 45 = $MultiUser.Privileges, Var 46 = $MultiUser.InstallMode
+      $VarPrivRef = Add-VarRef 45
+      $VarCmdLineRef = Add-VarRef $Script:NSIS_PREDEFINED_VAR_CMDLINE
+
+      $Entries = [Collections.Generic.List[object]]::new()
+      # 0..3: AllUsers setter (AssignVar 46='AllUsers', SetShellVarContext all, INSTDIR=%ProgramFiles%\CraftApp, Return)
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(46, $SAllUsers)))
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SOne)))
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @($Script:NSIS_PREDEFINED_VAR_INSTDIR, $SMachineDir)))
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_RETURN @()))
+      # 4..7: CurrentUser setter (AssignVar 46='CurrentUser', SetShellVarContext current, INSTDIR=%LocalAppData%\Programs\CraftApp, Return)
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(46, $SCurrentUser)))
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SZero)))
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @($Script:NSIS_PREDEFINED_VAR_INSTDIR, $SUserDir)))
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_RETURN @()))
+      # 8..18: .onInit (MultiUser.nsh pattern: UserInfo::GetAccountType -> pop var 45; check /CurrentUser or /AllUsers -> gate /AllUsers on Admin/Power else Quit)
+      $OnInitStart = $Entries.Count # 8
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_REGISTER_DLL @($SLibUserInfo, $SGetAcct, 0, 0, 1, 0))) # 8
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_PUSH_POP @(45, 1, 0)))                                 # 9: Pop $MultiUser.Privileges
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_STR_CMP @($VarCmdLineRef, $SCmdUser, 0, 13)))          # 10: if != /CurrentUser jump to 12 (1-based 13)
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_CALL @(5)))                                            # 11: Call CurrentUser setter (index 4, 1-based 5)
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_STR_CMP @($VarCmdLineRef, $SCmdAll, 0, 19)))           # 12: if != /AllUsers jump to 18 (1-based 19)
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_STR_CMP @($VarPrivRef, $SAdmin, 16, 0)))               # 13: if == Admin jump to 15 (1-based 16)
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_STR_CMP @($VarPrivRef, $SPower, 16, 18)))              # 14: if == Power jump to 15 else Quit at 17 (1-based 18)
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_CALL @(1)))                                            # 15: Call AllUsers setter (index 0, 1-based 1)
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_RETURN @()))                                           # 16
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_QUIT @()))                                             # 17: Quit on insufficient privileges
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_CALL @(5)))                                            # 18: Default CurrentUser
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_RETURN @()))                                           # 19
+      # 20..23: Section 0 uninstall writes under SHCTX
+      $SecStart = $Entries.Count # 20
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_WRITE_REG @($Script:NSIS_HKEY_SHELL_CONTEXT, $SUninstKey, $SDisplayNameKey, $SDisplayNameVal, 1, 1)))
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_WRITE_REG @($Script:NSIS_HKEY_SHELL_CONTEXT, $SUninstKey, $SDisplayVerKey, $SDisplayVerVal, 1, 1)))
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_WRITE_REG @($Script:NSIS_HKEY_SHELL_CONTEXT, $SUninstKey, $SUninstStrKey, $SUninstStrVal, 1, 1)))
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_RETURN @()))
+
+      $StrBytesArr = $StringBytes.ToArray()
+      $BlockHeaders = @(
+        [pscustomobject]@{ Offset = 0; Count = 0 }
+        [pscustomobject]@{ Offset = 0; Count = 0 }
+        [pscustomobject]@{ Offset = 0; Count = 0 }
+        [pscustomobject]@{ Offset = 0; Count = $StrBytesArr.Length }
+      )
+      $Table = [Dumplings.InstallerParsers.NSIS.NsisCommandTable]::FromEntries([object[]]$Entries.ToArray(), $false)
+      $LayoutObj = [pscustomobject]@{ CodeOnInit = $OnInitStart; CodeOnInstSuccess = -1; HeaderOffset = 0; InstallDirectoryAutoAppend = $false; InstallDirectoryPointer = 0; LanguageTableSize = 0 }
+      $FormatContext = [pscustomobject]@{
+        HeaderData     = [pscustomobject]@{
+          Path                    = $SyntheticPath
+          HeaderBytes             = $StrBytesArr
+          BlockHeaders            = $BlockHeaders
+          RequestedExecutionLevel = 'highestAvailable'
+        }
+        HeaderBytes    = $StrBytesArr
+        BlockHeaders   = $BlockHeaders
+        HeaderLayout   = $LayoutObj
+        Layout         = $LayoutObj
+        VersionInfo    = [pscustomobject]@{
+          Unicode = $true; IsV3 = $true; IsNsisBi = $false; Type = 'NSIS3'
+          StringRoute = 'nsis3-unicode'; VariableRoute = 'current'; CatalogProfileId = 'nsis3-standard'
+          Profile = [pscustomobject]@{ Supported = $true }; BadCommandCount = 0; HasSemanticAmbiguity = $false
+        }
+        CommandTable   = $Table
+        StringsBlock   = $StrBytesArr
+        LanguageTable  = $null
+        LanguageTables = @()
+        Sections       = @([pscustomobject]@{ Index = 0; NameOffset = 0; InstallTypes = 0; Flags = 1; CodeOffset = $SecStart; CodeSize = 4; SizeKb = 0 })
+      }
+
+      [pscustomobject]@{
+        Untargeted = (Invoke-NSISStaticSimulation -FormatContext $FormatContext -FileSystemComplete).Metadata
+        User       = (Invoke-NSISStaticSimulation -FormatContext $FormatContext -Scope user -FileSystemComplete).Metadata
+        Machine    = (Invoke-NSISStaticSimulation -FormatContext $FormatContext -Scope machine -FileSystemComplete).Metadata
+      }
+    } $SyntheticPath
+
+    $Result.Untargeted.RequestedExecutionLevel | Should -BeExactly 'highestAvailable'
+    $Result.Untargeted.SupportedScopes | Should -Be @('user', 'machine')
+    $Result.Untargeted.UserScopeSwitch | Should -BeExactly '/CurrentUser'
+    $Result.Untargeted.MachineScopeSwitch | Should -BeExactly '/AllUsers'
+    @($Result.Untargeted.Diagnostics | Where-Object { $_.Id -like 'NSIS.Scope.InitOverrideProbe*' }) | Should -BeNullOrEmpty
+
+    $Result.User.RequestedExecutionLevel | Should -BeExactly 'highestAvailable'
+    $Result.User.Scope | Should -BeExactly 'user'
+    $Result.User.SupportedScopes | Should -Be @('user', 'machine')
+    $Result.User.DefaultInstallLocation | Should -BeExactly '%LocalAppData%\Programs\CraftApp'
+    @($Result.User.RegistryWrites | Where-Object IsUninstallKey).Root | Select-Object -Unique | Should -Be @('HKCU')
+    @($Result.User.Diagnostics | Where-Object { $_.Id -like 'NSIS.Scope.InitOverrideProbe*' }) | Should -BeNullOrEmpty
+
+    $Result.Machine.RequestedExecutionLevel | Should -BeExactly 'highestAvailable'
+    $Result.Machine.Scope | Should -BeExactly 'machine'
+    $Result.Machine.SupportedScopes | Should -Be @('user', 'machine')
+    $Result.Machine.DefaultInstallLocation | Should -BeExactly '%ProgramFiles%\CraftApp'
+    @($Result.Machine.RegistryWrites | Where-Object IsUninstallKey).Root | Select-Object -Unique | Should -Be @('HKLM')
+    @($Result.Machine.Diagnostics | Where-Object { $_.Id -like 'NSIS.Scope.InitOverrideProbe*' }) | Should -BeNullOrEmpty
+    @($Result.Machine.Diagnostics | Where-Object { $_.Message -like '*did not resolve to matching uninstall registry evidence*' }) | Should -BeNullOrEmpty
+  }
 }

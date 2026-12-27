@@ -887,8 +887,14 @@ function Complete-NSISMetadata {
   } elseif (-not $SkipLocalizedAppsAndFeaturesEntries -and
     $State.PSObject.Properties['ScopeOverrideTruncatedReason'] -and
     -not [string]::IsNullOrWhiteSpace([string]$State.ScopeOverrideTruncatedReason)) {
-    $State.Diagnostics.Add((New-InstallerDiagnostic -Id 'NSIS.Scope.InitOverrideProbeTruncated' -Source 'NSIS' -Message "Dual-scope template markers were detected, but scope reachability could not be proved because control-flow simulation was truncated ($($State.ScopeOverrideTruncatedReason))." -Kind Incomplete -Areas Metadata, Installability -AffectedFields Scope -Evidence ([ordered]@{
+    $State.Diagnostics.Add((New-InstallerDiagnostic -Id 'NSIS.Scope.InitOverrideProbeTruncated' -Source 'NSIS' -Message "Dual-scope template markers were detected, but scope reachability could not be proved because control-flow simulation could not complete ($($State.ScopeOverrideTruncatedReason))." -Kind Incomplete -Areas Metadata, Installability -AffectedFields Scope -Evidence ([ordered]@{
             Reason = [string]$State.ScopeOverrideTruncatedReason
+          })))
+  } elseif (-not $SkipLocalizedAppsAndFeaturesEntries -and
+    $State.PSObject.Properties['ScopeOverrideExitedEarlyReason'] -and
+    -not [string]::IsNullOrWhiteSpace([string]$State.ScopeOverrideExitedEarlyReason)) {
+    $State.Diagnostics.Add((New-InstallerDiagnostic -Id 'NSIS.Scope.InitOverrideProbeExitedEarly' -Source 'NSIS' -Message "Dual-scope template markers were detected, but scope reachability could not be proved because the .onInit probe exited early without truncation ($($State.ScopeOverrideExitedEarlyReason))." -Kind Incomplete -Areas Metadata, Installability -AffectedFields Scope -Evidence ([ordered]@{
+            Reason = [string]$State.ScopeOverrideExitedEarlyReason
           })))
   }
   if (-not $SkipLocalizedAppsAndFeaturesEntries -and
@@ -1030,15 +1036,23 @@ function Test-NSISInitScopeOverride {
 
   $MachineProbe = & $NewProbeState 'machine' '/S /AllUsers' $true
   $MachineRun = & $RunOnInit $MachineProbe
-  if (-not $MachineRun.Completed -or $MachineRun.Outcome -cne 'Return' -or (& $TestProbeUncertain $MachineProbe)) {
+  if (-not $MachineRun.Completed -or (& $TestProbeUncertain $MachineProbe)) {
     & $SetProbeReport 'Truncated' "machine .onInit probe incomplete (Completed=$($MachineRun.Completed), Outcome=$($MachineRun.Outcome), Truncated=$($MachineProbe.TruncatedBranchCount), UnknownFlow=$($MachineProbe.HasUnknownControlFlow))"
+    return $null
+  }
+  if ($MachineRun.Outcome -cne 'Return') {
+    & $SetProbeReport 'ExitedEarly' "machine .onInit probe exited early (Outcome=$($MachineRun.Outcome))"
     return $null
   }
 
   $UserProbe = & $NewProbeState 'user' '/S /CurrentUser' $true
   $UserRun = & $RunOnInit $UserProbe
-  if (-not $UserRun.Completed -or $UserRun.Outcome -cne 'Return' -or (& $TestProbeUncertain $UserProbe)) {
+  if (-not $UserRun.Completed -or (& $TestProbeUncertain $UserProbe)) {
     & $SetProbeReport 'Truncated' "user .onInit probe incomplete (Completed=$($UserRun.Completed), Outcome=$($UserRun.Outcome), Truncated=$($UserProbe.TruncatedBranchCount), UnknownFlow=$($UserProbe.HasUnknownControlFlow))"
+    return $null
+  }
+  if ($UserRun.Outcome -cne 'Return') {
+    & $SetProbeReport 'ExitedEarly' "user .onInit probe exited early (Outcome=$($UserRun.Outcome))"
     return $null
   }
 
@@ -1072,8 +1086,12 @@ function Test-NSISInitScopeOverride {
   # interactive paths and check every compiled setter for the overridden scope.
   $InteractiveProbe = & $NewProbeState $OverriddenScope '' $false
   $InteractiveRun = & $RunOnInit $InteractiveProbe
-  if (-not $InteractiveRun.Completed -or $InteractiveRun.Outcome -cne 'Return' -or (& $TestProbeUncertain $InteractiveProbe)) {
+  if (-not $InteractiveRun.Completed -or (& $TestProbeUncertain $InteractiveProbe)) {
     & $SetProbeReport 'Truncated' "interactive .onInit probe incomplete (Completed=$($InteractiveRun.Completed), Outcome=$($InteractiveRun.Outcome), Truncated=$($InteractiveProbe.TruncatedBranchCount), UnknownFlow=$($InteractiveProbe.HasUnknownControlFlow))"
+    return $null
+  }
+  if ($InteractiveRun.Outcome -cne 'Return') {
+    & $SetProbeReport 'ExitedEarly' "interactive .onInit probe exited early (Outcome=$($InteractiveRun.Outcome))"
     return $null
   }
   if ($InteractiveProbe.ShellVarContext -cne $ExpectedEffectiveCtx -or
@@ -1423,10 +1441,19 @@ function Invoke-NSISStaticSimulation {
       $State.Metadata.SupportedScopes = [string[]]@($ScopeOverrideInfo.EffectiveScope)
       $State.Metadata.HasScopeRuntimeCheck = $false
     } elseif ($ScopeOverrideReport['Status'] -ceq 'Truncated') {
-      # Truncation removed decisive control flow while checking dual-scope reachability;
+      # Truncation or incomplete flow removed decisive control flow while checking dual-scope reachability;
       # preserve uncertainty instead of publishing actionable dual-scope or switch claims
       # and prevent -Scope from force-entering an unproven setter.
       $State | Add-Member -NotePropertyName ScopeOverrideTruncatedReason -NotePropertyValue ([string]$ScopeOverrideReport['Reason']) -Force
+      $State.Metadata.UnresolvedFields = [string[]]@($State.Metadata.UnresolvedFields + 'Scope' | Select-Object -Unique)
+      $ScopeSelectionStarts['user'] = -1
+      $ScopeSelectionStarts['machine'] = -1
+      $State.Metadata.SupportedScopes = [string[]]@()
+      $State.Metadata.HasScopeRuntimeCheck = $true
+    } elseif ($ScopeOverrideReport['Status'] -ceq 'ExitedEarly') {
+      # A clean non-truncated Quit/Abort in .onInit prevented proving dual-scope reachability;
+      # withhold actionable scope/switch claims conservatively without mislabeling it as truncation.
+      $State | Add-Member -NotePropertyName ScopeOverrideExitedEarlyReason -NotePropertyValue ([string]$ScopeOverrideReport['Reason']) -Force
       $State.Metadata.UnresolvedFields = [string[]]@($State.Metadata.UnresolvedFields + 'Scope' | Select-Object -Unique)
       $ScopeSelectionStarts['user'] = -1
       $ScopeSelectionStarts['machine'] = -1

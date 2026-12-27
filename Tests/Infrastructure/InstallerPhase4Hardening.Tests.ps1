@@ -41,7 +41,7 @@ BeforeAll {
 }
 
 Describe 'Phase 4A NSIS truncation and execution-path uncertainty' -Tag Unit {
-  It 'preserves Scope uncertainty and suppresses dual-scope/switch claims when init scope-override probe truncates' {
+  It 'preserves Scope uncertainty and suppresses dual-scope/switch claims when init scope-override probe exits early' {
     $SyntheticPath = Join-Path $TestDrive 'synth-truncated-override.exe'
     [IO.File]::WriteAllBytes($SyntheticPath, (New-SyntheticPeBytes))
 
@@ -82,16 +82,16 @@ Describe 'Phase 4A NSIS truncation and execution-path uncertainty' -Tag Unit {
       # Entry 2..4: compiled user scope setter (AssignVar 'CurrentUser' + SetShellVarContext current)
       $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(0, $SCurrentUser)))
       $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SZero)))
-      $Entries.Add((New-Op $Script:NSIS_OPCODE_RET @()))
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_RETURN @()))
       # Entry 5..7: compiled machine scope setter (AssignVar 'AllUsers' + SetShellVarContext all)
       $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(0, $SAllUsers)))
       $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SOne)))
-      $Entries.Add((New-Op $Script:NSIS_OPCODE_RET @()))
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_RETURN @()))
       # Entry 8..11: section writing SHCTX uninstall metadata + app-64.7z
       $Entries.Add((New-Op $Script:NSIS_OPCODE_EXTRACT_FILE @(0, $SAppPkg, 0, 0, 0, 0)))
       $Entries.Add((New-Op $Script:NSIS_OPCODE_WRITE_REG @($Script:NSIS_HKEY_SHELL_CONTEXT, $SUninstKey, $SDisplayNameKey, $SDisplayNameVal, 1, 1)))
       $Entries.Add((New-Op $Script:NSIS_OPCODE_WRITE_REG @($Script:NSIS_HKEY_SHELL_CONTEXT, $SUninstKey, $SDisplayVerKey, $SDisplayVerVal, 1, 1)))
-      $Entries.Add((New-Op $Script:NSIS_OPCODE_RET @()))
+      $Entries.Add((New-Op $Script:NSIS_OPCODE_RETURN @()))
 
       $StrBytesArr = $StringBytes.ToArray()
       $HeaderBytes = $StrBytesArr
@@ -149,10 +149,12 @@ Describe 'Phase 4A NSIS truncation and execution-path uncertainty' -Tag Unit {
     $Result.Full.SupportedScopes | Should -BeNullOrEmpty
     $Result.Full.UserScopeSwitch | Should -BeNullOrEmpty
     $Result.Full.MachineScopeSwitch | Should -BeNullOrEmpty
-    $Result.Full.Diagnostics.Id | Should -Contain 'NSIS.Scope.InitOverrideProbeTruncated'
+    $Result.Full.Diagnostics.Id | Should -Contain 'NSIS.Scope.InitOverrideProbeExitedEarly'
+    $Result.Full.Diagnostics.Id | Should -Not -Contain 'NSIS.Scope.InitOverrideProbeTruncated'
 
     $Result.Fast.UnresolvedFields | Should -Contain 'Scope'
-    $Result.Fast.Diagnostics.Id | Should -Contain 'NSIS.Scope.InitOverrideProbeTruncated'
+    $Result.Fast.Diagnostics.Id | Should -Contain 'NSIS.Scope.InitOverrideProbeExitedEarly'
+    $Result.Fast.Diagnostics.Id | Should -Not -Contain 'NSIS.Scope.InitOverrideProbeTruncated'
 
     $Result.Eb.UnresolvedFields | Should -Contain 'Scope'
     $Result.Eb.SupportsDualScope | Should -BeFalse
@@ -161,6 +163,107 @@ Describe 'Phase 4A NSIS truncation and execution-path uncertainty' -Tag Unit {
     $Result.Eb.SupportedScopes -is [string[]] | Should -BeTrue
     $Result.Eb.SupportedScopes.Count | Should -Be 0
     $Result.Eb.Evidence.HasDualScopeUi | Should -BeTrue
+  }
+
+  It 'emits NSIS.Scope.InitOverrideProbeTruncated with positive truncation count when .onInit exhausts simulation bounds' {
+    $SyntheticPath = Join-Path $TestDrive 'synth-trunc-bound.exe'
+    [IO.File]::WriteAllBytes($SyntheticPath, (New-SyntheticPeBytes))
+
+    $Result = InModuleScope NSISSimulation -Parameters @{ SyntheticPath = $SyntheticPath } {
+      Import-NSISManagedEngine
+      $SavedMaxPaths = $Script:NSIS_MAX_BRANCH_PATHS
+      $Script:NSIS_MAX_BRANCH_PATHS = 1
+      try {
+        $StringBytes = [Collections.Generic.List[byte]]::new()
+        $StringBytes.AddRange([byte[]](0, 0))
+        function Add-Str([string]$Text) {
+          $Offset = [int]($StringBytes.Count / 2)
+          $StringBytes.AddRange([Text.Encoding]::Unicode.GetBytes($Text + [char]0))
+          return $Offset
+        }
+        function New-Op([int]$Opcode, [int[]]$Operands = @()) {
+          $Full = [int[]]@($Opcode) + $Operands
+          while ($Full.Count -lt 7) { $Full += 0 }
+          $Raw = [uint32[]]::new(7)
+          for ($k = 0; $k -lt 7; $k++) { $Raw[$k] = [BitConverter]::ToUInt32([BitConverter]::GetBytes($Full[$k]), 0) }
+          [pscustomobject]@{ Opcode = $Opcode; RawOpcode = $Opcode; LayoutOpcode = $Opcode; Raw = $Raw; Values = $Full }
+        }
+
+        $SAllUsers = Add-Str 'AllUsers'
+        $SCurrentUser = Add-Str 'CurrentUser'
+        $SZero = Add-Str '0'
+        $SOne = Add-Str '1'
+        $SUninstKey = Add-Str 'Software\Microsoft\Windows\CurrentVersion\Uninstall\BoundApp'
+        $SDisplayNameKey = Add-Str 'DisplayName'
+        $SDisplayNameVal = Add-Str 'BoundApp'
+        $SDisplayVerKey = Add-Str 'DisplayVersion'
+        $SDisplayVerVal = Add-Str '1.0.0'
+        $SProbeFile = Add-Str 'C:\probe-unknown.txt'
+
+        $Entries = [Collections.Generic.List[object]]::new()
+        # Entries 0..2: IfFileExists on an unlisted path forks (Present vs Absent),
+        # exceeding NSIS_MAX_BRANCH_PATHS=1 so TruncatedBranchCount > 0!
+        $Entries.Add((New-Op $Script:NSIS_OPCODE_IF_FILE_EXISTS @($SProbeFile, 3, 0))) # 1-based target 3 -> index 2, fallthrough -> index 1
+        $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(1, $SZero)))
+        $Entries.Add((New-Op $Script:NSIS_OPCODE_RETURN @()))
+        # Entries 3..5: user scope setter
+        $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(0, $SCurrentUser)))
+        $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SZero)))
+        $Entries.Add((New-Op $Script:NSIS_OPCODE_RETURN @()))
+        # Entries 6..8: machine scope setter
+        $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(0, $SAllUsers)))
+        $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SOne)))
+        $Entries.Add((New-Op $Script:NSIS_OPCODE_RETURN @()))
+        # Entries 9..11: section uninstall writes
+        $Entries.Add((New-Op $Script:NSIS_OPCODE_WRITE_REG @($Script:NSIS_HKEY_SHELL_CONTEXT, $SUninstKey, $SDisplayNameKey, $SDisplayNameVal, 1, 1)))
+        $Entries.Add((New-Op $Script:NSIS_OPCODE_WRITE_REG @($Script:NSIS_HKEY_SHELL_CONTEXT, $SUninstKey, $SDisplayVerKey, $SDisplayVerVal, 1, 1)))
+        $Entries.Add((New-Op $Script:NSIS_OPCODE_RETURN @()))
+
+        $StrBytesArr = $StringBytes.ToArray()
+        $BlockHeaders = @(
+          [pscustomobject]@{ Offset = 0; Count = 0 }
+          [pscustomobject]@{ Offset = 0; Count = 0 }
+          [pscustomobject]@{ Offset = 0; Count = 0 }
+          [pscustomobject]@{ Offset = 0; Count = $StrBytesArr.Length }
+        )
+        $Table = [Dumplings.InstallerParsers.NSIS.NsisCommandTable]::FromEntries([object[]]$Entries.ToArray(), $false)
+        $LayoutObj = [pscustomobject]@{ CodeOnInit = 0; CodeOnInstSuccess = -1; HeaderOffset = 0; InstallDirectoryAutoAppend = $false; InstallDirectoryPointer = 0; LanguageTableSize = 0 }
+        $FormatContext = [pscustomobject]@{
+          HeaderData     = [pscustomobject]@{
+            Path                    = $SyntheticPath
+            HeaderBytes             = $StrBytesArr
+            BlockHeaders            = $BlockHeaders
+            RequestedExecutionLevel = 'asInvoker'
+          }
+          HeaderBytes    = $StrBytesArr
+          BlockHeaders   = $BlockHeaders
+          HeaderLayout   = $LayoutObj
+          Layout         = $LayoutObj
+          VersionInfo    = [pscustomobject]@{
+            Unicode = $true; IsV3 = $true; IsNsisBi = $false; Type = 'NSIS3'
+            StringRoute = 'nsis3-unicode'; VariableRoute = 'current'; CatalogProfileId = 'nsis3-standard'
+            Profile = [pscustomobject]@{ Supported = $true }; BadCommandCount = 0; HasSemanticAmbiguity = $false
+          }
+          CommandTable   = $Table
+          StringsBlock   = $StrBytesArr
+          LanguageTable  = $null
+          LanguageTables = @()
+          Sections       = @([pscustomobject]@{ Index = 0; NameOffset = 0; InstallTypes = 0; Flags = 1; CodeOffset = 9; CodeSize = 3; SizeKb = 0 })
+        }
+
+        $Sim = Invoke-NSISStaticSimulation -FormatContext $FormatContext -Mode Full
+        $Sim.Metadata
+      } finally {
+        $Script:NSIS_MAX_BRANCH_PATHS = $SavedMaxPaths
+      }
+    }
+
+    $Result.UnresolvedFields | Should -Contain 'Scope'
+    $Result.SupportedScopes | Should -BeNullOrEmpty
+    $Result.Diagnostics.Id | Should -Contain 'NSIS.Scope.InitOverrideProbeTruncated'
+    $Result.Diagnostics.Id | Should -Not -Contain 'NSIS.Scope.InitOverrideProbeExitedEarly'
+    $Diag = @($Result.Diagnostics | Where-Object Id -CEQ 'NSIS.Scope.InitOverrideProbeTruncated')[0]
+    $Diag.Message | Should -Match 'Truncated=[1-9]\d*'
   }
 
   It 'separates unresolved scope from proven concrete scope on LargeCommandTable early exit' {
@@ -199,15 +302,15 @@ Describe 'Phase 4A NSIS truncation and execution-path uncertainty' -Tag Unit {
           $Entries = [Collections.Generic.List[object]]::new()
           if ($WithConcreteScope) {
             $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SOne)))
-            $Entries.Add((New-Op $Script:NSIS_OPCODE_RET @()))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_RETURN @()))
             $SecStart = 2
           } else {
-            $Entries.Add((New-Op $Script:NSIS_OPCODE_RET @()))
+            $Entries.Add((New-Op $Script:NSIS_OPCODE_RETURN @()))
             $SecStart = 1
           }
           $Entries.Add((New-Op $Script:NSIS_OPCODE_WRITE_REG @($RootConst, $SUninstKey, $SDisplayNameKey, $SDisplayNameVal, 1, 1)))
           $Entries.Add((New-Op $Script:NSIS_OPCODE_WRITE_REG @($RootConst, $SUninstKey, $SDisplayVerKey, $SDisplayVerVal, 1, 1)))
-          $Entries.Add((New-Op $Script:NSIS_OPCODE_RET @()))
+          $Entries.Add((New-Op $Script:NSIS_OPCODE_RETURN @()))
 
           $StrBytesArr = $StringBytes.ToArray()
           $BlockHeaders = @(

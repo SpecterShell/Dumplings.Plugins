@@ -1465,7 +1465,7 @@ namespace Dumplings.InstallerParsers.NSIS
                         string lib = libSep >= 0 ? rawLib.Substring(libSep + 1) : rawLib;
                         string fn = GetString(cfg, state, data[b + 2], 0);
                         if (string.Equals(lib, "System.dll", StringComparison.OrdinalIgnoreCase)) InvokeSystemPluginCall(cfg, state, fn);
-                        else if (string.Equals(lib, "UserInfo.dll", StringComparison.OrdinalIgnoreCase)) InvokeUserInfoPluginCall(state, fn);
+                        else if (string.Equals(lib, "UserInfo.dll", StringComparison.OrdinalIgnoreCase)) InvokeUserInfoPluginCall(cfg, state, fn);
                         else if (string.Equals(lib, "UAC.dll", StringComparison.OrdinalIgnoreCase)) InvokeUacPluginCall(cfg, state, fn);
                         else if (string.Equals(lib, "nsProcess.dll", StringComparison.OrdinalIgnoreCase)) InvokeProcessPluginCall(state, fn);
                         else if (string.Equals(lib, "registry.dll", StringComparison.OrdinalIgnoreCase)) InvokeRegistryPluginCall(state, fn);
@@ -2979,10 +2979,11 @@ namespace Dumplings.InstallerParsers.NSIS
             if (SysRetDotSRegex.IsMatch(command)) state.Stack.Add(string.Empty);
         }
 
-        private static void InvokeUserInfoPluginCall(VmState state, string fn)
+        private static void InvokeUserInfoPluginCall(StaticConfig cfg, VmState state, string fn)
         {
-            bool isReqAdmin = string.Equals(state.Metadata["RequestedExecutionLevel"] as string, "requireAdministrator", StringComparison.OrdinalIgnoreCase);
-            if (!isReqAdmin) return;
+            bool isElevated = string.Equals(state.Metadata["RequestedExecutionLevel"] as string, "requireAdministrator", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(cfg.TargetScope, "machine", StringComparison.OrdinalIgnoreCase);
+            if (!isElevated) return;
             if (string.Equals(fn, "GetName", StringComparison.OrdinalIgnoreCase)) { state.Stack.Add("<current-user>"); return; }
             if (string.Equals(fn, "GetAccountType", StringComparison.OrdinalIgnoreCase) || string.Equals(fn, "GetOriginalAccountType", StringComparison.OrdinalIgnoreCase))
             {
