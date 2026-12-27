@@ -8,5 +8,17 @@
   Activation        = 'Lazy'
   Dependencies      = @('Installer.Toolkit')
   Modules           = @('Libraries/Installers/DeployMaster.psm1')
+  Exports           = @(
+    'Expand-DeployMasterInstaller'
+    'Get-DeployMasterInfo'
+    'Read-FileExtensionsFromDeployMaster'
+    'Read-ProductCodeFromDeployMaster'
+    'Read-ProductNameFromDeployMaster'
+    'Read-ProductVersionFromDeployMaster'
+    'Read-ProtocolsFromDeployMaster'
+    'Read-PublisherFromDeployMaster'
+    'Read-ScopeFromDeployMaster'
+    'Test-DeployMaster'
+  )
   Runtime           = 'Runtime.ps1'
 }

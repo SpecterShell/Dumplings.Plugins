@@ -8,5 +8,17 @@
   Activation        = 'Lazy'
   Dependencies      = @('Installer.PE', 'Installer.Toolkit')
   Modules           = @('Libraries/Installers/Kachina.psm1')
+  Exports           = @(
+    'Expand-KachinaInstaller'
+    'Get-KachinaInfo'
+    'Read-FileExtensionsFromKachina'
+    'Read-ProductCodeFromKachina'
+    'Read-ProductNameFromKachina'
+    'Read-ProductVersionFromKachina'
+    'Read-ProtocolsFromKachina'
+    'Read-PublisherFromKachina'
+    'Read-ScopeFromKachina'
+    'Test-KachinaInstaller'
+  )
   Runtime           = 'Runtime.ps1'
 }

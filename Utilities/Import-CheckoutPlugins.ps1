@@ -25,6 +25,23 @@ $ErrorActionPreference = 'Stop'
 $CorePath = & (Join-Path $PSScriptRoot 'Resolve-CoreCheckout.ps1') -Path $CorePath
 
 Import-Module powershell-yaml -RequiredVersion 0.4.12 -Global -ErrorAction Stop
-$Store = Import-Module (Join-Path $CorePath 'Libraries/PluginStore.psm1') -Scope Local -PassThru -ErrorAction Stop
+$Store = Import-Module (Join-Path $CorePath 'Libraries/PluginStore.psm1') -Global -PassThru -ErrorAction Stop
 $Plan = & $Store.ExportedCommands['Get-DumplingsPluginLoadPlan'] -Path $PresetPath
-. (Join-Path $CorePath 'Libraries/Import-DumplingsPluginLoadPlan.ps1') -Plan $Plan -AllowLazy:$AllowLazy
+$LoadResult = . (Join-Path $CorePath 'Libraries/Import-DumplingsPluginLoadPlan.ps1') -Plan $Plan -AllowLazy:$AllowLazy -PassThru
+$PreviousLoader = $null
+$BoundLoader = $false
+if ($LoadResult -and $LoadResult.LoadPlugin) {
+  $PreviousLoader = & $Store.ExportedCommands['Set-DumplingsActivePluginLoader'] -Loader $LoadResult.LoadPlugin -SelectedIds $LoadResult.SelectedIds
+  $BoundLoader = $true
+}
+if ($LoadResult -and $LoadResult.Runtime) {
+  if ($BoundLoader) {
+    $SetLoader = $Store.ExportedCommands['Set-DumplingsActivePluginLoader']
+    $LoadResult.Runtime.OnDispose({
+        $null = & $SetLoader `
+          -Loader ($PreviousLoader ? $PreviousLoader.Loader : $null) `
+          -SelectedIds ($PreviousLoader ? $PreviousLoader.SelectedIds : $null)
+      }.GetNewClosure())
+  }
+  $LoadResult
+}

@@ -8,6 +8,7 @@
   Activation        = 'Lazy'
   Dependencies      = @('Source.Core', 'Credentials.Token', 'Network.GitHub')
   Modules           = @('Source.GitHubRelease.psm1')
+  Exports           = @('New-GitHubReleaseHttpDefinition', 'New-GitHubReleaseServiceDefinition')
   Runtime           = 'Runtime.ps1'
   Defaults          = 'Defaults.psd1'
   ConfigSchema      = 'Config.schema.json'

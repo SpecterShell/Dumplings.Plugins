@@ -8,5 +8,17 @@
   Activation        = 'Lazy'
   Dependencies      = @('Installer.Toolkit')
   Modules           = @('Libraries/Installers/InstallAware.psm1')
+  Exports           = @(
+    'Expand-InstallAwareInstaller'
+    'Get-InstallAwareInfo'
+    'Read-FileExtensionsFromInstallAware'
+    'Read-ProductCodeFromInstallAware'
+    'Read-ProductNameFromInstallAware'
+    'Read-ProductVersionFromInstallAware'
+    'Read-ProtocolsFromInstallAware'
+    'Read-PublisherFromInstallAware'
+    'Read-ScopeFromInstallAware'
+    'Test-InstallAware'
+  )
   Runtime           = 'Runtime.ps1'
 }

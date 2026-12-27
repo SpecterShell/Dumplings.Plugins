@@ -8,5 +8,11 @@
   Activation        = 'Lazy'
   Dependencies      = @('Installer.Toolkit')
   Modules           = @('Libraries/Installers/IExpress.psm1')
+  Exports           = @(
+    'ConvertFrom-IExpressResourceText'
+    'Expand-IExpressInstaller'
+    'Get-IExpressInfo'
+    'Test-IExpress'
+  )
   Runtime           = 'Runtime.ps1'
 }

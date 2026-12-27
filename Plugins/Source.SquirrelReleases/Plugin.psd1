@@ -8,5 +8,6 @@
   Activation        = 'Lazy'
   Dependencies      = @('Source.Core', 'Network.Http')
   Modules           = @('Source.SquirrelReleases.psm1')
+  Exports           = @('ConvertFrom-SquirrelReleases')
   Runtime           = 'Runtime.ps1'
 }

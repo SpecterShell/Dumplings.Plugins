@@ -8,5 +8,17 @@
   Activation        = 'Lazy'
   Dependencies      = @('Installer.Toolkit')
   Modules           = @('Libraries/Installers/InstallMate.psm1')
+  Exports           = @(
+    'Expand-InstallMateInstaller'
+    'Get-InstallMateInfo'
+    'Read-FileExtensionsFromInstallMate'
+    'Read-ProductCodeFromInstallMate'
+    'Read-ProductNameFromInstallMate'
+    'Read-ProductVersionFromInstallMate'
+    'Read-ProtocolsFromInstallMate'
+    'Read-PublisherFromInstallMate'
+    'Read-ScopeFromInstallMate'
+    'Test-InstallMate'
+  )
   Runtime           = 'Runtime.ps1'
 }

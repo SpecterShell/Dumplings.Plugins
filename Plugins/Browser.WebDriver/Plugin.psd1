@@ -8,6 +8,18 @@
   Activation        = 'Lazy'
   Dependencies      = @('Browser.Common', 'Installer.Toolkit')
   Modules           = @('Libraries/Browser/WebDriver.psm1')
+  Exports           = @(
+    'Complete-DumplingsWebDriverLease'
+    'Exit-WebDriverLease'
+    'Get-EdgeDriver'
+    'Get-FirefoxDriver'
+    'New-EdgeDriver'
+    'New-FirefoxDriver'
+    'Stop-EdgeDriver'
+    'Stop-FirefoxDriver'
+    'Use-EdgeDriver'
+    'Use-FirefoxDriver'
+  )
   Runtime           = 'Runtime.ps1'
   Defaults          = 'Defaults.psd1'
   ConfigSchema      = 'Config.schema.json'

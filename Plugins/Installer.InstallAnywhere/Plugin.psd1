@@ -8,5 +8,18 @@
   Activation        = 'Lazy'
   Dependencies      = @('Installer.Toolkit')
   Modules           = @('Libraries/Installers/InstallAnywhere.psm1')
+  Exports           = @(
+    'Expand-InstallAnywhereInstaller'
+    'Get-InstallAnywhereActionEligibility'
+    'Get-InstallAnywhereInfo'
+    'Read-FileExtensionsFromInstallAnywhere'
+    'Read-ProductCodeFromInstallAnywhere'
+    'Read-ProductNameFromInstallAnywhere'
+    'Read-ProductVersionFromInstallAnywhere'
+    'Read-ProtocolsFromInstallAnywhere'
+    'Read-PublisherFromInstallAnywhere'
+    'Resolve-InstallAnywhereRuleExpression'
+    'Test-InstallAnywhereInstaller'
+  )
   Runtime           = 'Runtime.ps1'
 }

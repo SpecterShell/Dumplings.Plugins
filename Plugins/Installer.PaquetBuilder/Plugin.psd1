@@ -8,5 +8,17 @@
   Activation        = 'Lazy'
   Dependencies      = @('Installer.MSI', 'Installer.Toolkit')
   Modules           = @('Libraries/Installers/PaquetBuilder.psm1')
+  Exports           = @(
+    'Expand-PaquetBuilderInstaller'
+    'Get-PaquetBuilderInfo'
+    'Read-FileExtensionsFromPaquetBuilder'
+    'Read-ProductCodeFromPaquetBuilder'
+    'Read-ProductNameFromPaquetBuilder'
+    'Read-ProductVersionFromPaquetBuilder'
+    'Read-ProtocolsFromPaquetBuilder'
+    'Read-PublisherFromPaquetBuilder'
+    'Read-ScopeFromPaquetBuilder'
+    'Test-PaquetBuilder'
+  )
   Runtime           = 'Runtime.ps1'
 }

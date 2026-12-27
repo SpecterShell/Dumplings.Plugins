@@ -8,5 +8,17 @@
   Activation        = 'Lazy'
   Dependencies      = @('Installer.PE', 'Installer.Toolkit')
   Modules           = @('Libraries/Installers/QSetup.psm1')
+  Exports           = @(
+    'Expand-QSetupInstaller'
+    'Get-QSetupInfo'
+    'Read-FileExtensionsFromQSetup'
+    'Read-ProductCodeFromQSetup'
+    'Read-ProductNameFromQSetup'
+    'Read-ProductVersionFromQSetup'
+    'Read-ProtocolsFromQSetup'
+    'Read-PublisherFromQSetup'
+    'Read-ScopeFromQSetup'
+    'Test-QSetup'
+  )
   Runtime           = 'Runtime.ps1'
 }

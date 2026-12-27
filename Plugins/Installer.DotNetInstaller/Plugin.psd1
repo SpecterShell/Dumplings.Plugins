@@ -8,5 +8,12 @@
   Activation        = 'Lazy'
   Dependencies      = @('Content.Text', 'Data.Object', 'Installer.MSI', 'Installer.Toolkit')
   Modules           = @('Libraries/Installers/DotNetInstaller.psm1')
+  Exports           = @(
+    'ConvertFrom-DotNetInstallerConfiguration'
+    'Expand-DotNetInstaller'
+    'Get-DotNetInstallerInfo'
+    'Get-DotNetInstallerNestedMsiSelection'
+    'Test-DotNetInstaller'
+  )
   Runtime           = 'Runtime.ps1'
 }

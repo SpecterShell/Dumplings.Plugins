@@ -11,4 +11,18 @@
     'WinGet.Repository'
   )
   Modules           = @('Libraries/WinGet/WinGetManifestAuthoring.psm1')
+  Exports           = @(
+    'Add-WinGetManifestInstaller'
+    'Add-WinGetManifestLocale'
+    'ConvertTo-WinGetAuthoringDictionary'
+    'Get-WinGetInstallerManifestSuggestion'
+    'New-WinGetManifest'
+    'Remove-WinGetManifestInstaller'
+    'Remove-WinGetManifestLocale'
+    'Remove-WinGetManifestValue'
+    'Save-WinGetManifest'
+    'Set-WinGetManifestInstaller'
+    'Set-WinGetManifestLocale'
+    'Set-WinGetManifestValue'
+  )
 }

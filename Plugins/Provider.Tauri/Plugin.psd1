@@ -8,4 +8,9 @@
   Activation        = 'Lazy'
   Dependencies      = @('Installer.Toolkit')
   Modules           = @('Libraries/Installers/Tauri.psm1')
+  Exports           = @(
+    'Expand-TauriExecutable'
+    'Get-TauriExecutableInfo'
+    'Test-TauriExecutable'
+  )
 }

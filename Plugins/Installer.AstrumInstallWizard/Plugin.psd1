@@ -8,5 +8,17 @@
   Activation        = 'Lazy'
   Dependencies      = @('Installer.PE', 'Installer.Toolkit')
   Modules           = @('Libraries/Installers/AstrumInstallWizard.psm1')
+  Exports           = @(
+    'Expand-AstrumInstallWizard'
+    'Get-AstrumInstallWizardInfo'
+    'Read-FileExtensionsFromAstrumInstallWizard'
+    'Read-ProductCodeFromAstrumInstallWizard'
+    'Read-ProductNameFromAstrumInstallWizard'
+    'Read-ProductVersionFromAstrumInstallWizard'
+    'Read-ProtocolsFromAstrumInstallWizard'
+    'Read-PublisherFromAstrumInstallWizard'
+    'Read-ScopeFromAstrumInstallWizard'
+    'Test-AstrumInstallWizard'
+  )
   Runtime           = 'Runtime.ps1'
 }

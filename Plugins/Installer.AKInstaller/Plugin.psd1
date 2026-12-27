@@ -8,5 +8,18 @@
   Activation        = 'Lazy'
   Dependencies      = @('Content.Text', 'Data.Object', 'Installer.MSI', 'Installer.PE', 'Installer.Toolkit')
   Modules           = @('Libraries/Installers/AKInstaller.psm1')
+  Exports           = @(
+    'Expand-AKInstaller'
+    'Get-AKInstallerInfo'
+    'Read-FileExtensionsFromAKInstaller'
+    'Read-ProductCodeFromAKInstaller'
+    'Read-ProductNameFromAKInstaller'
+    'Read-ProductVersionFromAKInstaller'
+    'Read-ProtocolsFromAKInstaller'
+    'Read-PublisherFromAKInstaller'
+    'Read-ScopeFromAKInstaller'
+    'Read-UpgradeCodeFromAKInstaller'
+    'Test-AKInstaller'
+  )
   Runtime           = 'Runtime.ps1'
 }

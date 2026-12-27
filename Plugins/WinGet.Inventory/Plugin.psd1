@@ -8,4 +8,18 @@
   Activation        = 'Lazy'
   Dependencies      = @('Data.Conversion', 'WinGet.Manifest')
   Modules           = @('Libraries/Infrastructure/ARP.psm1', 'Libraries/WinGet/WinGetMatching.psm1')
+  Exports           = @(
+    'Compare-WinGetInstalledEntrySnapshot'
+    'ConvertFrom-MsiPackedGuid'
+    'ConvertTo-MsiPackedGuid'
+    'Find-WinGetManifestInstalledEntryMatch'
+    'Get-InstalledARPEntry'
+    'Get-MsiUserDataProductEntry'
+    'Get-WinGetInstalledAppXEntry'
+    'Get-WinGetInstalledARPEntry'
+    'Get-WinGetInstalledEntry'
+    'Get-WinGetManifestMatchKey'
+    'Resolve-MsiARPInstallContext'
+    'Test-WinGetManifestInstalledEntryMatch'
+  )
 }

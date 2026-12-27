@@ -8,5 +8,14 @@
   Activation        = 'Lazy'
   Dependencies      = @('Content.Text', 'Data.Object', 'Installer.PE', 'Installer.Toolkit', 'Source.SquirrelReleases')
   Modules           = @('Libraries/Installers/Squirrel.psm1')
+  Exports           = @(
+    'Get-SquirrelInfo'
+    'Read-ProductCodeFromSquirrel'
+    'Read-ProductNameFromSquirrel'
+    'Read-ProductVersionFromSquirrel'
+    'Read-PublisherFromSquirrel'
+    'Test-SquirrelInstaller'
+    'Test-SquirrelSetupLauncher'
+  )
   Runtime           = 'Runtime.ps1'
 }

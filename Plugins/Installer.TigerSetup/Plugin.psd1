@@ -8,5 +8,17 @@
   Activation        = 'Lazy'
   Dependencies      = @('Installer.Toolkit')
   Modules           = @('Libraries/Installers/TigerSetup.psm1')
+  Exports           = @(
+    'Expand-TigerSetupInstaller'
+    'Get-TigerSetupInfo'
+    'Read-FileExtensionsFromTigerSetup'
+    'Read-ProductCodeFromTigerSetup'
+    'Read-ProductNameFromTigerSetup'
+    'Read-ProductVersionFromTigerSetup'
+    'Read-ProtocolsFromTigerSetup'
+    'Read-PublisherFromTigerSetup'
+    'Read-ScopeFromTigerSetup'
+    'Test-TigerSetupInstaller'
+  )
   Runtime           = 'Runtime.ps1'
 }

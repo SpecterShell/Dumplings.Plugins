@@ -8,5 +8,12 @@
   Activation        = 'Lazy'
   Dependencies      = @('Content.Text', 'Installer.Toolkit')
   Modules           = @('Libraries/Installers/SevenZipSfx.psm1')
+  Exports           = @(
+    'ConvertFrom-SevenZipSfxConfiguration'
+    'Expand-SevenZipSfx'
+    'Get-SevenZipSfxInfo'
+    'Resolve-SevenZipSfxConfiguredCommand'
+    'Test-SevenZipSfx'
+  )
   Runtime           = 'Runtime.ps1'
 }

@@ -8,4 +8,5 @@
   Activation        = 'Lazy'
   Dependencies      = @()
   Modules           = @('Libraries/Data/ProtocolBuffers.psm1')
+  Exports           = @('ConvertFrom-ProtoBuf')
 }

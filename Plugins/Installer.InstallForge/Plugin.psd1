@@ -8,5 +8,17 @@
   Activation        = 'Lazy'
   Dependencies      = @('Content.Text', 'Data.Object', 'Installer.PE', 'Installer.Toolkit')
   Modules           = @('Libraries/Installers/InstallForge.psm1')
+  Exports           = @(
+    'Expand-InstallForgeInstaller'
+    'Get-InstallForgeInfo'
+    'Read-FileExtensionsFromInstallForge'
+    'Read-ProductCodeFromInstallForge'
+    'Read-ProductNameFromInstallForge'
+    'Read-ProductVersionFromInstallForge'
+    'Read-ProtocolsFromInstallForge'
+    'Read-PublisherFromInstallForge'
+    'Read-ScopeFromInstallForge'
+    'Test-InstallForge'
+  )
   Runtime           = 'Runtime.ps1'
 }

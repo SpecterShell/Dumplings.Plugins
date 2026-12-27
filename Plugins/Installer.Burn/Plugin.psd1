@@ -8,5 +8,25 @@
   Activation        = 'Lazy'
   Dependencies      = @('Installer.Toolkit')
   Modules           = @('Libraries/Installers/Burn.psm1')
+  Exports           = @(
+    'Expand-BurnInstaller'
+    'Get-BurnBootstrapperApplicationData'
+    'Get-BurnEngineInfo'
+    'Get-BurnInfo'
+    'Get-BurnManifest'
+    'Get-BurnPackageArchitectureInfo'
+    'Get-BurnPartialMsiInfo'
+    'Get-BurnScopeInfo'
+    'Get-BurnStub'
+    'Get-BurnUXPayload'
+    'Read-ProductCodeFromBurn'
+    'Read-ProductNameFromBurn'
+    'Read-ScopeFromBurn'
+    'Read-SupportedScopesFromBurn'
+    'Read-UnsupportedArchitecturesFromBurn'
+    'Read-UpgradeCodeFromBurn'
+    'Test-BurnDualScope'
+    'Test-BurnUnsupportedArchitecture'
+  )
   Runtime           = 'Runtime.ps1'
 }

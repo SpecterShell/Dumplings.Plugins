@@ -8,5 +8,11 @@
   Activation        = 'Lazy'
   Dependencies      = @('Content.Text', 'Installer.Toolkit')
   Modules           = @('Libraries/Installers/WinRarSfx.psm1')
+  Exports           = @(
+    'ConvertFrom-WinRarSfxConfiguration'
+    'Expand-WinRarSfx'
+    'Get-WinRarSfxInfo'
+    'Test-WinRarSfx'
+  )
   Runtime           = 'Runtime.ps1'
 }

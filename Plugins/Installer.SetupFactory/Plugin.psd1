@@ -8,6 +8,19 @@
   Activation        = 'Lazy'
   Dependencies      = @('Installer.Toolkit')
   Modules           = @('Libraries/Installers/SetupFactory.psm1')
+  Exports           = @(
+    'Expand-SetupFactoryInstaller'
+    'Get-SetupFactoryInfo'
+    'Get-SetupFactoryProbe'
+    'Read-FileExtensionsFromSetupFactory'
+    'Read-ProductCodeFromSetupFactory'
+    'Read-ProductNameFromSetupFactory'
+    'Read-ProductVersionFromSetupFactory'
+    'Read-ProtocolsFromSetupFactory'
+    'Read-PublisherFromSetupFactory'
+    'Read-ScopeFromSetupFactory'
+    'Test-SetupFactory'
+  )
   Runtime           = 'Runtime.ps1'
   Defaults          = 'Defaults.psd1'
   ConfigSchema      = 'Config.schema.json'

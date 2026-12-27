@@ -8,6 +8,17 @@
   Activation        = 'Lazy'
   Dependencies      = @('Installer.MSI', 'Installer.Toolkit')
   Modules           = @('Libraries/Installers/AdvancedInstaller.psm1')
+  Exports           = @(
+    'Expand-AdvancedInstaller'
+    'Get-AdvancedInstallerFormatInfo'
+    'Get-AdvancedInstallerInfo'
+    'Get-AdvancedInstallerMsiInfo'
+    'Get-AdvancedInstallerMsiRange'
+    'Get-AdvancedInstallerPartialMsiInfo'
+    'Read-ProductCodeFromAdvancedInstaller'
+    'Read-ProductVersionFromAdvancedInstaller'
+    'Read-UpgradeCodeFromAdvancedInstaller'
+  )
   Runtime           = 'Runtime.ps1'
   Defaults          = 'Defaults.psd1'
   ConfigSchema      = 'Config.schema.json'

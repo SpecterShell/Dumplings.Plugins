@@ -8,6 +8,18 @@
   Activation        = 'Lazy'
   Dependencies      = @('Installer.PE', 'Installer.Toolkit')
   Modules           = @('Libraries/Installers/MicaSetup.psm1')
+  Exports           = @(
+    'Expand-MicaSetupInstaller'
+    'Get-MicaSetupInfo'
+    'Read-FileExtensionsFromMicaSetup'
+    'Read-ProductCodeFromMicaSetup'
+    'Read-ProductNameFromMicaSetup'
+    'Read-ProductVersionFromMicaSetup'
+    'Read-ProtocolsFromMicaSetup'
+    'Read-PublisherFromMicaSetup'
+    'Read-ScopeFromMicaSetup'
+    'Test-MicaSetupInstaller'
+  )
   Runtime           = 'Runtime.ps1'
   Defaults          = 'Defaults.psd1'
   ConfigSchema      = 'Config.schema.json'

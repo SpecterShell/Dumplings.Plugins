@@ -8,6 +8,18 @@
   Activation        = 'Lazy'
   Dependencies      = @('Installer.PE', 'Installer.Toolkit')
   Modules           = @('Libraries/Installers/CreateInstall.psm1')
+  Exports           = @(
+    'Expand-CreateInstallInstaller'
+    'Get-CreateInstallInfo'
+    'Read-FileExtensionsFromCreateInstall'
+    'Read-ProductCodeFromCreateInstall'
+    'Read-ProductNameFromCreateInstall'
+    'Read-ProductVersionFromCreateInstall'
+    'Read-ProtocolsFromCreateInstall'
+    'Read-PublisherFromCreateInstall'
+    'Read-ScopeFromCreateInstall'
+    'Test-CreateInstall'
+  )
   Runtime           = 'Runtime.ps1'
   Defaults          = 'Defaults.psd1'
   ConfigSchema      = 'Config.schema.json'

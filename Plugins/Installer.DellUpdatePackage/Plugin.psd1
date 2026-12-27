@@ -8,5 +8,11 @@
   Activation        = 'Lazy'
   Dependencies      = @('Content.Text', 'Data.Object', 'Installer.MSI', 'Installer.Toolkit')
   Modules           = @('Libraries/Installers/DellUpdatePackage.psm1')
+  Exports           = @(
+    'ConvertFrom-DellUpdatePackageConfiguration'
+    'Expand-DellUpdatePackage'
+    'Get-DellUpdatePackageInfo'
+    'Test-DellUpdatePackage'
+  )
   Runtime           = 'Runtime.ps1'
 }

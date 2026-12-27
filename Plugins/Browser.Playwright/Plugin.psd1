@@ -8,6 +8,23 @@
   Activation        = 'Lazy'
   Dependencies      = @('Browser.Common')
   Modules           = @('Libraries/Browser/Playwright.psm1')
+  Exports           = @(
+    'Complete-DumplingsPlaywrightLease'
+    'Exit-PlaywrightLease'
+    'Get-PlaywrightPage'
+    'Get-PlaywrightSession'
+    'Import-PlaywrightRuntime'
+    'Install-PlaywrightBrowser'
+    'Invoke-PlaywrightCloudflareChallenge'
+    'Invoke-PlaywrightFetch'
+    'Invoke-PlaywrightJavaScript'
+    'Open-PlaywrightPage'
+    'Read-PlaywrightLocator'
+    'Read-PlaywrightPageContent'
+    'Stop-Playwright'
+    'Use-PlaywrightPage'
+    'Wait-PlaywrightTask'
+  )
   Runtime           = 'Runtime.ps1'
   Defaults          = 'Defaults.psd1'
   ConfigSchema      = 'Config.schema.json'
