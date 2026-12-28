@@ -475,7 +475,19 @@ function Invoke-NSISSystemPluginCall {
           if ($Index + 1 -ge $Command.Length -or -not [char]::IsDigit($Command[$Index + 1])) { continue }
           $RegisterIndex = [int][char]::GetNumericValue($Command[++$Index])
           if ($_ -ceq 'R') { $RegisterIndex += 10 }
-          Set-NSISVariableValue -State $State -Index $RegisterIndex -Value (Pop-NSISStackValue -State $State)
+          if ($State.Stack.Count -gt 0) {
+            $LastIdx = $State.Stack.Count - 1
+            $RawVal = $State.Stack[$LastIdx]
+            $State.Stack.RemoveAt($LastIdx)
+            if ($null -eq $RawVal) {
+              $null = $State.Variables.Remove($RegisterIndex)
+              $null = $State.UnknownVariables.Add($RegisterIndex)
+            } else {
+              Set-NSISVariableValue -State $State -Index $RegisterIndex -Value ([string]$RawVal)
+            }
+          } else {
+            Set-NSISVariableValue -State $State -Index $RegisterIndex -Value ''
+          }
         }
       }
     }
@@ -632,8 +644,18 @@ function Invoke-NSISUserInfoPluginCall {
     [string]$FunctionName
   )
 
-  $IsElevated = ($State.Metadata.RequestedExecutionLevel -ieq 'requireAdministrator') -or
+  $IsInitiallyElevated = ($State.Metadata.RequestedExecutionLevel -ieq 'requireAdministrator') -or
     ($State.TargetScope -ieq 'machine')
+  $UacElevatedVal = if ($State.PSObject.Properties['IsUacElevated']) { $State.IsUacElevated } else { $false }
+  if (-not $IsInitiallyElevated -and $null -eq $UacElevatedVal) {
+    if ($FunctionName -in @('GetName', 'GetAccountType', 'GetOriginalAccountType')) {
+      $State.Stack.Add([NullString]::Value)
+      Set-NSISUnknownCondition -State $State -Reason 'UserInfo plug-in privilege query depends on conditional prior UAC elevation.'
+      return $true
+    }
+    return $false
+  }
+  $IsElevated = $IsInitiallyElevated -or ($UacElevatedVal -eq $true)
   if (-not $IsElevated) { return $false }
 
   if ($FunctionName -ieq 'GetName') {
@@ -681,32 +703,94 @@ function Invoke-NSISUacPluginCall {
     Set-NSISVariableValue -State $State -Index 0 -Value '0'
     return $true
   }
+
+  $HasIndependentScopeSelector = @($State.RegistryPluginScopeVariables).Count -gt 0
+  $IsInitiallyAdmin = $State.Metadata.RequestedExecutionLevel -ieq 'requireAdministrator' -or
+    $State.TargetScope -ieq 'machine' -or
+    ($State.TargetScope -ieq 'user' -and $HasIndependentScopeSelector)
+  $UacElevatedVal = if ($State.PSObject.Properties['IsUacElevated']) { $State.IsUacElevated } else { $false }
+  $UacInnerVal = if ($State.PSObject.Properties['IsUacInnerInstance']) { $State.IsUacInnerInstance } else { $false }
+  $IsElevatedUnknown = (-not $IsInitiallyAdmin) -and ($null -eq $UacElevatedVal)
+  $IsInnerUnknown = $null -eq $UacInnerVal
+  $IsElevated = $IsInitiallyAdmin -or ($UacElevatedVal -eq $true)
+  $IsInnerInstance = $UacInnerVal -eq $true
+  $ShouldElevate = $IsElevated -or [string]::IsNullOrWhiteSpace([string]$State.TargetScope)
+
   if ($FunctionName -ieq 'RunElevated') {
     if ($State.PSObject.Properties['SawUacElevateCall']) { $State.SawUacElevateCall = $true }
+    # Historical UAC::RunElevated writes $0 (Win32 error), $1 (role), and $3 (IsAdmin),
+    # leaving $2 and exec_error untouched on the two modeled routes.
+    if ($ShouldElevate) {
+      Set-NSISVariableValue -State $State -Index 0 -Value '0'
+      Set-NSISVariableValue -State $State -Index 1 -Value '2'
+      Set-NSISVariableValue -State $State -Index 3 -Value '1'
+      if ($State.PSObject.Properties['IsUacElevated']) { $State.IsUacElevated = $true }
+      if (-not $IsInitiallyAdmin -and $State.PSObject.Properties['IsUacInnerInstance']) { $State.IsUacInnerInstance = $true }
+    } else {
+      Set-NSISVariableValue -State $State -Index 0 -Value '1223'
+      Set-NSISVariableValue -State $State -Index 1 -Value '1'
+      Set-NSISVariableValue -State $State -Index 3 -Value '0'
+    }
     return $true
   }
 
-  $HasIndependentScopeSelector = @($State.RegistryPluginScopeVariables).Count -gt 0
-  $IsAdmin = $State.Metadata.RequestedExecutionLevel -eq 'requireAdministrator' -or
-  $State.TargetScope -eq 'machine' -or
-  ($State.TargetScope -eq 'user' -and $HasIndependentScopeSelector)
   if ($FunctionName -ceq '_') {
     if ($State.Stack.Count -eq 0) { return $true }
     $SubCommand = [string]$State.Stack[$State.Stack.Count - 1]
     if ($SubCommand -ceq '3s') {
       $State.Stack.RemoveAt($State.Stack.Count - 1)
-      $State.Stack.Add('0')
+      Set-NSISExecutionError -State $State -Clear
+      if ($IsInnerUnknown) {
+        $State.Stack.Add([NullString]::Value)
+        Set-NSISUnknownCondition -State $State -Reason 'UAC plug-in IsInnerInstance query depends on conditional prior UAC elevation.'
+      } else {
+        $State.Stack.Add($(if ($IsInnerInstance) { '1' } else { '0' }))
+      }
     } elseif ($SubCommand -ceq '2s') {
       $State.Stack.RemoveAt($State.Stack.Count - 1)
-      $State.Stack.Add($(if ($IsAdmin) { '1' } else { '0' }))
+      Set-NSISExecutionError -State $State -Clear
+      if ($IsElevatedUnknown) {
+        $State.Stack.Add([NullString]::Value)
+        Set-NSISUnknownCondition -State $State -Reason 'UAC plug-in IsAdmin query depends on conditional prior UAC elevation.'
+      } else {
+        $State.Stack.Add($(if ($IsElevated) { '1' } else { '0' }))
+      }
     } elseif ($SubCommand.StartsWith('0', [StringComparison]::Ordinal)) {
+      $State.Stack.RemoveAt($State.Stack.Count - 1)
       if ($State.PSObject.Properties['SawUacElevateCall']) { $State.SawUacElevateCall = $true }
+      # UAC 0.2.4c dispatcher clears exec_error on entry, sets exec_error=1 on error,
+      # initializes ForkExitCode ($2) to ERROR_CANCELLED (1223), and assigns errlvl = ec ? ec : ForkExitCode.
+      Set-NSISExecutionError -State $State -Clear
+      if ($ShouldElevate) {
+        Set-NSISVariableValue -State $State -Index 0 -Value '0'
+        Set-NSISVariableValue -State $State -Index 1 -Value '2'
+        Set-NSISVariableValue -State $State -Index 2 -Value '1223'
+        Set-NSISVariableValue -State $State -Index 3 -Value '1'
+        if ($State.PSObject.Properties['ExecFlags']) { $State.ExecFlags[$Script:NSIS_EXEC_FLAG_ERROR_LEVEL] = 1223 }
+        if ($State.PSObject.Properties['UnknownExecFlags']) { $null = $State.UnknownExecFlags.Remove($Script:NSIS_EXEC_FLAG_ERROR_LEVEL) }
+        if ($State.PSObject.Properties['IsUacElevated']) { $State.IsUacElevated = $true }
+        if (-not $IsInitiallyAdmin -and $State.PSObject.Properties['IsUacInnerInstance']) { $State.IsUacInnerInstance = $true }
+      } else {
+        Set-NSISVariableValue -State $State -Index 0 -Value '1223'
+        Set-NSISVariableValue -State $State -Index 1 -Value '0'
+        Set-NSISVariableValue -State $State -Index 2 -Value '1223'
+        Set-NSISVariableValue -State $State -Index 3 -Value '0'
+        Set-NSISExecutionError -State $State
+        if ($State.PSObject.Properties['ExecFlags']) { $State.ExecFlags[$Script:NSIS_EXEC_FLAG_ERROR_LEVEL] = 1223 }
+        if ($State.PSObject.Properties['UnknownExecFlags']) { $null = $State.UnknownExecFlags.Remove($Script:NSIS_EXEC_FLAG_ERROR_LEVEL) }
+      }
     }
     return $true
   }
   if ($FunctionName -ine 'IsAdmin') { return $false }
 
-  Set-NSISVariableValue -State $State -Index 0 -Value $(if ($IsAdmin) { '1' } else { '0' })
+  if ($IsElevatedUnknown) {
+    $null = $State.Variables.Remove(0)
+    if ($State.PSObject.Properties['UnknownVariables']) { $null = $State.UnknownVariables.Add(0) }
+    Set-NSISUnknownCondition -State $State -Reason 'UAC plug-in IsAdmin query depends on conditional prior UAC elevation.'
+    return $true
+  }
+  Set-NSISVariableValue -State $State -Index 0 -Value $(if ($IsElevated) { '1' } else { '0' })
   return $true
 }
 
@@ -1885,15 +1969,28 @@ function Initialize-NSISOpcodeHandlers {
       $ExchangeIndex = $Values[3]
       if ($ExchangeIndex -lt $State.Stack.Count) {
         $TopIndex = $State.Stack.Count - 1; $TargetIndex = $TopIndex - $ExchangeIndex
-        $Temporary = $State.Stack[$TopIndex]; $State.Stack[$TopIndex] = $State.Stack[$TargetIndex]; $State.Stack[$TargetIndex] = $Temporary
+        $Temporary = $State.Stack[$TopIndex]
+        $TargetVal = $State.Stack[$TargetIndex]
+        $State.Stack[$TopIndex] = if ($null -eq $TargetVal) { [NullString]::Value } else { $TargetVal }
+        $State.Stack[$TargetIndex] = if ($null -eq $Temporary) { [NullString]::Value } else { $Temporary }
       } else {
         Set-NSISExecutionError -State $State
       }
     } elseif ($Values[2] -eq $Script:NSIS_POP_OPERATION) {
-      $Value = if ($State.Stack.Count -gt 0) { $State.Stack[$State.Stack.Count - 1] } else { '' }
-      if ($State.Stack.Count -gt 0) { $State.Stack.RemoveAt($State.Stack.Count - 1) }
-      else { Set-NSISExecutionError -State $State }
-      Set-NSISVariableValue -State $State -Index ([Math]::Abs($Values[1])) -Value $Value
+      $TargetIdx = [Math]::Abs($Values[1])
+      if ($State.Stack.Count -gt 0) {
+        $Value = $State.Stack[$State.Stack.Count - 1]
+        $State.Stack.RemoveAt($State.Stack.Count - 1)
+        if ($null -eq $Value) {
+          $null = $State.Variables.Remove($TargetIdx)
+          if ($State.PSObject.Properties['UnknownVariables']) { $null = $State.UnknownVariables.Add($TargetIdx) }
+        } else {
+          Set-NSISVariableValue -State $State -Index $TargetIdx -Value $Value
+        }
+      } else {
+        Set-NSISExecutionError -State $State
+        Set-NSISVariableValue -State $State -Index $TargetIdx -Value ''
+      }
     } else { $State.Stack.Add((Get-NSISString -State $State -RelativeOffset $Values[1])) }
     $Script:NSIS_CONTINUE_RESULT
   }

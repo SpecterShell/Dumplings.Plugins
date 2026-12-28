@@ -995,18 +995,20 @@ Describe 'NSIS command simulation' -Tag Unit {
       $Arg3s = Add-Str '3s'
       $Arg2s = Add-Str '2s'
       $Arg0 = Add-Str '0'
+      $Sentinel = Add-Str 'keep-sentinel'
       $Zero = Add-Str '0'
       $One = Add-Str '1'
 
       $Entries = @(
         New-Op $Script:NSIS_OPCODE_PUSH_POP @($Arg3s, 0, 0)
         New-Op $Script:NSIS_OPCODE_REGISTER_DLL @($UacDll, $FnDispatch, 0)
-        New-Op $Script:NSIS_OPCODE_PUSH_POP @(0, 1, 0) # $0 = IsInnerInstance ("0")
+        New-Op $Script:NSIS_OPCODE_PUSH_POP @(4, 1, 0) # $4 = IsInnerInstance ("0")
         New-Op $Script:NSIS_OPCODE_PUSH_POP @($Arg2s, 0, 0)
         New-Op $Script:NSIS_OPCODE_REGISTER_DLL @($UacDll, $FnDispatch, 0)
-        New-Op $Script:NSIS_OPCODE_PUSH_POP @(1, 1, 0) # $1 = IsAdmin ("1" for target machine)
+        New-Op $Script:NSIS_OPCODE_PUSH_POP @(5, 1, 0) # $5 = IsAdmin ("1" for target machine)
         New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $One, 0)
         New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $Zero, 0)
+        New-Op $Script:NSIS_OPCODE_PUSH_POP @($Sentinel, 0, 0)
         New-Op $Script:NSIS_OPCODE_PUSH_POP @($Arg0, 0, 0)
         New-Op $Script:NSIS_OPCODE_REGISTER_DLL @($UacDll, $FnDispatch, 0)
         New-Op $Script:NSIS_OPCODE_RETURN @()
@@ -1057,6 +1059,8 @@ Describe 'NSIS command simulation' -Tag Unit {
         SawShellVarContextMachine         = $false
         SawShellVarContextUser            = $false
         SawUacElevateCall                 = $false
+        IsUacElevated                     = $false
+        IsUacInnerInstance                = $false
         HasUnknownControlFlow             = $false
         ConditionalReasons                = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
         UnsupportedOpcodes                = [System.Collections.Generic.HashSet[int]]::new()
@@ -1073,25 +1077,45 @@ Describe 'NSIS command simulation' -Tag Unit {
       }
       $null = Invoke-NSISCodeSegment -State $State -Position 0
       [pscustomobject]@{
-        IsInner    = $State.Variables[0]
-        IsAdmin    = $State.Variables[1]
+        IsInner    = $State.Variables[4]
+        IsAdmin    = $State.Variables[5]
+        Reg0       = $State.Variables[0]
+        Reg1       = $State.Variables[1]
+        Reg2       = $State.Variables[2]
+        Reg3       = $State.Variables[3]
+        StackTop   = if ($State.Stack.Count -gt 0) { $State.Stack[$State.Stack.Count - 1] } else { $null }
+        StackCount = $State.Stack.Count
+        ErrFlag    = $State.ExecFlags[$Script:NSIS_EXEC_FLAG_ERROR]
+        ErrLevel   = $State.ExecFlags[$Script:NSIS_EXEC_FLAG_ERROR_LEVEL]
         FinalCtx   = $State.ShellVarContext
         M2U        = $State.SawMachineToUserContextTransition
         U2M        = $State.SawUserToMachineContextTransition
         SawMachine = $State.SawShellVarContextMachine
         SawUser    = $State.SawShellVarContextUser
         SawElev    = $State.SawUacElevateCall
+        UacElev    = $State.IsUacElevated
+        UacInner   = $State.IsUacInnerInstance
       }
     }
 
     $Result.IsInner | Should -Be '0'
     $Result.IsAdmin | Should -Be '1'
+    $Result.Reg0 | Should -Be '0'
+    $Result.Reg1 | Should -Be '2'
+    $Result.Reg2 | Should -Be '1223'
+    $Result.Reg3 | Should -Be '1'
+    $Result.StackCount | Should -Be 1
+    $Result.StackTop | Should -Be 'keep-sentinel'
+    $Result.ErrFlag | Should -Be 0
+    $Result.ErrLevel | Should -Be 1223
     $Result.FinalCtx | Should -Be 'HKCU'
     $Result.M2U | Should -BeTrue
     $Result.U2M | Should -BeFalse
     $Result.SawMachine | Should -BeTrue
     $Result.SawUser | Should -BeTrue
     $Result.SawElev | Should -BeTrue
+    $Result.UacElev | Should -BeTrue
+    $Result.UacInner | Should -BeFalse
   }
 
   It 'Should detect overridden dual-scope .onInit only when no reachable page selector remains' {
@@ -2177,5 +2201,572 @@ Describe 'NSIS command simulation' -Tag Unit {
     @($Result.Machine.RegistryWrites | Where-Object IsUninstallKey).Root | Select-Object -Unique | Should -Be @('HKLM')
     @($Result.Machine.Diagnostics | Where-Object { $_.Id -like 'NSIS.Scope.InitOverrideProbe*' }) | Should -BeNullOrEmpty
     @($Result.Machine.Diagnostics | Where-Object { $_.Message -like '*did not resolve to matching uninstall registry evidence*' }) | Should -BeNullOrEmpty
+  }
+
+  It 'Should maintain exact PowerShell and C# VM parity for UAC::_ 0 and UAC::RunElevated including post-elevation queries' {
+    $Rows = InModuleScope NSISSimulation {
+      Import-NSISManagedEngine
+      $StringBytes = [System.Collections.Generic.List[byte]]::new()
+      $StringBytes.AddRange([byte[]](0, 0))
+      function Add-Str([string]$Text) {
+        $Offset = [int]($StringBytes.Count / 2)
+        $StringBytes.AddRange([Text.Encoding]::Unicode.GetBytes($Text + [char]0))
+        return $Offset
+      }
+      function New-Op([int]$Opcode, [int[]]$Operands = @()) {
+        $Full = [int[]]@($Opcode) + $Operands
+        while ($Full.Count -lt 7) { $Full += 0 }
+        $Raw = [uint32[]]::new(7)
+        for ($k = 0; $k -lt 7; $k++) { $Raw[$k] = [BitConverter]::ToUInt32([BitConverter]::GetBytes($Full[$k]), 0) }
+        [pscustomobject]@{ Opcode = $Opcode; RawOpcode = $Opcode; LayoutOpcode = $Opcode; Raw = $Raw; Values = $Full }
+      }
+
+      $SUac = Add-Str '$PLUGINSDIR\UAC.dll'
+      $SUserInfo = Add-Str '$PLUGINSDIR\UserInfo.dll'
+      $SFnDisp = Add-Str '_'
+      $SFnRunElev = Add-Str 'RunElevated'
+      $SFnIsAdmin = Add-Str 'IsAdmin'
+      $SFnGetAcct = Add-Str 'GetAccountType'
+      $S0 = Add-Str '0'
+      $S2s = Add-Str '2s'
+      $S3s = Add-Str '3s'
+      $StrBytes = $StringBytes.ToArray()
+
+      $Cases = @(
+        @{ ExecLevel = 'requireAdministrator'; Scope = 'machine'; RegVars = [int[]]@(); ExpectElevate = $true; ExpectInner = $false }
+        @{ ExecLevel = 'requireAdministrator'; Scope = 'user'; RegVars = [int[]]@(); ExpectElevate = $true; ExpectInner = $false }
+        @{ ExecLevel = 'requireAdministrator'; Scope = ''; RegVars = [int[]]@(); ExpectElevate = $true; ExpectInner = $false }
+        @{ ExecLevel = 'asInvoker'; Scope = 'machine'; RegVars = [int[]]@(); ExpectElevate = $true; ExpectInner = $false }
+        @{ ExecLevel = 'asInvoker'; Scope = 'user'; RegVars = [int[]]@(); ExpectElevate = $false; ExpectInner = $false }
+        @{ ExecLevel = 'asInvoker'; Scope = 'user'; RegVars = [int[]]@(50); ExpectElevate = $true; ExpectInner = $false }
+        @{ ExecLevel = 'asInvoker'; Scope = ''; RegVars = [int[]]@(); ExpectElevate = $true; ExpectInner = $true }
+      )
+
+      function New-CleanState([string]$ExecLevel, [string]$Scope, [int[]]$RegVars, [object[]]$Entries, [int]$InitialErrFlag) {
+        $St = [pscustomobject]@{
+          Path                              = 'uac-parity.exe'
+          StringsBlock                      = $StrBytes
+          LanguageTable                     = $null
+          LanguageTables                    = @()
+          VersionInfo                       = [pscustomobject]@{ Unicode = $true; IsV3 = $true; Type = 'NSIS3'; VariableRoute = 'current' }
+          AnsiEncoding                      = [Text.Encoding]::Latin1
+          Entries                           = $Entries
+          Sections                          = @()
+          Variables                         = @{ 2 = 'seed-2' }
+          UnknownVariables                  = [System.Collections.Generic.HashSet[int]]::new()
+          Registry                          = @{}
+          RegistryWrites                    = [System.Collections.Generic.List[object]]::new()
+          IniFiles                          = @{}
+          IniWrites                         = [System.Collections.Generic.List[object]]::new()
+          CreatedShortcuts                  = [System.Collections.Generic.List[object]]::new()
+          ExecutedPayloads                  = [System.Collections.Generic.List[object]]::new()
+          ConditionalExtractedFiles         = [System.Collections.Generic.List[object]]::new()
+          Diagnostics                       = [System.Collections.Generic.List[object]]::new()
+          InformationalDiagnosticMessages   = [System.Collections.Generic.List[string]]::new()
+          Stack                             = [System.Collections.Generic.List[string]]::new()
+          SystemVariableStack               = [System.Collections.Generic.List[object]]::new()
+          Directories                       = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+          Files                             = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+          FileSystem                        = @{}
+          FileSystemComplete                = $false
+          UnknownFileSystemPredicates       = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+          UnknownProcessPredicates          = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+          FileHandles                       = @{}
+          NextFileHandle                    = 1
+          NextTempFile                      = 1
+          FindHandles                       = @{}
+          NextFindHandle                    = 1
+          ExecFlags                         = @{ $Script:NSIS_EXEC_FLAG_ERROR = $InitialErrFlag }
+          LastExecFlags                     = @{}
+          UnknownExecFlags                  = [System.Collections.Generic.HashSet[int]]::new()
+          CurrentInstallType                = 0
+          InstallTypeNames                  = @{}
+          StatusUpdateFlag                  = 0
+          ShellVarContext                   = $null
+          SawMachineToUserContextTransition = $false
+          SawUserToMachineContextTransition = $false
+          SawShellVarContextMachine         = $false
+          SawShellVarContextUser            = $false
+          SawUacElevateCall                 = $false
+          IsUacElevated                     = $false
+          IsUacInnerInstance                = $false
+          ExecutedShellVarContextIndices    = [System.Collections.Generic.HashSet[int]]::new()
+          HasUnknownControlFlow             = $false
+          ConditionalReasons                = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+          UnsupportedOpcodes                = [System.Collections.Generic.HashSet[int]]::new()
+          UnknownEnvironment                = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+          BranchPredicates                  = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+          ExploredBranchCount               = 0
+          TruncatedBranchCount              = 0
+          TargetArchitecture                = ''
+          TargetScope                       = $Scope
+          RegistryPluginScopeVariables      = $RegVars
+          Environment                       = @{}
+          CommandLine                       = '"uac-parity.exe"'
+          Metadata                          = [ordered]@{ RequestedExecutionLevel = $ExecLevel }
+        }
+        $St.Stack.Add('sentinel-below')
+        return $St
+      }
+
+      foreach ($Variant in @('Dispatch0', 'LegacyRunElevated')) {
+        foreach ($InitErr in @(0, 1)) {
+          foreach ($C in $Cases) {
+            # 1. Direct PowerShell runtime handler + post-elevation queries
+            $PsState = New-CleanState $C.ExecLevel $C.Scope $C.RegVars @() $InitErr
+            if ($Variant -eq 'Dispatch0') {
+              $PsState.Stack.Add('0')
+              $null = Invoke-NSISUacPluginCall -State $PsState -FunctionName '_'
+            } else {
+              $null = Invoke-NSISUacPluginCall -State $PsState -FunctionName 'RunElevated'
+            }
+            $PsR0 = [string]$PsState.Variables[0]
+            $PsR1 = [string]$PsState.Variables[1]
+            $PsR2 = [string]$PsState.Variables[2]
+            $PsR3 = [string]$PsState.Variables[3]
+            $PsErr = [int]$PsState.ExecFlags[$Script:NSIS_EXEC_FLAG_ERROR]
+            $PsErrLvl = if ($PsState.ExecFlags.ContainsKey($Script:NSIS_EXEC_FLAG_ERROR_LEVEL)) { [int]$PsState.ExecFlags[$Script:NSIS_EXEC_FLAG_ERROR_LEVEL] } else { -1 }
+            $PsStackAfter = $PsState.Stack -join ','
+
+            $PsState.Stack.Add('2s'); $null = Invoke-NSISUacPluginCall -State $PsState -FunctionName '_'; $PsPost2s = $PsState.Stack[$PsState.Stack.Count - 1]; $PsState.Stack.RemoveAt($PsState.Stack.Count - 1)
+            $PsPost2sErr = [int]$PsState.ExecFlags[$Script:NSIS_EXEC_FLAG_ERROR]
+            $PsState.Stack.Add('3s'); $null = Invoke-NSISUacPluginCall -State $PsState -FunctionName '_'; $PsPost3s = $PsState.Stack[$PsState.Stack.Count - 1]; $PsState.Stack.RemoveAt($PsState.Stack.Count - 1)
+            $PsPost3sErr = [int]$PsState.ExecFlags[$Script:NSIS_EXEC_FLAG_ERROR]
+            $null = Invoke-NSISUacPluginCall -State $PsState -FunctionName 'IsAdmin'; $PsPostIsAdmin = [string]$PsState.Variables[0]
+            $CountBeforeUi = $PsState.Stack.Count
+            $null = Invoke-NSISUserInfoPluginCall -State $PsState -FunctionName 'GetAccountType'
+            $PsPostUi = if ($PsState.Stack.Count -gt $CountBeforeUi) { $PsState.Stack[$PsState.Stack.Count - 1] } else { '<noop>' }
+
+            # 2. C# VM execution of the exact same sequence
+            $VmEntries = [Collections.Generic.List[object]]::new()
+            if ($Variant -eq 'Dispatch0') {
+              $VmEntries.Add((New-Op $Script:NSIS_OPCODE_PUSH_POP @($S0, 0, 0)))
+              $VmEntries.Add((New-Op $Script:NSIS_OPCODE_REGISTER_DLL @($SUac, $SFnDisp, 0)))
+            } else {
+              $VmEntries.Add((New-Op $Script:NSIS_OPCODE_REGISTER_DLL @($SUac, $SFnRunElev, 0)))
+            }
+            $VmEntries.Add((New-Op $Script:NSIS_OPCODE_RETURN @()))
+            $VmState = New-CleanState $C.ExecLevel $C.Scope $C.RegVars $VmEntries.ToArray() $InitErr
+            $null = Invoke-NSISCodeSegment -State $VmState -Position 0
+            $VmR0 = [string]$VmState.Variables[0]
+            $VmR1 = [string]$VmState.Variables[1]
+            $VmR2 = [string]$VmState.Variables[2]
+            $VmR3 = [string]$VmState.Variables[3]
+            $VmErr = [int]$VmState.ExecFlags[$Script:NSIS_EXEC_FLAG_ERROR]
+            $VmErrLvl = if ($VmState.ExecFlags.ContainsKey($Script:NSIS_EXEC_FLAG_ERROR_LEVEL)) { [int]$VmState.ExecFlags[$Script:NSIS_EXEC_FLAG_ERROR_LEVEL] } else { -1 }
+            $VmStackAfter = $VmState.Stack -join ','
+
+            # Post-elevation queries in C# VM (preserving IsUacElevated/IsUacInnerInstance across segment re-entry)
+            $PostEntries = @(
+              New-Op $Script:NSIS_OPCODE_PUSH_POP @($S2s, 0, 0)
+              New-Op $Script:NSIS_OPCODE_REGISTER_DLL @($SUac, $SFnDisp, 0)
+              New-Op $Script:NSIS_OPCODE_PUSH_POP @(10, 1, 0) # $R0 = post 2s
+              New-Op $Script:NSIS_OPCODE_PUSH_POP @($S3s, 0, 0)
+              New-Op $Script:NSIS_OPCODE_REGISTER_DLL @($SUac, $SFnDisp, 0)
+              New-Op $Script:NSIS_OPCODE_PUSH_POP @(11, 1, 0) # $R1 = post 3s
+              New-Op $Script:NSIS_OPCODE_REGISTER_DLL @($SUac, $SFnIsAdmin, 0)
+              New-Op $Script:NSIS_OPCODE_REGISTER_DLL @($SUserInfo, $SFnGetAcct, 0)
+              New-Op $Script:NSIS_OPCODE_RETURN @()
+            )
+            $VmState.Entries = $PostEntries
+            $VmCountBeforeUi = $VmState.Stack.Count
+            $null = Invoke-NSISCodeSegment -State $VmState -Position 0
+            $VmPostUi = if ($VmState.Stack.Count -gt $VmCountBeforeUi) { $VmState.Stack[$VmState.Stack.Count - 1] } else { '<noop>' }
+            $VmPostErr = [int]$VmState.ExecFlags[$Script:NSIS_EXEC_FLAG_ERROR]
+
+            [pscustomobject]@{
+              Label         = "$Variant/InitErr=$InitErr/$($C.ExecLevel)/$($C.Scope)/Indep=$($C.RegVars.Count)"
+              Variant       = $Variant
+              InitErr       = $InitErr
+              ExpectElevate = $C.ExpectElevate
+              ExpectInner   = $C.ExpectInner
+              PsSig         = "$PsR0|$PsR1|$PsR2|$PsR3|$PsErr|$PsErrLvl|$PsStackAfter|$($PsState.SawUacElevateCall)|$($PsState.IsUacElevated)|$($PsState.IsUacInnerInstance)|$PsPost2s|$PsPost2sErr|$PsPost3s|$PsPost3sErr|$PsPostIsAdmin|$PsPostUi"
+              VmSig         = "$VmR0|$VmR1|$VmR2|$VmR3|$VmErr|$VmErrLvl|$VmStackAfter|$($VmState.SawUacElevateCall)|$($VmState.IsUacElevated)|$($VmState.IsUacInnerInstance)|$([string]$VmState.Variables[10])|0|$([string]$VmState.Variables[11])|$VmPostErr|$([string]$VmState.Variables[0])|$VmPostUi"
+            }
+          }
+        }
+      }
+    }
+
+    foreach ($Row in $Rows) {
+      $Row.PsSig | Should -BeExactly $Row.VmSig -Because "PS and C# VM must match for $($Row.Label)"
+      $Exp0 = if ($Row.ExpectElevate) { '0' } else { '1223' }
+      $Exp1 = if ($Row.ExpectElevate) { '2' } elseif ($Row.Variant -eq 'Dispatch0') { '0' } else { '1' }
+      $Exp2 = if ($Row.Variant -eq 'Dispatch0') { '1223' } else { 'seed-2' }
+      $Exp3 = if ($Row.ExpectElevate) { '1' } else { '0' }
+      $ExpErr = if ($Row.Variant -eq 'Dispatch0') { if ($Row.ExpectElevate) { 0 } else { 1 } } else { $Row.InitErr }
+      $ExpErrLvl = if ($Row.Variant -eq 'Dispatch0') { 1223 } else { -1 }
+      $Exp2s = if ($Row.ExpectElevate) { '1' } else { '0' }
+      $Exp3s = if ($Row.ExpectInner) { '1' } else { '0' }
+      $ExpUi = if ($Row.ExpectElevate) { 'Admin' } else { '<noop>' }
+      $Expected = "$Exp0|$Exp1|$Exp2|$Exp3|$ExpErr|$ExpErrLvl|sentinel-below|True|$($Row.ExpectElevate)|$($Row.ExpectInner)|$Exp2s|0|$Exp3s|0|$Exp2s|$ExpUi"
+      $Row.VmSig | Should -BeExactly $Expected -Because "Contract mismatch for $($Row.Label)"
+    }
+  }
+
+  It 'Should preserve privilege uncertainty across mixed conditional-elevation branch joins in both VMs' {
+    $Result = InModuleScope NSISSimulation {
+      Import-NSISManagedEngine
+      $StringBytes = [System.Collections.Generic.List[byte]]::new()
+      $StringBytes.AddRange([byte[]](0, 0))
+      function Add-Str([string]$Text) {
+        $Offset = [int]($StringBytes.Count / 2)
+        $StringBytes.AddRange([Text.Encoding]::Unicode.GetBytes($Text + [char]0))
+        return $Offset
+      }
+      function Add-VarRef([int]$VarIndex) {
+        $Offset = [int]($StringBytes.Count / 2)
+        $Encoded = 0x8000 -bor $VarIndex
+        $StringBytes.AddRange([byte[]]@(0x03, 0x00, [byte]($Encoded -band 0xFF), [byte](($Encoded -shr 8) -band 0xFF), 0x00, 0x00))
+        return $Offset
+      }
+      function New-Op([int]$Opcode, [int[]]$Operands = @()) {
+        $Full = [int[]]@($Opcode) + $Operands
+        while ($Full.Count -lt 7) { $Full += 0 }
+        $Raw = [uint32[]]::new(7)
+        for ($k = 0; $k -lt 7; $k++) { $Raw[$k] = [BitConverter]::ToUInt32([BitConverter]::GetBytes($Full[$k]), 0) }
+        [pscustomobject]@{ Opcode = $Opcode; RawOpcode = $Opcode; LayoutOpcode = $Opcode; Raw = $Raw; Values = $Full }
+      }
+
+      $SProbe = Add-Str 'C:\unknown-elev-gate.flag'
+      $SUac = Add-Str '$PLUGINSDIR\UAC.dll'
+      $SUserInfo = Add-Str '$PLUGINSDIR\UserInfo.dll'
+      $SSysDll = Add-Str '$PLUGINSDIR\System.dll'
+      $SFnDisp = Add-Str '_'
+      $SFnIsAdmin = Add-Str 'IsAdmin'
+      $SFnGetAcct = Add-Str 'GetAccountType'
+      $SFnStore = Add-Str 'Store'
+      $SR5 = Add-Str 'r5'
+      $S0 = Add-Str '0'
+      $S1 = Add-Str '1'
+      $S2s = Add-Str '2s'
+      $S3s = Add-Str '3s'
+      $SSentinel = Add-Str 'below-userinfo'
+      $SRegKey = Add-Str 'Software\JoinTest'
+      $SRegName = Add-Str 'Branch'
+      $SElevVal = Add-Str 'Elevated'
+      $SStdVal = Add-Str 'Standard'
+      $SSysElevVal = Add-Str 'SysElevated'
+      $SSysStdVal = Add-Str 'SysStandard'
+      $Var4Ref = Add-VarRef 4
+      $Var5Ref = Add-VarRef 5
+      $StrBytes = $StringBytes.ToArray()
+
+      # Segment 1: IfFileExists forks: Present -> skip UAC (index 3), Absent -> UAC::_('0') (index 1..2) -> Return (index 3)
+      $Seg1 = @(
+        New-Op $Script:NSIS_OPCODE_IF_FILE_EXISTS @($SProbe, 4, 0) # 1-based 4 -> index 3 (skip elevation)
+        New-Op $Script:NSIS_OPCODE_PUSH_POP @($S0, 0, 0)
+        New-Op $Script:NSIS_OPCODE_REGISTER_DLL @($SUac, $SFnDisp, 0)
+        New-Op $Script:NSIS_OPCODE_RETURN @()
+      )
+      $HklmInt = [BitConverter]::ToInt32([BitConverter]::GetBytes([uint32]$Script:NSIS_REG_ROOT_HKLM), 0)
+      $HkcuInt = [BitConverter]::ToInt32([BitConverter]::GetBytes([uint32]$Script:NSIS_REG_ROOT_HKCU), 0)
+      # Segment 2: 2s -> Pop $4 -> StrCmp $4 "1", 2s -> System::Store "r5" -> StrCmp $5 "1" (both branches!), plus 3s, IsAdmin, and sentinel + UserInfo::GetAccountType -> Pop $12
+      $Seg2 = @(
+        New-Op $Script:NSIS_OPCODE_PUSH_POP @($S2s, 0, 0)                                          # 0
+        New-Op $Script:NSIS_OPCODE_REGISTER_DLL @($SUac, $SFnDisp, 0)                              # 1
+        New-Op $Script:NSIS_OPCODE_PUSH_POP @(4, 1, 0)                                             # 2: Pop $4 (unknown!)
+        New-Op $Script:NSIS_OPCODE_STR_CMP @($Var4Ref, $S1, 5, 7)                                  # 3: == "1" -> 4 (1-based 5), != -> 6 (1-based 7)
+        New-Op $Script:NSIS_OPCODE_WRITE_REG @($HklmInt, $SRegKey, $SRegName, $SElevVal, 1, 1)     # 4: Elevated branch
+        New-Op $Script:NSIS_OPCODE_JUMP @(8)                                                       # 5: -> 7 (1-based 8)
+        New-Op $Script:NSIS_OPCODE_WRITE_REG @($HkcuInt, $SRegKey, $SRegName, $SStdVal, 1, 1)      # 6: Standard branch
+        New-Op $Script:NSIS_OPCODE_PUSH_POP @($S2s, 0, 0)                                          # 7
+        New-Op $Script:NSIS_OPCODE_REGISTER_DLL @($SUac, $SFnDisp, 0)                              # 8
+        New-Op $Script:NSIS_OPCODE_PUSH_POP @($SR5, 0, 0)                                          # 9: push "r5"
+        New-Op $Script:NSIS_OPCODE_REGISTER_DLL @($SSysDll, $SFnStore, 0)                          # 10: System::Store "r5" -> $5 unknown!
+        New-Op $Script:NSIS_OPCODE_STR_CMP @($Var5Ref, $S1, 13, 15)                                # 11: == "1" -> 12 (1-based 13), != -> 14 (1-based 15)
+        New-Op $Script:NSIS_OPCODE_WRITE_REG @($HklmInt, $SRegKey, $SRegName, $SSysElevVal, 1, 1)  # 12: SysElevated branch
+        New-Op $Script:NSIS_OPCODE_JUMP @(16)                                                      # 13: -> 15 (1-based 16)
+        New-Op $Script:NSIS_OPCODE_WRITE_REG @($HkcuInt, $SRegKey, $SRegName, $SSysStdVal, 1, 1)   # 14: SysStandard branch
+        New-Op $Script:NSIS_OPCODE_PUSH_POP @($S3s, 0, 0)                                          # 15
+        New-Op $Script:NSIS_OPCODE_REGISTER_DLL @($SUac, $SFnDisp, 0)                              # 16
+        New-Op $Script:NSIS_OPCODE_PUSH_POP @(11, 1, 0)                                            # 17: Pop $R1 (3s unknown!)
+        New-Op $Script:NSIS_OPCODE_REGISTER_DLL @($SUac, $SFnIsAdmin, 0)                           # 18: $0 unknown!
+        New-Op $Script:NSIS_OPCODE_PUSH_POP @($SSentinel, 0, 0)                                    # 19: push sentinel below UserInfo
+        New-Op $Script:NSIS_OPCODE_REGISTER_DLL @($SUserInfo, $SFnGetAcct, 0)                      # 20: pushes unknown ($null)
+        New-Op $Script:NSIS_OPCODE_PUSH_POP @(12, 1, 0)                                            # 21: Pop $R2 (unknown; sentinel remains!)
+        New-Op $Script:NSIS_OPCODE_RETURN @()                                                      # 22
+      )
+
+      function New-JoinVmState([object[]]$Entries) {
+        [pscustomobject]@{
+          Path                              = 'uac-join.exe'
+          StringsBlock                      = $StrBytes
+          LanguageTable                     = $null
+          LanguageTables                    = @()
+          VersionInfo                       = [pscustomobject]@{ Unicode = $true; IsV3 = $true; Type = 'NSIS3'; VariableRoute = 'current' }
+          AnsiEncoding                      = [Text.Encoding]::Latin1
+          Entries                           = $Entries
+          Sections                          = @()
+          Variables                         = @{}
+          UnknownVariables                  = [System.Collections.Generic.HashSet[int]]::new()
+          Registry                          = @{}
+          RegistryWrites                    = [System.Collections.Generic.List[object]]::new()
+          IniFiles                          = @{}
+          IniWrites                         = [System.Collections.Generic.List[object]]::new()
+          CreatedShortcuts                  = [System.Collections.Generic.List[object]]::new()
+          ExecutedPayloads                  = [System.Collections.Generic.List[object]]::new()
+          ConditionalExtractedFiles         = [System.Collections.Generic.List[object]]::new()
+          Diagnostics                       = [System.Collections.Generic.List[object]]::new()
+          InformationalDiagnosticMessages   = [System.Collections.Generic.List[string]]::new()
+          Stack                             = [System.Collections.Generic.List[string]]::new()
+          SystemVariableStack               = [System.Collections.Generic.List[object]]::new()
+          Directories                       = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+          Files                             = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+          FileSystem                        = @{}
+          FileSystemComplete                = $false
+          UnknownFileSystemPredicates       = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+          UnknownProcessPredicates          = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+          FileHandles                       = @{}
+          NextFileHandle                    = 1
+          NextTempFile                      = 1
+          FindHandles                       = @{}
+          NextFindHandle                    = 1
+          ExecFlags                         = @{}
+          LastExecFlags                     = @{}
+          UnknownExecFlags                  = [System.Collections.Generic.HashSet[int]]::new()
+          CurrentInstallType                = 0
+          InstallTypeNames                  = @{}
+          StatusUpdateFlag                  = 0
+          ShellVarContext                   = $null
+          SawMachineToUserContextTransition = $false
+          SawUserToMachineContextTransition = $false
+          SawShellVarContextMachine         = $false
+          SawShellVarContextUser            = $false
+          SawUacElevateCall                 = $false
+          IsUacElevated                     = $false
+          IsUacInnerInstance                = $false
+          ExecutedShellVarContextIndices    = [System.Collections.Generic.HashSet[int]]::new()
+          HasUnknownControlFlow             = $false
+          ConditionalReasons                = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+          UnsupportedOpcodes                = [System.Collections.Generic.HashSet[int]]::new()
+          UnknownEnvironment                = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+          BranchPredicates                  = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+          ExploredBranchCount               = 0
+          TruncatedBranchCount              = 0
+          TargetArchitecture                = ''
+          TargetScope                       = ''
+          RegistryPluginScopeVariables      = [int[]]@()
+          Environment                       = @{}
+          CommandLine                       = '"uac-join.exe"'
+          Metadata                          = [ordered]@{ RequestedExecutionLevel = 'asInvoker' }
+        }
+      }
+
+      $VmState = New-JoinVmState $Seg1
+      $null = Invoke-NSISCodeSegment -State $VmState -Position 0
+      $AfterJoinElev = $VmState.IsUacElevated
+      $AfterJoinInner = $VmState.IsUacInnerInstance
+      $AfterJoinSaw = $VmState.SawUacElevateCall
+
+      # Reset HasUnknownControlFlow to prove Segment 2 queries propagate uncertainty & fork StrCmp
+      $VmState.HasUnknownControlFlow = $false
+      $VmState.ConditionalReasons.Clear()
+      $VmState.Entries = $Seg2
+      $null = Invoke-NSISCodeSegment -State $VmState -Position 0
+
+      # Exercise PowerShell Merge-NSISExecutionStates directly on elevated vs non-elevated states
+      $PsBranchElev = New-JoinVmState @()
+      $PsBranchElev.Stack.Add('0')
+      $null = Invoke-NSISUacPluginCall -State $PsBranchElev -FunctionName '_'
+      $PsBranchPlain = New-JoinVmState @()
+      $PsMerged = New-JoinVmState @()
+      Merge-NSISExecutionStates -Target $PsMerged -State @($PsBranchElev, $PsBranchPlain)
+
+      $PsMergedElev = $PsMerged.IsUacElevated
+      $PsMergedInner = $PsMerged.IsUacInnerInstance
+      $PsMerged.Stack.Add('2s'); $null = Invoke-NSISUacPluginCall -State $PsMerged -FunctionName '_'
+      $null = Invoke-NSISEntry -State $PsMerged -Entry (New-Op $Script:NSIS_OPCODE_PUSH_POP @(4, 1, 0))
+      $PsMerged.Stack.Add('3s'); $null = Invoke-NSISUacPluginCall -State $PsMerged -FunctionName '_'
+      $PsMerged.Stack.Add('r5'); $null = Invoke-NSISSystemPluginCall -State $PsMerged -FunctionName 'Store'
+      $null = Invoke-NSISUacPluginCall -State $PsMerged -FunctionName 'IsAdmin'
+      $PsMerged.Stack.Add('below-userinfo')
+      $null = Invoke-NSISUserInfoPluginCall -State $PsMerged -FunctionName 'GetAccountType'
+      $null = Invoke-NSISEntry -State $PsMerged -Entry (New-Op $Script:NSIS_OPCODE_PUSH_POP @(12, 1, 0))
+      $PsSentinelAfter = $PsMerged.Stack[$PsMerged.Stack.Count - 1]
+
+      [pscustomobject]@{
+        AfterJoinElev    = $AfterJoinElev
+        AfterJoinInner   = $AfterJoinInner
+        AfterJoinSaw     = $AfterJoinSaw
+        VmBranchValues   = @($VmState.RegistryWrites | ForEach-Object { "$($_.Root):$($_.Value)" } | Sort-Object -Unique)
+        VmVar4Unknown    = $VmState.UnknownVariables.Contains(4)
+        VmVar5Unknown    = $VmState.UnknownVariables.Contains(5)
+        VmVar11Unknown   = $VmState.UnknownVariables.Contains(11)
+        VmVar0Unknown    = $VmState.UnknownVariables.Contains(0)
+        VmVar12Unknown   = $VmState.UnknownVariables.Contains(12)
+        VmStackTop       = if ($VmState.Stack.Count -gt 0) { $VmState.Stack[$VmState.Stack.Count - 1] } else { $null }
+        VmUnknownFlow    = $VmState.HasUnknownControlFlow
+        PsMergedElev     = $PsMergedElev
+        PsMergedInner    = $PsMergedInner
+        PsVar4Unknown    = $PsMerged.UnknownVariables.Contains(4)
+        PsVar5Unknown    = $PsMerged.UnknownVariables.Contains(5)
+        PsVar12Unknown   = $PsMerged.UnknownVariables.Contains(12)
+        PsSentinelAfter  = $PsSentinelAfter
+        PsVar0Unknown    = $PsMerged.UnknownVariables.Contains(0)
+        PsUnknownFlow    = $PsMerged.HasUnknownControlFlow
+      }
+    }
+
+    $Result.AfterJoinElev | Should -BeNullOrEmpty
+    $Result.AfterJoinInner | Should -BeNullOrEmpty
+    $Result.AfterJoinSaw | Should -BeTrue
+    $Result.VmBranchValues | Should -Be @('HKCU:Standard', 'HKCU:SysStandard', 'HKLM:Elevated', 'HKLM:SysElevated')
+    $Result.VmVar4Unknown | Should -BeTrue
+    $Result.VmVar5Unknown | Should -BeTrue
+    $Result.VmVar11Unknown | Should -BeTrue
+    $Result.VmVar0Unknown | Should -BeTrue
+    $Result.VmVar12Unknown | Should -BeTrue
+    $Result.VmStackTop | Should -BeExactly 'below-userinfo'
+    $Result.VmUnknownFlow | Should -BeTrue
+
+    $Result.PsMergedElev | Should -BeNullOrEmpty
+    $Result.PsMergedInner | Should -BeNullOrEmpty
+    $Result.PsVar4Unknown | Should -BeTrue
+    $Result.PsVar5Unknown | Should -BeTrue
+    $Result.PsVar12Unknown | Should -BeTrue
+    $Result.PsSentinelAfter | Should -BeExactly 'below-userinfo'
+    $Result.PsVar0Unknown | Should -BeTrue
+    $Result.PsUnknownFlow | Should -BeTrue
+  }
+
+  It 'Should resolve JetBrains-style large-table asInvoker UAC_RunElevated .onInit across machine, user, and untargeted scopes' {
+    $SyntheticPath = Join-Path $TestDrive 'synth-rider-uac.exe'
+    [IO.File]::WriteAllBytes($SyntheticPath, [byte[]]@(0x4D, 0x5A, 0x90, 0x00))
+
+    $Result = InModuleScope NSISSimulation -Parameters @{ SyntheticPath = $SyntheticPath } {
+      Import-NSISManagedEngine
+      Mock Get-PERequestedExecutionLevel -ModuleName NSISSimulation { 'asInvoker' }
+      $SavedLimit = $Script:NSIS_MAX_FULL_SIMULATION_ENTRY_COUNT
+      $Script:NSIS_MAX_FULL_SIMULATION_ENTRY_COUNT = 10
+      try {
+        $StringBytes = [System.Collections.Generic.List[byte]]::new()
+        $StringBytes.AddRange([byte[]](0, 0))
+        function Add-Str([string]$Text) {
+          $Offset = [int]($StringBytes.Count / 2)
+          $StringBytes.AddRange([Text.Encoding]::Unicode.GetBytes($Text + [char]0))
+          return $Offset
+        }
+        function Add-VarRef([int]$VarIndex) {
+          $Offset = [int]($StringBytes.Count / 2)
+          $Encoded = 0x8000 -bor $VarIndex
+          $StringBytes.AddRange([byte[]]@(0x03, 0x00, [byte]($Encoded -band 0xFF), [byte](($Encoded -shr 8) -band 0xFF), 0x00, 0x00))
+          return $Offset
+        }
+        function New-Op([int]$Opcode, [int[]]$Operands = @()) {
+          $Full = [int[]]@($Opcode) + $Operands
+          while ($Full.Count -lt 7) { $Full += 0 }
+          $Raw = [uint32[]]::new(7)
+          for ($k = 0; $k -lt 7; $k++) { $Raw[$k] = [BitConverter]::ToUInt32([BitConverter]::GetBytes($Full[$k]), 0) }
+          [pscustomobject]@{ Opcode = $Opcode; RawOpcode = $Opcode; LayoutOpcode = $Opcode; Raw = $Raw; Values = $Full }
+        }
+
+        $SUacDll = Add-Str '$PLUGINSDIR\UAC.dll'
+        $SFnDisp = Add-Str '_'
+        $SZero = Add-Str '0'
+        $SOne = Add-Str '1'
+        $S1223 = Add-Str '1223'
+        $SMachineDir = Add-Str '%ProgramFiles%\JetBrains\RiderSynth 2026.3'
+        $SUserDir = Add-Str '%LocalAppData%\Programs\RiderSynth 2026.3'
+        $SUninstKey = Add-Str 'Software\Microsoft\Windows\CurrentVersion\Uninstall\RiderSynth 2026.3'
+        $SDisplayNameKey = Add-Str 'DisplayName'
+        $SDisplayNameVal = Add-Str 'RiderSynth 2026.3'
+        $SDisplayVerKey = Add-Str 'DisplayVersion'
+        $SDisplayVerVal = Add-Str '263.9005.134'
+        $SUninstStrKey = Add-Str 'UninstallString'
+        $SUninstStrVal = Add-Str '"$INSTDIR\bin\Uninstall.exe"'
+
+        $Var0Ref = Add-VarRef 0
+        $Var1Ref = Add-VarRef 1
+        $Var3Ref = Add-VarRef 3
+        $VarInstDirRef = Add-VarRef $Script:NSIS_PREDEFINED_VAR_INSTDIR
+
+        $Entries = [Collections.Generic.List[object]]::new()
+        # 0..15: Rider-style .onInit (total entries > limit 10 to exercise LargeCommandTable early exit)
+        $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @($Script:NSIS_PREDEFINED_VAR_INSTDIR, $SMachineDir))) # 0
+        $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SZero)))    # 1: current (HKCU)
+        $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(20, $SOne)))                                         # 2: $_20_ = 1 (HKCU)
+        $Entries.Add((New-Op $Script:NSIS_OPCODE_PUSH_POP @($SZero, 0, 0)))                                        # 3: Push "0"
+        $Entries.Add((New-Op $Script:NSIS_OPCODE_REGISTER_DLL @($SUacDll, $SFnDisp, 0, 0, 1, 0)))                  # 4: UAC::_("0")
+        $Entries.Add((New-Op $Script:NSIS_OPCODE_STR_CMP @($S1223, $Var0Ref, 14, 0)))                              # 5: if $0 == 1223 -> 13 (1-based 14)
+        $Entries.Add((New-Op $Script:NSIS_OPCODE_STR_CMP @($SZero, $Var0Ref, 0, 9)))                               # 6: if $0 != 0 -> 8 (Abort, 1-based 9)
+        $Entries.Add((New-Op $Script:NSIS_OPCODE_STR_CMP @($SOne, $Var1Ref, 0, 10)))                               # 7: if $1 != 1 -> 9 (1-based 10)
+        $Entries.Add((New-Op $Script:NSIS_OPCODE_ABORT @()))                                                       # 8: Abort
+        $Entries.Add((New-Op $Script:NSIS_OPCODE_STR_CMP @($SOne, $Var3Ref, 11, 9)))                               # 9: if $3 == 1 -> 10 (1-based 11) else Abort
+        $Entries.Add((New-Op $Script:NSIS_OPCODE_SET_FLAG @($Script:NSIS_EXEC_FLAG_SHELL_VAR_CONTEXT, $SOne)))     # 10: all (HKLM)
+        $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @(20, $SZero)))                                        # 11: $_20_ = 0 (HKLM)
+        $Entries.Add((New-Op $Script:NSIS_OPCODE_RETURN @()))                                                      # 12: Return (machine)
+        $Entries.Add((New-Op $Script:NSIS_OPCODE_STR_CMP @($VarInstDirRef, $SMachineDir, 0, 16)))                  # 13: user fallback if INSTDIR==ProgramFiles
+        $Entries.Add((New-Op $Script:NSIS_OPCODE_ASSIGN_VAR @($Script:NSIS_PREDEFINED_VAR_INSTDIR, $SUserDir)))    # 14: INSTDIR=%LocalAppData%
+        $Entries.Add((New-Op $Script:NSIS_OPCODE_RETURN @()))                                                      # 15: Return (user)
+        # 16..19: Section 0 uninstall writes under SHCTX
+        $SecStart = $Entries.Count
+        $Entries.Add((New-Op $Script:NSIS_OPCODE_WRITE_REG @($Script:NSIS_HKEY_SHELL_CONTEXT, $SUninstKey, $SDisplayNameKey, $SDisplayNameVal, 1, 1)))
+        $Entries.Add((New-Op $Script:NSIS_OPCODE_WRITE_REG @($Script:NSIS_HKEY_SHELL_CONTEXT, $SUninstKey, $SDisplayVerKey, $SDisplayVerVal, 1, 1)))
+        $Entries.Add((New-Op $Script:NSIS_OPCODE_WRITE_REG @($Script:NSIS_HKEY_SHELL_CONTEXT, $SUninstKey, $SUninstStrKey, $SUninstStrVal, 1, 1)))
+        $Entries.Add((New-Op $Script:NSIS_OPCODE_RETURN @()))
+
+        $StrBytesArr = $StringBytes.ToArray()
+        $BlockHeaders = @(
+          [pscustomobject]@{ Offset = 0; Count = 0 }
+          [pscustomobject]@{ Offset = 0; Count = 0 }
+          [pscustomobject]@{ Offset = 0; Count = 0 }
+          [pscustomobject]@{ Offset = 0; Count = $StrBytesArr.Length }
+        )
+        $Table = [Dumplings.InstallerParsers.NSIS.NsisCommandTable]::FromEntries([object[]]$Entries.ToArray(), $false)
+        $LayoutObj = [pscustomobject]@{ CodeOnInit = 0; CodeOnInstSuccess = -1; HeaderOffset = 0; InstallDirectoryAutoAppend = $false; InstallDirectoryPointer = 0; LanguageTableSize = 0 }
+        $FormatContext = [pscustomobject]@{
+          HeaderData     = [pscustomobject]@{
+            Path                    = $SyntheticPath
+            HeaderBytes             = $StrBytesArr
+            BlockHeaders            = $BlockHeaders
+            RequestedExecutionLevel = 'asInvoker'
+          }
+          HeaderBytes    = $StrBytesArr
+          BlockHeaders   = $BlockHeaders
+          HeaderLayout   = $LayoutObj
+          Layout         = $LayoutObj
+          VersionInfo    = [pscustomobject]@{
+            Unicode = $true; IsV3 = $true; IsNsisBi = $false; Type = 'NSIS3'
+            StringRoute = 'nsis3-unicode'; VariableRoute = 'current'; CatalogProfileId = 'nsis3-standard'
+            Profile = [pscustomobject]@{ Supported = $true }; BadCommandCount = 0; HasSemanticAmbiguity = $false
+          }
+          CommandTable   = $Table
+          StringsBlock   = $StrBytesArr
+          LanguageTable  = $null
+          LanguageTables = @()
+          Sections       = @([pscustomobject]@{ Index = 0; NameOffset = 0; InstallTypes = 0; Flags = 1; CodeOffset = $SecStart; CodeSize = 4; SizeKb = 0 })
+        }
+
+        [pscustomobject]@{
+          Machine    = Invoke-NSISStaticSimulation -FormatContext $FormatContext -Scope machine -FileSystemComplete
+          User       = Invoke-NSISStaticSimulation -FormatContext $FormatContext -Scope user -FileSystemComplete
+          Untargeted = Invoke-NSISStaticSimulation -FormatContext $FormatContext -FileSystemComplete
+        }
+      } finally {
+        $Script:NSIS_MAX_FULL_SIMULATION_ENTRY_COUNT = $SavedLimit
+      }
+    }
+
+    $Result.Machine.EarlyExitReason | Should -BeExactly 'LargeCommandTable'
+    $Result.Machine.State.ShellVarContext | Should -BeExactly 'HKLM'
+    $Result.Machine.Metadata.Scope | Should -BeExactly 'machine'
+    $Result.Machine.Metadata.DefaultInstallLocation | Should -BeExactly '%ProgramFiles%\JetBrains\RiderSynth 2026.3'
+    $Result.Machine.Metadata.UnresolvedFields | Should -Not -Contain 'Scope'
+    $Result.Machine.Metadata.Diagnostics.Id | Should -Not -Contain 'NSIS.Simulation.LargeTableScopeUnresolved'
+
+    $Result.User.EarlyExitReason | Should -BeExactly 'LargeCommandTable'
+    $Result.User.State.ShellVarContext | Should -BeExactly 'HKCU'
+    $Result.User.Metadata.Scope | Should -BeExactly 'user'
+    $Result.User.Metadata.DefaultInstallLocation | Should -BeExactly '%LocalAppData%\Programs\RiderSynth 2026.3'
+    $Result.User.Metadata.UnresolvedFields | Should -Not -Contain 'Scope'
+    $Result.User.Metadata.Diagnostics.Id | Should -Not -Contain 'NSIS.Simulation.LargeTableScopeUnresolved'
+
+    $Result.Untargeted.EarlyExitReason | Should -BeExactly 'LargeCommandTable'
+    $Result.Untargeted.State.ShellVarContext | Should -BeExactly 'HKLM'
+    $Result.Untargeted.Metadata.Scope | Should -BeExactly 'machine'
+    $Result.Untargeted.Metadata.DefaultInstallLocation | Should -BeExactly '%ProgramFiles%\JetBrains\RiderSynth 2026.3'
+    $Result.Untargeted.Metadata.UnresolvedFields | Should -Not -Contain 'Scope'
+    $Result.Untargeted.Metadata.Diagnostics.Id | Should -Not -Contain 'NSIS.Simulation.LargeTableScopeUnresolved'
   }
 }

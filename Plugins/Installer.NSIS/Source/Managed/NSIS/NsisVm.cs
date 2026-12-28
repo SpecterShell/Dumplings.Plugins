@@ -84,6 +84,7 @@ namespace Dumplings.InstallerParsers.NSIS
         private const int ExecFlagShellVarContext = 1;
         private const int ExecFlagError = 2;
         private const int ExecFlagSilent = 8;
+        private const int ExecFlagErrorLevel = 11;
 
         private const int SectionFlagSelected = 1;
 
@@ -374,6 +375,8 @@ namespace Dumplings.InstallerParsers.NSIS
             public bool SawShellVarContextMachine;
             public bool SawShellVarContextUser;
             public bool SawUacElevateCall;
+            public bool? IsUacElevated = false;
+            public bool? IsUacInnerInstance = false;
             public HashSet<int> ExecutedShellVarContextIndices = new HashSet<int>();
             public bool HasUnknownControlFlow;
             public HashSet<string> ConditionalReasons = new HashSet<string>(StringComparer.Ordinal);
@@ -403,6 +406,8 @@ namespace Dumplings.InstallerParsers.NSIS
                     SawShellVarContextMachine = SawShellVarContextMachine,
                     SawShellVarContextUser = SawShellVarContextUser,
                     SawUacElevateCall = SawUacElevateCall,
+                    IsUacElevated = IsUacElevated,
+                    IsUacInnerInstance = IsUacInnerInstance,
                     ExecutedShellVarContextIndices = new HashSet<int>(ExecutedShellVarContextIndices),
                     HasUnknownControlFlow = HasUnknownControlFlow,
                     ExploredBranchCount = ExploredBranchCount,
@@ -1449,7 +1454,8 @@ namespace Dumplings.InstallerParsers.NSIS
                                 val = string.Empty;
                                 SetExecutionError(state, false, false);
                             }
-                            SetVariableValue(cfg, state, Math.Abs(data[b + 1]), val);
+                            if (val == null) SetVariableUnknown(state, Math.Abs(data[b + 1]));
+                            else SetVariableValue(cfg, state, Math.Abs(data[b + 1]), val);
                         }
                         else
                         {
@@ -2878,7 +2884,18 @@ namespace Dumplings.InstallerParsers.NSIS
                     {
                         if (i + 1 >= cmd.Length || !char.IsDigit(cmd[i + 1])) continue;
                         int r = (cmd[++i] - '0') + (ch == 'R' ? 10 : 0);
-                        SetVariableValue(cfg, state, r, PopStack(state));
+                        if (state.Stack.Count > 0)
+                        {
+                            int last = state.Stack.Count - 1;
+                            string rawVal = state.Stack[last];
+                            state.Stack.RemoveAt(last);
+                            if (rawVal == null) SetVariableUnknown(state, r);
+                            else SetVariableValue(cfg, state, r, rawVal);
+                        }
+                        else
+                        {
+                            SetVariableValue(cfg, state, r, string.Empty);
+                        }
                     }
                 }
                 return;
@@ -2981,8 +2998,20 @@ namespace Dumplings.InstallerParsers.NSIS
 
         private static void InvokeUserInfoPluginCall(StaticConfig cfg, VmState state, string fn)
         {
-            bool isElevated = string.Equals(state.Metadata["RequestedExecutionLevel"] as string, "requireAdministrator", StringComparison.OrdinalIgnoreCase) ||
+            bool isInitiallyElevated = string.Equals(state.Metadata["RequestedExecutionLevel"] as string, "requireAdministrator", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(cfg.TargetScope, "machine", StringComparison.OrdinalIgnoreCase);
+            if (!isInitiallyElevated && state.IsUacElevated == null)
+            {
+                if (string.Equals(fn, "GetName", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(fn, "GetAccountType", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(fn, "GetOriginalAccountType", StringComparison.OrdinalIgnoreCase))
+                {
+                    state.Stack.Add(null);
+                    SetUnknownCondition(state, "UserInfo plug-in privilege query depends on conditional prior UAC elevation.");
+                }
+                return;
+            }
+            bool isElevated = isInitiallyElevated || state.IsUacElevated == true;
             if (!isElevated) return;
             if (string.Equals(fn, "GetName", StringComparison.OrdinalIgnoreCase)) { state.Stack.Add("<current-user>"); return; }
             if (string.Equals(fn, "GetAccountType", StringComparison.OrdinalIgnoreCase) || string.Equals(fn, "GetOriginalAccountType", StringComparison.OrdinalIgnoreCase))
@@ -2995,11 +3024,37 @@ namespace Dumplings.InstallerParsers.NSIS
         {
             if (string.Equals(fn, "_Unload", StringComparison.OrdinalIgnoreCase)) return;
             if (string.Equals(fn, "GetOuterHwnd", StringComparison.OrdinalIgnoreCase)) { SetVariableValue(cfg, state, 0, "0"); return; }
-            if (string.Equals(fn, "RunElevated", StringComparison.OrdinalIgnoreCase)) { state.SawUacElevateCall = true; return; }
+
             bool hasIndep = cfg.RegistryPluginScopeVariables != null && cfg.RegistryPluginScopeVariables.Length > 0;
-            bool isAdmin = string.Equals(state.Metadata["RequestedExecutionLevel"] as string, "requireAdministrator", StringComparison.OrdinalIgnoreCase) ||
+            bool isInitiallyAdmin = string.Equals(state.Metadata["RequestedExecutionLevel"] as string, "requireAdministrator", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(cfg.TargetScope, "machine", StringComparison.OrdinalIgnoreCase) ||
                 (string.Equals(cfg.TargetScope, "user", StringComparison.OrdinalIgnoreCase) && hasIndep);
+            bool isElevatedUnknown = !isInitiallyAdmin && state.IsUacElevated == null;
+            bool isInnerUnknown = state.IsUacInnerInstance == null;
+            bool isElevated = isInitiallyAdmin || state.IsUacElevated == true;
+            bool isInnerInstance = state.IsUacInnerInstance == true;
+            bool shouldElevate = isElevated || string.IsNullOrWhiteSpace(cfg.TargetScope);
+
+            if (string.Equals(fn, "RunElevated", StringComparison.OrdinalIgnoreCase))
+            {
+                state.SawUacElevateCall = true;
+                if (shouldElevate)
+                {
+                    SetVariableValue(cfg, state, 0, "0");
+                    SetVariableValue(cfg, state, 1, "2");
+                    SetVariableValue(cfg, state, 3, "1");
+                    state.IsUacElevated = true;
+                    if (!isInitiallyAdmin) state.IsUacInnerInstance = true;
+                }
+                else
+                {
+                    SetVariableValue(cfg, state, 0, "1223");
+                    SetVariableValue(cfg, state, 1, "1");
+                    SetVariableValue(cfg, state, 3, "0");
+                }
+                return;
+            }
+
             if (string.Equals(fn, "_", StringComparison.Ordinal))
             {
                 if (state.Stack.Count == 0) return;
@@ -3007,21 +3062,68 @@ namespace Dumplings.InstallerParsers.NSIS
                 if (string.Equals(subCmd, "3s", StringComparison.Ordinal))
                 {
                     state.Stack.RemoveAt(state.Stack.Count - 1);
-                    state.Stack.Add("0");
+                    SetExecutionError(state, true, false);
+                    if (isInnerUnknown)
+                    {
+                        state.Stack.Add(null);
+                        SetUnknownCondition(state, "UAC plug-in IsInnerInstance query depends on conditional prior UAC elevation.");
+                    }
+                    else
+                    {
+                        state.Stack.Add(isInnerInstance ? "1" : "0");
+                    }
                 }
                 else if (string.Equals(subCmd, "2s", StringComparison.Ordinal))
                 {
                     state.Stack.RemoveAt(state.Stack.Count - 1);
-                    state.Stack.Add(isAdmin ? "1" : "0");
+                    SetExecutionError(state, true, false);
+                    if (isElevatedUnknown)
+                    {
+                        state.Stack.Add(null);
+                        SetUnknownCondition(state, "UAC plug-in IsAdmin query depends on conditional prior UAC elevation.");
+                    }
+                    else
+                    {
+                        state.Stack.Add(isElevated ? "1" : "0");
+                    }
                 }
                 else if (subCmd.StartsWith("0", StringComparison.Ordinal))
                 {
+                    state.Stack.RemoveAt(state.Stack.Count - 1);
                     state.SawUacElevateCall = true;
+                    SetExecutionError(state, true, false);
+                    if (shouldElevate)
+                    {
+                        SetVariableValue(cfg, state, 0, "0");
+                        SetVariableValue(cfg, state, 1, "2");
+                        SetVariableValue(cfg, state, 2, "1223");
+                        SetVariableValue(cfg, state, 3, "1");
+                        state.ExecFlags[ExecFlagErrorLevel] = 1223;
+                        state.UnknownExecFlags.Remove(ExecFlagErrorLevel);
+                        state.IsUacElevated = true;
+                        if (!isInitiallyAdmin) state.IsUacInnerInstance = true;
+                    }
+                    else
+                    {
+                        SetVariableValue(cfg, state, 0, "1223");
+                        SetVariableValue(cfg, state, 1, "0");
+                        SetVariableValue(cfg, state, 2, "1223");
+                        SetVariableValue(cfg, state, 3, "0");
+                        SetExecutionError(state, false, false);
+                        state.ExecFlags[ExecFlagErrorLevel] = 1223;
+                        state.UnknownExecFlags.Remove(ExecFlagErrorLevel);
+                    }
                 }
                 return;
             }
             if (!string.Equals(fn, "IsAdmin", StringComparison.OrdinalIgnoreCase)) return;
-            SetVariableValue(cfg, state, 0, isAdmin ? "1" : "0");
+            if (isElevatedUnknown)
+            {
+                SetVariableUnknown(state, 0);
+                SetUnknownCondition(state, "UAC plug-in IsAdmin query depends on conditional prior UAC elevation.");
+                return;
+            }
+            SetVariableValue(cfg, state, 0, isElevated ? "1" : "0");
         }
 
         private static void InvokeProcessPluginCall(VmState state, string fn)
@@ -3529,6 +3631,8 @@ namespace Dumplings.InstallerParsers.NSIS
             if (sameStatusFlag) target.StatusUpdateFlag = states[0].StatusUpdateFlag; else { target.StatusUpdateFlag = null; hasDivergence = true; }
             if (sameShellCtx) target.ShellVarContext = states[0].ShellVarContext; else { target.ShellVarContext = null; hasDivergence = true; }
 
+            bool sameUacElevated = true;
+            bool sameUacInner = true;
             bool allMachineToUser = states[0].SawMachineToUserContextTransition;
             bool allUserToMachine = states[0].SawUserToMachineContextTransition;
             bool anyMachineCtx = states[0].SawShellVarContextMachine;
@@ -3536,12 +3640,16 @@ namespace Dumplings.InstallerParsers.NSIS
             bool anyUacElevate = states[0].SawUacElevateCall;
             for (int i = 1; i < states.Length; i++)
             {
+                if (states[i].IsUacElevated != states[0].IsUacElevated) sameUacElevated = false;
+                if (states[i].IsUacInnerInstance != states[0].IsUacInnerInstance) sameUacInner = false;
                 allMachineToUser &= states[i].SawMachineToUserContextTransition;
                 allUserToMachine &= states[i].SawUserToMachineContextTransition;
                 anyMachineCtx |= states[i].SawShellVarContextMachine;
                 anyUserCtx |= states[i].SawShellVarContextUser;
                 anyUacElevate |= states[i].SawUacElevateCall;
             }
+            if (sameUacElevated) target.IsUacElevated = states[0].IsUacElevated; else { target.IsUacElevated = null; hasDivergence = true; }
+            if (sameUacInner) target.IsUacInnerInstance = states[0].IsUacInnerInstance; else { target.IsUacInnerInstance = null; hasDivergence = true; }
             target.SawMachineToUserContextTransition = allMachineToUser;
             target.SawUserToMachineContextTransition = allUserToMachine;
             target.SawShellVarContextMachine = anyMachineCtx;
@@ -4049,7 +4157,7 @@ namespace Dumplings.InstallerParsers.NSIS
             if (ps.Properties["ConditionalExtractedFiles"]?.Value is IEnumerable cfs) foreach (var item in cfs) s.ConditionalExtractedFiles.Add(PSObject.AsPSObject(item));
             if (ps.Properties["Diagnostics"]?.Value is IEnumerable diags) foreach (var item in diags) s.Diagnostics.Add(item);
             if (ps.Properties["InformationalDiagnosticMessages"]?.Value is IEnumerable infs) foreach (var item in infs) s.InformationalDiagnosticMessages.Add(item?.ToString());
-            if (ps.Properties["Stack"]?.Value is IEnumerable stk) foreach (var item in stk) s.Stack.Add(item?.ToString() ?? string.Empty);
+            if (ps.Properties["Stack"]?.Value is IEnumerable stk) foreach (var item in stk) s.Stack.Add(item == null ? null : item.ToString());
             if (ps.Properties["SystemVariableStack"]?.Value is IEnumerable svs)
             {
                 foreach (var item in svs)
@@ -4146,6 +4254,10 @@ namespace Dumplings.InstallerParsers.NSIS
             s.SawShellVarContextMachine = Convert.ToBoolean(ps.Properties["SawShellVarContextMachine"]?.Value ?? false);
             s.SawShellVarContextUser = Convert.ToBoolean(ps.Properties["SawShellVarContextUser"]?.Value ?? false);
             s.SawUacElevateCall = Convert.ToBoolean(ps.Properties["SawUacElevateCall"]?.Value ?? false);
+            var uacElevProp = ps.Properties["IsUacElevated"];
+            s.IsUacElevated = uacElevProp == null ? (bool?)false : (uacElevProp.Value == null ? (bool?)null : Convert.ToBoolean(uacElevProp.Value));
+            var uacInnerProp = ps.Properties["IsUacInnerInstance"];
+            s.IsUacInnerInstance = uacInnerProp == null ? (bool?)false : (uacInnerProp.Value == null ? (bool?)null : Convert.ToBoolean(uacInnerProp.Value));
             if (ps.Properties["ExecutedShellVarContextIndices"]?.Value is IEnumerable esvc) foreach (var v in esvc) s.ExecutedShellVarContextIndices.Add(Convert.ToInt32(v));
             s.HasUnknownControlFlow = Convert.ToBoolean(ps.Properties["HasUnknownControlFlow"]?.Value ?? false);
             if (ps.Properties["ConditionalReasons"]?.Value is IEnumerable crs) foreach (var v in crs) if (v != null) s.ConditionalReasons.Add(v.ToString());
@@ -4340,6 +4452,8 @@ namespace Dumplings.InstallerParsers.NSIS
             SetOrAddProperty(ps, "SawShellVarContextMachine", s.SawShellVarContextMachine);
             SetOrAddProperty(ps, "SawShellVarContextUser", s.SawShellVarContextUser);
             SetOrAddProperty(ps, "SawUacElevateCall", s.SawUacElevateCall);
+            SetOrAddProperty(ps, "IsUacElevated", s.IsUacElevated);
+            SetOrAddProperty(ps, "IsUacInnerInstance", s.IsUacInnerInstance);
             SetOrAddProperty(ps, "ExecutedShellVarContextIndices", s.ExecutedShellVarContextIndices);
             SetOrAddProperty(ps, "HasUnknownControlFlow", s.HasUnknownControlFlow);
             SetOrAddProperty(ps, "ConditionalReasons", s.ConditionalReasons);

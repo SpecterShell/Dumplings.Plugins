@@ -126,6 +126,50 @@ Describe 'Installer diagnostics' {
   }
 
 
+  It 'flattens nested container collections without probing empty arrays and supports generic IDictionary records' {
+    @(Merge-InstallerDiagnostics -Diagnostic @(@(), @())) | Should -BeNullOrEmpty
+
+    $First = New-InstallerDiagnostic -Id 'Test.Container.First' -Source Test -Message 'First diagnostic.' -Kind Incomplete -Areas Metadata
+    $Second = New-InstallerDiagnostic -Id 'Test.Container.Second' -Source Test -Message 'Second diagnostic.' -Kind Information -Areas Metadata
+    $List = [Collections.Generic.List[object]]::new()
+    $List.Add($Second)
+    $List.Add($First)
+
+    $Merged = @(Merge-InstallerDiagnostics -Diagnostic @(@(), @($First), $List, @()))
+    $Merged | Should -HaveCount 2
+    $Merged[0].Id | Should -BeExactly 'Test.Container.First'
+    $Merged[1].Id | Should -BeExactly 'Test.Container.Second'
+
+    $GenericDict = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+    $GenericDict['Id'] = 'Test.GenericDictionary'
+    $GenericDict['Source'] = 'Test'
+    $GenericDict['Message'] = 'Dictionary-backed diagnostic.'
+    $GenericDict['Kind'] = 'Incomplete'
+    $GenericDict['Areas'] = @('Metadata')
+    $GenericDict['AffectedFields'] = @('ProductCode')
+
+    $FromDict = @(Merge-InstallerDiagnostics -Diagnostic @($GenericDict))
+    $FromDict | Should -HaveCount 1
+    $ResolvedDict = Resolve-InstallerDiagnostic -Diagnostic $FromDict[0] -Scenario ManifestUpdate -AffectedField ProductCode
+    $ResolvedDict.Id | Should -BeExactly 'Test.GenericDictionary'
+    $ResolvedDict.Level | Should -BeExactly 'Warning'
+
+    { Merge-InstallerDiagnostics -Diagnostic @(@{ Message = 'Missing identifier in hashtable.' }) } | Should -Throw '*non-empty Id and Message*'
+
+    $Direct = InModuleScope InstallerDiagnostics -Parameters @{ Dict = $GenericDict; Diag = $First } {
+      [pscustomobject]@{
+        FromObj   = Get-InstallerDiagnosticPropertyValue -InputObject $Diag -Name 'Id'
+        FromDict  = Get-InstallerDiagnosticPropertyValue -InputObject $Dict -Name 'Id'
+        FromHash  = Get-InstallerDiagnosticPropertyValue -InputObject @{ Id = 'Hash.Id' } -Name 'Id'
+        FromArray = Get-InstallerDiagnosticPropertyValue -InputObject @() -Name 'Id'
+      }
+    }
+    $Direct.FromObj | Should -BeExactly 'Test.Container.First'
+    $Direct.FromDict | Should -BeExactly 'Test.GenericDictionary'
+    $Direct.FromHash | Should -BeExactly 'Hash.Id'
+    $Direct.FromArray | Should -BeNullOrEmpty
+  }
+
   It 'does not expose legacy parser diagnostic collection properties' {
     $ModuleRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
     $FamilyFiles = Get-ChildItem -LiteralPath (Join-Path $ModuleRoot 'Plugins') -Filter '*.psm1' -File -Recurse |

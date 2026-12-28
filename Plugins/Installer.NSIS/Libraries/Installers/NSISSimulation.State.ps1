@@ -935,16 +935,6 @@ function Set-NSISExecutionError {
   }
   $null = $State.UnknownExecFlags.Remove($Script:NSIS_EXEC_FLAG_ERROR)
   if ($Clear) {
-    $State | Add-Member -MemberType ScriptProperty -Name Entries -Value {
-      if ($null -ne $this._CustomEntries) { return $this._CustomEntries }
-      if ($null -ne $this.CommandTable) { return $this.CommandTable.MaterializeEntries($true) }
-      return @()
-    } -SecondValue {
-      param($Value)
-      $this._CustomEntries = $Value
-      $this.CommandTable = $null
-    }
-
     $State.ExecFlags[$Script:NSIS_EXEC_FLAG_ERROR] = 0
   } else {
     $Current = if ($State.ExecFlags.ContainsKey($Script:NSIS_EXEC_FLAG_ERROR)) { [int]$State.ExecFlags[$Script:NSIS_EXEC_FLAG_ERROR] } else { 0 }
@@ -1322,7 +1312,7 @@ function Merge-NSISExecutionStates {
     if ($Agrees) { $Target.$Property = Copy-NSISBranchValue -Value $FirstValue } else { $HasDivergence = $true }
   }
   foreach ($Property in 'NextFileHandle', 'NextTempFile', 'NextFindHandle') { $Target.$Property = [int](($State.$Property | Measure-Object -Maximum).Maximum) }
-  foreach ($Property in 'CurrentInstallType', 'StatusUpdateFlag', 'ShellVarContext') {
+  foreach ($Property in 'CurrentInstallType', 'StatusUpdateFlag', 'ShellVarContext', 'IsUacElevated', 'IsUacInnerInstance') {
     $FirstValue = $State[0].$Property
     if (@($State | Where-Object { -not (Test-NSISBranchValueEqual -Left $FirstValue -Right $_.$Property) }).Count -eq 0) {
       $Target.$Property = Copy-NSISBranchValue -Value $FirstValue
@@ -2099,6 +2089,8 @@ function Initialize-NSISState {
     SawShellVarContextMachine         = $false
     SawShellVarContextUser            = $false
     SawUacElevateCall                 = $false
+    IsUacElevated                     = $false
+    IsUacInnerInstance                = $false
     ExecutedShellVarContextIndices    = [System.Collections.Generic.HashSet[int]]::new()
     ScopeOverrideInfo                 = $null
     HasUnknownControlFlow             = $false

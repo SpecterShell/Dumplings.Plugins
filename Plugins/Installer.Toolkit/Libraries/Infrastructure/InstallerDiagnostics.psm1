@@ -16,9 +16,11 @@ function Get-InstallerDiagnosticPropertyValue {
   )
 
   if ($InputObject -is [Collections.IDictionary]) {
-    return $InputObject.Contains($Name) ? $InputObject[$Name] : $null
+    return ([Collections.IDictionary]$InputObject).Contains($Name) ? ([Collections.IDictionary]$InputObject)[$Name] : $null
   }
-  $Property = $InputObject.PSObject.Properties[$Name]
+  $Properties = $InputObject.PSObject.Properties
+  if ($null -eq $Properties) { return $null }
+  $Property = $Properties[$Name]
   return $null -eq $Property ? $null : $Property.Value
 }
 
@@ -167,7 +169,8 @@ function Merge-InstallerDiagnostics {
   process {
     foreach ($Entry in @($Diagnostic)) {
       if ($null -eq $Entry) { continue }
-      if ($Entry -is [Collections.IEnumerable] -and $Entry -isnot [string] -and -not (Get-InstallerDiagnosticPropertyValue -InputObject $Entry -Name Id)) {
+      $IsContainerCollection = ($Entry -is [array]) -or ($Entry -is [Collections.IList])
+      if ($IsContainerCollection -or ($Entry -is [Collections.IEnumerable] -and $Entry -isnot [string] -and -not (Get-InstallerDiagnosticPropertyValue -InputObject $Entry -Name Id))) {
         foreach ($Nested in $Entry) { if ($null -ne $Nested) { $Items.Add($Nested) } }
       } else {
         $Items.Add($Entry)
