@@ -1447,12 +1447,22 @@ function Get-InstallForgeInfo {
       $OuterArchitecture ? $OuterArchitecture.RecommendedWinGetArchitecture : $null
     } else { $null }
 
+    $IfUnresolved = [string[]]@($Unresolved | Sort-Object -Unique)
+    $IfArpProfile = if ($VisibleArpEntries.Count -gt 0 -and $ProductCode) {
+      New-InstallerArpProfile -State 'Present' -IdentityMode 'Single' -OwnerKind 'Product' -Source 'InstallForge' -Entries @((New-InstallerArpEntry -ProductCode $ProductCode -DisplayName $DisplayName -DisplayVersion $DisplayVersion -Publisher $Publisher -InstallerType 'exe' -Scope $Scope)) -UnresolvedFields $IfUnresolved
+    } elseif ($VisibleArpEntries.Count -eq 0) {
+      New-InstallerArpProfile -State 'None' -IdentityMode 'Unknown' -OwnerKind 'Product' -Source 'InstallForge' -UnresolvedFields $IfUnresolved
+    } else {
+      New-InstallerArpProfile -State 'Unknown' -IdentityMode 'Unknown' -OwnerKind 'Unknown' -Source 'InstallForge' -UnresolvedFields $IfUnresolved
+    }
+
     [pscustomobject][ordered]@{
       Path = $Layout.Path; InstallerType = 'exe'; ProductCode = $ProductCode; UpgradeCode = $null
       DisplayName = $DisplayName; DisplayVersion = $DisplayVersion; Publisher = $Publisher; Scope = $Scope
       DefaultInstallLocation = $InstallLocation; WritesAppsAndFeaturesEntry = $VisibleArpEntries.Count -gt 0
       AppsAndFeaturesProductCode = $ProductCode; AppsAndFeaturesInstallerType = $VisibleArpEntries.Count -gt 0 ? 'exe' : $null
-      Diagnostics = @(Merge-InstallerDiagnostics -Diagnostic $Diagnostics.ToArray()); UnresolvedFields = [string[]]@($Unresolved | Sort-Object -Unique)
+      Diagnostics = @(Merge-InstallerDiagnostics -Diagnostic $Diagnostics.ToArray()); UnresolvedFields = $IfUnresolved
+      ArpProfile = $IfArpProfile
       Family = 'InstallForge'; FormatGeneration = $Layout.Generation; ContainerRoute = $Layout.ContainerRoute; PayloadRoute = $Layout.PayloadRoute; LegacyArpRuntimeSupport = $Layout.Generation -eq 'Legacy' ? $LegacyArpRuntime : $null
       RequestedExecutionLevel = $RequestedExecutionLevel; ElevationRequirement = $RequestedExecutionLevel -eq 'requireAdministrator' ? 'elevationRequired' : $null
       SupportedScopes = $Scope ? @($Scope) : @(); SupportsSilentInstallation = $false; InstallerSwitches = [ordered]@{}; InstallModes = @('interactive'); InstallerSuccessCodes = @()

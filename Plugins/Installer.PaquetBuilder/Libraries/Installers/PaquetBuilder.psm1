@@ -1863,21 +1863,40 @@ function Get-PaquetBuilderInfo {
     }
 
     $ElevationRequirement = $Data.RequestedExecutionLevel -ieq 'requireAdministrator' ? 'elevationRequired' : $null
-    $RegistryProductCodes = @($RegistryWrites | ForEach-Object {
-        if ($_.Root -in @('HKCU', 'HKLM') -and $_.Key -match '^(?i:Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\)(?<ProductCode>[^\\]+)$') { $Matches.ProductCode }
-      })
+    $OuterArpEvidence = if ($RegistryWrites.Count -gt 0 -and (Get-Command -Name Get-InstallerArpEvidence -ErrorAction Ignore)) {
+      Get-InstallerArpEvidence -RegistryWrite $RegistryWrites -DefaultInstallerType 'exe' -Source 'PaquetBuilder'
+    } else { $null }
+    $VisibleOuterRegistryEntries = if ($OuterArpEvidence) { @($OuterArpEvidence.VisibleEntries) } else { @() }
+    $HiddenOuterRegistryCodes = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    if ($OuterArpEvidence) {
+      foreach ($Entry in @($OuterArpEvidence.HiddenEntries)) {
+        if (-not [string]::IsNullOrWhiteSpace([string]$Entry.ProductCode)) { $null = $HiddenOuterRegistryCodes.Add([string]$Entry.ProductCode) }
+      }
+    }
+    $RegistryProductCodes = @($VisibleOuterRegistryEntries | ForEach-Object { [string]$_.ProductCode } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)
     $ScriptUninstallKeys = if ($PackageScript -and $PackageScript.Commands.Name -icontains 'UNINSTALLINFO') {
-      @($PackageScript.Assignments | Where-Object { $_.Name -ieq 'UNINSTKEY' -and $_.IsLiteral -and $_.Value -notmatch '[\\/%\x00-\x1F]' } | Select-Object -ExpandProperty Value -Unique)
+      @($PackageScript.Assignments | Where-Object { $_.Name -ieq 'UNINSTKEY' -and $_.IsLiteral -and $_.Value -notmatch '[\\/%\x00-\x1F]' -and -not $HiddenOuterRegistryCodes.Contains([string]$_.Value) } | Select-Object -ExpandProperty Value -Unique)
     } else { @() }
-    $ProductCodes = @(($Data.ScriptEvidence.UninstallProductCodes + $RegistryProductCodes + $ScriptUninstallKeys) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)
+    $ScriptEvidenceCodes = @($Data.ScriptEvidence.UninstallProductCodes | Where-Object { -not [string]::IsNullOrWhiteSpace($_) -and -not $HiddenOuterRegistryCodes.Contains([string]$_) })
+    $ProductCodes = @(($ScriptEvidenceCodes + $RegistryProductCodes + $ScriptUninstallKeys) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)
     if ($NestedMsi -and $NestedMsi.Error) {
       $Diagnostics.Add((ConvertTo-PaquetBuilderDiagnostic -Id 'NestedMsi.ParseFailed' -Message "The sole nested MSI could not be parsed: $($NestedMsi.Error)" -Kind Incomplete -Areas Metadata -AffectedFields @('ProductCode', 'UpgradeCode', 'AppsAndFeaturesEntries') -Evidence $NestedMsi.Entry))
     } elseif ($NestedMsi -and $NestedMsi.CandidateCount -gt 1) {
       $Diagnostics.Add((ConvertTo-PaquetBuilderDiagnostic -Id 'NestedMsi.Ambiguous' -Message 'The legacy payload contains multiple MSI files, so no nested package was selected without architecture evidence.' -Kind Ambiguous -Areas Metadata -AffectedFields @('ProductCode', 'UpgradeCode', 'AppsAndFeaturesEntries') -Evidence $NestedMsi.CandidateCount))
     }
 
-    $ProductCode = if ($NestedMsiInfo -and $NestedMsiInfo.ProductCode) { $NestedMsiInfo.ProductCode } elseif ($ProductCodes.Count -eq 1) { $ProductCodes[0] } else { $null }
-    $UpgradeCode = $NestedMsiInfo ? $NestedMsiInfo.UpgradeCode : $null
+    $MsiWritesArp = if ($NestedMsiInfo) { $NestedMsiInfo.WritesAppsAndFeaturesEntry } else { $null }
+    $OuterProductCode = if ($ProductCodes.Count -eq 1) { $ProductCodes[0] } else { $null }
+    $ProductCode = if ($NestedMsiInfo -and $MsiWritesArp -eq $true -and $NestedMsiInfo.ProductCode) {
+      $NestedMsiInfo.ProductCode
+    } elseif ($OuterProductCode) {
+      $OuterProductCode
+    } elseif ($NestedMsiInfo -and $NestedMsiInfo.ProductCode) {
+      $NestedMsiInfo.ProductCode
+    } else {
+      $null
+    }
+    $UpgradeCode = ($NestedMsiInfo -and $MsiWritesArp -eq $true) ? $NestedMsiInfo.UpgradeCode : ($NestedMsiInfo ? $NestedMsiInfo.UpgradeCode : $null)
     if ($ProductCodes.Count -gt 1) {
       $Diagnostics.Add((ConvertTo-PaquetBuilderDiagnostic -Id 'Arp.MultipleLiteralKeys' -Message 'The package contains multiple literal uninstall-key identities; conditional runtime evidence is required to select one.' -Kind Ambiguous -Areas Metadata -AffectedFields @('ProductCode', 'AppsAndFeaturesEntries') -Evidence $ProductCodes))
     }
@@ -1888,15 +1907,38 @@ function Get-PaquetBuilderInfo {
     }
 
     $ArpValues = [ordered]@{}
-    if ($ProductCode) {
+    if ($VisibleOuterRegistryEntries.Count -eq 1) {
+      $VisRoot = [string]$VisibleOuterRegistryEntries[0].Root
+      $VisKey = [string]$VisibleOuterRegistryEntries[0].Key
+      foreach ($Write in @($RegistryWrites | Where-Object { [string]$_.Root -ieq $VisRoot -and [string]$_.Key -ieq $VisKey })) {
+        if (-not [string]::IsNullOrWhiteSpace([string]$Write.Name)) { $ArpValues[[string]$Write.Name] = $Write.Value }
+      }
+    } elseif ($ProductCode) {
       foreach ($Write in @($RegistryWrites | Where-Object { $_.Root -in @('HKCU', 'HKLM') -and $_.Key -ieq "Software\Microsoft\Windows\CurrentVersion\Uninstall\$ProductCode" })) {
         if (-not [string]::IsNullOrWhiteSpace([string]$Write.Name)) { $ArpValues[[string]$Write.Name] = $Write.Value }
       }
     }
     $VersionStrings = $Data.VersionStrings
-    $DisplayName = if ($NestedMsiInfo -and $NestedMsiInfo.DisplayName) { [string]$NestedMsiInfo.DisplayName } elseif ($ArpValues.DisplayName) { [string]$ArpValues.DisplayName } elseif ($VersionStrings.ProductName) { [string]$VersionStrings.ProductName } elseif ($ClassicCatalog) { [string]$ClassicCatalog.Metadata.ProductName } else { '' }
-    $DisplayVersion = if ($NestedMsiInfo -and $NestedMsiInfo.DisplayVersion) { [string]$NestedMsiInfo.DisplayVersion } elseif ($ArpValues.DisplayVersion) { [string]$ArpValues.DisplayVersion } else { ConvertTo-PaquetBuilderVersionString -Version ([string]$VersionStrings.ProductVersion) }
-    $Publisher = if ($NestedMsiInfo -and $NestedMsiInfo.Publisher) { [string]$NestedMsiInfo.Publisher } elseif ($ArpValues.Publisher) { [string]$ArpValues.Publisher } else { [string]$VersionStrings.CompanyName }
+    $RuntimeCatalog = $Data.Runtime ? $Data.Runtime.RuntimeCatalog : $null
+    $OuterHasVisibleKey = ($VisibleOuterRegistryEntries.Count -eq 1) -or
+      ($OuterProductCode -and $PackageScript -and $PackageScript.Commands.Name -icontains 'UNINSTALLINFO') -or
+      ($OuterProductCode -and $RuntimeCatalog -and $RuntimeCatalog.HasUninstallerTemplate)
+    $DisplayName = if ($NestedMsiInfo -and $MsiWritesArp -eq $true -and $NestedMsiInfo.DisplayName) { [string]$NestedMsiInfo.DisplayName } elseif ($ArpValues.DisplayName) { [string]$ArpValues.DisplayName } elseif (-not $OuterHasVisibleKey -and $NestedMsiInfo -and $NestedMsiInfo.DisplayName) { [string]$NestedMsiInfo.DisplayName } elseif ($VersionStrings.ProductName) { [string]$VersionStrings.ProductName } elseif ($ClassicCatalog) { [string]$ClassicCatalog.Metadata.ProductName } else { '' }
+    $DisplayVersionSource = 'Unknown'
+    $DisplayVersion = if ($NestedMsiInfo -and $MsiWritesArp -eq $true -and $NestedMsiInfo.DisplayVersion) {
+      $DisplayVersionSource = 'PropertyTable'
+      [string]$NestedMsiInfo.DisplayVersion
+    } elseif ($ArpValues.DisplayVersion) {
+      $DisplayVersionSource = 'Arp'
+      [string]$ArpValues.DisplayVersion
+    } elseif (-not $OuterHasVisibleKey -and $NestedMsiInfo -and $NestedMsiInfo.DisplayVersion) {
+      $DisplayVersionSource = 'PropertyTable'
+      [string]$NestedMsiInfo.DisplayVersion
+    } else {
+      $DisplayVersionSource = 'PEFallback'
+      ConvertTo-PaquetBuilderVersionString -Version ([string]$VersionStrings.ProductVersion)
+    }
+    $Publisher = if ($NestedMsiInfo -and $MsiWritesArp -eq $true -and $NestedMsiInfo.Publisher) { [string]$NestedMsiInfo.Publisher } elseif ($ArpValues.Publisher) { [string]$ArpValues.Publisher } elseif (-not $OuterHasVisibleKey -and $NestedMsiInfo -and $NestedMsiInfo.Publisher) { [string]$NestedMsiInfo.Publisher } else { [string]$VersionStrings.CompanyName }
     $DisplayName = $DisplayName.Trim()
     $DisplayVersion = $DisplayVersion.Trim()
     $Publisher = $Publisher.Trim()
@@ -1944,13 +1986,53 @@ function Get-PaquetBuilderInfo {
     if ($PackageScript -and $PackageScript.UnsupportedCommands.Count -gt 0) {
       $Diagnostics.Add((ConvertTo-PaquetBuilderDiagnostic -Id 'Script.CommandsUnsupported' -Message "The GINFOS program uses operation or control-flow commands that are preserved but not simulated: $($PackageScript.UnsupportedCommands -join ', ')." -Kind Unsupported -Areas Metadata, Extraction -Evidence $PackageScript.UnsupportedCommands))
     }
-    $RuntimeCatalog = $Data.Runtime ? $Data.Runtime.RuntimeCatalog : $null
     if ($RuntimeCatalog -and $RuntimeCatalog.PropertyCatalogMalformed) {
       $Diagnostics.Add((ConvertTo-PaquetBuilderDiagnostic -Id 'Runtime.PropertyCatalogMalformed' -Message 'The pbfprop.dat catalog does not contain complete five-line records.' -Kind Invalid -Areas Extraction))
     }
 
-    $WritesAppsAndFeaturesEntry = if ($NestedMsiInfo) { $true } elseif ($RegistryProductCodes.Count -gt 0) { $true } elseif ($ProductCode -and $PackageScript -and $PackageScript.Commands.Name -icontains 'UNINSTALLINFO') { $true } elseif ($ProductCode -and $RuntimeCatalog -and $RuntimeCatalog.HasUninstallerTemplate) { $true } else { $null }
-    $AppsAndFeaturesInstallerType = $NestedMsiInfo ? $NestedMsiInfo.InstallerType : $null
+    $HasOuterArpRoute = ($VisibleOuterRegistryEntries.Count -gt 0) -or
+      ($OuterProductCode -and $PackageScript -and $PackageScript.Commands.Name -icontains 'UNINSTALLINFO') -or
+      ($OuterProductCode -and $RuntimeCatalog -and $RuntimeCatalog.HasUninstallerTemplate)
+    $HasOnlyHiddenOuterArp = (-not $HasOuterArpRoute) -and ($HiddenOuterRegistryCodes.Count -gt 0)
+    $WritesAppsAndFeaturesEntry = if ($MsiWritesArp -eq $true -or $HasOuterArpRoute) {
+      $true
+    } elseif ($MsiWritesArp -eq $false -or $HasOnlyHiddenOuterArp) {
+      $false
+    } else {
+      $null
+    }
+    $AppsAndFeaturesInstallerType = if ($NestedMsiInfo -and $MsiWritesArp -eq $true) {
+      $NestedMsiInfo.AppsAndFeaturesInstallerType ?? $NestedMsiInfo.InstallerType
+    } elseif ($HasOuterArpRoute) {
+      'exe'
+    } else {
+      $null
+    }
+    $PaquetArpProfile = if ($NestedMsiInfo -and $MsiWritesArp -eq $true -and $NestedMsiInfo.PSObject.Properties['ArpProfile'] -and (Test-InstallerArpProfile -InputObject $NestedMsiInfo.ArpProfile)) {
+      $NestedMsiInfo.ArpProfile
+    } elseif ($HasOuterArpRoute -and $OuterProductCode) {
+      $OuterVis = if ($VisibleOuterRegistryEntries.Count -eq 1) { $VisibleOuterRegistryEntries[0] } else { $null }
+      $OuterName = if ($OuterVis -and $OuterVis.DisplayName) { [string]$OuterVis.DisplayName } else { $DisplayName }
+      if ($OuterVis) {
+        if (-not [string]::IsNullOrWhiteSpace([string]$OuterVis.DisplayVersion)) {
+          $OuterVer = [string]$OuterVis.DisplayVersion
+          $OuterVerSource = 'Arp'
+        } else {
+          $OuterVer = ConvertTo-PaquetBuilderVersionString -Version ([string]$VersionStrings.ProductVersion)
+          $OuterVerSource = 'PEFallback'
+        }
+      } else {
+        $OuterVer = if ($ArpValues.DisplayVersion) { [string]$ArpValues.DisplayVersion } else { $DisplayVersion }
+        $OuterVerSource = if ($ArpValues.DisplayVersion) { 'Arp' } else { $DisplayVersionSource }
+      }
+      $OuterPub = if ($OuterVis -and $OuterVis.Publisher) { [string]$OuterVis.Publisher } else { $Publisher }
+      $PaquetEntry = New-InstallerArpEntry -ProductCode $OuterProductCode -DisplayName $OuterName -DisplayVersion $OuterVer -DisplayVersionSource $OuterVerSource -Publisher $OuterPub -InstallerType 'exe' -Scope $Scope
+      New-InstallerArpProfile -State 'Present' -IdentityMode 'Single' -OwnerKind 'Product' -Source 'PaquetBuilder' -Entries @($PaquetEntry) -UnresolvedFields ([string[]]@($UnresolvedFields | Select-Object -Unique))
+    } elseif ($WritesAppsAndFeaturesEntry -eq $false) {
+      New-InstallerArpProfile -State 'Hidden' -IdentityMode 'Unknown' -OwnerKind 'Unknown' -Source 'PaquetBuilder'
+    } else {
+      New-InstallerArpProfile -State 'Unknown' -IdentityMode 'Unknown' -OwnerKind 'Unknown' -Source 'PaquetBuilder' -UnresolvedFields ([string[]]@($UnresolvedFields | Select-Object -Unique))
+    }
     $AppsAndFeaturesEntries = @()
     if ($ProductCode) {
       $ArpEntry = [ordered]@{ ProductCode = $ProductCode }
@@ -1988,6 +2070,7 @@ function Get-PaquetBuilderInfo {
       AppsAndFeaturesEntries       = $AppsAndFeaturesEntries
       Diagnostics                  = @(Merge-InstallerDiagnostics -Diagnostic $Diagnostics.ToArray())
       UnresolvedFields             = [string[]]@($UnresolvedFields | Select-Object -Unique)
+      ArpProfile                   = $PaquetArpProfile
       Family                       = 'Paquet Builder'
       FormatGeneration             = $Data.Profile.Generation
       StructuralRoute              = $Data.Profile.Id

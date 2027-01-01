@@ -2303,6 +2303,7 @@ function Get-InstallShieldMsiInfo {
         AppsAndFeaturesInstallerType        = $MsiInfo.AppsAndFeaturesInstallerType
         Diagnostics                         = @(ConvertTo-InstallerDiagnostic -InputObject @([object[]]@($MsiInfo.Diagnostics)) -Source 'InstallShieldContainer' -Kind Incomplete -Areas Metadata)
         UnresolvedFields                    = [string[]]@($MsiInfo.UnresolvedFields)
+        ArpProfile                          = ($MsiInfo.PSObject.Properties['ArpProfile'] -and (Test-InstallerArpProfile -InputObject $MsiInfo.ArpProfile)) ? $MsiInfo.ArpProfile : (New-InstallerArpProfile -State 'Unknown' -IdentityMode 'Unknown' -OwnerKind 'Unknown' -Source 'InstallShieldContainer')
         Name                                = $MsiFile.Name
         SelectedMsiPath                     = $Installer.MsiPayloadSelection.SelectedMsiPath ?? [System.IO.Path]::GetRelativePath($Installer.ExtractedPath, $MsiFile.FullName)
         SelectionMethod                     = $SelectionMethod

@@ -1689,21 +1689,59 @@ function Get-BurnInfo {
       [string]::IsNullOrWhiteSpace($Value) ? $RelatedBundle[0].GetAttribute('Id') : $Value
     } else { $null }
     $ScopeInfo = Get-BurnScopeInfo -Path $Path
+    $HasArpElement = $Arp.Count -gt 0
+    $ArpRegisterAttr = if ($HasArpElement) { [string]$Arp[0].GetAttribute('Register') } else { '' }
+    $ArpDisableRemove = if ($HasArpElement) { [string]$Arp[0].GetAttribute('DisableRemove') } else { '' }
+    $ArpDisableModify = if ($HasArpElement) { [string]$Arp[0].GetAttribute('DisableModify') } else { '' }
+    $ArpSystemComponent = if ($HasArpElement) { [string]$Arp[0].GetAttribute('SystemComponent') } else { '' }
+    $IsHiddenArp = (-not $HasArpElement) -or
+      ($ArpRegisterAttr -ieq 'no' -or $ArpRegisterAttr -eq '0') -or
+      ($ArpSystemComponent -ieq 'yes' -or $ArpSystemComponent -eq '1') -or
+      (($ArpDisableRemove -ieq 'yes' -or $ArpDisableRemove -eq '1') -and ($ArpDisableModify -ieq 'yes' -or $ArpDisableModify -eq '1' -or $ArpDisableModify -ieq 'button'))
+    $WritesArp = -not $IsHiddenArp
+
+    $ResolvedDisplayName = $HasArpElement ? $Arp[0].GetAttribute('DisplayName') : $null
+    if ([string]::IsNullOrWhiteSpace($ResolvedDisplayName)) { $ResolvedDisplayName = Read-ProductNameFromBurn -Path $Path }
+    $ArpDisplayVersion = $HasArpElement ? $Arp[0].GetAttribute('DisplayVersion') : $null
+    $DisplayVersionSource = 'Arp'
+    $ResolvedDisplayVersion = $ArpDisplayVersion
+    if ([string]::IsNullOrWhiteSpace($ResolvedDisplayVersion)) {
+      $ResolvedDisplayVersion = Read-ProductVersionFromExe -Path $Path
+      if (-not [string]::IsNullOrWhiteSpace($ResolvedDisplayVersion)) { $DisplayVersionSource = 'PEFallback' }
+    }
+    $ResolvedPublisher = $HasArpElement ? $Arp[0].GetAttribute('Publisher') : $null
+
+    $BurnArpProfile = if ($WritesArp) {
+      $BurnEntry = New-InstallerArpEntry `
+        -ProductCode $ProductCode `
+        -UpgradeCode $UpgradeCode `
+        -DisplayName $ResolvedDisplayName `
+        -DisplayVersion $ResolvedDisplayVersion `
+        -DisplayVersionSource $DisplayVersionSource `
+        -Publisher $ResolvedPublisher `
+        -InstallerType 'burn' `
+        -Scope $ScopeInfo.DefaultScope
+      New-InstallerArpProfile -State 'Present' -IdentityMode 'Single' -OwnerKind 'Product' -Source 'Burn' -Entries @($BurnEntry)
+    } else {
+      New-InstallerArpProfile -State 'Hidden' -IdentityMode 'Unknown' -OwnerKind 'Unknown' -Source 'Burn'
+    }
+
     $Info = [pscustomobject][ordered]@{
       Path                         = (Get-Item -Path $Path -Force -ErrorAction Stop).FullName
       InstallerType                = 'burn'
       ProductCode                  = $ProductCode
       UpgradeCode                  = $UpgradeCode
-      DisplayName                  = $Arp.Count -gt 0 ? $Arp[0].GetAttribute('DisplayName') : $null
-      DisplayVersion               = $Arp.Count -gt 0 ? $Arp[0].GetAttribute('DisplayVersion') : $null
-      Publisher                    = $Arp.Count -gt 0 ? $Arp[0].GetAttribute('Publisher') : $null
+      DisplayName                  = $ResolvedDisplayName
+      DisplayVersion               = $ResolvedDisplayVersion
+      Publisher                    = $ResolvedPublisher
       Scope                        = $ScopeInfo.DefaultScope
       DefaultInstallLocation       = $null
-      WritesAppsAndFeaturesEntry   = $true
-      AppsAndFeaturesProductCode   = $ProductCode
-      AppsAndFeaturesInstallerType = 'burn'
+      WritesAppsAndFeaturesEntry   = $WritesArp
+      AppsAndFeaturesProductCode   = $WritesArp ? $ProductCode : $null
+      AppsAndFeaturesInstallerType = $WritesArp ? 'burn' : $null
       Diagnostics                  = @(ConvertTo-InstallerDiagnostic -InputObject @([object[]]@()) -Source 'Burn' -Kind Incomplete -Areas Metadata)
       UnresolvedFields             = [string[]]@()
+      ArpProfile                   = $BurnArpProfile
       Family                       = 'Burn'
       SupportedScopes              = $ScopeInfo.SupportedScopes
       SupportsDualScope            = $ScopeInfo.SupportsDualScope
@@ -1716,8 +1754,6 @@ function Get-BurnInfo {
         }
       } else { $null }
     }
-    if ([string]::IsNullOrWhiteSpace($Info.DisplayName)) { $Info.DisplayName = Read-ProductNameFromBurn -Path $Path }
-    if ([string]::IsNullOrWhiteSpace($Info.DisplayVersion)) { $Info.DisplayVersion = Read-ProductVersionFromExe -Path $Path }
     return $Info
   }
 }

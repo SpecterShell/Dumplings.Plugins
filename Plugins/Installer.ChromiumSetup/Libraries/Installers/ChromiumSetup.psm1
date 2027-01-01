@@ -183,6 +183,7 @@ function Get-ChromiumSetupInfoFromContext {
       'ProductCode'
       if ($Tag.IsTagged -and -not $OfflineManifest) { 'DisplayVersion' }
     )
+    ArpProfile                   = New-InstallerArpProfile -State ($WritesAppsAndFeaturesEntry -eq $true ? 'Present' : 'Unknown') -IdentityMode 'Unknown' -OwnerKind 'Product' -Source 'ChromiumSetup' -UnresolvedFields @('ProductCode')
     Family                       = 'Chromium Setup'
     Variant                      = $Variant
     OuterProductVersion          = $VersionInfo.ProductVersion

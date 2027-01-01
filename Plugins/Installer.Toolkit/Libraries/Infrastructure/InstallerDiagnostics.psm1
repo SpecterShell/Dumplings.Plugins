@@ -275,6 +275,7 @@ function Resolve-InstallerDiagnostic {
         if ($Kind -eq 'Invalid' -and $DetectionRelevant) { $Level = 'Error'; $Blocking = $true }
         elseif ($Kind -eq 'Mismatch' -and $DetectionRelevant -and $ConfirmedFamily) { $Level = 'Error'; $Blocking = $true }
         elseif ($InstallabilityRelevant -or ($FieldRelevant -and $Kind -notin @('Information', 'Fallback'))) { $Level = 'Warning' }
+        elseif ($FieldRelevant -and $Kind -eq 'Information') { $Level = 'Info' }
       }
       'Extraction' {
         if ($Kind -eq 'Invalid' -and $ExtractionRelevant) { $Level = 'Error'; $Blocking = $true }

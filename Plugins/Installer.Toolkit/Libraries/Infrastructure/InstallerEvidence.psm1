@@ -559,10 +559,19 @@ function Get-InstallerArpEvidence {
       $Values[$Name] = $Value
     }
 
-    [long]$SystemComponentNum = 0
-    $HasSystemComponent = $Values.ContainsKey('SystemComponent') -and
-      [long]::TryParse([string]$Values['SystemComponent'], [ref]$SystemComponentNum) -and
-      $SystemComponentNum -ne 0
+    $HasSystemComponent = $false
+    if ($Values.ContainsKey('SystemComponent')) {
+      $RawSystemComponent = ([string]$Values['SystemComponent']).Trim()
+      if ($RawSystemComponent.StartsWith('#', [StringComparison]::Ordinal)) {
+        $RawSystemComponent = $RawSystemComponent.Substring(1).Trim()
+      }
+      [long]$SystemComponentNum = 0
+      if ($RawSystemComponent -match '^(?i)0x([0-9a-f]+)$') {
+        $HasSystemComponent = [long]::TryParse($Matches[1], [Globalization.NumberStyles]::AllowHexSpecifier, [Globalization.CultureInfo]::InvariantCulture, [ref]$SystemComponentNum) -and $SystemComponentNum -ne 0
+      } elseif ([long]::TryParse($RawSystemComponent, [Globalization.NumberStyles]::Integer, [Globalization.CultureInfo]::InvariantCulture, [ref]$SystemComponentNum)) {
+        $HasSystemComponent = $SystemComponentNum -ne 0
+      }
+    }
     $ParentKeyName = if ($Values.ContainsKey('ParentKeyName') -and -not [string]::IsNullOrWhiteSpace([string]$Values['ParentKeyName'])) {
       [string]$Values['ParentKeyName']
     } else {
@@ -665,4 +674,208 @@ function Get-InstallerArpEvidence {
   }
 }
 
-Export-ModuleMember -Function Merge-InstallerConditionState, Resolve-InstallerBooleanExpression, Get-InstallerRegistryAssociationInfo, Get-InstallerArpEvidence
+function New-InstallerArpEntry {
+  <#
+  .SYNOPSIS
+    Construct a canonical, family-agnostic Apps & Features entry record.
+  .PARAMETER ProductCode
+    Visible Apps & Features uninstall key / ProductCode.
+  .PARAMETER NativeProductCode
+    Optional native installer ProductCode when distinct from the visible ARP key (for provenance).
+  .PARAMETER UpgradeCode
+    Evidenced UpgradeCode for the selected product identity.
+  .PARAMETER DisplayName
+    Visible ARP DisplayName.
+  .PARAMETER DisplayVersion
+    Visible ARP DisplayVersion.
+  .PARAMETER DisplayVersionSource
+    Provenance of DisplayVersion ('Arp', 'PropertyTable', 'PEFallback', 'PackageMetadata', 'Unknown').
+  .PARAMETER Publisher
+    Visible ARP Publisher.
+  .PARAMETER InstallerType
+    Actual technology of the visible ARP entry (for example 'msi', 'wix', 'exe', 'inno', 'nullsoft', 'burn').
+  .PARAMETER Hive
+    Optional registry hive ('HKLM', 'HKCU', etc.).
+  .PARAMETER RegistryView
+    Optional registry view ('64-bit', '32-bit', 'default').
+  .PARAMETER Scope
+    Optional install scope ('user', 'machine').
+  .PARAMETER VariantKey
+    Optional variant identifier for mutually exclusive variants (such as LCID or locale).
+  .PARAMETER IsVisible
+    Whether this ARP entry is visible in Apps & Features.
+  #>
+  [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Constructs an in-memory value object with no external side effects.')]
+  [CmdletBinding()]
+  [OutputType([pscustomobject])]
+  param (
+    [AllowNull()][AllowEmptyString()][string]$ProductCode,
+    [AllowNull()][AllowEmptyString()][string]$NativeProductCode,
+    [AllowNull()][AllowEmptyString()][string]$UpgradeCode,
+    [AllowNull()][AllowEmptyString()][string]$DisplayName,
+    [AllowNull()][AllowEmptyString()][string]$DisplayVersion,
+    [ValidateSet('Arp', 'PropertyTable', 'PEFallback', 'PackageMetadata', 'Unknown')]
+    [string]$DisplayVersionSource = 'Arp',
+    [AllowNull()][AllowEmptyString()][string]$Publisher,
+    [AllowNull()][AllowEmptyString()][string]$InstallerType,
+    [AllowNull()][AllowEmptyString()][string]$Hive,
+    [AllowNull()][AllowEmptyString()][string]$RegistryView,
+    [AllowNull()][AllowEmptyString()][string]$Scope,
+    [AllowNull()][AllowEmptyString()][string]$VariantKey,
+    [bool]$IsVisible = $true
+  )
+
+  $Normalize = {
+    param([string]$Value)
+    if ([string]::IsNullOrWhiteSpace($Value)) { $null } else { $Value.Trim() }
+  }
+  $NormType = & $Normalize $InstallerType
+  if ($null -ne $NormType) { $NormType = $NormType.ToLowerInvariant() }
+  $NormScope = & $Normalize $Scope
+  if ($null -ne $NormScope) { $NormScope = $NormScope.ToLowerInvariant() }
+
+  [pscustomobject][ordered]@{
+    PSTypeName           = 'Dumplings.Installer.ArpEntry'
+    ProductCode          = & $Normalize $ProductCode
+    NativeProductCode    = & $Normalize $NativeProductCode
+    UpgradeCode          = & $Normalize $UpgradeCode
+    DisplayName          = & $Normalize $DisplayName
+    DisplayVersion       = & $Normalize $DisplayVersion
+    DisplayVersionSource = $DisplayVersionSource
+    Publisher            = & $Normalize $Publisher
+    InstallerType        = $NormType
+    Hive                 = & $Normalize $Hive
+    RegistryView         = & $Normalize $RegistryView
+    Scope                = $NormScope
+    VariantKey           = & $Normalize $VariantKey
+    IsVisible            = $IsVisible
+  }
+}
+
+function New-InstallerArpProfile {
+  <#
+  .SYNOPSIS
+    Construct a canonical, family-agnostic ARP profile for an installer inspection result.
+  .PARAMETER State
+    Visibility conclusion for the selected installer slice: Present, None, Hidden, or Unknown.
+  .PARAMETER IdentityMode
+    ProductCode stability/variant mode: Single, RandomPerInstall, MultiVariant, or Unknown.
+  .PARAMETER OwnerKind
+    Ownership of the evidenced ARP entry: Product, NestedPayload, or Unknown.
+  .PARAMETER Source
+    Parser or component name that established this ARP profile.
+  .PARAMETER Entries
+    Canonical ArpEntry objects describing the visible product-owned ARP entries.
+  .PARAMETER UnresolvedFields
+    ARP field names whose values could not be statically resolved.
+  .PARAMETER Evidence
+    Optional structured provenance metadata.
+  #>
+  [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Constructs an in-memory value object with no external side effects.')]
+  [CmdletBinding()]
+  [OutputType([pscustomobject])]
+  param (
+    [Parameter(Mandatory)]
+    [ValidateSet('Present', 'None', 'Hidden', 'Unknown')]
+    [string]$State,
+
+    [ValidateSet('Single', 'RandomPerInstall', 'MultiVariant', 'Unknown')]
+    [string]$IdentityMode,
+
+    [ValidateSet('Product', 'NestedPayload', 'Unknown')]
+    [string]$OwnerKind,
+
+    [AllowNull()][AllowEmptyString()][string]$Source,
+
+    [AllowNull()][AllowEmptyCollection()][object[]]$Entries = @(),
+
+    [AllowNull()][AllowEmptyCollection()][string[]]$UnresolvedFields = @(),
+
+    [AllowNull()]$Evidence
+  )
+
+  if (-not $PSBoundParameters.ContainsKey('IdentityMode') -or [string]::IsNullOrWhiteSpace($IdentityMode)) {
+    $IdentityMode = if ($State -ceq 'Present') { 'Single' } else { 'Unknown' }
+  }
+  if (-not $PSBoundParameters.ContainsKey('OwnerKind') -or [string]::IsNullOrWhiteSpace($OwnerKind)) {
+    $OwnerKind = if ($State -ceq 'Present') { 'Product' } else { 'Unknown' }
+  }
+
+  $NormalizedEntries = [Collections.Generic.List[object]]::new()
+  foreach ($Item in @($Entries)) {
+    if ($null -eq $Item) { continue }
+    if ($Item.PSObject.TypeNames -contains 'Dumplings.Installer.ArpEntry') {
+      $NormalizedEntries.Add($Item)
+    } elseif ($Item -is [Collections.IDictionary]) {
+      $EntryArgs = @{}
+      foreach ($Key in @('ProductCode', 'NativeProductCode', 'UpgradeCode', 'DisplayName', 'DisplayVersion', 'DisplayVersionSource', 'Publisher', 'InstallerType', 'Hive', 'RegistryView', 'Scope', 'VariantKey', 'IsVisible')) {
+        if ($Item.Contains($Key) -and $null -ne $Item[$Key]) { $EntryArgs[$Key] = $Item[$Key] }
+      }
+      $NormalizedEntries.Add((New-InstallerArpEntry @EntryArgs))
+    } else {
+      $EntryArgs = @{}
+      foreach ($Key in @('ProductCode', 'NativeProductCode', 'UpgradeCode', 'DisplayName', 'DisplayVersion', 'DisplayVersionSource', 'Publisher', 'InstallerType', 'Hive', 'RegistryView', 'Scope', 'VariantKey', 'IsVisible')) {
+        $Prop = $Item.PSObject.Properties[$Key]
+        if ($null -ne $Prop -and $null -ne $Prop.Value) { $EntryArgs[$Key] = $Prop.Value }
+      }
+      $NormalizedEntries.Add((New-InstallerArpEntry @EntryArgs))
+    }
+  }
+
+  $UnresolvedSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+  $UnresolvedList = [Collections.Generic.List[string]]::new()
+  foreach ($Field in @($UnresolvedFields)) {
+    $Trimmed = [string]$Field
+    if (-not [string]::IsNullOrWhiteSpace($Trimmed) -and $UnresolvedSet.Add($Trimmed.Trim())) {
+      $UnresolvedList.Add($Trimmed.Trim())
+    }
+  }
+
+  [pscustomobject][ordered]@{
+    PSTypeName       = 'Dumplings.Installer.ArpProfile'
+    ContractVersion  = 1
+    State            = $State
+    IdentityMode     = $IdentityMode
+    OwnerKind        = $OwnerKind
+    Source           = if ([string]::IsNullOrWhiteSpace($Source)) { $null } else { $Source.Trim() }
+    Entries          = [object[]]@($NormalizedEntries.ToArray())
+    UnresolvedFields = [string[]]@($UnresolvedList.ToArray())
+    Evidence         = $Evidence
+  }
+}
+
+function Test-InstallerArpProfile {
+  <#
+  .SYNOPSIS
+    Validate whether an object satisfies the ContractVersion 1 ArpProfile contract.
+  .PARAMETER InputObject
+    Object to validate.
+  #>
+  [CmdletBinding()]
+  [OutputType([bool])]
+  param ([AllowNull()]$InputObject)
+
+  if ($null -eq $InputObject) { return $false }
+  $Props = $InputObject.PSObject.Properties
+  if (-not $Props['ContractVersion'] -or $Props['ContractVersion'].Value -ne 1) { return $false }
+  if (-not $Props['State'] -or [string]$Props['State'].Value -cnotin @('Present', 'None', 'Hidden', 'Unknown')) { return $false }
+  if (-not $Props['IdentityMode'] -or [string]$Props['IdentityMode'].Value -cnotin @('Single', 'RandomPerInstall', 'MultiVariant', 'Unknown')) { return $false }
+  if (-not $Props['OwnerKind'] -or [string]$Props['OwnerKind'].Value -cnotin @('Product', 'NestedPayload', 'Unknown')) { return $false }
+  if (-not $Props['Entries']) { return $false }
+  if (-not $Props['UnresolvedFields']) { return $false }
+  $RawUnresolved = $Props['UnresolvedFields'].Value
+  if ($null -ne $RawUnresolved -and $RawUnresolved -is [Collections.IDictionary]) { return $false }
+  $RawEntries = $Props['Entries'].Value
+  if ($null -ne $RawEntries -and ($RawEntries -is [string] -or $RawEntries -is [Collections.IDictionary])) { return $false }
+  if ($null -ne $RawEntries) {
+    foreach ($Entry in @($RawEntries)) {
+      if ($null -eq $Entry -or $Entry -is [string]) { return $false }
+      if (-not ($Entry.PSObject.TypeNames -contains 'Dumplings.Installer.ArpEntry')) {
+        if (-not $Entry.PSObject.Properties['ProductCode'] -or -not $Entry.PSObject.Properties['InstallerType']) { return $false }
+      }
+    }
+  }
+  return $true
+}
+
+Export-ModuleMember -Function Merge-InstallerConditionState, Resolve-InstallerBooleanExpression, Get-InstallerRegistryAssociationInfo, Get-InstallerArpEvidence, New-InstallerArpEntry, New-InstallerArpProfile, Test-InstallerArpProfile

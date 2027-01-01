@@ -52,7 +52,14 @@ New-InstallerPipelinePluginDefinition -ManifestPath (Join-Path $PSScriptRoot 'In
     param($AnalysisContext)
     $Info = Get-AdvancedInstallerInfo -Path $AnalysisContext.InstallerPath
     $MsiInfo = if ($AnalysisContext.ExtractEmbeddedMsi) {
-      Get-AdvancedInstallerMsiInfo -Installer $Info -ErrorAction SilentlyContinue
+      $MsiArgs = @{ Installer = $Info }
+      $ArchProp = $AnalysisContext.PSObject.Properties['Architecture']
+      if ($null -ne $ArchProp -and [string]$ArchProp.Value -cin @('x86', 'x64', 'arm64')) { $MsiArgs['Architecture'] = [string]$ArchProp.Value }
+      $LocProp = $AnalysisContext.PSObject.Properties['Locale']
+      if ($null -ne $LocProp -and -not [string]::IsNullOrWhiteSpace([string]$LocProp.Value)) { $MsiArgs['Locale'] = [string]$LocProp.Value }
+      $CmdProp = $AnalysisContext.PSObject.Properties['CommandLine']
+      if ($null -ne $CmdProp -and -not [string]::IsNullOrWhiteSpace([string]$CmdProp.Value)) { $MsiArgs['CommandLine'] = [string]$CmdProp.Value }
+      Get-AdvancedInstallerMsiInfo @MsiArgs -ErrorAction SilentlyContinue
     } else { $null }
     [pscustomobject]@{
       Family                  = 'Advanced Installer'
@@ -60,6 +67,7 @@ New-InstallerPipelinePluginDefinition -ManifestPath (Join-Path $PSScriptRoot 'In
       InstallerType           = 'exe'
       Metadata                = $Info
       MsiInfo                 = $MsiInfo
+      ArpProfile              = if ($MsiInfo -and $MsiInfo.PSObject.Properties['ArpProfile']) { $MsiInfo.ArpProfile } else { $Info.ArpProfile }
       Protocols               = if ($MsiInfo) { $MsiInfo.Protocols } else { @() }
       FileExtensions          = if ($MsiInfo) { $MsiInfo.FileExtensions } else { @() }
       RegistryAssociationInfo = if ($MsiInfo) { $MsiInfo.RegistryAssociationInfo } else { $null }

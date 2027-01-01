@@ -771,6 +771,17 @@ function Get-DellUpdatePackageInfo {
       )
       $Fields['Diagnostics'] = @(Merge-InstallerDiagnostics -Diagnostic $Diagnostics.ToArray())
       $Fields['UnresolvedFields'] = $Unresolved.ToArray()
+      $Fields['ArpProfile'] = if ($NestedInfo -and $CommandAffectedFields.Count -eq 0 -and $NestedInfo.PSObject.Properties['ArpProfile'] -and (Test-InstallerArpProfile -InputObject $NestedInfo.ArpProfile)) {
+        $NestedInfo.ArpProfile
+      } elseif ($Fields.WritesAppsAndFeaturesEntry -eq $true -and $CommandAffectedFields.Count -eq 0 -and ($Fields.AppsAndFeaturesProductCode -or $Fields.ProductCode)) {
+        $DellArpType = $Fields.AppsAndFeaturesInstallerType ?? 'exe'
+        $DellUpgradeCode = ($DellArpType -in @('msi', 'wix')) ? $Fields.UpgradeCode : $null
+        New-InstallerArpProfile -State 'Present' -IdentityMode 'Single' -OwnerKind 'Product' -Source 'DellUpdatePackage' -Entries @((New-InstallerArpEntry -ProductCode ($Fields.AppsAndFeaturesProductCode ?? $Fields.ProductCode) -NativeProductCode $Fields.ProductCode -UpgradeCode $DellUpgradeCode -DisplayName $Fields.DisplayName -DisplayVersion $Fields.DisplayVersion -Publisher $Fields.Publisher -InstallerType $DellArpType -Scope $Fields.Scope)) -UnresolvedFields ($Unresolved.ToArray())
+      } elseif ($Fields.WritesAppsAndFeaturesEntry -eq $false) {
+        New-InstallerArpProfile -State 'Hidden' -IdentityMode 'Unknown' -OwnerKind 'Unknown' -Source 'DellUpdatePackage' -UnresolvedFields ($Unresolved.ToArray())
+      } else {
+        New-InstallerArpProfile -State 'Unknown' -IdentityMode 'Unknown' -OwnerKind 'Unknown' -Source 'DellUpdatePackage' -UnresolvedFields ($Unresolved.ToArray())
+      }
       [pscustomobject]$Fields
     } finally {
       if ($OwnsContext) { Close-InstallerArchiveRange -Context $Context.ArchiveContext }

@@ -603,6 +603,13 @@ function Get-SetupFactoryInfo {
       AppsAndFeaturesEntries       = $AppsAndFeaturesEntries.ToArray()
       Diagnostics                  = @(Merge-InstallerDiagnostics -Diagnostic $Diagnostics.ToArray())
       UnresolvedFields             = [string[]]@($UnresolvedFields | Sort-Object -Unique)
+      ArpProfile                   = if ($WritesAppsAndFeaturesEntry -and $ProductCode) {
+        New-InstallerArpProfile -State 'Present' -IdentityMode 'Single' -OwnerKind 'Product' -Source 'SetupFactory' -Entries @((New-InstallerArpEntry -ProductCode $ProductCode -DisplayName $DisplayName -DisplayVersion $DisplayVersion -Publisher $Publisher -InstallerType 'exe' -Scope $Scope)) -UnresolvedFields ([string[]]@($UnresolvedFields | Sort-Object -Unique))
+      } elseif (-not $WritesAppsAndFeaturesEntry) {
+        New-InstallerArpProfile -State 'None' -IdentityMode 'Unknown' -OwnerKind 'Product' -Source 'SetupFactory' -UnresolvedFields ([string[]]@($UnresolvedFields | Sort-Object -Unique))
+      } else {
+        New-InstallerArpProfile -State 'Unknown' -IdentityMode 'Unknown' -OwnerKind 'Unknown' -Source 'SetupFactory' -UnresolvedFields ([string[]]@($UnresolvedFields | Sort-Object -Unique))
+      }
       Family                       = 'Setup Factory'
       RegistryWrites               = $RegistryWrites
       RegistryArpEntries           = $RegistryArpEntries

@@ -1292,6 +1292,7 @@ function Get-InstallShieldInfo {
               if ($SelectedMsiInfo -and $SelectedMsiInfo.InstallShieldScriptInfo) { @($SelectedMsiInfo.InstallShieldScriptInfo.Diagnostics) }
             )) -Source 'InstallShield' -Kind Incomplete -Areas Metadata))
       UnresolvedFields                   = [string[]]@()
+      ArpProfile                         = New-InstallerArpProfile -State 'Unknown' -IdentityMode 'Unknown' -OwnerKind 'Unknown' -Source 'InstallShield'
       Family                             = 'InstallShield'
       AppsAndFeaturesEntries             = [object[]]@()
       RegistryWrites                     = [object[]]@()

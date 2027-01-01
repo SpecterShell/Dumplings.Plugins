@@ -399,6 +399,7 @@ function ConvertTo-DeployMasterClassicInfo {
     URLInfoAbout                          = $null
     Diagnostics                           = @(Merge-InstallerDiagnostics -Diagnostic $Diagnostics.ToArray())
     UnresolvedFields                      = $UnresolvedFields.ToArray()
+    ArpProfile                            = New-InstallerArpProfile -State 'Present' -IdentityMode 'Single' -OwnerKind 'Product' -Source 'DeployMaster' -Entries @((New-InstallerArpEntry -ProductCode $BuiltInRegistration.ProductCode -DisplayName $Identity.DisplayName -DisplayVersion $Identity.DisplayVersion -Publisher $Identity.Publisher -InstallerType 'exe' -RegistryView '32-bit' -Scope 'machine')) -UnresolvedFields ($UnresolvedFields.ToArray())
     Family                                = 'DeployMaster'
     ProductCodeEvidence                   = $BuiltInRegistration.Evidence
     PublisherUrl                          = $Identity.PublisherUrl
@@ -704,6 +705,13 @@ function Get-DeployMasterInfo {
       URLInfoAbout                          = $NormalInstallSupported ? $Identity.PublisherUrl : $null
       Diagnostics                           = @(Merge-InstallerDiagnostics -Diagnostic @(ConvertTo-InstallerDiagnostic -InputObject @([object[]]$Warnings) -Source 'DeployMaster' -Kind Incomplete -Areas Metadata))
       UnresolvedFields                      = $UnresolvedFields.ToArray()
+      ArpProfile                            = if ($NormalInstallSupported -and -not [string]::IsNullOrWhiteSpace([string]$Identity.DisplayName)) {
+        New-InstallerArpProfile -State 'Present' -IdentityMode 'Single' -OwnerKind 'Product' -Source 'DeployMaster' -Entries @((New-InstallerArpEntry -ProductCode $Identity.DisplayName -DisplayName $Identity.DisplayName -DisplayVersion $Identity.DisplayVersion -Publisher $Identity.Publisher -InstallerType 'exe' -RegistryView $RegistryView -Scope $Identity.Scope)) -UnresolvedFields ($UnresolvedFields.ToArray())
+      } elseif (-not $NormalInstallSupported) {
+        New-InstallerArpProfile -State 'None' -IdentityMode 'Unknown' -OwnerKind 'Product' -Source 'DeployMaster' -UnresolvedFields ($UnresolvedFields.ToArray())
+      } else {
+        New-InstallerArpProfile -State 'Unknown' -IdentityMode 'Unknown' -OwnerKind 'Unknown' -Source 'DeployMaster' -UnresolvedFields ($UnresolvedFields.ToArray())
+      }
       Family                                = 'DeployMaster'
       ProductCodeEvidence                   = $NormalInstallSupported ? 'DeployMaster structured identity and built-in uninstall-key convention' : $null
       PublisherUrl                          = $Identity.PublisherUrl

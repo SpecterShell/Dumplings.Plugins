@@ -34,9 +34,14 @@ Describe 'WinGet generic installer manifest updates' -Tag Unit {
     It 'passes authored silent and custom switches into generic analysis and cache identity' {
       Mock Get-WinGetInstallerAnalysis {
         $ProductCode = $CommandLine -match '/passthrough' ? $null : 'New.Product'
+        $ArpProfile = if ($ProductCode) {
+          New-InstallerArpProfile -State Present -IdentityMode Single -Entries @((New-InstallerArpEntry -ProductCode $ProductCode -InstallerType 'exe'))
+        } else {
+          New-InstallerArpProfile -State Unknown -IdentityMode Unknown -UnresolvedFields @('ProductCode')
+        }
         [pscustomobject]@{
           ParserResults = @([pscustomobject]@{ Name = 'Dell Update Package'; Success = $true; Result = [pscustomobject]@{
-                Family = 'Dell Update Package'; Metadata = [pscustomobject]@{ ProductCode = $ProductCode; Diagnostics = @() }
+                Family = 'Dell Update Package'; Metadata = [pscustomobject]@{ ProductCode = $ProductCode; ArpProfile = $ArpProfile; Diagnostics = @() }
               }
             })
           Diagnostics   = @()
@@ -172,6 +177,9 @@ Describe 'WinGet generic installer manifest updates' -Tag Unit {
           PackageArchitecture          = $Architecture
           SelectedMsiPath              = "payload.$Architecture.msi"
           SelectionMethod              = 'PayloadTable'
+          ArpProfile                   = New-InstallerArpProfile -State Present -IdentityMode Single -Entries @(
+            New-InstallerArpEntry -ProductCode "Advanced.Product.$Architecture" -NativeProductCode '{MSI-PRODUCT}' -UpgradeCode '{ADVANCED-UPGRADE}' -DisplayName "New Advanced Product $Architecture" -DisplayVersion '5.0.0' -Publisher 'New Advanced Publisher' -InstallerType 'exe'
+          )
         }
       }
       $Installer = [ordered]@{
@@ -253,6 +261,9 @@ Describe 'WinGet generic installer manifest updates' -Tag Unit {
           PackageArchitecture          = $Architecture
           SelectedMsiPath              = "payload.$Architecture.msi"
           SelectionMethod              = 'PayloadTable'
+          ArpProfile                   = New-InstallerArpProfile -State Present -IdentityMode Single -Entries @(
+            New-InstallerArpEntry -ProductCode "ARP.Product.$Architecture" -NativeProductCode "MSI.Product.$Architecture" -UpgradeCode "Upgrade.$Architecture" -DisplayName "Advanced Product $Architecture" -DisplayVersion '5.0.0' -Publisher 'Advanced Publisher' -InstallerType 'msi'
+          )
         }
       }
       $X86Installer = [ordered]@{
@@ -367,6 +378,9 @@ Describe 'WinGet generic installer manifest updates' -Tag Unit {
                   Publisher              = 'New Squirrel Publisher'
                   Scope                  = 'machine'
                   DefaultInstallLocation = '%LocalAppData%\New.Squirrel.Product'
+                  ArpProfile             = New-InstallerArpProfile -State Present -IdentityMode Single -Entries @(
+                    New-InstallerArpEntry -ProductCode 'New.Squirrel.Product' -DisplayName 'New Squirrel Product' -DisplayVersion '2.0.0' -Publisher 'New Squirrel Publisher' -InstallerType 'exe'
+                  )
                 }
               }
             })
@@ -414,6 +428,9 @@ Describe 'WinGet generic installer manifest updates' -Tag Unit {
                   Publisher              = 'Dumplings Validation'
                   Scope                  = 'machine'
                   DefaultInstallLocation = '%ProgramFiles(x86)%\probe'
+                  ArpProfile             = New-InstallerArpProfile -State Present -IdentityMode Single -Entries @(
+                    New-InstallerArpEntry -ProductCode 'Parser Probe IB 4.5.6' -DisplayName 'Parser Probe IB' -DisplayVersion '4.5.6' -Publisher 'Dumplings Validation' -InstallerType 'exe'
+                  )
                 }
               }
             })
@@ -440,7 +457,7 @@ Describe 'WinGet generic installer manifest updates' -Tag Unit {
       @($Script:LogMessages.Where({ $_.Level -eq 'Warning' })).Count | Should -Be 0
       $Result.ProductCode | Should -Be 'Parser Probe IB 4.5.6'
       $Result.InstallationMetadata.DefaultInstallLocation | Should -Be '%ProgramFiles(x86)%\probe'
-      $Result.AppsAndFeaturesEntries[0].ProductCode | Should -Be 'Parser Probe IB 4.5.6'
+      $Result.AppsAndFeaturesEntries[0].Contains('ProductCode') | Should -BeFalse
       $Result.AppsAndFeaturesEntries[0].DisplayVersion | Should -Be '4.5.6'
     }
 
@@ -458,6 +475,9 @@ Describe 'WinGet generic installer manifest updates' -Tag Unit {
                   DisplayVersion = '2.0'
                   Publisher      = 'Bicom Systems'
                   Scope          = 'machine'
+                  ArpProfile     = New-InstallerArpProfile -State Present -IdentityMode Single -Entries @(
+                    New-InstallerArpEntry -ProductCode 'OutCALL2.0' -DisplayName 'OutCALL' -DisplayVersion '2.0' -Publisher 'Bicom Systems' -InstallerType 'exe'
+                  )
                 }
               }
             })
@@ -495,6 +515,7 @@ Describe 'WinGet generic installer manifest updates' -Tag Unit {
                 Variant          = $Variant
                 ProductCode      = $null
                 UnresolvedFields = @('ProductCode')
+                ArpProfile       = New-InstallerArpProfile -State Unknown -IdentityMode Unknown -UnresolvedFields @('ProductCode')
                 Diagnostics      = @()
               }
             })
@@ -547,6 +568,9 @@ Describe 'WinGet generic installer manifest updates' -Tag Unit {
           PackageArchitecture          = 'x64'
           SelectedMsiPath              = 'payload.msi'
           SelectionMethod              = 'SetupIni'
+          ArpProfile                   = New-InstallerArpProfile -State Present -IdentityMode Single -Entries @(
+            New-InstallerArpEntry -ProductCode '{INSTALLSHIELD-MSI}' -UpgradeCode '{INSTALLSHIELD-UPGRADE}' -DisplayName 'New InstallShield Product' -DisplayVersion '4.0.0' -Publisher 'New InstallShield Publisher' -InstallerType 'msi'
+          )
           Diagnostics                  = @()
         }
       }
@@ -586,6 +610,9 @@ Describe 'WinGet generic installer manifest updates' -Tag Unit {
         AppsAndFeaturesInstallerType = 'msi'
         SelectedMsiPath              = 'payload\Detached.msi'
         SelectionMethod              = 'SetupIni'
+        ArpProfile                   = New-InstallerArpProfile -State Present -IdentityMode Single -Entries @(
+          New-InstallerArpEntry -ProductCode '{DETACHED-INSTALLSHIELD-MSI}' -UpgradeCode '{DETACHED-INSTALLSHIELD-UPGRADE}' -DisplayName 'Detached InstallShield Product' -DisplayVersion '5.0.0' -Publisher 'Detached Publisher' -InstallerType 'msi'
+        )
       }
       Mock Get-WinGetInstallerAnalysis {
         [pscustomobject]@{
@@ -653,6 +680,9 @@ Describe 'WinGet generic installer manifest updates' -Tag Unit {
               InstallerType = 'exe'
             })
           UnresolvedFields             = @('DisplayVersion', 'Scope', 'DefaultInstallLocation')
+          ArpProfile                   = New-InstallerArpProfile -State Present -IdentityMode Single -Entries @(
+            New-InstallerArpEntry -ProductCode '{INSTALLSCRIPT-PRODUCT}' -DisplayName 'InstallScript Product' -Publisher 'InstallScript Publisher' -InstallerType 'exe'
+          ) -UnresolvedFields @('DisplayVersion')
           Diagnostics                  = @(
             New-InstallerDiagnostic -Id 'InstallShield.InstallScript.ArpDefaults' -Source InstallShield -Message 'InstallScript ARP defaults require VM validation' -Kind ManualValidation -Areas Metadata -AffectedFields ProductCode, AppsAndFeaturesEntries
           )
@@ -792,6 +822,9 @@ Describe 'WinGet generic installer manifest updates' -Tag Unit {
           DisplayVersion             = '1.0.0'
           Publisher                  = 'Nested Publisher'
           WritesAppsAndFeaturesEntry = $true
+          ArpProfile                 = New-InstallerArpProfile -State Present -IdentityMode Single -Entries @(
+            New-InstallerArpEntry -ProductCode 'Nested.NSIS.Product' -DisplayName 'Nested NSIS Product' -DisplayVersion '1.0.0' -Publisher 'Nested Publisher' -InstallerType 'nullsoft'
+          )
         }
       }
       $ArchiveUrl = 'https://example.test/archive.zip'

@@ -3,8 +3,10 @@
 BeforeDiscovery {
   Import-Module (Join-Path $Script:DumplingsModuleRoot 'Plugins' 'Installer.Toolkit' 'Libraries' 'Infrastructure' 'Runtime.psm1') -Force
   Import-Module (Join-Path $Script:DumplingsModuleRoot 'Plugins' 'Installer.Toolkit' 'Libraries' 'Infrastructure' 'Binary.psm1') -Force
+  Import-Module (Join-Path $Script:DumplingsModuleRoot 'Plugins' 'Installer.Toolkit' 'Libraries' 'Infrastructure' 'Cabinet.psm1') -Force
   Import-Module (Join-Path -Path $Script:DumplingsModuleRoot -ChildPath 'Plugins\Installer.Toolkit\Libraries\Infrastructure\InstallerDiagnostics.psm1') -Force
   Import-Module (Join-Path $Script:DumplingsModuleRoot 'Plugins' 'Installer.Toolkit' 'Libraries' 'Infrastructure' 'InstallerEvidence.psm1') -Force
+  Import-Module (Join-Path $Script:DumplingsModuleRoot 'Plugins' 'Installer.Toolkit' 'Libraries' 'Infrastructure' 'InstallerInspectionContract.psm1') -Force
   Import-Module (Join-Path $Script:DumplingsModuleRoot 'Plugins' 'Installer.MSI' 'Libraries' 'Installers' 'MSI.psm1') -Force -ErrorAction Stop
 }
 

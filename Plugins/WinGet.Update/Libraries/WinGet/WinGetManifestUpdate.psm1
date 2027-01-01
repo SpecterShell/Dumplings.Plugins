@@ -81,8 +81,11 @@ function New-WinGetManifestUpdateContext {
     OwnedDirectories  = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     Performance       = $Performance
     ParserBreakdown   = $null
-    ManifestVersion   = $ManifestVersion
-    InstallerSchema   = Get-WinGetManifestSchema -ManifestType installer -ManifestVersion $ManifestVersion
+    ManifestVersion              = $ManifestVersion
+    PackageVersion               = $null
+    InstallerSchema              = Get-WinGetManifestSchema -ManifestType installer -ManifestVersion $ManifestVersion
+    DeferArpLocaleReduction      = $false
+    PendingArpReductions         = [Collections.Generic.List[object]]::new()
   }
 }
 
@@ -170,7 +173,7 @@ function Invoke-WinGetUpdateParser {
   param ([Parameter(Mandatory)]$Context, [Parameter(Mandatory)][Collections.IDictionary]$Arguments, [switch]$Generic)
   $File = Get-Item -LiteralPath $Arguments.Path -ErrorAction Stop
   $KeyData = [ordered]@{ Path = $File.FullName; Length = $File.Length; Created = $File.CreationTimeUtc.Ticks; Modified = $File.LastWriteTimeUtc.Ticks; Generic = [bool]$Generic }
-  foreach ($Key in @($Arguments.Keys | Sort-Object)) { if ($Key -ne 'Logger') { $KeyData[$Key] = $Arguments[$Key] } }
+  foreach ($Key in @($Arguments.Keys | Sort-Object)) { if ($Key -notin @('Logger', 'Session')) { $KeyData[$Key] = $Arguments[$Key] } }
   $CacheKey = ConvertTo-Json -InputObject $KeyData -Depth 10 -Compress
   if ($Context.ParserResults.ContainsKey($CacheKey)) { return $Context.ParserResults[$CacheKey] }
   $Performance = $Context.Performance
@@ -294,6 +297,7 @@ function ConvertTo-WinGetInstallerManifestMetadata {
   # Publisher here is used only for an existing AppsAndFeaturesEntries.Publisher field.
   $PropertyMap = [ordered]@{
     ProductCode                  = @('AppsAndFeaturesProductCode', 'ProductCode')
+    NativeProductCode            = @('ProductCode')
     UpgradeCode                  = @('UpgradeCode')
     DisplayName                  = @('DisplayName')
     DisplayVersion               = @('DisplayVersion')
@@ -301,6 +305,7 @@ function ConvertTo-WinGetInstallerManifestMetadata {
     DefaultInstallLocation       = @('DefaultInstallLocation')
     AppsAndFeaturesInstallerType = @('AppsAndFeaturesInstallerType')
     WritesAppsAndFeaturesEntry   = @('WritesAppsAndFeaturesEntry')
+    ArpProfile                   = @('ArpProfile')
     SignatureSha256              = @('SignatureSha256')
     PackageFamilyName            = @('PackageFamilyName')
     Platform                     = @('Platform')
@@ -794,71 +799,6 @@ function Get-WinGetDeclaredInstallerFormatEvidence {
   return [pscustomobject]@{ Status = 'Indeterminate'; DetectedInstallerType = $null; Evidence = $Evidence }
 }
 
-function Get-AdvancedInstallerCommandLineLanguageId {
-  <#
-  .SYNOPSIS
-    Extract a standalone Advanced Installer /exelang <langId> numeric LCID from a command line.
-  .PARAMETER CommandLine
-    Combined silent/custom command-line switches for an installer entry.
-  #>
-  [OutputType([pscustomobject])]
-  param ([AllowNull()][AllowEmptyString()][string]$CommandLine)
-
-  if ([string]::IsNullOrWhiteSpace($CommandLine)) {
-    return [pscustomobject]@{ Found = $false; Lcid = $null; Conflict = $false }
-  }
-  # Tokenize outside double quotes so quoted arguments or property values containing
-  # "/exelang" are not misread as bootstrapper switches.
-  $Tokens = [Collections.Generic.List[object]]::new()
-  $Current = [Text.StringBuilder]::new()
-  $InQuotes = $false
-  $WasQuoted = $false
-  for ($Index = 0; $Index -lt $CommandLine.Length; $Index++) {
-    $Ch = $CommandLine[$Index]
-    if ($Ch -eq '"') {
-      $InQuotes = -not $InQuotes
-      $WasQuoted = $true
-      continue
-    }
-    if (-not $InQuotes -and [char]::IsWhiteSpace($Ch)) {
-      if ($Current.Length -gt 0 -or $WasQuoted) {
-        $Tokens.Add([pscustomobject]@{ Text = $Current.ToString(); Quoted = $WasQuoted })
-        $null = $Current.Clear()
-        $WasQuoted = $false
-      }
-      continue
-    }
-    $null = $Current.Append($Ch)
-  }
-  if ($Current.Length -gt 0 -or $WasQuoted) {
-    $Tokens.Add([pscustomobject]@{ Text = $Current.ToString(); Quoted = $WasQuoted })
-  }
-
-  $Lcids = [Collections.Generic.HashSet[int]]::new()
-  $HasMalformed = $false
-  for ($Index = 0; $Index -lt $Tokens.Count; $Index++) {
-    $Token = $Tokens[$Index]
-    if ($Token.Quoted -or $Token.Text -ine '/exelang') { continue }
-    if ($Index + 1 -ge $Tokens.Count) { $HasMalformed = $true; continue }
-    $Next = $Tokens[$Index + 1]
-    [int]$ParsedLcid = 0
-    if ($Next.Text -match '^\d+$' -and [int]::TryParse($Next.Text, [Globalization.NumberStyles]::Integer, [Globalization.CultureInfo]::InvariantCulture, [ref]$ParsedLcid) -and $ParsedLcid -gt 0) {
-      $null = $Lcids.Add($ParsedLcid)
-      $Index++
-    } else {
-      $HasMalformed = $true
-    }
-  }
-
-  if ($Lcids.Count -gt 1 -or ($HasMalformed -and $Lcids.Count -gt 0)) {
-    return [pscustomobject]@{ Found = $true; Lcid = $null; Conflict = $true }
-  }
-  if ($Lcids.Count -eq 1) {
-    foreach ($SingleLcid in $Lcids) { return [pscustomobject]@{ Found = $true; Lcid = [string]$SingleLcid; Conflict = $false } }
-  }
-  return [pscustomobject]@{ Found = $false; Lcid = $null; Conflict = $HasMalformed }
-}
-
 function Get-WinGetGenericInstallerManifestInfo {
   <#
   .SYNOPSIS
@@ -960,14 +900,8 @@ function Get-WinGetGenericInstallerManifestInfo {
       }
       $MsiInfoArguments = @{ Installer = $Metadata }
       if ($Architecture -cin @('x86', 'x64', 'arm64')) { $MsiInfoArguments.Architecture = $Architecture }
-      $CommandLineLanguage = Get-AdvancedInstallerCommandLineLanguageId -CommandLine $CommandLine
-      if ($CommandLineLanguage.Conflict) {
-        $Diagnostics.Add((New-InstallerDiagnostic -Id 'AdvancedInstaller.Localization.ConflictingCommandLineLanguage' -Source 'Advanced Installer' -Message 'Conflicting or malformed /exelang switches were found in the installer command line; ProductCode remains unresolved.' -Kind Ambiguous -Areas Metadata -AffectedFields ProductCode, AppsAndFeaturesEntries))
-      } elseif ($CommandLineLanguage.Found -and -not [string]::IsNullOrWhiteSpace($CommandLineLanguage.Lcid)) {
-        $MsiInfoArguments.Locale = $CommandLineLanguage.Lcid
-      } elseif (-not [string]::IsNullOrWhiteSpace($InstallerLocale)) {
-        $MsiInfoArguments.Locale = $InstallerLocale
-      }
+      if (-not [string]::IsNullOrWhiteSpace($InstallerLocale)) { $MsiInfoArguments.Locale = $InstallerLocale }
+      if (-not [string]::IsNullOrWhiteSpace($CommandLine)) { $MsiInfoArguments.CommandLine = $CommandLine }
       $MsiInfo = Invoke-UpdateFamilyCommand -Name 'Get-AdvancedInstallerMsiInfo' -Arguments $MsiInfoArguments
     } elseif ($SuccessfulParser.Name -ceq 'dotNetInstaller') {
       if (-not $Metadata) {
@@ -1003,12 +937,28 @@ function Get-WinGetGenericInstallerManifestInfo {
       $Property = $Source.PSObject.Properties['Diagnostics']
       if ($Property) { foreach ($Diagnostic in @($Property.Value)) { if ($Diagnostic) { $Diagnostics.Add($Diagnostic) } } }
     }
+    $DetectedFamilyConfidence = 'high'
+    $DetectedFamiliesProp = $Analysis.PSObject.Properties['DetectedFamilies']
+    if ($null -ne $DetectedFamiliesProp) {
+      $ParserFamilyProp = $SuccessfulParser.Result.PSObject.Properties['Family']
+      $ParserFamilyName = if ($null -ne $ParserFamilyProp) { [string]$ParserFamilyProp.Value } else { [string]$SuccessfulParser.Name }
+      $MatchedDetected = @($DetectedFamiliesProp.Value | Where-Object {
+          $null -ne $_ -and (
+            ($_.PSObject.Properties['ParserName'] -and [string]$_.ParserName -ceq [string]$SuccessfulParser.Name) -or
+            ($_.PSObject.Properties['Family'] -and ([string]$_.Family -ceq $ParserFamilyName -or [string]$_.Family -ceq [string]$SuccessfulParser.Name))
+          )
+        } | Select-Object -First 1)
+      if ($MatchedDetected.Count -gt 0 -and $MatchedDetected[0].PSObject.Properties['Confidence'] -and -not [string]::IsNullOrWhiteSpace([string]$MatchedDetected[0].Confidence)) {
+        $DetectedFamilyConfidence = ([string]$MatchedDetected[0].Confidence).ToLowerInvariant()
+      }
+    }
     return [pscustomobject]@{
-      ParserName      = $SuccessfulParser.Name
-      InputObject     = @($ParserOutputs)
-      SelectedMsiPath = $null -eq $MsiInfo ? $null : ($MsiInfo.PSObject.Properties['SelectedMsiPath'] ? $MsiInfo.SelectedMsiPath : $MsiInfo.RelativePath)
-      SelectionMethod = $null -eq $MsiInfo ? $null : ($MsiInfo.PSObject.Properties['SelectionMethod'] ? $MsiInfo.SelectionMethod : 'ConfigurationFilter')
-      Diagnostics     = @(Merge-InstallerDiagnostics -Diagnostic $Diagnostics.ToArray())
+      ParserName       = $SuccessfulParser.Name
+      InputObject      = @($ParserOutputs)
+      FamilyConfidence = $DetectedFamilyConfidence
+      SelectedMsiPath  = $null -eq $MsiInfo ? $null : ($MsiInfo.PSObject.Properties['SelectedMsiPath'] ? $MsiInfo.SelectedMsiPath : $MsiInfo.RelativePath)
+      SelectionMethod  = $null -eq $MsiInfo ? $null : ($MsiInfo.PSObject.Properties['SelectionMethod'] ? $MsiInfo.SelectionMethod : 'ConfigurationFilter')
+      Diagnostics      = @(Merge-InstallerDiagnostics -Diagnostic $Diagnostics.ToArray())
     }
   }
 
@@ -1088,7 +1038,7 @@ function Get-WinGetGenericInstallerManifestInfo {
 function Set-WinGetInstallerManifestMetadata {
   <#
   .SYNOPSIS
-    Update fields already present in an installer entry from normalized parser metadata
+    Update installer entry fields from normalized parser metadata and the unified ARP projection pipeline.
   .PARAMETER Installer
     The installer entry to update
   .PARAMETER OldInstaller
@@ -1096,7 +1046,9 @@ function Set-WinGetInstallerManifestMetadata {
   .PARAMETER InstallerEntry
     Explicit task input that takes priority over parser metadata
   .PARAMETER Metadata
-    Normalized parser metadata
+    Normalized parser metadata (used for non-ARP fields and Partial analysis narrow refresh)
+  .PARAMETER ParserOutputs
+    Ordered raw parser outputs or InstallerInspectionResult objects providing the canonical ArpProfile for full analysis
   .PARAMETER ParserName
     The parser name used in diagnostics
   .PARAMETER DiagnosticCollection
@@ -1104,18 +1056,29 @@ function Set-WinGetInstallerManifestMetadata {
   .PARAMETER ConfirmedFamily
     Indicates that structural evidence confirmed the parser family.
   .PARAMETER AvailableFields
-    Optional qualified manifest paths. Unrequested fields are retained without
+    Optional qualified manifest paths (Partial analysis mode). Unrequested fields are retained without
     missing-value warnings. Omit this parameter for full-parser behavior.
+  .PARAMETER PackageVersion
+    Target manifest PackageVersion used for WinGetVersion DisplayVersion comparison.
+  .PARAMETER LocalizationIdentity
+    Optional normalized PackageName and Publisher sets from finalized localizations.
+  .PARAMETER PendingArpReductions
+    Optional list populated with deferred installers whose DisplayName/Publisher reduction completes after Update-WinGetLocaleManifest.
   #>
   param (
     [Parameter(Mandatory)][System.Collections.IDictionary]$Installer,
     [Parameter(Mandatory)][System.Collections.IDictionary]$OldInstaller,
     [Parameter(Mandatory)][System.Collections.IDictionary]$InstallerEntry,
     [Parameter(Mandatory)][System.Collections.IDictionary]$Metadata,
+    [AllowNull()][AllowEmptyCollection()][object[]]$ParserOutputs = @(),
     [Parameter(Mandatory)][string]$ParserName,
     [Parameter(Mandatory)][AllowEmptyCollection()][System.Collections.Generic.List[object]]$DiagnosticCollection,
     [switch]$ConfirmedFamily,
-    [AllowEmptyCollection()][string[]]$AvailableFields
+    [AllowEmptyCollection()][string[]]$AvailableFields,
+    [AllowNull()][AllowEmptyString()][string]$PackageVersion,
+    [AllowNull()]$LocalizationIdentity,
+    [AllowNull()][System.Collections.Generic.List[object]]$PendingArpReductions,
+    [ValidateSet('high', 'medium', 'low')][string]$FamilyConfidence = 'high'
   )
 
   $LimitFields = $PSBoundParameters.ContainsKey('AvailableFields')
@@ -1131,36 +1094,11 @@ function Set-WinGetInstallerManifestMetadata {
     if (-not [string]::IsNullOrWhiteSpace($Field)) { $null = $UnresolvedFields.Add([string]$Field) }
   }
 
-  $NeedsAppsAndFeaturesMetadata = ($Installer.Contains('ProductCode') -and -not $InstallerEntry.Contains('ProductCode')) -or ([bool]$Installer['AppsAndFeaturesEntries'] -and -not $InstallerEntry.Contains('AppsAndFeaturesEntries'))
-  if ($Metadata.Contains('WritesAppsAndFeaturesEntry') -and -not [bool]$Metadata.WritesAppsAndFeaturesEntry -and $NeedsAppsAndFeaturesMetadata) {
-    $Message = "$ParserName reports that the outer installer does not write a visible Apps & Features entry; existing ARP metadata belongs to a nested payload or custom registration"
-    # An outer stub that writes no visible Apps & Features entry cannot
-    # authoritatively replace ARP metadata owned by a nested payload or custom
-    # registration. Preserve the existing fields and report the unresolved
-    # evidence as a warning instead of failing the update.
-    $Diagnostic = New-InstallerDiagnostic -Id "$($ParserName -replace '[^A-Za-z0-9]+', '.').VisibleArpUnavailable" -Source $ParserName -Message $Message -Kind Incomplete -Areas Metadata -AffectedFields ProductCode, AppsAndFeaturesEntries
-    Add-WinGetManifestUpdateDiagnostic -Collection $DiagnosticCollection -Diagnostic @($Diagnostic) -Installer $Installer -InstallerEntry $InstallerEntry -ConfirmedFamily:$ConfirmedFamily
-    return
-  }
-
-  # ProductCode remains parser-owned whenever the authored entry already
-  # contains it. ElevationRequirement is excluded: package updates
-  # must preserve author-selected behavior, including different requirements
-  # for separate scope entries that share one installer artifact.
-  if ((!$LimitFields -or $AvailableFields -ccontains 'ProductCode') -and $Installer.Contains('ProductCode') -and -not $InstallerEntry.Contains('ProductCode') -and -not $UnresolvedFields.Contains('ProductCode')) {
-    if ($Metadata.Contains('ProductCode') -and (& $HasScalarValue $Metadata.ProductCode)) {
-      $Installer.ProductCode = $Metadata.ProductCode
-    } else {
-      & $ReportFailure 'ProductCode'
-    }
-  }
-
   $EffectiveInstallerType = [string]($Installer.Contains('NestedInstallerType') ? $Installer.NestedInstallerType : $Installer.InstallerType)
+
+  # Non-ARP fields: package identity (MSIX/AppX), MinimumOSVersion, DefaultInstallLocation.
   $IsPackageInstaller = $EffectiveInstallerType -cin @('msix', 'appx')
   if ($IsPackageInstaller) {
-    # These fields describe AppX/MSIX package identity and package-manifest
-    # capabilities. In a mixed manifest they can be inherited by MSI/EXE
-    # entries, but those parsers cannot authoritatively reproduce them.
     foreach ($Field in @('SignatureSha256', 'PackageFamilyName', 'MinimumOSVersion')) {
       if ($LimitFields -and $AvailableFields -cnotcontains $Field) { continue }
       if (-not $Installer.Contains($Field) -or $InstallerEntry.Contains($Field) -or $UnresolvedFields.Contains($Field)) { continue }
@@ -1181,9 +1119,6 @@ function Set-WinGetInstallerManifestMetadata {
       }
     }
   } elseif ((!$LimitFields -or $AvailableFields -ccontains 'MinimumOSVersion') -and $Installer.Contains('MinimumOSVersion') -and -not $InstallerEntry.Contains('MinimumOSVersion') -and -not $UnresolvedFields.Contains('MinimumOSVersion') -and $Metadata.Contains('MinimumOSVersion') -and (& $HasScalarValue $Metadata.MinimumOSVersion)) {
-    # Non-package installers may expose a trustworthy minimum OS version. Use
-    # it when available, but otherwise preserve the authored/inherited value
-    # without asking an unrelated parser to synthesize package metadata.
     $Installer.MinimumOSVersion = $Metadata.MinimumOSVersion
   }
 
@@ -1194,67 +1129,96 @@ function Set-WinGetInstallerManifestMetadata {
     }
   }
 
-  if (-not $Installer.Contains('AppsAndFeaturesEntries') -or -not $Installer.AppsAndFeaturesEntries -or $InstallerEntry.Contains('AppsAndFeaturesEntries')) { return }
-  if ($UnresolvedFields.Contains('AppsAndFeaturesEntries')) { return }
-  if ($LimitFields -and !@($AvailableFields.Where({ $_.StartsWith('AppsAndFeaturesEntries.', [StringComparison]::Ordinal) })).Count) { return }
-
-  $UpgradeCode = ($UnresolvedFields.Contains('UpgradeCode') -or $UnresolvedFields.Contains('AppsAndFeaturesEntries.UpgradeCode')) ? $null : $Metadata['UpgradeCode']
-  $MatchingEntries = @($Installer.AppsAndFeaturesEntries | Where-Object {
-      ($UpgradeCode -and $_['UpgradeCode'] -and $UpgradeCode -ceq $_.UpgradeCode) -or
-      ($OldInstaller['ProductCode'] -and $_['ProductCode'] -and $OldInstaller.ProductCode -ceq $_.ProductCode) -or
-      ($Installer.AppsAndFeaturesEntries.Count -eq 1)
-    })
-  if ($MatchingEntries.Count -gt 1 -and $OldInstaller['ProductCode']) {
-    $ByProductCode = @($MatchingEntries | Where-Object { $_['ProductCode'] -and $OldInstaller.ProductCode -ceq $_.ProductCode })
-    if ($ByProductCode.Count -eq 1) { $MatchingEntries = $ByProductCode }
-  }
-  $DistinctMatchedProductCodes = @($MatchingEntries | Where-Object { $_['ProductCode'] } | ForEach-Object { [string]$_['ProductCode'] } | Select-Object -Unique)
-  if ($MatchingEntries.Count -gt 1 -and $DistinctMatchedProductCodes.Count -gt 1) {
-    $Diagnostic = New-InstallerDiagnostic -Id "$($ParserName -replace '[^A-Za-z0-9]+', '.').AppsAndFeaturesEntries.MultipleMatches" -Source $ParserName -Message "$ParserName metadata matched $($MatchingEntries.Count) AppsAndFeaturesEntries items with distinct ProductCodes; preserving existing per-entry ARP metadata to avoid collapsing distinct entries." -Kind Ambiguous -Areas Metadata -AffectedFields AppsAndFeaturesEntries
-    Add-WinGetManifestUpdateDiagnostic -Collection $DiagnosticCollection -Diagnostic @($Diagnostic) -Installer $Installer -InstallerEntry $InstallerEntry -ConfirmedFamily:$ConfirmedFamily
-    return
-  }
-  if ($MatchingEntries.Count -eq 0) {
-    $Message = "$ParserName metadata did not match any existing AppsAndFeaturesEntries item"
-    $Diagnostic = New-InstallerDiagnostic -Id "$($ParserName -replace '[^A-Za-z0-9]+', '.').AppsAndFeaturesEntryUnmatched" -Source $ParserName -Message $Message -Kind Mismatch -Areas Metadata -AffectedFields AppsAndFeaturesEntries
-    Add-WinGetManifestUpdateDiagnostic -Collection $DiagnosticCollection -Diagnostic @($Diagnostic) -Installer $Installer -InstallerEntry $InstallerEntry -ConfirmedFamily:$ConfirmedFamily
-    return
-  }
-
-  $AppsAndFeaturesMap = [ordered]@{
-    DisplayName    = 'DisplayName'
-    DisplayVersion = 'DisplayVersion'
-    Publisher      = 'Publisher'
-    ProductCode    = 'ProductCode'
-    UpgradeCode    = 'UpgradeCode'
-  }
-  foreach ($Entry in $MatchingEntries) {
-    if ((!$LimitFields -or $AvailableFields -ccontains 'AppsAndFeaturesEntries.InstallerType') -and -not $UnresolvedFields.Contains('AppsAndFeaturesInstallerType') -and -not $UnresolvedFields.Contains('AppsAndFeaturesEntries.InstallerType') -and $Metadata.Contains('AppsAndFeaturesInstallerType') -and (& $HasScalarValue $Metadata.AppsAndFeaturesInstallerType)) {
-      $InheritedInstallerType = [string]($Installer.Contains('NestedInstallerType') ? $Installer['NestedInstallerType'] : $Installer['InstallerType'])
-      if ($Metadata.AppsAndFeaturesInstallerType -ceq $InheritedInstallerType) {
-        # Remove only values that restate the effective installer type. An authored
-        # type that disagrees is author intent and must be preserved: an MSI with
-        # ARPSYSTEMCOMPONENT=1 hides its native entry and lets a nested payload,
-        # such as an NSIS installer, write the visible ARP entry, which static
-        # parsing cannot see and would otherwise normalize back to the MSI family.
-        if ($Entry.Contains('InstallerType') -and $Entry['InstallerType'] -ceq $InheritedInstallerType) { $Entry.Remove('InstallerType') }
+  # Branch on Partial mode BEFORE validating the full ArpProfile contract so qualified
+  # partial updates retain their existing narrow field-masked refresh guarantees.
+  if ($LimitFields) {
+    $NeedsAppsAndFeaturesMetadata = ($Installer.Contains('ProductCode') -and -not $InstallerEntry.Contains('ProductCode')) -or ([bool]$Installer['AppsAndFeaturesEntries'] -and -not $InstallerEntry.Contains('AppsAndFeaturesEntries'))
+    if ($Metadata.Contains('WritesAppsAndFeaturesEntry') -and -not [bool]$Metadata.WritesAppsAndFeaturesEntry -and $NeedsAppsAndFeaturesMetadata) {
+      $Message = "$ParserName reports that the outer installer does not write a visible Apps & Features entry; existing ARP metadata belongs to a nested payload or custom registration"
+      $Diagnostic = New-InstallerDiagnostic -Id "$($ParserName -replace '[^A-Za-z0-9]+', '.').VisibleArpUnavailable" -Source $ParserName -Message $Message -Kind Incomplete -Areas Metadata -AffectedFields ProductCode, AppsAndFeaturesEntries
+      Add-WinGetManifestUpdateDiagnostic -Collection $DiagnosticCollection -Diagnostic @($Diagnostic) -Installer $Installer -InstallerEntry $InstallerEntry -ConfirmedFamily:$ConfirmedFamily
+      return
+    }
+    if ($AvailableFields -ccontains 'ProductCode' -and $Installer.Contains('ProductCode') -and -not $InstallerEntry.Contains('ProductCode') -and -not $UnresolvedFields.Contains('ProductCode')) {
+      if ($Metadata.Contains('ProductCode') -and (& $HasScalarValue $Metadata.ProductCode)) {
+        $Installer.ProductCode = $Metadata.ProductCode
       } else {
-        # The parser identified a different ARP family, which is explicit evidence
-        # such as an EXE-style custom uninstall key. Update or materialize the value.
-        $Entry['InstallerType'] = $Metadata.AppsAndFeaturesInstallerType
+        & $ReportFailure 'ProductCode'
       }
     }
-    foreach ($Field in $AppsAndFeaturesMap.Keys) {
-      if ($LimitFields -and $AvailableFields -cnotcontains "AppsAndFeaturesEntries.$Field") { continue }
-      if (-not $Entry.Contains($Field)) { continue }
-      $MetadataField = $AppsAndFeaturesMap[$Field]
-      if ($UnresolvedFields.Contains($MetadataField) -or $UnresolvedFields.Contains("AppsAndFeaturesEntries.$Field")) { continue }
-      if ($Metadata.Contains($MetadataField) -and (& $HasScalarValue $Metadata[$MetadataField])) {
-        $Entry[$Field] = $Metadata[$MetadataField]
-      } else {
-        & $ReportFailure "AppsAndFeaturesEntries.$Field"
+    if ($InstallerEntry.Contains('AppsAndFeaturesEntries') -or $UnresolvedFields.Contains('AppsAndFeaturesEntries') -or -not $Installer.Contains('AppsAndFeaturesEntries') -or -not [bool]$Installer.AppsAndFeaturesEntries) { return }
+    if (!@($AvailableFields.Where({ $_.StartsWith('AppsAndFeaturesEntries.', [StringComparison]::Ordinal) })).Count) { return }
+    $UpgradeCode = ($UnresolvedFields.Contains('UpgradeCode') -or $UnresolvedFields.Contains('AppsAndFeaturesEntries.UpgradeCode')) ? $null : $Metadata['UpgradeCode']
+    $MatchingEntries = @($Installer.AppsAndFeaturesEntries | Where-Object {
+        $_ -is [System.Collections.IDictionary] -and (
+          ($UpgradeCode -and $_['UpgradeCode'] -and $UpgradeCode -ieq [string]$_['UpgradeCode']) -or
+          ($OldInstaller['ProductCode'] -and $_['ProductCode'] -and $OldInstaller.ProductCode -ceq $_.ProductCode) -or
+          ($Installer.AppsAndFeaturesEntries.Count -eq 1)
+        )
+      })
+    if ($MatchingEntries.Count -eq 0) { return }
+    $AppsAndFeaturesMap = [ordered]@{ DisplayName = 'DisplayName'; DisplayVersion = 'DisplayVersion'; Publisher = 'Publisher'; ProductCode = 'ProductCode'; UpgradeCode = 'UpgradeCode' }
+    foreach ($Entry in $MatchingEntries) {
+      foreach ($Field in $AppsAndFeaturesMap.Keys) {
+        if ($AvailableFields -cnotcontains "AppsAndFeaturesEntries.$Field" -or -not $Entry.Contains($Field)) { continue }
+        $MetadataField = $AppsAndFeaturesMap[$Field]
+        if ($UnresolvedFields.Contains($MetadataField) -or $UnresolvedFields.Contains("AppsAndFeaturesEntries.$Field")) { continue }
+        if ($Metadata.Contains($MetadataField) -and (& $HasScalarValue $Metadata[$MetadataField])) { $Entry[$Field] = $Metadata[$MetadataField] } else { & $ReportFailure "AppsAndFeaturesEntries.$Field" }
       }
     }
+    return
+  }
+
+  # Full analysis: use the unified, family-agnostic WinGet ARP projection pipeline.
+  if (Test-WinGetArpExcludedInstallerType -InstallerType $EffectiveInstallerType) { return }
+  # If the task explicitly overrides either ProductCode or AppsAndFeaturesEntries,
+  # preserve the entire ARP pair from automatic rebuilding so the two halves cannot contradict each other.
+  if ($InstallerEntry.Contains('ProductCode') -or $InstallerEntry.Contains('AppsAndFeaturesEntries')) { return }
+
+  $LookupInputs = if (@($ParserOutputs).Count -gt 0) { @($ParserOutputs) } else { @($Metadata) }
+  $ArpLookup = Get-WinGetArpProfileFromInspection -InputObject $LookupInputs -ParserName $ParserName
+  $OldAffectedFields = Get-WinGetManifestUpdateAffectedField -Installer $OldInstaller -InstallerEntry $InstallerEntry
+  if ($ArpLookup.Status -cne 'Valid') {
+    Add-WinGetManifestUpdateDiagnostic -Collection $DiagnosticCollection -Diagnostic @($ArpLookup.Diagnostics) -Installer $Installer -InstallerEntry $InstallerEntry -ExtraAffectedFields $OldAffectedFields -ConfirmedFamily:$ConfirmedFamily
+    return
+  }
+
+  $EffectiveConfidence = if ($FamilyConfidence -cne 'high') { $FamilyConfidence } elseif ($ArpLookup.PSObject.Properties['Confidence'] -and $ArpLookup.Confidence -cne 'high') { [string]$ArpLookup.Confidence } else { 'high' }
+  $DeferLocale = ($null -eq $LocalizationIdentity) -and ($null -ne $PendingArpReductions)
+  $Projection = Resolve-WinGetManifestArpProjection `
+    -ArpProfile $ArpLookup.Profile `
+    -EffectiveInstallerType $EffectiveInstallerType `
+    -Mode Update `
+    -PackageVersion $PackageVersion `
+    -LocalizationIdentity $LocalizationIdentity `
+    -DeferLocalizationReduction:$DeferLocale `
+    -OldInstaller $OldInstaller `
+    -UnresolvedFields $ArpLookup.UnresolvedFields `
+    -ParserName $ParserName `
+    -FamilyConfidence $EffectiveConfidence
+
+  if ($Projection.Outcome -ceq 'Replace') {
+    if (-not $InstallerEntry.Contains('ProductCode')) {
+      if ($Projection.HasProductCode) {
+        $Installer['ProductCode'] = $Projection.ProductCode
+      } elseif ($Installer.Contains('ProductCode')) {
+        $Installer.Remove('ProductCode')
+      }
+    }
+    if (-not $InstallerEntry.Contains('AppsAndFeaturesEntries')) {
+      if ($null -ne $Projection.AppsAndFeaturesEntries -and @($Projection.AppsAndFeaturesEntries).Count -gt 0) {
+        $Installer['AppsAndFeaturesEntries'] = @($Projection.AppsAndFeaturesEntries)
+        if ($Projection.NeedsDeferredReduction -and $null -ne $PendingArpReductions) {
+          $PendingArpReductions.Add([pscustomobject]@{ Installer = $Installer })
+        }
+      } elseif ($Installer.Contains('AppsAndFeaturesEntries')) {
+        $Installer.Remove('AppsAndFeaturesEntries')
+      }
+    }
+  }
+
+  if (@($Projection.Diagnostics).Count -gt 0) {
+    Add-WinGetManifestUpdateDiagnostic -Collection $DiagnosticCollection -Diagnostic @($Projection.Diagnostics) -Installer $Installer -InstallerEntry $InstallerEntry -ExtraAffectedFields $OldAffectedFields -ConfirmedFamily:$ConfirmedFamily
   }
 }
 
@@ -1705,10 +1669,14 @@ function Add-WinGetManifestUpdateDiagnostic {
     [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Diagnostic,
     [Parameter(Mandatory)][System.Collections.IDictionary]$Installer,
     [Parameter(Mandatory)][System.Collections.IDictionary]$InstallerEntry,
+    [AllowEmptyCollection()][string[]]$ExtraAffectedFields = @(),
     [switch]$ConfirmedFamily
   )
 
-  $AffectedFields = Get-WinGetManifestUpdateAffectedField -Installer $Installer -InstallerEntry $InstallerEntry
+  $AffectedFields = @(Get-WinGetManifestUpdateAffectedField -Installer $Installer -InstallerEntry $InstallerEntry)
+  if (@($ExtraAffectedFields).Count -gt 0) {
+    $AffectedFields = [string[]]@($AffectedFields + @($ExtraAffectedFields) | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | Select-Object -Unique)
+  }
   foreach ($Item in @(Resolve-InstallerDiagnostics -Diagnostic $Diagnostic -Scenario ManifestUpdate -AffectedField $AffectedFields -ConfirmedFamily:$ConfirmedFamily)) {
     $Collection.Add($Item)
   }
@@ -2167,10 +2135,26 @@ function Update-WinGetInstallerManifestInstallerMetadata {
           # unresolved parser fields warn and retain their existing manifest
           # values instead of rolling back unrelated metadata updates.
           $InstallerBackup = $Installer | Copy-Object
+          $PendingCountBefore = $Operation.PendingArpReductions.Count
           try {
             $Metadata = ConvertTo-WinGetInstallerManifestMetadata -InputObject $ParserInfo.InputObject -InstallerType $EffectiveInstallerType -OldInstaller $OldInstaller
-            Set-WinGetInstallerManifestMetadata -Installer $Installer -OldInstaller $OldInstaller -InstallerEntry $InstallerEntry -Metadata $Metadata -ParserName $ParserInfo.ParserName -DiagnosticCollection $DiagnosticCollection -ConfirmedFamily
+            $SetMetadataArgs = @{
+              Installer            = $Installer
+              OldInstaller         = $OldInstaller
+              InstallerEntry       = $InstallerEntry
+              Metadata             = $Metadata
+              ParserOutputs        = $ParserInfo.InputObject
+              ParserName           = $ParserInfo.ParserName
+              DiagnosticCollection = $DiagnosticCollection
+              ConfirmedFamily      = $true
+              PackageVersion       = $Operation.PackageVersion
+            }
+            if ($Operation.DeferArpLocaleReduction) { $SetMetadataArgs.PendingArpReductions = $Operation.PendingArpReductions }
+            Set-WinGetInstallerManifestMetadata @SetMetadataArgs
           } catch {
+            while ($Operation.PendingArpReductions.Count -gt $PendingCountBefore) {
+              $Operation.PendingArpReductions.RemoveAt($Operation.PendingArpReductions.Count - 1)
+            }
             foreach ($Key in @($Installer.Keys)) {
               if ($Key -ceq 'InstallerSha256') { continue }
               if ($InstallerBackup.Contains($Key)) { $Installer[$Key] = $InstallerBackup[$Key] } else { $Installer.Remove($Key) }
@@ -2209,8 +2193,38 @@ function Update-WinGetInstallerManifestInstallerMetadata {
               $Logger.Invoke("$($ParserInfo.ParserName) selected MSI '$($ParserInfo.SelectedMsiPath)' using '$($ParserInfo.SelectionMethod)'", 'Verbose')
             }
             if (@($ParserInfo.InputObject).Count -gt 0) {
-              $Metadata = ConvertTo-WinGetInstallerManifestMetadata -InputObject $ParserInfo.InputObject -InstallerType $EffectiveInstallerType -OldInstaller $OldInstaller
-              Set-WinGetInstallerManifestMetadata -Installer $Installer -OldInstaller $OldInstaller -InstallerEntry $InstallerEntry -Metadata $Metadata -ParserName $ParserInfo.ParserName -DiagnosticCollection $DiagnosticCollection
+              $InstallerBackup = $Installer | Copy-Object
+              $PendingCountBefore = $Operation.PendingArpReductions.Count
+              try {
+                $Metadata = ConvertTo-WinGetInstallerManifestMetadata -InputObject $ParserInfo.InputObject -InstallerType $EffectiveInstallerType -OldInstaller $OldInstaller
+                $GenericConfidence = if ($ParserInfo.PSObject.Properties['FamilyConfidence'] -and -not [string]::IsNullOrWhiteSpace([string]$ParserInfo.FamilyConfidence)) { [string]$ParserInfo.FamilyConfidence } else { 'high' }
+                $SetMetadataArgs = @{
+                  Installer            = $Installer
+                  OldInstaller         = $OldInstaller
+                  InstallerEntry       = $InstallerEntry
+                  Metadata             = $Metadata
+                  ParserOutputs        = $ParserInfo.InputObject
+                  ParserName           = $ParserInfo.ParserName
+                  DiagnosticCollection = $DiagnosticCollection
+                  PackageVersion       = $Operation.PackageVersion
+                  FamilyConfidence     = $GenericConfidence
+                }
+                if ($Operation.DeferArpLocaleReduction) { $SetMetadataArgs.PendingArpReductions = $Operation.PendingArpReductions }
+                Set-WinGetInstallerManifestMetadata @SetMetadataArgs
+              } catch {
+                while ($Operation.PendingArpReductions.Count -gt $PendingCountBefore) {
+                  $Operation.PendingArpReductions.RemoveAt($Operation.PendingArpReductions.Count - 1)
+                }
+                foreach ($Key in @($Installer.Keys)) {
+                  if ($Key -ceq 'InstallerSha256') { continue }
+                  if ($InstallerBackup.Contains($Key)) { $Installer[$Key] = $InstallerBackup[$Key] } else { $Installer.Remove($Key) }
+                }
+                foreach ($Key in @($InstallerBackup.Keys)) {
+                  if ($Key -ceq 'InstallerSha256' -or $Installer.Contains($Key)) { continue }
+                  $Installer[$Key] = $InstallerBackup[$Key]
+                }
+                throw
+              }
             }
           }
         } catch {
@@ -2735,45 +2749,59 @@ function Update-WinGetLocaleManifest {
         } elseif ($null -ceq $LocaleEntry.Value) {
           # If the value is null, remove the key from the locale manifest
           $LocaleManifest.Remove($LocaleEntry.Key)
-        } elseif ($LocaleEntry.Value -is [scriptblock]) {
-          $LocaleManifest[$LocaleEntry.Key] = $LocaleManifest[$LocaleEntry.Key] | ForEach-Object -Process $LocaleEntry.Value
         } else {
           try {
-            $EntrySchema = $LocaleSchema.properties[$LocaleEntry.Key]
-            $ValidationResult = Test-YamlObject -InputObject $LocaleEntry.Value -Schema $EntrySchema -PassThru -WarningAction Stop
-            $IsEntryValid = if ($ValidationResult -is [bool]) {
-              $ValidationResult
-            } elseif ($null -ne $ValidationResult -and $null -ne $ValidationResult.PSObject.Properties['IsValid']) {
-              [bool]$ValidationResult.IsValid
+            $IsScriptBlockEntry = $LocaleEntry.Value -is [scriptblock]
+            $CandidateLocaleValue = $null
+            if ($IsScriptBlockEntry) {
+              $CandidateLocaleValue = $LocaleManifest[$LocaleEntry.Key] | ForEach-Object -Process $LocaleEntry.Value
             } else {
-              $false
+              $CandidateLocaleValue = $LocaleEntry.Value
             }
-            if ($IsEntryValid) {
-              $LocaleManifest[$LocaleEntry.Key] = $LocaleEntry.Value
-            } else {
-              $ReasonParts = [Collections.Generic.List[string]]::new()
-              $RawDiagnostics = @(if ($ValidationResult -isnot [bool] -and $null -ne $ValidationResult -and $null -ne $ValidationResult.PSObject.Properties['Diagnostics']) {
-                  $ValidationResult.Diagnostics | Where-Object { $null -ne $_ }
-                })
-              foreach ($Diag in $RawDiagnostics) {
-                $DiagReason = [string]$Diag.Reason
-                $DiagObjPath = [string]$Diag.ObjectPath
-                if ($LocaleEntry.Value -is [string] -and $DiagObjPath -ceq '$' -and $DiagReason -ceq 'TooShort' -and $EntrySchema -is [Collections.IDictionary] -and $EntrySchema.Contains('minLength')) {
-                  $MinLen = [int]$EntrySchema['minLength']
-                  if ($LocaleEntry.Value.Length -eq 0) {
-                    $ReasonParts.Add("value is empty; minimum length is $MinLen")
-                  } else {
-                    $ReasonParts.Add("length $($LocaleEntry.Value.Length) is shorter than minimum $MinLen")
-                  }
-                } elseif ($LocaleEntry.Value -is [string] -and $DiagObjPath -ceq '$' -and $DiagReason -ceq 'TooLong' -and $EntrySchema -is [Collections.IDictionary] -and $EntrySchema.Contains('maxLength')) {
-                  $MaxLen = [int]$EntrySchema['maxLength']
-                  $ReasonParts.Add("length $($LocaleEntry.Value.Length) exceeds maximum $MaxLen")
-                } elseif (-not [string]::IsNullOrWhiteSpace([string]$Diag.Message)) {
-                  $ReasonParts.Add([string]$Diag.Message)
-                }
+            $IsRequiredLocaleField = $LocaleSchema.Contains('required') -and @($LocaleSchema['required']) -ccontains $LocaleEntry.Key
+            if ($null -ceq $CandidateLocaleValue) {
+              if ($IsRequiredLocaleField) {
+                $Logger.Invoke("The locale entry `"$($LocaleEntry.Key)`" has an invalid value and thus discarded (required property cannot be empty)", 'Warning')
+              } else {
+                $LocaleManifest.Remove($LocaleEntry.Key)
               }
-              $ReasonSuffix = if ($ReasonParts.Count -gt 0) { " ($($ReasonParts -join '; '))" } else { '' }
-              $Logger.Invoke("The locale entry `"$($LocaleEntry.Key)`" has an invalid value and thus discarded$ReasonSuffix", 'Warning')
+            } else {
+              $EntrySchema = $LocaleSchema.properties[$LocaleEntry.Key]
+              $ValidationResult = Test-YamlObject -InputObject $CandidateLocaleValue -Schema $EntrySchema -PassThru -WarningAction Stop
+              $IsEntryValid = if ($ValidationResult -is [bool]) {
+                $ValidationResult
+              } elseif ($null -ne $ValidationResult -and $null -ne $ValidationResult.PSObject.Properties['IsValid']) {
+                [bool]$ValidationResult.IsValid
+              } else {
+                $false
+              }
+              if ($IsEntryValid) {
+                $LocaleManifest[$LocaleEntry.Key] = $CandidateLocaleValue
+              } else {
+                $ReasonParts = [Collections.Generic.List[string]]::new()
+                $RawDiagnostics = @(if ($ValidationResult -isnot [bool] -and $null -ne $ValidationResult -and $null -ne $ValidationResult.PSObject.Properties['Diagnostics']) {
+                    $ValidationResult.Diagnostics | Where-Object { $null -ne $_ }
+                  })
+                foreach ($Diag in $RawDiagnostics) {
+                  $DiagReason = [string]$Diag.Reason
+                  $DiagObjPath = [string]$Diag.ObjectPath
+                  if ($CandidateLocaleValue -is [string] -and $DiagObjPath -ceq '$' -and $DiagReason -ceq 'TooShort' -and $EntrySchema -is [Collections.IDictionary] -and $EntrySchema.Contains('minLength')) {
+                    $MinLen = [int]$EntrySchema['minLength']
+                    if ($CandidateLocaleValue.Length -eq 0) {
+                      $ReasonParts.Add("value is empty; minimum length is $MinLen")
+                    } else {
+                      $ReasonParts.Add("length $($CandidateLocaleValue.Length) is shorter than minimum $MinLen")
+                    }
+                  } elseif ($CandidateLocaleValue -is [string] -and $DiagObjPath -ceq '$' -and $DiagReason -ceq 'TooLong' -and $EntrySchema -is [Collections.IDictionary] -and $EntrySchema.Contains('maxLength')) {
+                    $MaxLen = [int]$EntrySchema['maxLength']
+                    $ReasonParts.Add("length $($CandidateLocaleValue.Length) exceeds maximum $MaxLen")
+                  } elseif (-not [string]::IsNullOrWhiteSpace([string]$Diag.Message)) {
+                    $ReasonParts.Add([string]$Diag.Message)
+                  }
+                }
+                $ReasonSuffix = if ($ReasonParts.Count -gt 0) { " ($($ReasonParts -join '; '))" } else { '' }
+                $Logger.Invoke("The locale entry `"$($LocaleEntry.Key)`" has an invalid value and thus discarded$ReasonSuffix", 'Warning')
+              }
             }
           } catch {
             $Logger.Invoke("The locale entry `"$($LocaleEntry.Key)`" has an invalid value and thus discarded: ${_}", 'Warning')
@@ -2941,6 +2969,8 @@ function Update-WinGetManifest {
   }
   if ($InstallerAnalysisMode -ceq 'Partial' -and !$SkipInstallerAnalysis -and !$Partial) { throw 'Partial analysis requires an explicitly bound WinGet.Update.Partial service.' }
   $Operation = New-WinGetManifestUpdateContext -ManifestVersion $ManifestVersion
+  $Operation.PackageVersion = $PackageVersion
+  $Operation.DeferArpLocaleReduction = $true
   if ($Download) { $Operation.Downloader = $Download['Invoke-WinGetInstallerDownload'] }
   if ($Headers) { $Operation.HeaderReader = $Headers['Get-WebResponseHeader'] }
   if ($null -ne $Services -and $Services.get_Keys() -ccontains 'Network.InstallerTracking.SidecarFetcher') {
@@ -3057,6 +3087,9 @@ function Update-WinGetManifest {
         $Localizations.Add($Localization)
       }
     }
+
+    $LocalizationIdentity = Get-WinGetLocalizationIdentitySet -DefaultLocalization $DefaultLocalization -Localizations ([System.Collections.IDictionary[]]@($Localizations.ToArray()))
+    Complete-WinGetPendingArpReduction -PendingItems $Operation.PendingArpReductions -LocalizationIdentity $LocalizationIdentity
 
     $UpdatedModel = New-WinGetManifestModel -PackageIdentifier $PackageIdentifier -PackageVersion $PackageVersion -Channel ([string]$Manifest.Channel) -Moniker ([string]$Manifest.Moniker) -ManifestVersion $Operation.ManifestVersion -InstallerDefaults ([ordered]@{}) -Installers ([System.Collections.IDictionary[]]$UpdatedInstallers) -DefaultLocalization $DefaultLocalization -Localizations ([System.Collections.IDictionary[]]$Localizations.ToArray()) -SourceFormat Memory
     # Return the same post-processed authored state that serialization emits so

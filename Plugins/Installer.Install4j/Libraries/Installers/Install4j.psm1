@@ -1865,6 +1865,14 @@ function Get-Install4jInfo {
       }
     }
 
+    $Install4jArpProfile = if ($WritesAppsAndFeaturesEntry -eq $true -and $ApplicationId) {
+      New-InstallerArpProfile -State 'Present' -IdentityMode 'Single' -OwnerKind 'Product' -Source 'Install4j' -Entries @((New-InstallerArpEntry -ProductCode $ApplicationId -DisplayName $DisplayName -DisplayVersion $DisplayVersion -Publisher $Publisher -InstallerType 'exe' -Scope $ScopeInfo.Scope)) -UnresolvedFields ([string[]]@($UnresolvedFields))
+    } elseif ($WritesAppsAndFeaturesEntry -eq $false) {
+      New-InstallerArpProfile -State 'None' -IdentityMode 'Unknown' -OwnerKind 'Product' -Source 'Install4j' -UnresolvedFields ([string[]]@($UnresolvedFields))
+    } else {
+      New-InstallerArpProfile -State 'Unknown' -IdentityMode 'Unknown' -OwnerKind 'Unknown' -Source 'Install4j' -UnresolvedFields ([string[]]@($UnresolvedFields))
+    }
+
     $Info = [pscustomobject][ordered]@{
       Path                         = $File.FullName
       InstallerType                = 'exe'
@@ -1880,6 +1888,7 @@ function Get-Install4jInfo {
       AppsAndFeaturesInstallerType = $WritesAppsAndFeaturesEntry -eq $true ? 'exe' : $null
       Diagnostics                  = @(Merge-InstallerDiagnostics -Diagnostic @(ConvertTo-InstallerDiagnostic -InputObject @([object[]]$Warnings) -Source 'Install4j' -Kind Incomplete -Areas Metadata))
       UnresolvedFields             = [string[]]@($UnresolvedFields)
+      ArpProfile                   = $Install4jArpProfile
       Family                       = 'install4j'
       IsSupported                  = [bool]$Descriptor
       FormatGeneration             = $Descriptor.Generation

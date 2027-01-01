@@ -541,6 +541,17 @@ function Get-CreateInstallInfo {
     $PrimaryArp = $ArpEvidence.VisibleEntries.Count -eq 1 ? $ArpEvidence.VisibleEntries[0] : $null
 
     $WritesAppsAndFeaturesEntry = if ($ArpEvidence.VisibleEntries.Count -gt 0) { $true } elseif ($ArpEvidence.Entries.Count -gt 0) { $false } else { $null }
+    $CreateInstallArpProfile = if ($WritesAppsAndFeaturesEntry -eq $true -and $ProductCode) {
+      $CiDisplayName = $PrimaryArp -and -not [string]::IsNullOrWhiteSpace([string]$PrimaryArp.DisplayName) ? $PrimaryArp.DisplayName : $ProductName
+      $CiDisplayVersion = $PrimaryArp -and -not [string]::IsNullOrWhiteSpace([string]$PrimaryArp.DisplayVersion) ? $PrimaryArp.DisplayVersion : $DisplayVersion
+      $CiPublisher = $PrimaryArp -and -not [string]::IsNullOrWhiteSpace([string]$PrimaryArp.Publisher) ? $PrimaryArp.Publisher : $Publisher
+      $CiEntry = New-InstallerArpEntry -ProductCode $ProductCode -DisplayName $CiDisplayName -DisplayVersion $CiDisplayVersion -Publisher $CiPublisher -InstallerType 'exe' -Hive ($PrimaryArp ? $PrimaryArp.Root : $null) -RegistryView ($PrimaryArp ? $PrimaryArp.RegistryView : $null) -Scope $Scope
+      New-InstallerArpProfile -State 'Present' -IdentityMode 'Single' -OwnerKind 'Product' -Source 'CreateInstall' -Entries @($CiEntry) -UnresolvedFields ([string[]]@($UnresolvedFields | Sort-Object))
+    } elseif ($WritesAppsAndFeaturesEntry -eq $false) {
+      New-InstallerArpProfile -State 'Hidden' -IdentityMode 'Unknown' -OwnerKind 'Unknown' -Source 'CreateInstall' -UnresolvedFields ([string[]]@($UnresolvedFields | Sort-Object))
+    } else {
+      New-InstallerArpProfile -State 'Unknown' -IdentityMode 'Unknown' -OwnerKind 'Unknown' -Source 'CreateInstall' -UnresolvedFields ([string[]]@($UnresolvedFields | Sort-Object))
+    }
     [pscustomobject][ordered]@{
       Path                         = $File.FullName
       InstallerType                = 'exe'
@@ -563,6 +574,7 @@ function Get-CreateInstallInfo {
       ArpEntries                   = $ArpEvidence.Entries
       Diagnostics                  = @(Merge-InstallerDiagnostics -Diagnostic $Diagnostics.ToArray())
       UnresolvedFields             = [string[]]@($UnresolvedFields | Sort-Object)
+      ArpProfile                   = $CreateInstallArpProfile
       Family                       = 'CreateInstall'
       ProductCodeEvidence          = if ($ProductCode) { "Deterministic CreateInstall uninstall registry writes: $($PrimaryArp.Evidence -join '; ')" } else { $null }
       FileDescription              = ([string]$VersionInfo.FileDescription).Trim()

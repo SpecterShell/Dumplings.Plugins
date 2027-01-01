@@ -6,7 +6,9 @@ BeforeDiscovery {
   Import-Module (Join-Path $Script:DumplingsModuleRoot 'Plugins\Installer.Toolkit\Libraries\Infrastructure\Cabinet.psm1') -Force
   Import-Module (Join-Path $Script:DumplingsModuleRoot 'Plugins\Installer.Toolkit\Libraries\Infrastructure\InstallerDiagnostics.psm1') -Force
   Import-Module (Join-Path $Script:DumplingsModuleRoot 'Plugins\Installer.Toolkit\Libraries\Infrastructure\InstallerEvidence.psm1') -Force
+  Import-Module (Join-Path $Script:DumplingsModuleRoot 'Plugins\Installer.Toolkit\Libraries\Infrastructure\InstallerInspectionContract.psm1') -Force
   . (Resolve-DumplingsTestModulePath 'Tests\Support\Import-DataInfrastructure.ps1')
+  . (Join-Path $Script:DumplingsModuleRoot 'Plugins\Data.Versioning\Initialize.ps1')
   Import-Module (Join-Path $Script:DumplingsModuleRoot 'Plugins\Data.YamlSchema\Libraries\Data\YamlSchema.psm1') -Force
   Import-Module (Join-Path $Script:DumplingsModuleRoot 'Plugins\WinGet.Manifest\Libraries\WinGet\WinGetManifestSchema.psm1') -Force
   Import-Module (Join-Path $Script:DumplingsModuleRoot 'Plugins\WinGet.Manifest\Libraries\WinGet\WinGetManifestModel.psm1') -Force
@@ -22,6 +24,7 @@ BeforeDiscovery {
   Import-Module (Join-Path $Script:DumplingsModuleRoot 'Plugins\Installer.AdvancedInstaller\Libraries\Installers\AdvancedInstaller.psm1') -Force -ErrorAction Stop
   Import-Module (Join-Path $Script:DumplingsModuleRoot 'Plugins\Installer.InstallShield\Libraries\Installers\InstallShield.psm1') -Force -ErrorAction Stop
   Import-Module (Join-Path $Script:DumplingsModuleRoot 'Plugins\Installer.ChromiumSetup\Libraries\Installers\ChromiumSetup.psm1') -Force -ErrorAction Stop
+  Import-Module (Join-Path $Script:DumplingsModuleRoot 'Plugins\WinGet.Analysis\Libraries\WinGet\WinGetArpPipeline.psm1') -Force
   Import-Module (Join-Path $Script:DumplingsModuleRoot 'Plugins\WinGet.Analysis\Libraries\WinGet\WinGetAnalysis.psm1') -Force
   Import-Module (Join-Path $Script:DumplingsModuleRoot 'Plugins\WinGet.Download\Libraries\WinGet\WinGetDownload.psm1') -Force
   Import-Module (Join-Path $Script:DumplingsModuleRoot 'Plugins\Network.InstallerTracking\Libraries\Infrastructure\InstallerVerification.psm1') -Force

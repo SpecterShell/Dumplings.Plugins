@@ -887,6 +887,11 @@ function ConvertTo-SquirrelInfo {
     AppsAndFeaturesEntries       = $AppsAndFeaturesEntries
     Diagnostics                  = @(Merge-InstallerDiagnostics -Diagnostic @($Diagnostics))
     UnresolvedFields             = $UnresolvedFields
+    ArpProfile                   = if ($HasConfirmedLauncher -and $Nuspec.Id) {
+      New-InstallerArpProfile -State 'Present' -IdentityMode 'Single' -OwnerKind 'Product' -Source 'Squirrel' -Entries @((New-InstallerArpEntry -ProductCode $Nuspec.Id -DisplayName $DisplayName -DisplayVersion $DisplayVersion -Publisher $Publisher -InstallerType 'exe' -Hive 'HKCU' -RegistryView 'Default' -Scope 'user')) -UnresolvedFields $UnresolvedFields
+    } else {
+      New-InstallerArpProfile -State 'Unknown' -IdentityMode 'Unknown' -OwnerKind 'Unknown' -Source 'Squirrel' -UnresolvedFields $UnresolvedFields
+    }
     Family                       = $Family
     PackageId                    = $Nuspec.Id
     PackageVersion               = $PackageVersion

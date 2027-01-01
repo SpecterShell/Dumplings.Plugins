@@ -2174,6 +2174,13 @@ function Get-QSetupInfo {
       Diagnostics                    = @(Merge-InstallerDiagnostics -Diagnostic $Diagnostics.ToArray())
 
       UnresolvedFields               = [string[]]$UnresolvedFields.ToArray()
+      ArpProfile                     = if ($WritesAppsAndFeaturesEntry -and $ProductCode) {
+        New-InstallerArpProfile -State 'Present' -IdentityMode 'Single' -OwnerKind 'Product' -Source 'QSetup' -Entries @((New-InstallerArpEntry -ProductCode $ProductCode -DisplayName $DisplayName -DisplayVersion $DisplayVersion -Publisher $Publisher -InstallerType 'exe' -Scope $Scope)) -UnresolvedFields ([string[]]$UnresolvedFields.ToArray())
+      } elseif (-not $WritesAppsAndFeaturesEntry) {
+        New-InstallerArpProfile -State 'None' -IdentityMode 'Unknown' -OwnerKind 'Product' -Source 'QSetup' -UnresolvedFields ([string[]]$UnresolvedFields.ToArray())
+      } else {
+        New-InstallerArpProfile -State 'Unknown' -IdentityMode 'Unknown' -OwnerKind 'Unknown' -Source 'QSetup' -UnresolvedFields ([string[]]$UnresolvedFields.ToArray())
+      }
       Family                         = 'QSetup'
       PublisherUrl                   = Get-QSetupDirectiveValue -Directive $Directive -Name 'SET_COMPANY_URL'
       ProjectName                    = Get-QSetupDirectiveValue -Directive $Directive -Name 'SET_PROJECT_NAME'

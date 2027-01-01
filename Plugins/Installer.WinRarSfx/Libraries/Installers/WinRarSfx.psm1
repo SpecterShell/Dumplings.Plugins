@@ -182,6 +182,7 @@ function Get-WinRarSfxInfo {
             }
           )) -Source 'WinRarSfx' -Kind Incomplete -Areas Metadata)
       UnresolvedFields             = [string[]]@()
+      ArpProfile                   = New-InstallerArpProfile -State 'None' -IdentityMode 'Unknown' -OwnerKind 'Unknown' -Source 'WinRarSfx'
       Family                       = 'WinRAR SFX'
       Format                       = $ArchiveLayout.Format
       ArchiveOffset                = $ArchiveOffset

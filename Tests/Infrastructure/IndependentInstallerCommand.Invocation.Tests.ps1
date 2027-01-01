@@ -39,7 +39,7 @@ Export-ModuleMember -Function Expand-Example, Read-Example
 
   It 'selects the same narrow Advanced Installer dependencies in the checkout as in an export' {
     $paths = @(Get-IndependentInstallerImportPath -LibraryRoot (Join-Path $Script:DumplingsInstallerToolkit 'Libraries') -ModuleName AdvancedInstaller -RequireAll)
-    ($paths | ForEach-Object { [IO.Path]::GetFileNameWithoutExtension($_) }) | Should -Be @('Runtime', 'Binary', 'FileSystem', 'Archive', 'InstallerDiagnostics')
+    ($paths | ForEach-Object { [IO.Path]::GetFileNameWithoutExtension($_) }) | Should -Be @('Runtime', 'Binary', 'FileSystem', 'Archive', 'InstallerDiagnostics', 'InstallerEvidence', 'InstallerInspectionContract')
     [IO.Path]::GetFullPath($paths[2]) | Should -Be (Join-Path $Script:DumplingsInstallerToolkit 'Libraries/ParserSupport/FileSystem.psm1')
     { Get-IndependentInstallerImportPath -LibraryRoot $library -ModuleName AdvancedInstaller -RequireAll } | Should -Throw '*Missing infrastructure module*'
   }

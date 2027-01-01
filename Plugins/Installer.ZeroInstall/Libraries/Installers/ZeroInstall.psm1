@@ -1803,6 +1803,13 @@ function Get-ZeroInstallInfo {
       AppsAndFeaturesInstallerType = $WritesAppsAndFeaturesEntry ? 'exe' : $null
       Diagnostics                  = @(Merge-InstallerDiagnostics -Diagnostic $Warnings.ToArray())
       UnresolvedFields             = [string[]]@($UnresolvedFields | Sort-Object)
+      ArpProfile                   = if ($WritesAppsAndFeaturesEntry -and $ProductCode) {
+        New-InstallerArpProfile -State 'Present' -IdentityMode 'Single' -OwnerKind 'Product' -Source 'ZeroInstall' -Entries @((New-InstallerArpEntry -ProductCode $ProductCode -DisplayName $ArpDisplayName -Publisher $ArpPublisher -InstallerType 'exe' -Hive $ArpHive -Scope $Scope)) -UnresolvedFields ([string[]]@($UnresolvedFields | Sort-Object))
+      } elseif (-not $WritesAppsAndFeaturesEntry) {
+        New-InstallerArpProfile -State 'None' -IdentityMode 'Unknown' -OwnerKind 'Product' -Source 'ZeroInstall' -UnresolvedFields ([string[]]@($UnresolvedFields | Sort-Object))
+      } else {
+        New-InstallerArpProfile -State 'Unknown' -IdentityMode 'Unknown' -OwnerKind 'Unknown' -Source 'ZeroInstall' -UnresolvedFields ([string[]]@($UnresolvedFields | Sort-Object))
+      }
       Family                       = 'Zero Install'
       BootstrapperVariant          = if ($IsGui) { 'GUI' } else { 'CLI' }
       LegacyDeploymentBootstrapper = $IsLegacyDeploymentBootstrapper

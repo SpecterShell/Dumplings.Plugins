@@ -2132,10 +2132,19 @@ function Get-ActualInstallerInfo {
     $InstalledPayloadCatalog = @($PublicPayloadCatalog + $CompanionPayloadCatalog)
     $Operations = [pscustomobject][ordered]@{ Files = @($Layout.FileRecords); Registry = $RegistryOperations; Extensions = $ExtensionAssociations; Shortcuts = $Shortcuts; Commands = $Commands }
 
+    $ActualArpProfile = if ($WritesAppsAndFeaturesEntry -and $ProductCode) {
+      $ActualEntry = New-InstallerArpEntry -ProductCode $ProductCode -DisplayName $DisplayName -DisplayVersion $DisplayVersion -Publisher $Publisher -InstallerType 'exe' -Hive $RegistryHive -RegistryView $RegistryView -Scope $ScopeInfo.Scope
+      New-InstallerArpProfile -State 'Present' -IdentityMode 'Single' -OwnerKind 'Product' -Source 'ActualInstaller' -Entries @($ActualEntry) -UnresolvedFields ([string[]]@($Unresolved | Sort-Object))
+    } elseif (-not $WritesAppsAndFeaturesEntry) {
+      New-InstallerArpProfile -State 'None' -IdentityMode 'Unknown' -OwnerKind 'Product' -Source 'ActualInstaller' -UnresolvedFields ([string[]]@($Unresolved | Sort-Object))
+    } else {
+      New-InstallerArpProfile -State 'Unknown' -IdentityMode 'Unknown' -OwnerKind 'Unknown' -Source 'ActualInstaller' -UnresolvedFields ([string[]]@($Unresolved | Sort-Object))
+    }
+
     [pscustomobject][ordered]@{
       Path = $Layout.Path; InstallerType = 'exe'; ProductCode = $ProductCode; UpgradeCode = $null; DisplayName = $DisplayName; DisplayVersion = $DisplayVersion; Publisher = $Publisher; Scope = $ScopeInfo.Scope
       DefaultInstallLocation = $DefaultInstallLocation; WritesAppsAndFeaturesEntry = $WritesAppsAndFeaturesEntry; AppsAndFeaturesProductCode = $ProductCode; AppsAndFeaturesInstallerType = $WritesAppsAndFeaturesEntry ? 'exe' : $null
-      Diagnostics = @(Merge-InstallerDiagnostics -Diagnostic $Diagnostics.ToArray()); UnresolvedFields = [string[]]@($Unresolved | Sort-Object); Family = 'Actual Installer'; FormatGeneration = $Layout.Route.Id; ContainerRoute = $Layout.Route.Container; BuilderVersion = $BuilderVersion
+      Diagnostics = @(Merge-InstallerDiagnostics -Diagnostic $Diagnostics.ToArray()); UnresolvedFields = [string[]]@($Unresolved | Sort-Object); ArpProfile = $ActualArpProfile; Family = 'Actual Installer'; FormatGeneration = $Layout.Route.Id; ContainerRoute = $Layout.Route.Container; BuilderVersion = $BuilderVersion
       Configuration = $Layout.Configuration; PayloadCatalog = $PublicPayloadCatalog; CompanionPayloadCatalog = $CompanionPayloadCatalog; InstalledPayloadCatalog = $InstalledPayloadCatalog; EmbeddedContainers = @($Layout.Containers | ForEach-Object { [pscustomobject]@{ Type = $_.Type; Offset = $_.Offset; Length = $_.Length; Entries = @($_.Entries) } })
       PublisherUrl = Get-DictionaryValue -Dictionary $Setup -Name @('WebSite', 'PublisherUrl'); SupportUrl = Get-DictionaryValue -Dictionary $Setup -Name @('SupportLink', 'SupportUrl')
       MainExecutable = $MainExecutable; Uninstaller = $Uninstaller; UninstallString = $UninstallString; QuietUninstallString = $QuietUninstallString; UninstallerCommandEvidence = $UninstallerCommandEvidence; DisplayIcon = $DisplayIcon; AppsAndFeaturesEntries = $AppsAndFeaturesEntries; BuiltInAppsAndFeaturesEntry = $BuiltInAppsAndFeaturesEntry; CustomAppsAndFeaturesEvidence = $CustomAppsAndFeaturesEvidence

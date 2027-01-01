@@ -780,12 +780,35 @@ function Get-WinGetParserResultSuggestion {
     if ($InstallerType) { $Fields['InstallerType'] = $InstallerType }
   }
 
-  $Sources = @($Result, $Metadata, (Get-WinGetSuggestionPropertyValue -InputObject $Result -Name MsiInfo)) | Where-Object { $null -ne $_ }
+  $NestedMsiInfo = Get-WinGetSuggestionPropertyValue -InputObject $Result -Name MsiInfo
+  $Sources = @($Result, $Metadata, $NestedMsiInfo) | Where-Object { $null -ne $_ }
+  $ArpSources = @($NestedMsiInfo, $Result, $Metadata) | Where-Object { $null -ne $_ }
   foreach ($Source in $Sources) {
     $Scope = [string](Get-WinGetSuggestionPropertyValue -InputObject $Source -Name Scope)
     if ($Scope -cin @('user', 'machine')) { $Fields['Scope'] = $Scope }
-    $ProductCode = Get-WinGetSuggestionPropertyValue -InputObject $Source -Name ProductCode
-    if (-not [string]::IsNullOrWhiteSpace([string]$ProductCode)) { $Fields['ProductCode'] = [string]$ProductCode }
+  }
+
+  $ProjectedArpHandled = $false
+  $ProjectedArpOwned = $false
+  $ResultConfidence = [string](Get-WinGetSuggestionPropertyValue -InputObject $Result -Name Confidence)
+  if ($Family -cne 'MSP' -and $Fields.Contains('InstallerType')) {
+    $ArpLookup = Get-WinGetArpProfileFromInspection -InputObject $ArpSources -ParserName $Family
+    if ($ArpLookup.Status -ceq 'Valid') {
+      $ProjectedArpHandled = $true
+      $EffectiveConfidence = if (-not [string]::IsNullOrWhiteSpace($ResultConfidence) -and $ResultConfidence.ToLowerInvariant() -cne 'high') {
+        $ResultConfidence.ToLowerInvariant()
+      } elseif ($ArpLookup.PSObject.Properties['Confidence'] -and -not [string]::IsNullOrWhiteSpace([string]$ArpLookup.Confidence)) {
+        ([string]$ArpLookup.Confidence).ToLowerInvariant()
+      } else { 'high' }
+      $ArpProjection = Resolve-WinGetManifestArpProjection -ArpProfile $ArpLookup.Profile -EffectiveInstallerType ([string]$Fields['InstallerType']) -Mode Authoring -UnresolvedFields $ArpLookup.UnresolvedFields -ParserName $Family -FamilyConfidence $EffectiveConfidence -IncludeUpgradeCode
+      if ($ArpProjection.Outcome -ceq 'Replace') {
+        $ProjectedArpOwned = $true
+        if ($ArpProjection.HasProductCode) { $Fields['ProductCode'] = $ArpProjection.ProductCode }
+        if ($null -ne $ArpProjection.AppsAndFeaturesEntries -and @($ArpProjection.AppsAndFeaturesEntries).Count -gt 0) {
+          $Fields['AppsAndFeaturesEntries'] = @($ArpProjection.AppsAndFeaturesEntries)
+        }
+      }
+    }
   }
 
   foreach ($Field in @('PackageFamilyName', 'SignatureSha256', 'MinimumOSVersion')) {
@@ -794,7 +817,8 @@ function Get-WinGetParserResultSuggestion {
       if (Test-WinGetSuggestionValue -Value $Value) { $Fields[$Field] = Copy-Object -Value $Value; break }
     }
   }
-  foreach ($Field in @('Platform', 'Capabilities', 'RestrictedCapabilities', 'Protocols', 'FileExtensions', 'Dependencies', 'AppsAndFeaturesEntries')) {
+  $NonArpListFields = @('Platform', 'Capabilities', 'RestrictedCapabilities', 'Protocols', 'FileExtensions', 'Dependencies')
+  foreach ($Field in $NonArpListFields) {
     foreach ($Source in $Sources) {
       $Value = Get-WinGetSuggestionPropertyValue -InputObject $Source -Name $Field
       if (Test-WinGetSuggestionValue -Value $Value) { $Fields[$Field] = Copy-Object -Value $Value; break }
@@ -914,17 +938,15 @@ function Get-WinGetParserResultSuggestion {
     # The family template describes current application bootstrappers. Exact
     # parser evidence must remove those defaults for generic or historical
     # launchers that predate silent, machine-scope, or store-path switches.
-    foreach ($Field in @('Scope', 'ProductCode', 'InstallModes', 'InstallerSwitches', 'AppsAndFeaturesEntries')) { $Fields.Remove($Field) }
+    # ARP identity (ProductCode and AppsAndFeaturesEntries) stays owned by the
+    # shared ARP projection pipeline above.
+    foreach ($Field in @('Scope', 'InstallModes', 'InstallerSwitches')) { $Fields.Remove($Field) }
     $MetadataScope = [string](Get-WinGetSuggestionPropertyValue -InputObject $Metadata -Name Scope)
     if ($MetadataScope -cin @('user', 'machine')) { $Fields['Scope'] = $MetadataScope }
-    $MetadataProductCode = [string](Get-WinGetSuggestionPropertyValue -InputObject $Metadata -Name ProductCode)
-    if (-not [string]::IsNullOrWhiteSpace($MetadataProductCode)) { $Fields['ProductCode'] = $MetadataProductCode }
     $MetadataModes = Get-WinGetSuggestionPropertyValue -InputObject $Metadata -Name InstallModes
     if (Test-WinGetSuggestionValue -Value $MetadataModes) { $Fields['InstallModes'] = Copy-Object -Value $MetadataModes }
     $MetadataSwitches = Get-WinGetSuggestionPropertyValue -InputObject $Metadata -Name InstallerSwitches
     if (Test-WinGetSuggestionValue -Value $MetadataSwitches) { $Fields['InstallerSwitches'] = Copy-Object -Value $MetadataSwitches }
-    $MetadataArp = Get-WinGetSuggestionPropertyValue -InputObject $Metadata -Name AppsAndFeaturesEntries
-    if (Test-WinGetSuggestionValue -Value $MetadataArp) { $Fields['AppsAndFeaturesEntries'] = Copy-Object -Value $MetadataArp }
     if ([string]::IsNullOrWhiteSpace([string](Get-WinGetSuggestionPropertyValue -InputObject $Metadata -Name AppUri))) { $Fields.Remove('UpgradeBehavior') }
   }
 
@@ -1122,7 +1144,7 @@ function Get-WinGetParserResultSuggestion {
         }
         $ScopeCodes = Get-WinGetSuggestionPropertyValue -InputObject $Metadata -Name ScopeProductCodes
         $ScopeCode = [string](Get-WinGetSuggestionPropertyValue -InputObject $ScopeCodes -Name $Scope)
-        if (-not [string]::IsNullOrWhiteSpace($ScopeCode) -and -not $Fields.Contains('ProductCode')) {
+        if ($ProjectedArpOwned -and -not [string]::IsNullOrWhiteSpace($ScopeCode) -and -not $Fields.Contains('ProductCode')) {
           $Override['ProductCode'] = $ScopeCode
         }
       }
@@ -1328,6 +1350,8 @@ function Get-WinGetInstallerAnalysis {
     [switch]$ExtractEmbeddedMsi,
     [AllowEmptyString()][string]$CommandLine = '',
     [ValidateSet('user', 'machine')][string]$Scope,
+    [ValidateSet('x86', 'x64', 'arm', 'arm64', 'neutral')][string]$Architecture,
+    [AllowNull()][AllowEmptyString()][string]$Locale,
     [switch]$SkipHash,
     [switch]$SkipAuthenticode,
     [switch]$SkipPortableEvidence,
@@ -1348,6 +1372,8 @@ function Get-WinGetInstallerAnalysis {
     }
     if ($PSBoundParameters.ContainsKey('ScanBytes')) { $AnalysisArguments.ScanBytes = $ScanBytes }
     if (-not [string]::IsNullOrWhiteSpace($Scope)) { $AnalysisArguments.Scope = $Scope }
+    if (-not [string]::IsNullOrWhiteSpace($Architecture)) { $AnalysisArguments.Architecture = $Architecture }
+    if (-not [string]::IsNullOrWhiteSpace($Locale)) { $AnalysisArguments.Locale = $Locale }
     $Result = Get-InstallerAnalysis @AnalysisArguments
     if ($SkipProjection) { return $Result }
     Add-WinGetInstallerProjection -InputObject $Result

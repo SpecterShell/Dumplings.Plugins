@@ -47,6 +47,21 @@ BeforeAll {
       ProductVersion      = '1.2.3'
     }
     foreach ($Key in $Extra.Keys) { $ParserResult[$Key] = $Extra[$Key] }
+    if (-not $ParserResult.Contains('ArpProfile')) {
+      $MockEntryCode = if ($ParserResult.Contains('AppsAndFeaturesProductCode') -and -not [string]::IsNullOrWhiteSpace([string]$ParserResult['AppsAndFeaturesProductCode'])) { [string]$ParserResult['AppsAndFeaturesProductCode'] } else { [string]$ParserResult['ProductCode'] }
+      $MockDisplayVersion = if ($ParserResult.Contains('DisplayVersion') -and -not [string]::IsNullOrWhiteSpace([string]$ParserResult['DisplayVersion'])) { [string]$ParserResult['DisplayVersion'] } else { [string]$ParserResult['ProductVersion'] }
+      $MockArpType = if ($ParserResult.Contains('AppsAndFeaturesInstallerType') -and -not [string]::IsNullOrWhiteSpace([string]$ParserResult['AppsAndFeaturesInstallerType'])) { [string]$ParserResult['AppsAndFeaturesInstallerType'] } else { [string]$ParserResult['InstallerType'] }
+      $MockUpgrade = if ($ParserResult.Contains('UpgradeCode')) { [string]$ParserResult['UpgradeCode'] } else { $null }
+      $MockName = if ($ParserResult.Contains('DisplayName')) { [string]$ParserResult['DisplayName'] } else { $null }
+      $MockPub = if ($ParserResult.Contains('Publisher')) { [string]$ParserResult['Publisher'] } else { $null }
+      if (-not [string]::IsNullOrWhiteSpace($MockEntryCode) -or -not [string]::IsNullOrWhiteSpace($MockUpgrade) -or -not [string]::IsNullOrWhiteSpace($MockName) -or -not [string]::IsNullOrWhiteSpace($MockDisplayVersion) -or -not [string]::IsNullOrWhiteSpace($MockPub)) {
+        $ParserResult['ArpProfile'] = New-InstallerArpProfile -State Present -IdentityMode Single -Entries @(
+          New-InstallerArpEntry -ProductCode $MockEntryCode -UpgradeCode $MockUpgrade -DisplayName $MockName -DisplayVersion $MockDisplayVersion -Publisher $MockPub -InstallerType $MockArpType
+        )
+      } else {
+        $ParserResult['ArpProfile'] = New-InstallerArpProfile -State Unknown -IdentityMode Unknown
+      }
+    }
     [pscustomobject]@{
       DetectedFileType   = [pscustomobject]@{ Type = $FileType }
       ParserResults      = @([pscustomobject]@{ Name = 'Test parser'; Success = $true; Result = [pscustomobject]$ParserResult })

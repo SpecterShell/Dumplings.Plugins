@@ -121,6 +121,7 @@ function Get-InstallAwareInfo {
       AppsAndFeaturesInstallerType = $null
       Diagnostics                  = @(Merge-InstallerDiagnostics -Diagnostic @(ConvertTo-InstallerDiagnostic -InputObject @([object[]]$Warnings) -Source 'InstallAware' -Kind Incomplete -Areas Metadata))
       UnresolvedFields             = [string[]]@()
+      ArpProfile                   = New-InstallerArpProfile -State 'Unknown' -IdentityMode 'Unknown' -OwnerKind 'Unknown' -Source 'InstallAware' -UnresolvedFields @('ProductCode', 'AppsAndFeaturesEntries')
       Family                       = 'InstallAware'
       FileDescription              = ([string]$VersionInfo.FileDescription).Trim()
       SupportedScopes              = if ($Scope) { @($Scope) } else { @() }

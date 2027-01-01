@@ -584,6 +584,7 @@ function Get-SetupFactory31Info {
     AppsAndFeaturesEntries       = @()
     Diagnostics                  = @(Merge-InstallerDiagnostics -Diagnostic $Diagnostics.ToArray())
     UnresolvedFields             = [string[]]@($UnresolvedFields | Sort-Object -Unique)
+    ArpProfile                   = New-InstallerArpProfile -State 'None' -IdentityMode 'Unknown' -OwnerKind 'Product' -Source 'SetupFactory' -UnresolvedFields ([string[]]@($UnresolvedFields | Sort-Object -Unique))
     Family                       = 'Setup Factory'
     RegistryWrites               = @()
     RegistryArpEntries           = @()

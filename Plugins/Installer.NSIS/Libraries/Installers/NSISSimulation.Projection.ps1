@@ -150,6 +150,7 @@ function Get-NSISAppsAndFeaturesEntryInfo {
         [string]::IsNullOrWhiteSpace([string]$Values['Publisher'])) { continue }
 
       $SystemComponent = [string]$Values['SystemComponent']
+      $IsSystemComponentHidden = $SystemComponent.Trim() -match '^(?i:#?0x0*[1-9a-f][0-9a-f]*|#?[1-9][0-9]*)$'
       $Evidence.Add([pscustomobject][ordered]@{
           LanguageId      = [uint16]$SelectedLanguageTable.LanguageId
           Locale          = Get-NSISLanguageLocaleName -LanguageId $SelectedLanguageTable.LanguageId
@@ -162,7 +163,7 @@ function Get-NSISAppsAndFeaturesEntryInfo {
           Publisher       = $Values['Publisher']
           InstallerType   = 'nullsoft'
           SystemComponent = $SystemComponent
-          IsVisible       = $SystemComponent -notin @('1', '0x00000001')
+          IsVisible       = -not $IsSystemComponentHidden
         })
     }
   }
@@ -215,7 +216,7 @@ function Get-NSISAppsAndFeaturesEntryInfo {
       foreach ($RegistryEntry in $EntriesByRegistryKey.Values) {
         $Values = $RegistryEntry.Values
         $SystemComponent = [string]$Values['SystemComponent']
-        $IsVisible = $SystemComponent -notin @('1', '0x00000001')
+        $IsVisible = -not ($SystemComponent.Trim() -match '^(?i:#?0x0*[1-9a-f][0-9a-f]*|#?[1-9][0-9]*)$')
         $ProductCode = $RegistryEntry.Key.Substring($RegistryEntry.Key.LastIndexOf('\') + 1)
         $Scope = if ($RegistryEntry.Root -eq 'HKLM') { 'machine' } elseif ($RegistryEntry.Root -eq 'HKCU') { 'user' } else { $null }
 
@@ -805,7 +806,34 @@ function Complete-NSISMetadata {
     }
   }
 
-  if ($State.Metadata.SystemComponent -eq '1' -or $State.Metadata.SystemComponent -eq '0x00000001') {
+  $TestNsisSystemComponentHidden = {
+    param([AllowNull()][string]$Raw)
+    if ([string]::IsNullOrWhiteSpace($Raw)) { return $false }
+    return ($Raw.Trim() -match '^(?i:#?0x0*[1-9a-f][0-9a-f]*|#?[1-9][0-9]*)$')
+  }
+  $PrecomputedAppsAndFeaturesInfo = $null
+  $VisibleNsisArpRows = @()
+  if (-not $SkipLocalizedAppsAndFeaturesEntries) {
+    $PrecomputedAppsAndFeaturesInfo = Get-NSISAppsAndFeaturesEntryInfo -State $State
+    $VisibleNsisArpRows = @($PrecomputedAppsAndFeaturesInfo.AppsAndFeaturesEntryEvidence | Where-Object IsVisible)
+    $HiddenNsisRows = @($PrecomputedAppsAndFeaturesInfo.AppsAndFeaturesEntryEvidence | Where-Object { -not $_.IsVisible })
+    if ($VisibleNsisArpRows.Count -gt 0) {
+      $State.Metadata.WritesAppsAndFeaturesEntry = $true
+      # Whenever any hidden Uninstall key (SystemComponent!=0) exists alongside visible
+      # Uninstall keys, derive scalar ARP fields strictly from the visible rows so hidden-key
+      # writes (even under the same ProductCode in another hive) cannot contaminate visible fields.
+      if ($HiddenNsisRows.Count -gt 0) {
+        foreach ($PropertyName in @('ProductCode', 'DisplayName', 'DisplayVersion', 'Publisher')) {
+          $Values = @($VisibleNsisArpRows | ForEach-Object { $_.$PropertyName } | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | Select-Object -Unique)
+          $State.Metadata[$PropertyName] = if ($Values.Count -eq 1) { $Values[0] } else { $null }
+        }
+      }
+    } elseif ($PrecomputedAppsAndFeaturesInfo.AppsAndFeaturesEntryEvidence.Count -gt 0) {
+      $State.Metadata.WritesAppsAndFeaturesEntry = $false
+    } elseif (& $TestNsisSystemComponentHidden $State.Metadata.SystemComponent) {
+      $State.Metadata.WritesAppsAndFeaturesEntry = $false
+    }
+  } elseif (& $TestNsisSystemComponentHidden $State.Metadata.SystemComponent) {
     $State.Metadata.WritesAppsAndFeaturesEntry = $false
   }
 
@@ -909,10 +937,7 @@ function Complete-NSISMetadata {
   $State.Metadata.IniWrites = @($State.IniWrites)
   $State.Metadata.CreatedShortcuts = @($State.CreatedShortcuts)
   if (-not $SkipLocalizedAppsAndFeaturesEntries) {
-    # The all-language projection scans explicit registry commands once per
-    # language. Defer it until a result is returned rather than repeating it for
-    # the simulator's intermediate completeness checks.
-    $AppsAndFeaturesInfo = Get-NSISAppsAndFeaturesEntryInfo -State $State
+    $AppsAndFeaturesInfo = if ($null -ne $PrecomputedAppsAndFeaturesInfo) { $PrecomputedAppsAndFeaturesInfo } else { Get-NSISAppsAndFeaturesEntryInfo -State $State }
     $State.Metadata.AppsAndFeaturesEntries = @($AppsAndFeaturesInfo.AppsAndFeaturesEntries)
     $State.Metadata.AppsAndFeaturesEntryEvidence = @($AppsAndFeaturesInfo.AppsAndFeaturesEntryEvidence)
     $State.Metadata.Diagnostics = @(
@@ -953,6 +978,24 @@ function Complete-NSISMetadata {
     )
   )
   $State.Metadata.UnresolvedFields = [string[]]@($State.Metadata.UnresolvedFields | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | Select-Object -Unique)
+
+  $NsisArpProfile = if ($State.Metadata.WritesAppsAndFeaturesEntry -eq $true) {
+    $NsisEntry = New-InstallerArpEntry `
+      -ProductCode $State.Metadata.AppsAndFeaturesProductCode `
+      -DisplayName $State.Metadata.DisplayName `
+      -DisplayVersion $State.Metadata.DisplayVersion `
+      -Publisher $State.Metadata.Publisher `
+      -InstallerType 'nullsoft' `
+      -Scope $State.Metadata.Scope
+    New-InstallerArpProfile -State 'Present' -IdentityMode 'Single' -OwnerKind 'Product' -Source 'NSIS' -Entries @($NsisEntry) -UnresolvedFields $State.Metadata.UnresolvedFields
+  } elseif ($State.Metadata.IsPortable) {
+    New-InstallerArpProfile -State 'None' -IdentityMode 'Unknown' -OwnerKind 'Product' -Source 'NSIS' -UnresolvedFields $State.Metadata.UnresolvedFields
+  } elseif ((& $TestNsisSystemComponentHidden $State.Metadata.SystemComponent) -or $NestedInstallerEvidence.Count -gt 0) {
+    New-InstallerArpProfile -State 'Hidden' -IdentityMode 'Unknown' -OwnerKind 'Unknown' -Source 'NSIS' -UnresolvedFields $State.Metadata.UnresolvedFields
+  } else {
+    New-InstallerArpProfile -State 'Unknown' -IdentityMode 'Unknown' -OwnerKind 'Unknown' -Source 'NSIS' -UnresolvedFields $State.Metadata.UnresolvedFields
+  }
+  $State.Metadata['ArpProfile'] = $NsisArpProfile
   $State.VersionInfo | Add-Member -NotePropertyName UnresolvedFileSystemPredicates -NotePropertyValue ([string[]]@($State.UnknownFileSystemPredicates | Sort-Object)) -Force
   $State.VersionInfo | Add-Member -NotePropertyName UnresolvedProcessPredicates -NotePropertyValue ([string[]]@($State.UnknownProcessPredicates | Sort-Object)) -Force
   $State.VersionInfo | Add-Member -NotePropertyName BranchPredicates -NotePropertyValue ([string[]]@($State.BranchPredicates | Sort-Object)) -Force

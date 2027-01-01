@@ -1609,6 +1609,7 @@ function Invoke-InstallerMsiAnalysis {
     AppsAndFeaturesInstallerType = $MsiInfo.AppsAndFeaturesInstallerType
     AppsAndFeaturesProductCode   = $MsiInfo.AppsAndFeaturesProductCode
     WritesAppsAndFeaturesEntry   = $MsiInfo.WritesAppsAndFeaturesEntry
+    ArpProfile                   = $MsiInfo.ArpProfile
     Protocols                    = $MsiInfo.Protocols
     FileExtensions               = $MsiInfo.FileExtensions
     RegistryAssociationInfo      = $MsiInfo.RegistryAssociationInfo
@@ -1683,6 +1684,7 @@ function Invoke-InstallerMsixAnalysis {
     Dependencies               = $DependencyInfo.Dependencies
     UnknownPackageDependencies = $DependencyInfo.UnknownPackageDependencies
     Diagnostics                = @(ConvertTo-InstallerDiagnostic -InputObject @(@($PackageTypeInfo.Diagnostics + $DependencyInfo.Diagnostics + $AssociationInfo.Diagnostics)) -Source 'InstallerAnalyzer' -Kind Incomplete -Areas Metadata)
+    ArpProfile                 = New-InstallerArpProfile -State 'None' -IdentityMode 'Unknown' -OwnerKind 'Product' -Source 'MSIX'
     Protocols                  = $AssociationInfo.Protocols
     FileExtensions             = $AssociationInfo.FileExtensions
     RegistryAssociationInfo    = $AssociationInfo
@@ -1994,6 +1996,8 @@ function Invoke-InstallerExeParser {
 
     [AllowEmptyString()][string]$CommandLine = '',
     [ValidateSet('user', 'machine')][string]$Scope,
+    [ValidateSet('x86', 'x64', 'arm', 'arm64', 'neutral')][string]$Architecture,
+    [AllowNull()][AllowEmptyString()][string]$Locale,
     [Collections.IDictionary]$ParserContexts,
     [bool]$SkipPayloadAnalysis = $false,
     [AllowNull()][Collections.Generic.HashSet[string]]$HandledFamilies
@@ -2079,6 +2083,8 @@ function Invoke-InstallerExeParser {
     ExtractEmbeddedMsi       = $ShouldExtractEmbeddedMsi
     CommandLine              = $CommandLine
     Scope                    = $Scope
+    Architecture             = $Architecture
+    Locale                   = $Locale
     ParserContexts           = $ParserContexts
     ConvertToGenericEvidence = $ConvertGenericCommand
   }
@@ -2724,6 +2730,8 @@ function Invoke-InstallerAnalysisCore {
     [AllowEmptyString()][string]$CommandLine = '',
 
     [ValidateSet('user', 'machine')][string]$Scope,
+    [ValidateSet('x86', 'x64', 'arm', 'arm64', 'neutral')][string]$Architecture,
+    [AllowNull()][AllowEmptyString()][string]$Locale,
 
     [switch]$SkipHash,
     [switch]$SkipAuthenticode,
@@ -2839,6 +2847,8 @@ function Invoke-InstallerAnalysisCore {
               HandledFamilies     = $AttemptedFamilies
             }
             if (-not [string]::IsNullOrWhiteSpace($Scope)) { $FirstPassArgs.Scope = $Scope }
+            if (-not [string]::IsNullOrWhiteSpace($Architecture)) { $FirstPassArgs.Architecture = $Architecture }
+            if (-not [string]::IsNullOrWhiteSpace($Locale)) { $FirstPassArgs.Locale = $Locale }
             $ParserRuns = @(Invoke-InstallerExeParser @FirstPassArgs)
             $ConfirmedSucceeded = $false
             foreach ($Run in $ParserRuns) {
@@ -2869,6 +2879,8 @@ function Invoke-InstallerAnalysisCore {
                 HandledFamilies     = $AttemptedFamilies
               }
               if (-not [string]::IsNullOrWhiteSpace($Scope)) { $FallbackArgs.Scope = $Scope }
+              if (-not [string]::IsNullOrWhiteSpace($Architecture)) { $FallbackArgs.Architecture = $Architecture }
+              if (-not [string]::IsNullOrWhiteSpace($Locale)) { $FallbackArgs.Locale = $Locale }
               $ParserRuns = @($ParserRuns + @(Invoke-InstallerExeParser @FallbackArgs))
             }
           } else {
@@ -2890,6 +2902,8 @@ function Invoke-InstallerAnalysisCore {
               HandledFamilies     = $AttemptedFamilies
             }
             if (-not [string]::IsNullOrWhiteSpace($Scope)) { $ExeParserArguments.Scope = $Scope }
+            if (-not [string]::IsNullOrWhiteSpace($Architecture)) { $ExeParserArguments.Architecture = $Architecture }
+            if (-not [string]::IsNullOrWhiteSpace($Locale)) { $ExeParserArguments.Locale = $Locale }
             $ParserRuns = @(Invoke-InstallerExeParser @ExeParserArguments)
           }
           $Analysis.ParserResults += $ParserRuns
@@ -3004,6 +3018,8 @@ function Get-InstallerAnalysis {
     [switch]$ExtractEmbeddedMsi,
     [AllowEmptyString()][string]$CommandLine = '',
     [ValidateSet('user', 'machine')][string]$Scope,
+    [ValidateSet('x86', 'x64', 'arm', 'arm64', 'neutral')][string]$Architecture,
+    [AllowNull()][AllowEmptyString()][string]$Locale,
     [switch]$SkipHash,
     [switch]$SkipAuthenticode,
     [switch]$SkipPortableEvidence,
@@ -3023,6 +3039,8 @@ function Get-InstallerAnalysis {
       SkipHeuristicOnConfirmedContainer = $SkipHeuristicOnConfirmedContainer.IsPresent
     }
     if (-not [string]::IsNullOrWhiteSpace($Scope)) { $CoreArguments.Scope = $Scope }
+    if (-not [string]::IsNullOrWhiteSpace($Architecture)) { $CoreArguments.Architecture = $Architecture }
+    if (-not [string]::IsNullOrWhiteSpace($Locale)) { $CoreArguments.Locale = $Locale }
     Invoke-InstallerAnalysisCore @CoreArguments
   }
 }

@@ -19,8 +19,7 @@ function Get-IndependentInstallerImportPath {
   $modules = @(
     'Runtime', 'Binary', 'FileSystem', 'Archive'
     if ($ModuleName -ne 'AdvancedInstaller') { 'PE' }
-    'InstallerDiagnostics'
-    if ($ModuleName -ne 'AdvancedInstaller') { 'InstallerEvidence' }
+    'InstallerDiagnostics', 'InstallerEvidence', 'InstallerInspectionContract'
   )
   foreach ($module in $modules) {
     $path = Join-Path $support "$module.psm1"
@@ -76,6 +75,11 @@ function Invoke-IndependentInstallerCommand {
   )
 
   $parameters = @{} + $Options
+  $filterContractOptions = $false
+  if ($parameters.ContainsKey('__DumplingsInspectionContract')) {
+    $filterContractOptions = [bool]$parameters['__DumplingsInspectionContract']
+    $null = $parameters.Remove('__DumplingsInspectionContract')
+  }
   if ($parameters.ContainsKey('Path') -or $parameters.ContainsKey('Stream')) { throw 'Specify the input with Path or Stream, not inside Options.' }
   $expand = $Command -like 'Expand-*'
   $prompt = $expand -and $parameters['CollisionAction'] -eq 'Prompt'
@@ -120,8 +124,19 @@ function Invoke-IndependentInstallerCommand {
   else { [runspacefactory]::CreateRunspace($state) }
   try {
     $session.Open()
-    if ($expand -and !$parameters.ContainsKey('CollisionAction')) {
+    $entry = $null
+    if ($filterContractOptions -or ($expand -and !$parameters.ContainsKey('CollisionAction'))) {
       $entry = $session.SessionStateProxy.InvokeCommand.GetCommand("$ModuleName\$Command", [Management.Automation.CommandTypes]::Function)
+    }
+    if ($filterContractOptions -and $entry) {
+      $contractOptionNames = @('Architecture', 'Scope', 'Locale', 'CommandLine', 'InvocationMode', 'InstallerSwitches', 'ExtractEmbeddedPayloads', 'SourceHint', 'InstallerTypeHint', 'Session', 'MemberPath')
+      foreach ($optKey in @($parameters.Keys)) {
+        if ($optKey -cin $contractOptionNames -and -not $entry.Parameters.ContainsKey($optKey)) {
+          $null = $parameters.Remove($optKey)
+        }
+      }
+    }
+    if ($expand -and !$parameters.ContainsKey('CollisionAction')) {
       if ($entry -and $entry.Parameters.ContainsKey('CollisionAction')) { $parameters.CollisionAction = 'Rename' }
     }
     $shell = [powershell]::Create()

@@ -10,6 +10,7 @@
   Modules           = @('Libraries/Installers/AdvancedInstaller.psm1')
   Exports           = @(
     'Expand-AdvancedInstaller'
+    'Get-AdvancedInstallerCommandLineLanguageId'
     'Get-AdvancedInstallerFormatInfo'
     'Get-AdvancedInstallerInfo'
     'Get-AdvancedInstallerMsiInfo'

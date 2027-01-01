@@ -236,7 +236,7 @@ Describe 'Portable MSI snapshot parity with native Windows Installer' -Skip:(-no
         # Literal DTF queries also check aliases and coercion without relying on the shared projector.
         [pscustomobject]@{
           Snapshot         = $Native
-          Components       = @(Get-MsiQueryRow -Database $Database -Query 'SELECT `Component`, `Directory_`, `KeyPath` FROM `Component`' -FieldNames Component, Directory, KeyPath)
+          Components       = @(Get-MsiQueryRow -Database $Database -Query 'SELECT `Component`, `Directory_`, `KeyPath`, `Attributes` FROM `Component`' -FieldNames Component, Directory, KeyPath, Attributes)
           ExecuteSequence  = @(Get-MsiQueryRow -Database $Database -Query 'SELECT `Action`, `Condition`, `Sequence` FROM `InstallExecuteSequence`' -FieldNames Action, Condition, Sequence)
           AuthoredRegistry = @(Get-MsiQueryRow -Database $Database -Query 'SELECT `Registry`, `Root`, `Key`, `Name`, `Value`, `Component_` FROM `Registry`' -FieldNames Registry, Root, OriginalKey, Name, OriginalValue, Component)
         }

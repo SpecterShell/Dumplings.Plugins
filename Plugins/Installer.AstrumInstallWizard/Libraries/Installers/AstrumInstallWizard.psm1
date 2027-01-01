@@ -1862,6 +1862,15 @@ function Get-AstrumInstallWizardInfo {
       if ($null -eq $SupportsSilentInstallation) { $Diagnostics.Add((New-InstallerDiagnostic -Id 'Astrum.Silent.LegacyRuntimeVersionRequired' -Source 'Astrum InstallWizard' -Message 'This Astrum 1.x runtime does not expose a validated /SILENT token in its bounded native option table. Establish the builder subversion or validate unattended behavior in a VM before authoring it.' -Kind ManualValidation -Areas Installability -AffectedFields InstallerSwitches, InstallModes)) }
       if ($Configuration.NoUninstallation) { $Diagnostics.Add((New-InstallerDiagnostic -Id 'Astrum.Uninstall.Disabled' -Source 'Astrum InstallWizard' -Message 'The compiled configuration disables generated uninstallation. Explicit ARP registry records are retained as evidence, but their uninstall command may be unusable unless custom logic supplies it.' -Kind Risk -Areas Metadata, Installability -AffectedFields ProductCode, AppsAndFeaturesEntries)) }
 
+      $AstrumArpProfile = if ($WritesArp -and $ProductCode) {
+        $AstrumEntry = New-InstallerArpEntry -ProductCode $ProductCode -DisplayName $DisplayName -DisplayVersion $DisplayVersion -Publisher $Publisher -InstallerType 'exe' -RegistryView $RegistryView -Scope $Scope
+        New-InstallerArpProfile -State 'Present' -IdentityMode 'Single' -OwnerKind 'Product' -Source 'AstrumInstallWizard' -Entries @($AstrumEntry)
+      } elseif (-not $WritesArp) {
+        New-InstallerArpProfile -State 'None' -IdentityMode 'Unknown' -OwnerKind 'Product' -Source 'AstrumInstallWizard'
+      } else {
+        New-InstallerArpProfile -State 'Unknown' -IdentityMode 'Unknown' -OwnerKind 'Unknown' -Source 'AstrumInstallWizard'
+      }
+
       [pscustomobject][ordered]@{
         Path                                     = $File.FullName
         InstallerType                            = 'exe'
@@ -1877,6 +1886,7 @@ function Get-AstrumInstallWizardInfo {
         AppsAndFeaturesProductCode               = $ProductCode
         AppsAndFeaturesInstallerType             = $null
         AppsAndFeaturesEntries                   = $AppsAndFeaturesEntries
+        ArpProfile                               = $AstrumArpProfile
         CanExpand                                = $true
         ExtractedFiles                           = @($Context.Files.Path)
         FormatCatalogId                          = [string]$Context.Trailer.FormatId

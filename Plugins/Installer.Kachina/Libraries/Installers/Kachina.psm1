@@ -860,6 +860,11 @@ function Get-KachinaInfo {
         AppsAndFeaturesProductCode     = $ProductCode
         AppsAndFeaturesInstallerType   = 'exe'
         AppsAndFeaturesEntries         = $AppsAndFeaturesEntries
+        ArpProfile                     = if ($ProductCode) {
+          New-InstallerArpProfile -State 'Present' -IdentityMode 'Single' -OwnerKind 'Product' -Source 'Kachina' -Entries @((New-InstallerArpEntry -ProductCode $ProductCode -DisplayName $DisplayName -DisplayVersion $DisplayVersion -Publisher $Publisher -InstallerType 'exe' -RegistryView $RegistryView -Scope $Scope))
+        } else {
+          New-InstallerArpProfile -State 'Unknown' -IdentityMode 'Unknown' -OwnerKind 'Unknown' -Source 'Kachina'
+        }
         RegistryWrites                 = @($RegistryWrites)
         RegistryRoutes                 = @($RegistryRoutes)
         Configuration                  = $Config

@@ -2145,6 +2145,15 @@ function Get-InstallMateInfo {
     $AppsAndFeaturesProductCode = $AppsAndFeaturesEntries.Count -eq 1 ? [string]$AppsAndFeaturesEntries[0].ProductCode : $null
     $CanExpand = $null -ne $DatabaseInfo -and (-not $DatabaseInfo.PSObject.Properties['FileLayoutSupported'] -or [bool]$DatabaseInfo.FileLayoutSupported)
 
+    $ImUnresolved = [string[]]@($Unresolved | Sort-Object)
+    $ImArpProfile = if ($WritesAppsAndFeaturesEntry -and ($AppsAndFeaturesProductCode -or $ProductCode)) {
+      New-InstallerArpProfile -State 'Present' -IdentityMode 'Single' -OwnerKind 'Product' -Source 'InstallMate' -Entries @((New-InstallerArpEntry -ProductCode ($AppsAndFeaturesProductCode ?? $ProductCode) -DisplayName $DisplayName -DisplayVersion $DisplayVersion -Publisher $Publisher -InstallerType 'exe' -Scope $ScopeInfo.Scope)) -UnresolvedFields $ImUnresolved
+    } elseif (-not $WritesAppsAndFeaturesEntry) {
+      New-InstallerArpProfile -State 'None' -IdentityMode 'Unknown' -OwnerKind 'Product' -Source 'InstallMate' -UnresolvedFields $ImUnresolved
+    } else {
+      New-InstallerArpProfile -State 'Unknown' -IdentityMode 'Unknown' -OwnerKind 'Unknown' -Source 'InstallMate' -UnresolvedFields $ImUnresolved
+    }
+
     [pscustomobject][ordered]@{
       Path                         = $File.FullName
       InstallerType                = 'exe'
@@ -2159,7 +2168,8 @@ function Get-InstallMateInfo {
       AppsAndFeaturesProductCode   = $AppsAndFeaturesProductCode
       AppsAndFeaturesInstallerType = $WritesAppsAndFeaturesEntry ? 'exe' : $null
       Diagnostics                  = @(Merge-InstallerDiagnostics -Diagnostic $Diagnostics.ToArray())
-      UnresolvedFields             = [string[]]@($Unresolved | Sort-Object)
+      UnresolvedFields             = $ImUnresolved
+      ArpProfile                   = $ImArpProfile
       Family                       = 'InstallMate'
       ProductCodeEvidence          = $ProductCodeEvidence
       PackageCode                  = $PackageCode

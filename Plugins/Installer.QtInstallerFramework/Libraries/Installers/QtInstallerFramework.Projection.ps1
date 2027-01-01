@@ -1182,6 +1182,42 @@ function Get-QtInstallerFrameworkInfo {
       $Warnings.Add('Static resources mention AllUsers assignments. Confirm conditional script control flow before relying on the default scope.')
     }
 
+    $QtUnresolved = [Collections.Generic.List[string]]::new()
+    $QtArpProfile = if (-not $InstallerConfig) {
+      $QtUnresolved.Add('ProductCode')
+      $QtUnresolved.Add('AppsAndFeaturesEntries')
+      New-InstallerArpProfile -State 'Unknown' -IdentityMode 'Unknown' -OwnerKind 'Unknown' -Source 'QtInstallerFramework' -UnresolvedFields @('ProductCode', 'AppsAndFeaturesEntries')
+    } elseif (-not [string]::IsNullOrWhiteSpace([string]$InstallerConfig.ProductCode)) {
+      $QtEntry = New-InstallerArpEntry `
+        -ProductCode $InstallerConfig.ProductCode `
+        -DisplayName $InstallerConfig.DisplayName `
+        -DisplayVersion $InstallerConfig.DisplayVersion `
+        -Publisher $InstallerConfig.Publisher `
+        -InstallerType 'exe' `
+        -Scope $ScopeInfo.Scope
+      New-InstallerArpProfile -State 'Present' -IdentityMode 'Single' -OwnerKind 'Product' -Source 'QtInstallerFramework' -Entries @($QtEntry)
+    } elseif ($FormatInfo.PackageIndexRoute -ne 'component-index-v1' -and -not $FormatInfo.IsFallback -and $JavaScriptResources.Count -eq 0 -and
+      -not ($FormatInfo.PayloadAvailabilityEvidence -and ($FormatInfo.PayloadAvailabilityEvidence.HasOnlinePackages -or $FormatInfo.PayloadAvailabilityEvidence.HasMissingFiles))) {
+      $QtEntry = New-InstallerArpEntry `
+        -ProductCode $null `
+        -DisplayName $InstallerConfig.DisplayName `
+        -DisplayVersion $InstallerConfig.DisplayVersion `
+        -Publisher $InstallerConfig.Publisher `
+        -InstallerType 'exe' `
+        -Scope $ScopeInfo.Scope
+      New-InstallerArpProfile -State 'Present' -IdentityMode 'RandomPerInstall' -OwnerKind 'Product' -Source 'QtInstallerFramework' -Entries @($QtEntry)
+    } else {
+      $QtUnresolved.Add('ProductCode')
+      $QtEntry = New-InstallerArpEntry `
+        -ProductCode $null `
+        -DisplayName $InstallerConfig.DisplayName `
+        -DisplayVersion $InstallerConfig.DisplayVersion `
+        -Publisher $InstallerConfig.Publisher `
+        -InstallerType 'exe' `
+        -Scope $ScopeInfo.Scope
+      New-InstallerArpProfile -State 'Present' -IdentityMode 'Unknown' -OwnerKind 'Product' -Source 'QtInstallerFramework' -Entries @($QtEntry) -UnresolvedFields @('ProductCode')
+    }
+
     # Qt IFW's installer configuration is the authoritative source for the
     # maintenance-tool uninstall identity. Emit that evidence explicitly.
     [pscustomobject][ordered]@{
@@ -1199,7 +1235,8 @@ function Get-QtInstallerFrameworkInfo {
       AppsAndFeaturesInstallerType         = 'exe'
       AppsAndFeaturesEntries               = [object[]]$AppsAndFeaturesEffectInfo.Entries
       Diagnostics                          = @(Merge-InstallerDiagnostics -Diagnostic @(ConvertTo-InstallerDiagnostic -InputObject @([object[]]$Warnings) -Source 'QtInstallerFramework' -Kind Incomplete -Areas Metadata))
-      UnresolvedFields                     = [string[]]@()
+      UnresolvedFields                     = [string[]]@($QtUnresolved.ToArray())
+      ArpProfile                           = $QtArpProfile
       Family                               = 'Qt Installer Framework'
       BinaryMarker                         = $Layout.MagicMarkerName
       IsQtInstallerFramework               = $FormatInfo.IsQtInstallerFramework

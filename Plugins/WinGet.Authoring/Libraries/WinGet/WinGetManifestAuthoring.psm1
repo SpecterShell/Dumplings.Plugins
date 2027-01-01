@@ -332,6 +332,7 @@ function ConvertTo-WinGetAuthoringArchitecture {
     '^(x64|amd64|x86_64|win64)$' { return 'x64' }
     '^(arm|arm32)$' { return 'arm' }
     '^(arm64|aarch64)$' { return 'arm64' }
+    '^neutral$' { return 'neutral' }
     default { return $null }
   }
 }
@@ -413,9 +414,6 @@ function Get-WinGetAuthoringAnalysisProjection {
     $Diagnostics.Add((New-InstallerDiagnostic -Id 'WinGetAuthoring.ConflictingInstallerFamilies' -Source 'WinGetManifestAuthoring' -Message "Confirmed parsers disagree on the installer family: $($ConfirmedFamilies -join ', ')." -Kind Mismatch -Areas Detection -AffectedFields InstallerType -Evidence $ConfirmedFamilies))
   }
   $InstallerType = ConvertTo-WinGetAuthoringInstallerType -InstallerType ([string](Get-WinGetAuthoringPropertyValue -Source $Sources -Name InstallerType))
-  $ProductCode = Get-WinGetAuthoringPropertyValue -Source $Sources -Name @('ProductCode', 'AppsAndFeaturesProductCode')
-  $UpgradeCode = Get-WinGetAuthoringPropertyValue -Source $Sources -Name UpgradeCode
-  $DisplayVersion = Get-WinGetAuthoringPropertyValue -Source $Sources -Name @('DisplayVersion', 'ProductVersion')
   $Scope = Get-WinGetAuthoringPropertyValue -Source $Sources -Name Scope
   $SupportedScopes = @(Get-WinGetAuthoringPropertyValue -Source $Sources -Name SupportedScopes)
   $DefaultScopeIsAuthoritative = [bool](Get-WinGetAuthoringPropertyValue -Source $Sources -Name DefaultScopeIsAuthoritative)
@@ -458,7 +456,6 @@ function Get-WinGetAuthoringAnalysisProjection {
   $ManifestFields = [ordered]@{}
   if ($InstallerType) { $ManifestFields['InstallerType'] = $InstallerType }
   if ($Architecture) { $ManifestFields['Architecture'] = $Architecture }
-  if ($ProductCode) { $ManifestFields['ProductCode'] = [string]$ProductCode }
   if ([string]$Scope -cin @('user', 'machine')) { $ManifestFields['Scope'] = [string]$Scope }
 
   foreach ($Field in @('PackageFamilyName', 'SignatureSha256', 'MinimumOSVersion')) {
@@ -502,20 +499,41 @@ function Get-WinGetAuthoringAnalysisProjection {
     $ManifestFields['InstallerSwitches']['InstallLocation'] = [string]$InstallLocationSwitch
   }
 
-  $AppsAndFeaturesEntry = [ordered]@{}
-  if ($UpgradeCode) { $AppsAndFeaturesEntry['UpgradeCode'] = [string]$UpgradeCode }
-  $AppsAndFeaturesProductCode = Get-WinGetAuthoringPropertyValue -Source $Sources -Name AppsAndFeaturesProductCode
-  if ($AppsAndFeaturesProductCode -and [string]$AppsAndFeaturesProductCode -ine [string]$ProductCode) {
-    $AppsAndFeaturesEntry['ProductCode'] = [string]$AppsAndFeaturesProductCode
+  $ArpSources = @()
+  if ($Result) {
+    if ($Result.PSObject.Properties['MsiInfo'] -and $null -ne $Result.MsiInfo) { $ArpSources += $Result.MsiInfo }
+    $ArpSources += $Result
+    if ($Result.PSObject.Properties['Metadata'] -and $null -ne $Result.Metadata) { $ArpSources += $Result.Metadata }
   }
-  $AppsAndFeaturesInstallerType = ConvertTo-WinGetAuthoringInstallerType -InstallerType ([string](Get-WinGetAuthoringPropertyValue -Source $Sources -Name AppsAndFeaturesInstallerType))
-  if ($AppsAndFeaturesInstallerType -and $AppsAndFeaturesInstallerType -ine $InstallerType) {
-    $AppsAndFeaturesEntry['InstallerType'] = $AppsAndFeaturesInstallerType
+  $ArpParserName = if ($ConfirmedFamilies.Count -gt 0) { $ConfirmedFamilies[0] } else { 'WinGetManifestAuthoring' }
+  $AuthoringConfidence = 'high'
+  if ($Analysis.PSObject.Properties['DetectedFamilies']) {
+    $MatchedFamily = @($Analysis.DetectedFamilies | Where-Object {
+        $null -ne $_ -and (
+          ($_.PSObject.Properties['Family'] -and [string]$_.Family -ceq $ArpParserName) -or
+          ($ParserResult -and $_.PSObject.Properties['ParserName'] -and [string]$_.ParserName -ceq [string]$ParserResult.Name)
+        )
+      } | Select-Object -First 1)
+    if ($MatchedFamily.Count -gt 0 -and $MatchedFamily[0].PSObject.Properties['Confidence'] -and -not [string]::IsNullOrWhiteSpace([string]$MatchedFamily[0].Confidence)) {
+      $AuthoringConfidence = ([string]$MatchedFamily[0].Confidence).ToLowerInvariant()
+    }
   }
-  if ($DisplayVersion -and $PackageVersion -and [string]$DisplayVersion -cne $PackageVersion) {
-    $AppsAndFeaturesEntry['DisplayVersion'] = [string]$DisplayVersion
+  $ArpProjection = $null
+  if ($ArpSources.Count -gt 0 -and -not [string]::IsNullOrWhiteSpace($InstallerType)) {
+    $ArpLookup = Get-WinGetArpProfileFromInspection -InputObject $ArpSources -ParserName $ArpParserName
+    foreach ($Diagnostic in @($ArpLookup.Diagnostics)) { if ($Diagnostic) { $Diagnostics.Add($Diagnostic) } }
+    if ($ArpLookup.Status -ceq 'Valid') {
+      $EffectiveAuthoringConfidence = if ($AuthoringConfidence -cne 'high') { $AuthoringConfidence } elseif ($ArpLookup.PSObject.Properties['Confidence'] -and $ArpLookup.Confidence -cne 'high') { [string]$ArpLookup.Confidence } else { 'high' }
+      $ArpProjection = Resolve-WinGetManifestArpProjection -ArpProfile $ArpLookup.Profile -EffectiveInstallerType $InstallerType -Mode Authoring -PackageVersion $PackageVersion -UnresolvedFields $ArpLookup.UnresolvedFields -ParserName $ArpParserName -FamilyConfidence $EffectiveAuthoringConfidence -IncludeUpgradeCode
+      foreach ($Diagnostic in @($ArpProjection.Diagnostics)) { if ($Diagnostic) { $Diagnostics.Add($Diagnostic) } }
+      if ($ArpProjection.Outcome -ceq 'Replace') {
+        if ($ArpProjection.HasProductCode) { $ManifestFields['ProductCode'] = $ArpProjection.ProductCode }
+        if ($null -ne $ArpProjection.AppsAndFeaturesEntries -and @($ArpProjection.AppsAndFeaturesEntries).Count -gt 0) {
+          $ManifestFields['AppsAndFeaturesEntries'] = @($ArpProjection.AppsAndFeaturesEntries)
+        }
+      }
+    }
   }
-  if ($AppsAndFeaturesEntry.Count -gt 0) { $ManifestFields['AppsAndFeaturesEntries'] = @($AppsAndFeaturesEntry) }
 
   # Parser-returned associations come from literal registry/package structures.
   # First-run-only or incomplete associations never reach these fields and
@@ -526,10 +544,14 @@ function Get-WinGetAuthoringAnalysisProjection {
   }
   $UnknownDependencies = @(Get-WinGetAuthoringPropertyValue -Source $Sources -Name UnknownPackageDependencies | Where-Object { $null -ne $_ })
   if ($UnknownDependencies.Count -gt 0) { $Suggestions['UnknownPackageDependencies'] = $UnknownDependencies }
-  $DisplayName = Get-WinGetAuthoringPropertyValue -Source $Sources -Name @('DisplayName', 'ProductName')
-  $Publisher = Get-WinGetAuthoringPropertyValue -Source $Sources -Name Publisher
-  if ($DisplayName -or $Publisher) {
-    $Suggestions['AppsAndFeaturesIdentity'] = [ordered]@{ DisplayName = $DisplayName; Publisher = $Publisher }
+  if ($ArpProjection -and $ArpProjection.ArpIdentitySuggestion) {
+    $Suggestions['AppsAndFeaturesIdentity'] = $ArpProjection.ArpIdentitySuggestion
+  } else {
+    $DisplayName = Get-WinGetAuthoringPropertyValue -Source $Sources -Name @('DisplayName', 'ProductName')
+    $Publisher = Get-WinGetAuthoringPropertyValue -Source $Sources -Name Publisher
+    if ($DisplayName -or $Publisher) {
+      $Suggestions['AppsAndFeaturesIdentity'] = [ordered]@{ DisplayName = $DisplayName; Publisher = $Publisher }
+    }
   }
   $SuggestedFields = Get-WinGetAuthoringPropertyValue -Source $Sources -Name SuggestedManifestFields
   if ($SuggestedFields -and @($SuggestedFields.PSObject.Properties).Count -gt 0) { $Suggestions['FamilyDefaults'] = $SuggestedFields }
@@ -661,7 +683,7 @@ function Get-WinGetInstallerManifestSuggestion {
   param (
     [Parameter(Mandatory)][uri]$InstallerUrl,
     [string]$InstallerPath,
-    [ValidateScript({ $_ -in @('x86', 'x64', 'arm', 'arm64') }, ErrorMessage = "Architecture '{0}' must be one of: x86, x64, arm, arm64.")]
+    [ValidateScript({ $_ -in @('x86', 'x64', 'arm', 'arm64', 'neutral') }, ErrorMessage = "Architecture '{0}' must be one of: x86, x64, arm, arm64, neutral.")]
     [ArgumentCompleter({
         param($commandName, $parameterName, $wordToComplete, $commandAst, $fakeBoundParameters)
         $Mod = Get-Module -Name 'WinGetManifestAuthoring' | Select-Object -First 1
@@ -717,8 +739,15 @@ function Get-WinGetInstallerManifestSuggestion {
       $CustomSwitch = $Switches.Contains('Custom') ? [string]$Switches['Custom'] : ''
       $CommandArguments = ($SilentSwitch + ' ' + $CustomSwitch).Trim()
     }
+    $RequestedArchitectures = @($Architecture | Where-Object { $_ } | Select-Object -Unique)
+    $OverrideLocale = if ($Override -is [Collections.IDictionary] -and $Override.Contains('InstallerLocale') -and -not [string]::IsNullOrWhiteSpace([string]$Override['InstallerLocale'])) {
+      [string]$Override['InstallerLocale']
+    } else { $null }
     $AnalysisArguments = @{ Path = $InstallerPath; ExtractEmbeddedMsi = $true }
     if ($CommandArguments) { $AnalysisArguments.CommandLine = '"' + $InstallerPath + '" ' + $CommandArguments }
+    if ($Scope) { $AnalysisArguments.Scope = $Scope }
+    if ($RequestedArchitectures.Count -eq 1) { $AnalysisArguments.Architecture = $RequestedArchitectures[0] }
+    if ($OverrideLocale) { $AnalysisArguments.Locale = $OverrideLocale }
     $Analysis = Get-WinGetInstallerAnalysis @AnalysisArguments
     $ProjectionAnalysis = $Analysis
     $NestedAnalysis = $null
@@ -775,6 +804,9 @@ function Get-WinGetInstallerManifestSuggestion {
           }
           $NestedAnalysisArguments = @{ Path = $NestedPath; ExtractEmbeddedMsi = $true }
           if ($CommandArguments) { $NestedAnalysisArguments.CommandLine = '"' + $NestedPath + '" ' + $CommandArguments }
+          if ($Scope) { $NestedAnalysisArguments.Scope = $Scope }
+          if ($RequestedArchitectures.Count -eq 1) { $NestedAnalysisArguments.Architecture = $RequestedArchitectures[0] }
+          if ($OverrideLocale) { $NestedAnalysisArguments.Locale = $OverrideLocale }
           $NestedAnalysis = Get-WinGetInstallerAnalysis @NestedAnalysisArguments
           $ProjectionAnalysis = $NestedAnalysis
           $PhysicalInstallerType = 'zip'
@@ -809,12 +841,38 @@ function Get-WinGetInstallerManifestSuggestion {
     $Architectures = @($Architecture | Where-Object { $_ } | Select-Object -Unique)
     if ($Architectures.Count -eq 0 -and $Projection.Architecture) { $Architectures = @($Projection.Architecture) }
     if ($Architectures.Count -eq 0) {
-      $AuthoringDiagnostics.Add((New-InstallerDiagnostic -Id 'WinGetAuthoring.ArchitectureRequired' -Source 'WinGetManifestAuthoring' -Message 'A concrete x86, x64, arm, or arm64 architecture is required because static analysis did not prove exactly one architecture.' -Kind Invalid -Areas Metadata -AffectedFields Architecture))
+      $AuthoringDiagnostics.Add((New-InstallerDiagnostic -Id 'WinGetAuthoring.ArchitectureRequired' -Source 'WinGetManifestAuthoring' -Message 'A concrete x86, x64, arm, arm64, or neutral architecture is required because static analysis did not prove exactly one architecture.' -Kind Invalid -Areas Metadata -AffectedFields Architecture))
     }
 
+    $SliceTargetPath = if ($PhysicalInstallerType -ceq 'zip' -and $SelectedNestedFile -and $NestedTemporaryFolder) {
+      Join-Path $NestedTemporaryFolder ([IO.Path]::GetFileName([string]$SelectedNestedFile.FullName))
+    } else {
+      $InstallerPath
+    }
     $Installers = [System.Collections.Generic.List[System.Collections.IDictionary]]::new()
     foreach ($ConcreteArchitecture in $Architectures) {
-      $Entry = Copy-Object -Value $Fields
+      $SliceFields = $Fields
+      if ($Architectures.Count -gt 1) {
+        $SliceAnalysisArgs = @{ Path = $SliceTargetPath; ExtractEmbeddedMsi = $true; Architecture = $ConcreteArchitecture }
+        if ($CommandArguments) { $SliceAnalysisArgs.CommandLine = '"' + $SliceTargetPath + '" ' + $CommandArguments }
+        if ($Scope) { $SliceAnalysisArgs.Scope = $Scope }
+        if ($OverrideLocale) { $SliceAnalysisArgs.Locale = $OverrideLocale }
+        $SliceAnalysis = Get-WinGetInstallerAnalysis @SliceAnalysisArgs
+        $SliceProjection = Get-WinGetAuthoringAnalysisProjection -Analysis $SliceAnalysis -PackageVersion $PackageVersion
+        foreach ($Diagnostic in @($SliceProjection.Diagnostics)) { if ($Diagnostic) { $AuthoringDiagnostics.Add($Diagnostic) } }
+        $SliceFields = Copy-Object -Value $SliceProjection.ManifestFields
+        if ($PhysicalInstallerType -ceq 'zip') {
+          $NestedType = $SliceFields['InstallerType']
+          $SliceFields['InstallerType'] = 'zip'
+          if ($NestedType) { $SliceFields['NestedInstallerType'] = $NestedType }
+          if ($SelectedNestedFile) { $SliceFields['NestedInstallerFiles'] = @([ordered]@{ RelativeFilePath = [string]$SelectedNestedFile.FullName }) }
+        }
+        $SliceFields['InstallerUrl'] = $InstallerUrl.AbsoluteUri
+        $SliceFields['InstallerSha256'] = $Hash
+        if ($ReleaseDate) { $SliceFields['ReleaseDate'] = $ReleaseDate }
+        if ($Scope) { $SliceFields['Scope'] = $Scope }
+      }
+      $Entry = Copy-Object -Value $SliceFields
       $Entry['Architecture'] = $ConcreteArchitecture
       $Entry = Merge-WinGetAuthoringPatch -Target $Entry -Patch (ConvertTo-WinGetAuthoringDictionary -InputObject $Override)
       if ($Entry.Contains('UnsupportedOSArchitectures')) {
@@ -887,7 +945,7 @@ function Add-WinGetManifestInstaller {
     [Parameter(Mandatory, ParameterSetName = 'Suggestion')]$Suggestion,
     [Parameter(Mandatory, ParameterSetName = 'Analyze')][uri]$InstallerUrl,
     [Parameter(ParameterSetName = 'Analyze')][string]$InstallerPath,
-    [Parameter(ParameterSetName = 'Analyze')][ValidateScript({ $_ -in @('x86', 'x64', 'arm', 'arm64') }, ErrorMessage = "Architecture '{0}' must be one of: x86, x64, arm, arm64.")]
+    [Parameter(ParameterSetName = 'Analyze')][ValidateScript({ $_ -in @('x86', 'x64', 'arm', 'arm64', 'neutral') }, ErrorMessage = "Architecture '{0}' must be one of: x86, x64, arm, arm64, neutral.")]
     [ArgumentCompleter({
         param($commandName, $parameterName, $wordToComplete, $commandAst, $fakeBoundParameters)
         $Mod = Get-Module -Name 'WinGetManifestAuthoring' | Select-Object -First 1

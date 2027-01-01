@@ -1297,6 +1297,7 @@ function Get-MSIXInfo {
       AppsAndFeaturesInstallerType    = $PackageTypeInfo.InstallerType.ToLowerInvariant()
       Diagnostics                     = @(Merge-InstallerDiagnostics -Diagnostic @($PackageTypeInfo.Diagnostics, $DependencyInfo.Diagnostics, $AssociationInfo.Diagnostics))
       UnresolvedFields                = [string[]]@()
+      ArpProfile                      = New-InstallerArpProfile -State 'None' -IdentityMode 'Unknown' -OwnerKind 'Product' -Source 'MSIX'
       PackageKind                     = $PackageTypeInfo.PackageKind
       InstallerTypeEvidence           = $PackageTypeInfo.Evidence
       InstallerTypeAmbiguous          = $PackageTypeInfo.IsAmbiguous

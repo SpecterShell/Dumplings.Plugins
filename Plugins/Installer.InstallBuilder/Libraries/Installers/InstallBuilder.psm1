@@ -744,6 +744,14 @@ function Get-InstallBuilderInfo {
         }
         [pscustomobject]$Entry
       })
+    $IbUnresolved = [string[]]@($UnresolvedFields | Sort-Object)
+    $IbArpProfile = if ($ArpInfo.WritesAppsAndFeatures -eq $true -and $ArpInfo.ProductCode) {
+      New-InstallerArpProfile -State 'Present' -IdentityMode 'Single' -OwnerKind 'Product' -Source 'InstallBuilder' -Entries @((New-InstallerArpEntry -ProductCode $ArpInfo.ProductCode -DisplayName $DisplayName -DisplayVersion $Version -Publisher $Vendor -InstallerType 'exe' -RegistryView $Context.RegistryView -Scope $ScopeInfo.Scope)) -UnresolvedFields $IbUnresolved
+    } elseif ($ArpInfo.WritesAppsAndFeatures -eq $false) {
+      New-InstallerArpProfile -State 'Hidden' -IdentityMode 'Unknown' -OwnerKind 'Unknown' -Source 'InstallBuilder' -UnresolvedFields $IbUnresolved
+    } else {
+      New-InstallerArpProfile -State 'Unknown' -IdentityMode 'Unknown' -OwnerKind 'Unknown' -Source 'InstallBuilder' -UnresolvedFields $IbUnresolved
+    }
     [pscustomobject][ordered]@{
       Path                         = $File.FullName
       InstallerType                = 'exe'
@@ -758,7 +766,8 @@ function Get-InstallBuilderInfo {
       AppsAndFeaturesProductCode   = $ArpInfo.WritesAppsAndFeatures -eq $true ? $ArpInfo.ProductCode : $null
       AppsAndFeaturesInstallerType = $ArpInfo.WritesAppsAndFeatures -eq $true ? 'exe' : $null
       Diagnostics                  = @(Merge-InstallerDiagnostics -Diagnostic $Diagnostics.ToArray())
-      UnresolvedFields             = [string[]]@($UnresolvedFields | Sort-Object)
+      UnresolvedFields             = $IbUnresolved
+      ArpProfile                   = $IbArpProfile
       Family                       = 'InstallBuilder'
       FormatGeneration             = $Cookfs ? 'CookFS2' : ($MetakitLayouts.Count ? 'LegacyMetakit' : 'ProjectRecord')
       ContainerRoute               = $Cookfs ? 'PE/MetakitVfs/CookFS2' : ($MetakitLayouts.Count ? 'PE/MetakitVfs' : 'ProjectRecord')

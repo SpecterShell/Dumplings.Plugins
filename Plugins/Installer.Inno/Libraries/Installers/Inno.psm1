@@ -435,13 +435,102 @@ function Get-InnoInfo {
     } else {
       $null
     }
-    # Inno appends _is1 to the normalized AppId only when its own uninstall key
-    # is enabled; wrapper installers that suppress ARP receive no ProductCode.
-    $ProductCode = if ($AppsAndFeaturesEntryInfo.WritesAppsAndFeaturesEntry -eq $true -and $UninstallRegKeyBaseName) {
-      "${UninstallRegKeyBaseName}_is1"
+    # Check custom [Registry] table Uninstall writes alongside Inno's built-in uninstall key.
+    $CustomInnoArpWrites = [Collections.Generic.List[object]]::new()
+    $ConditionalHiddenKeys = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $RegistryExpandMap = if ($null -ne $PascalScriptConstantMap) { $PascalScriptConstantMap } else { [ordered]@{} }
+    if ($PostFileRecordInfo -and $PostFileRecordInfo.IsResolved) {
+      foreach ($RegRow in @($PostFileRecordInfo.RegistryEntries)) {
+        if ($null -eq $RegRow) { continue }
+        $Subkey = [string]$RegRow.Subkey
+        if ([string]::IsNullOrWhiteSpace($Subkey)) { continue }
+        $RawRoot = [string]$RegRow.RootKey
+        $MappedRoot = switch -Regex ($RawRoot) {
+          '^HKLM' { 'HKLM'; break }
+          '^HKCU' { 'HKCU'; break }
+          '^HKA' {
+            if ($ResolvedScope -ceq 'machine') { 'HKLM' }
+            elseif ($ResolvedScope -ceq 'user') { 'HKCU' }
+            else { 'HKA' }
+            break
+          }
+          default { $RawRoot }
+        }
+        $MappedView = if ($RawRoot -match '32$') { '32-bit' } elseif ($RawRoot -match '64$') { '64-bit' } else { $null }
+        $ExpandedSubkey = (Get-InnoStaticStringInfo -Value $Subkey -ConstantMap $RegistryExpandMap).Value
+        $ExpandedName = (Get-InnoStaticStringInfo -Value ([string]$RegRow.ValueName) -ConstantMap $RegistryExpandMap).Value
+        $ExpandedData = (Get-InnoStaticStringInfo -Value ([string]$RegRow.ValueData) -ConstantMap $RegistryExpandMap).Value
+        if ([string]::IsNullOrWhiteSpace($ExpandedSubkey)) { continue }
+        if ([bool]$RegRow.Conditional) {
+          if ($ExpandedName -ieq 'SystemComponent' -and $ExpandedData -match '^(?i:#?0x0*[1-9a-f][0-9a-f]*|#?[1-9][0-9]*)$') {
+            $null = $ConditionalHiddenKeys.Add("$MappedRoot`0$($MappedView ?? '')`0$ExpandedSubkey")
+          }
+          continue
+        }
+        $CustomInnoArpWrites.Add([pscustomobject]@{
+            Root         = $MappedRoot
+            RegistryView = $MappedView
+            Key          = $ExpandedSubkey
+            Name         = $ExpandedName
+            Value        = $ExpandedData
+          })
+      }
+    }
+    $CustomInnoArpEvidence = if ($CustomInnoArpWrites.Count -gt 0 -and (Get-Command -Name Get-InstallerArpEvidence -ErrorAction Ignore)) {
+      Get-InstallerArpEvidence -RegistryWrite $CustomInnoArpWrites.ToArray() -DefaultInstallerType 'exe' -Source 'Inno'
+    } else { $null }
+    $HasConditionalCustomHide = $false
+    $CustomVisibleInnoEntries = @(
+      if ($CustomInnoArpEvidence) {
+        foreach ($VisEntry in @($CustomInnoArpEvidence.VisibleEntries)) {
+          $VisKey = "$($VisEntry.Root)`0$($VisEntry.RegistryView ?? '')`0$($VisEntry.Key)"
+          if ($ConditionalHiddenKeys.Contains($VisKey)) {
+            $HasConditionalCustomHide = $true
+          } else {
+            $VisEntry
+          }
+        }
+      }
+    )
+
+    $BuiltInWritesArp = $AppsAndFeaturesEntryInfo.WritesAppsAndFeaturesEntry
+    $EffectiveWritesArp = if ($BuiltInWritesArp -eq $true) {
+      $true
+    } elseif ($CustomVisibleInnoEntries.Count -gt 0) {
+      $true
+    } elseif ($HasConditionalCustomHide) {
+      $null
+    } elseif ($BuiltInWritesArp -eq $false) {
+      if ($PostFileRecordInfo -and $PostFileRecordInfo.IsResolved) { $false } else { $null }
     } else {
       $null
     }
+
+    # Inno appends _is1 to the normalized AppId when its own uninstall key
+    # is enabled; if built-in ARP is disabled but [Registry] writes a unique
+    # visible custom Uninstall key, project that custom key instead.
+    $UsesCustomInnoArp = ($BuiltInWritesArp -ne $true -and $CustomVisibleInnoEntries.Count -eq 1)
+    $ProductCode = if ($BuiltInWritesArp -eq $true -and $UninstallRegKeyBaseName) {
+      "${UninstallRegKeyBaseName}_is1"
+    } elseif ($UsesCustomInnoArp) {
+      $CustomVisibleInnoEntries[0].ProductCode
+    } else {
+      $null
+    }
+    $EffectiveDisplayName = if ($UsesCustomInnoArp -and -not [string]::IsNullOrWhiteSpace([string]$CustomVisibleInnoEntries[0].DisplayName)) {
+      $CustomVisibleInnoEntries[0].DisplayName
+    } else { $DisplayName }
+    $EffectiveDisplayVersion = if ($UsesCustomInnoArp -and -not [string]::IsNullOrWhiteSpace([string]$CustomVisibleInnoEntries[0].DisplayVersion)) {
+      $CustomVisibleInnoEntries[0].DisplayVersion
+    } else { $AppVersionInfo.Value }
+    $EffectivePublisher = if ($UsesCustomInnoArp -and -not [string]::IsNullOrWhiteSpace([string]$CustomVisibleInnoEntries[0].Publisher)) {
+      $CustomVisibleInnoEntries[0].Publisher
+    } else { $AppPublisherInfo.Value }
+    $EffectiveArpInstallerType = if ($BuiltInWritesArp -eq $true) {
+      'inno'
+    } elseif ($UsesCustomInnoArp) {
+      'exe'
+    } else { $null }
 
     $UnresolvedConstants = [ordered]@{}
 
@@ -460,13 +549,31 @@ function Get-InnoInfo {
       if (-not $FieldInfo.Value.IsResolved) { $UnresolvedConstants[$FieldInfo.Key] = $FieldInfo.Value.UnresolvedConstants }
     }
     $UnresolvedFields = @(
-      if (-not $AppIdInfo.IsResolved -or $null -eq $AppsAndFeaturesEntryInfo.WritesAppsAndFeaturesEntry -or $HasUnsupportedRequestedScope) { 'ProductCode' }
-      if ($HasUnsupportedRequestedScope) { 'Scope'; 'AppsAndFeaturesEntries.ProductCode' }
-      if (-not $AppPublisherInfo.IsResolved) { 'Publisher' }
-      if (-not $AppVersionInfo.IsResolved) { 'DisplayVersion' }
+      if ((-not $UsesCustomInnoArp -and -not $AppIdInfo.IsResolved) -or $null -eq $EffectiveWritesArp -or $HasUnsupportedRequestedScope -or ($BuiltInWritesArp -ne $true -and $CustomVisibleInnoEntries.Count -gt 1)) { 'ProductCode' }
+      if ($HasUnsupportedRequestedScope -or ($BuiltInWritesArp -ne $true -and $CustomVisibleInnoEntries.Count -gt 1)) { 'Scope'; 'AppsAndFeaturesEntries.ProductCode' }
+      if (-not $UsesCustomInnoArp -and -not $AppPublisherInfo.IsResolved) { 'Publisher' }
+      if (-not $UsesCustomInnoArp -and -not $AppVersionInfo.IsResolved) { 'DisplayVersion' }
       if (-not $DefaultDirInfo.IsResolved -or $HasUnsupportedRequestedScope) { 'DefaultInstallLocation' }
-      if (-not $DisplayNameInfo.IsResolved) { 'DisplayName' }
+      if (-not $UsesCustomInnoArp -and -not $DisplayNameInfo.IsResolved) { 'DisplayName' }
     )
+    $UniqueUnresolvedFields = [string[]]@($UnresolvedFields | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | Select-Object -Unique)
+
+    $InnoArpProfile = if ($EffectiveWritesArp -eq $true -and -not ($BuiltInWritesArp -ne $true -and $CustomVisibleInnoEntries.Count -gt 1) -and -not $HasUnsupportedRequestedScope) {
+      $InnoEntry = New-InstallerArpEntry `
+        -ProductCode $ProductCode `
+        -DisplayName $EffectiveDisplayName `
+        -DisplayVersion $EffectiveDisplayVersion `
+        -Publisher $EffectivePublisher `
+        -InstallerType $EffectiveArpInstallerType `
+        -Hive ($UsesCustomInnoArp ? $CustomVisibleInnoEntries[0].Root : $null) `
+        -RegistryView ($UsesCustomInnoArp ? $CustomVisibleInnoEntries[0].RegistryView : $null) `
+        -Scope $ResolvedScope
+      New-InstallerArpProfile -State 'Present' -IdentityMode 'Single' -OwnerKind 'Product' -Source 'Inno' -Entries @($InnoEntry) -UnresolvedFields $UniqueUnresolvedFields
+    } elseif ($EffectiveWritesArp -eq $false) {
+      New-InstallerArpProfile -State 'None' -IdentityMode 'Unknown' -OwnerKind 'Product' -Source 'Inno' -UnresolvedFields $UniqueUnresolvedFields
+    } else {
+      New-InstallerArpProfile -State 'Unknown' -IdentityMode 'Unknown' -OwnerKind 'Unknown' -Source 'Inno' -UnresolvedFields $UniqueUnresolvedFields
+    }
 
     # Preserve unresolved Pascal constants as diagnostics while emitting only
     # values proven by the decoded setup header in the canonical envelope.
@@ -475,16 +582,17 @@ function Get-InnoInfo {
       InstallerType                              = 'inno'
       ProductCode                                = $ProductCode
       UpgradeCode                                = $null
-      DisplayName                                = $DisplayName
-      DisplayVersion                             = $AppVersionInfo.Value
-      Publisher                                  = $AppPublisherInfo.Value
+      DisplayName                                = $EffectiveDisplayName
+      DisplayVersion                             = $EffectiveDisplayVersion
+      Publisher                                  = $EffectivePublisher
       Scope                                      = $ResolvedScope
       DefaultInstallLocation                     = $ResolvedDefaultDirName
-      WritesAppsAndFeaturesEntry                 = $AppsAndFeaturesEntryInfo.WritesAppsAndFeaturesEntry
-      AppsAndFeaturesProductCode                 = $AppsAndFeaturesEntryInfo.WritesAppsAndFeaturesEntry -eq $true ? $ProductCode : $null
-      AppsAndFeaturesInstallerType               = $AppsAndFeaturesEntryInfo.WritesAppsAndFeaturesEntry -eq $true ? 'inno' : $null
+      WritesAppsAndFeaturesEntry                 = $EffectiveWritesArp
+      AppsAndFeaturesProductCode                 = $EffectiveWritesArp -eq $true ? $ProductCode : $null
+      AppsAndFeaturesInstallerType               = $EffectiveArpInstallerType
       Diagnostics                                = @(Merge-InstallerDiagnostics -Diagnostic @(ConvertTo-InstallerDiagnostic -InputObject @([object[]]$Warnings) -Source 'Inno' -Kind Incomplete -Areas Metadata))
-      UnresolvedFields                           = [string[]]@($UnresolvedFields | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | Select-Object -Unique)
+      UnresolvedFields                           = $UniqueUnresolvedFields
+      ArpProfile                                 = $InnoArpProfile
       Family                                     = 'Inno Setup'
 
       RegistryWrites                             = [pscustomobject[]]@($PostFileRecordInfo.RegistryEntries)

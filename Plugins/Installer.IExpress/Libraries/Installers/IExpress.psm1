@@ -122,6 +122,7 @@ function Get-IExpressInfo {
             }
           )) -Source 'IExpress' -Kind Incomplete -Areas Metadata)
       UnresolvedFields             = [string[]]@()
+      ArpProfile                   = New-InstallerArpProfile -State 'None' -IdentityMode 'Unknown' -OwnerKind 'Unknown' -Source 'IExpress'
       Family                       = 'IExpress'
       Format                       = 'IExpress'
       OriginalFilename             = $OriginalName

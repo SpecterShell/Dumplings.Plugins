@@ -769,6 +769,82 @@ function Get-MsiAppsAndFeaturesInfoFromStaticTableInfo {
 
   $RegistryRows = @($StaticTableInfo.RegistryRows)
 
+  $ResolveMsiRegText = {
+    param([string]$Raw)
+    if ([string]::IsNullOrWhiteSpace($Raw)) { return $null }
+    $Expanded = [regex]::Replace($Raw, '\[([A-Za-z_][A-Za-z0-9_.]*)\]', {
+        param($m)
+        $KeyName = $m.Groups[1].Value
+        if ($Properties.Contains($KeyName) -and -not [string]::IsNullOrWhiteSpace([string]$Properties[$KeyName])) {
+          return [string]$Properties[$KeyName]
+        }
+        return $m.Value
+      })
+    if ($Expanded -match '\[[A-Za-z_][A-Za-z0-9_.]*\]') { return $null }
+    return $Expanded.Trim()
+  }
+  $TestMsiDwordOne = {
+    param([string]$Raw)
+    if ([string]::IsNullOrWhiteSpace($Raw)) { return $false }
+    $Trimmed = $Raw.Trim()
+    if ($Trimmed.StartsWith('#', [StringComparison]::Ordinal)) { $Trimmed = $Trimmed.Substring(1).Trim() }
+    [long]$Num = 0
+    if ($Trimmed -match '^(?i)0x([0-9a-f]+)$') {
+      return [long]::TryParse($Matches[1], [Globalization.NumberStyles]::AllowHexSpecifier, [Globalization.CultureInfo]::InvariantCulture, [ref]$Num) -and $Num -ne 0
+    }
+    return [long]::TryParse($Trimmed, [Globalization.NumberStyles]::Integer, [Globalization.CultureInfo]::InvariantCulture, [ref]$Num) -and $Num -ne 0
+  }
+  $GetMsiRowHive = {
+    param($Row)
+    $RootProp = $Row.PSObject.Properties['Root']
+    if ($null -eq $RootProp -or $null -eq $RootProp.Value) { return 'default' }
+    switch ([string]$RootProp.Value) {
+      '1' { 'HKCU' }
+      '2' { 'HKLM' }
+      '-1' { if ($Properties['ALLUSERS'] -ceq '1') { 'HKLM' } else { 'HKCU' } }
+      default { [string]$RootProp.Value }
+    }
+  }
+  $ComponentViewMap = @{}
+  if ($StaticTableInfo.PSObject.Properties['ComponentRows']) {
+    foreach ($CompRow in @($StaticTableInfo.ComponentRows)) {
+      if ($null -eq $CompRow) { continue }
+      $CompName = [string]$CompRow.Component
+      if ([string]::IsNullOrWhiteSpace($CompName)) { continue }
+      $AttrProp = $CompRow.PSObject.Properties['Attributes']
+      if ($null -ne $AttrProp -and $null -ne $AttrProp.Value) {
+        [int]$AttrInt = 0
+        if ([int]::TryParse([string]$AttrProp.Value, [ref]$AttrInt)) {
+          $ComponentViewMap[$CompName] = (($AttrInt -band 0x100) -ne 0) ? '64-bit' : '32-bit'
+        }
+      }
+    }
+  }
+  $GetMsiRowView = {
+    param($Row)
+    $ViewProp = $Row.PSObject.Properties['RegistryView']
+    if ($null -ne $ViewProp -and -not [string]::IsNullOrWhiteSpace([string]$ViewProp.Value)) {
+      return ([string]$ViewProp.Value).Trim().ToLowerInvariant()
+    }
+    if ([string]$Row.Key -match '(?i)(^|\\)WOW6432Node(\\|$)') { return '32-bit' }
+    $CompProp = $Row.PSObject.Properties['Component']
+    if ($null -ne $CompProp -and -not [string]::IsNullOrWhiteSpace([string]$CompProp.Value) -and $ComponentViewMap.ContainsKey([string]$CompProp.Value)) {
+      return $ComponentViewMap[[string]$CompProp.Value]
+    }
+    return 'default'
+  }
+  $IsVisibleUninstallRowGroup = {
+    param($Rows)
+    $Names = @($Rows | ForEach-Object Name)
+    $HasSystemComp = [bool]($Rows | Where-Object { $_.Name -ieq 'SystemComponent' -and (& $TestMsiDwordOne ([string]$_.Value)) })
+    if ($HasSystemComp) { return $false }
+    $HasParent = [bool]($Rows | Where-Object { $_.Name -ieq 'ParentKeyName' -and -not [string]::IsNullOrWhiteSpace([string]$_.Value) })
+    if ($HasParent) { return $false }
+    $HasDisplayName = [bool]($Names | Where-Object { $_ -ieq 'DisplayName' })
+    $HasUninstallCmd = [bool]($Names | Where-Object { $_ -iin @('UninstallString', 'QuietUninstallString', 'ModifyPath') })
+    return ($HasDisplayName -and $HasUninstallCmd)
+  }
+
   # MSI packages can write ARP entries under HKLM, HKLM\WOW6432Node, or HKCU.
   # The Registry table stores the path after the hive, so match only the Uninstall subkey.
   $MsqRegistryRows = @($RegistryRows | Where-Object {
@@ -778,31 +854,33 @@ function Get-MsiAppsAndFeaturesInfoFromStaticTableInfo {
       $_.Key -match "(?i)(^|\\)Microsoft\\Windows\\CurrentVersion\\Uninstall\\$EscapedProductCode$"
     })
 
-  # Some bootstrap-style MSIs hide their native ProductCode registration and write a parallel
-  # <ProductCode>.msq or custom uninstall key.
-  $HasMsqAppsAndFeaturesEntry = [bool]($MsqRegistryRows | Where-Object {
-      $_.Name -in @('DisplayName', 'UninstallString', 'ModifyPath', 'DisplayVersion')
-    })
+  # Group .msq rows by hive + registry view + normalized key so SystemComponent in one view does not hide another view.
+  $MsqVisibleGroups = @(
+    $MsqRegistryRows |
+      Group-Object -Property { "$(& $GetMsiRowHive $_)`0$(& $GetMsiRowView $_)`0$($_.Key.ToLowerInvariant())" } |
+      Where-Object { & $IsVisibleUninstallRowGroup $_.Group }
+  )
+  $HasMsqAppsAndFeaturesEntry = $MsqVisibleGroups.Count -gt 0
   $HidesMsiAppsAndFeaturesEntry = $Properties['ARPSYSTEMCOMPONENT'] -eq '1' -or [bool]($NativeRegistryRows | Where-Object {
-      $_.Name -eq 'SystemComponent' -and $_.Value -match '^(#)?1$'
+      $_.Name -ieq 'SystemComponent' -and (& $TestMsiDwordOne ([string]$_.Value))
     })
-  $CustomAppsAndFeaturesEntry = $null
+
+  $CustomCandidates = @()
   if ($HidesMsiAppsAndFeaturesEntry) {
-    $CustomAppsAndFeaturesEntry = @(
+    $CustomCandidates = @(
       $RegistryRows |
         Where-Object { $_.Key -match '(?i)(^|\\)Microsoft\\Windows\\CurrentVersion\\Uninstall\\[^\\]+$' } |
         Where-Object { $_.Key -notmatch "(?i)(^|\\)Microsoft\\Windows\\CurrentVersion\\Uninstall\\$EscapedProductCode(\.msq)?$" } |
-        Group-Object -Property Key |
-        Where-Object {
-          $Names = @($_.Group.Name)
-          'DisplayName' -in $Names -and ('UninstallString' -in $Names -or 'ModifyPath' -in $Names)
-        } |
-        Select-Object -First 1
+        Group-Object -Property { "$(& $GetMsiRowHive $_)`0$(& $GetMsiRowView $_)`0$($_.Key.ToLowerInvariant())" } |
+        Where-Object { & $IsVisibleUninstallRowGroup $_.Group }
     )
   }
-  $CustomAppsAndFeaturesRegistryRows = @($CustomAppsAndFeaturesEntry.Group)
-  $CustomAppsAndFeaturesProductCode = if ($CustomAppsAndFeaturesEntry) {
-    [regex]::Match($CustomAppsAndFeaturesEntry.Name, '[^\\]+$').Value
+  $HasAmbiguousCustomArp = $CustomCandidates.Count -gt 1
+  $CustomAppsAndFeaturesEntry = if ($CustomCandidates.Count -eq 1) { $CustomCandidates[0] } elseif ($CustomCandidates.Count -gt 1) { $CustomCandidates[0] } else { $null }
+  $CustomAppsAndFeaturesRegistryRows = if ($CustomAppsAndFeaturesEntry) { @($CustomAppsAndFeaturesEntry.Group) } else { @() }
+  $CustomAppsAndFeaturesKey = if ($CustomAppsAndFeaturesRegistryRows.Count -gt 0) { [string]$CustomAppsAndFeaturesRegistryRows[0].Key } else { $null }
+  $CustomAppsAndFeaturesProductCode = if ($CustomAppsAndFeaturesKey) {
+    [regex]::Match($CustomAppsAndFeaturesKey, '[^\\]+$').Value
   } else {
     $null
   }
@@ -827,14 +905,14 @@ function Get-MsiAppsAndFeaturesInfoFromStaticTableInfo {
   $VisibleAppsAndFeaturesRegistryRows = if ($CustomAppsAndFeaturesProductCode) {
     $CustomAppsAndFeaturesRegistryRows
   } elseif ($HasMsqAppsAndFeaturesEntry) {
-    $MsqRegistryRows
+    @($MsqVisibleGroups[0].Group)
   } else {
     @()
   }
   # WinGet classifies an ARP entry as MSI only when WindowsInstaller is 1. Native MSI
   # registration implies that value even when no custom Registry-table row exists.
   $AppsAndFeaturesWindowsInstaller = if ($VisibleAppsAndFeaturesRegistryRows.Count -gt 0) {
-    [bool]($VisibleAppsAndFeaturesRegistryRows | Where-Object { $_.Name -eq 'WindowsInstaller' -and $_.Value -match '^(#)?1$' })
+    [bool]($VisibleAppsAndFeaturesRegistryRows | Where-Object { $_.Name -ieq 'WindowsInstaller' -and (& $TestMsiDwordOne ([string]$_.Value)) })
   } else {
     $true
   }
@@ -845,6 +923,32 @@ function Get-MsiAppsAndFeaturesInfoFromStaticTableInfo {
   } else {
     'msi'
   }
+
+  $VisibleArpDisplayName = if ($CustomAppsAndFeaturesProductCode) { $null } else { $Properties['ProductName'] }
+  $VisibleArpDisplayVersion = if ($CustomAppsAndFeaturesProductCode) { $null } else { $Properties['ProductVersion'] }
+  $VisibleArpPublisher = if ($CustomAppsAndFeaturesProductCode) { $null } else { $Properties['Manufacturer'] }
+  $VisibleArpHive = if ($Properties['ALLUSERS'] -ceq '1') { 'HKLM' } else { $null }
+  $VisibleArpView = $null
+  $VisibleArpVersionSource = if ($CustomAppsAndFeaturesProductCode) { 'Unknown' } else { 'PropertyTable' }
+  if ($VisibleAppsAndFeaturesRegistryRows.Count -gt 0) {
+    $VisibleArpHive = & $GetMsiRowHive $VisibleAppsAndFeaturesRegistryRows[0]
+    $RowView = & $GetMsiRowView $VisibleAppsAndFeaturesRegistryRows[0]
+    if ($RowView -cne 'default') { $VisibleArpView = $RowView }
+    foreach ($Row in $VisibleAppsAndFeaturesRegistryRows) {
+      if ($Row.Name -ieq 'DisplayName') {
+        $Resolved = & $ResolveMsiRegText ([string]$Row.Value)
+        if ($Resolved) { $VisibleArpDisplayName = $Resolved }
+      } elseif ($Row.Name -ieq 'DisplayVersion') {
+        $Resolved = & $ResolveMsiRegText ([string]$Row.Value)
+        if ($Resolved) { $VisibleArpDisplayVersion = $Resolved; $VisibleArpVersionSource = 'Arp' }
+      } elseif ($Row.Name -ieq 'Publisher') {
+        $Resolved = & $ResolveMsiRegText ([string]$Row.Value)
+        if ($Resolved) { $VisibleArpPublisher = $Resolved }
+      }
+    }
+  }
+
+  $WritesVisibleArp = $HasMsqAppsAndFeaturesEntry -or ([bool]$CustomAppsAndFeaturesProductCode) -or (-not $HidesMsiAppsAndFeaturesEntry)
 
   [PSCustomObject]@{
     InstallerType                     = $InstallerBuilder -eq 'WiX' ? 'wix' : 'msi'
@@ -860,9 +964,17 @@ function Get-MsiAppsAndFeaturesInfoFromStaticTableInfo {
     AppsAndFeaturesWindowsInstaller   = $AppsAndFeaturesWindowsInstaller
     AppsAndFeaturesProductCode        = $AppsAndFeaturesProductCode
     HasCustomAppsAndFeaturesEntry     = [bool]$CustomAppsAndFeaturesProductCode
+    HasAmbiguousCustomArp             = $HasAmbiguousCustomArp
     HasMsqAppsAndFeaturesEntry        = $HasMsqAppsAndFeaturesEntry
     HidesMsiAppsAndFeaturesEntry      = $HidesMsiAppsAndFeaturesEntry
-    CustomAppsAndFeaturesRegistryKey  = $CustomAppsAndFeaturesEntry ? $CustomAppsAndFeaturesEntry.Name : $null
+    WritesAppsAndFeaturesEntry        = $WritesVisibleArp
+    VisibleDisplayName                = $VisibleArpDisplayName
+    VisibleDisplayVersion             = $VisibleArpDisplayVersion
+    VisibleDisplayVersionSource       = $VisibleArpVersionSource
+    VisiblePublisher                  = $VisibleArpPublisher
+    VisibleHive                       = $VisibleArpHive
+    VisibleRegistryView               = $VisibleArpView
+    CustomAppsAndFeaturesRegistryKey  = $CustomAppsAndFeaturesKey
     CustomAppsAndFeaturesRegistryRows = $CustomAppsAndFeaturesRegistryRows
     MsqAppsAndFeaturesRegistryKey     = $MsqRegistryRows.Count -gt 0 ? $MsqRegistryRows[0].Key : $null
     MsqAppsAndFeaturesRegistryRows    = $MsqRegistryRows
@@ -930,17 +1042,45 @@ function Get-MsiInspectionFromStaticSnapshot {
   $ElevationInfo = Get-MsiElevationInfoFromStaticTableInfo -StaticTableInfo $StaticTableInfo -ChromiumEnterpriseInfo $ChromiumEnterpriseInfo
   $InstallerBuilderVersionInfo = Get-MsiInstallerBuilderVersionInfo -StaticTableInfo $StaticTableInfo -InstallerBuilder $AppsAndFeaturesInfo.InstallerBuilder
 
+  $MsiScope = $Properties['ALLUSERS'] -ceq '1' ? 'machine' : $null
+  $MsiWritesArp = [bool]$AppsAndFeaturesInfo.WritesAppsAndFeaturesEntry
+  $MsiUnresolved = [Collections.Generic.List[string]]::new()
+  $MsiExtraDiagnostics = [Collections.Generic.List[object]]::new()
+  if ($AppsAndFeaturesInfo.HasAmbiguousCustomArp) {
+    $MsiUnresolved.Add('AppsAndFeaturesEntries')
+    $MsiExtraDiagnostics.Add((New-InstallerDiagnostic -Id 'WindowsInstaller.ARP.AmbiguousCustomEntries' -Source 'Windows Installer' -Message 'Multiple visible custom Uninstall registry entries were found alongside a hidden native MSI entry; ARP ownership remains ambiguous.' -Kind Ambiguous -Areas Metadata -AffectedFields @('ProductCode', 'AppsAndFeaturesEntries')))
+  }
+  $MsiArpProfile = if ($AppsAndFeaturesInfo.HasAmbiguousCustomArp) {
+    New-InstallerArpProfile -State 'Unknown' -IdentityMode 'Unknown' -OwnerKind 'Unknown' -Source 'Windows Installer' -UnresolvedFields @('ProductCode', 'AppsAndFeaturesEntries')
+  } elseif ($MsiWritesArp) {
+    $MsiArpEntry = New-InstallerArpEntry `
+      -ProductCode $AppsAndFeaturesInfo.AppsAndFeaturesProductCode `
+      -NativeProductCode $Properties['ProductCode'] `
+      -UpgradeCode ($AppsAndFeaturesInfo.AppsAndFeaturesWindowsInstaller ? $Properties['UpgradeCode'] : $null) `
+      -DisplayName $AppsAndFeaturesInfo.VisibleDisplayName `
+      -DisplayVersion $AppsAndFeaturesInfo.VisibleDisplayVersion `
+      -DisplayVersionSource $AppsAndFeaturesInfo.VisibleDisplayVersionSource `
+      -Publisher $AppsAndFeaturesInfo.VisiblePublisher `
+      -InstallerType $AppsAndFeaturesInfo.AppsAndFeaturesInstallerType `
+      -Hive $AppsAndFeaturesInfo.VisibleHive `
+      -RegistryView $AppsAndFeaturesInfo.VisibleRegistryView `
+      -Scope $MsiScope
+    New-InstallerArpProfile -State 'Present' -IdentityMode 'Single' -OwnerKind 'Product' -Source 'Windows Installer' -Entries @($MsiArpEntry)
+  } else {
+    New-InstallerArpProfile -State 'Hidden' -IdentityMode 'Unknown' -OwnerKind 'Unknown' -Source 'Windows Installer'
+  }
+
   [pscustomobject][ordered]@{
     Path                                = [string]::IsNullOrEmpty($Path) ? $null : $Path
     InstallerType                       = $AppsAndFeaturesInfo.InstallerType
     ProductCode                         = $Properties['ProductCode']
     UpgradeCode                         = $Properties['UpgradeCode']
-    DisplayName                         = $Properties['ProductName']
-    DisplayVersion                      = $Properties['ProductVersion']
-    Publisher                           = $Properties['Manufacturer']
-    Scope                               = $Properties['ALLUSERS'] -ceq '1' ? 'machine' : $null
+    DisplayName                         = $AppsAndFeaturesInfo.VisibleDisplayName ?? $Properties['ProductName']
+    DisplayVersion                      = $AppsAndFeaturesInfo.VisibleDisplayVersion ?? $Properties['ProductVersion']
+    Publisher                           = $AppsAndFeaturesInfo.VisiblePublisher ?? $Properties['Manufacturer']
+    Scope                               = $MsiScope
     DefaultInstallLocation              = $null
-    WritesAppsAndFeaturesEntry          = $AppsAndFeaturesInfo.HasCustomAppsAndFeaturesEntry -or -not $AppsAndFeaturesInfo.HidesMsiAppsAndFeaturesEntry
+    WritesAppsAndFeaturesEntry          = $MsiWritesArp
     AppsAndFeaturesProductCode          = $AppsAndFeaturesInfo.AppsAndFeaturesProductCode
     AppsAndFeaturesInstallerType        = $AppsAndFeaturesInfo.AppsAndFeaturesInstallerType
     Diagnostics                         = @(
@@ -948,9 +1088,11 @@ function Get-MsiInspectionFromStaticSnapshot {
         $ElevationInfo.Diagnostics
         if ($InstallShieldLauncherRequirement) { $InstallShieldLauncherRequirement.Diagnostics }
         if ($InstallShieldScriptInfo) { $InstallShieldScriptInfo.Diagnostics }
+        $MsiExtraDiagnostics.ToArray()
       )
     )
-    UnresolvedFields                    = [string[]]@()
+    UnresolvedFields                    = [string[]]@($MsiUnresolved.ToArray())
+    ArpProfile                          = $MsiArpProfile
 
     AllUsers                            = $Properties['ALLUSERS']
     InstallerBuilder                    = $AppsAndFeaturesInfo.InstallerBuilder

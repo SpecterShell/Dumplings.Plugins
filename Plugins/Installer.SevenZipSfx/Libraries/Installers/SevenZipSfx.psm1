@@ -190,6 +190,7 @@ function Get-SevenZipSfxInfo {
             }
           )) -Source 'SevenZipSfx' -Kind Incomplete -Areas Metadata)
       UnresolvedFields             = [string[]]@()
+      ArpProfile                   = New-InstallerArpProfile -State 'None' -IdentityMode 'Unknown' -OwnerKind 'Unknown' -Source 'SevenZipSfx'
       Family                       = '7-Zip SFX'
       Format                       = '7z SFX'
       ConfigOffset                 = $ConfigStart

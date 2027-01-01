@@ -19,6 +19,7 @@ namespace Dumplings.WindowsInstaller.Partial
         public string Component { get; internal set; }
         public string Directory { get; internal set; }
         public string KeyPath { get; internal set; }
+        public string Attributes { get; internal set; }
     }
 
     public sealed class MsiCustomActionSnapshotRow
@@ -180,6 +181,13 @@ namespace Dumplings.WindowsInstaller.Partial
             throw new InvalidOperationException($"MSI table '{table.Name}' lacks required column '{columnName}'.");
         }
 
+        private static int OptionalColumn(MsiTableData table, string columnName)
+        {
+            for (int i = 0; i < table.Columns.Length; i++)
+                if (string.Equals(table.Columns[i].Name, columnName, StringComparison.Ordinal)) return i;
+            return -1;
+        }
+
         private static string CellStr(object cell) =>
             cell == null ? string.Empty : (cell is string s ? s : Convert.ToString(cell, CultureInfo.InvariantCulture));
 
@@ -221,11 +229,18 @@ namespace Dumplings.WindowsInstaller.Partial
                 int cComp = RequireColumn(compTable, "Component");
                 int cDir = RequireColumn(compTable, "Directory_");
                 int cKey = RequireColumn(compTable, "KeyPath");
+                int cAttr = OptionalColumn(compTable, "Attributes");
                 componentRows = new MsiComponentSnapshotRow[compTable.Rows.Length];
                 for (int i = 0; i < compTable.Rows.Length; i++)
                 {
                     var row = compTable.Rows[i];
-                    componentRows[i] = new MsiComponentSnapshotRow { Component = CellStr(row[cComp]), Directory = CellStr(row[cDir]), KeyPath = CellStr(row[cKey]) };
+                    componentRows[i] = new MsiComponentSnapshotRow
+                    {
+                        Component = CellStr(row[cComp]),
+                        Directory = CellStr(row[cDir]),
+                        KeyPath = CellStr(row[cKey]),
+                        Attributes = cAttr >= 0 ? CellStr(row[cAttr]) : string.Empty
+                    };
                 }
             }
 

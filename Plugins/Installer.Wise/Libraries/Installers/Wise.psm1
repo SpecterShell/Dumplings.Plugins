@@ -681,12 +681,54 @@ function Get-WiseInfo {
         $Property = $MsiInfo.PSObject.Properties['DisplayIcon']; if ($Property) { $MsiDisplayIcon = $Property.Value }
       }
 
+      $VisibleWiseOuter = @(
+        if ($null -ne $ArpEvidence -and $ArpEvidence.PSObject.Properties['Entries']) {
+          foreach ($Row in @($ArpEvidence.Entries)) {
+            if ($null -eq $Row -or [string]::IsNullOrWhiteSpace([string]$Row.ProductCode)) { continue }
+            $SysComp = [string]$Row.SystemComponent
+            $IsHidden = $SysComp.Trim() -match '^(?i:#?0x0*[1-9a-f][0-9a-f]*|#?[1-9][0-9]*)$'
+            if ($IsHidden) { continue }
+            if ([string]::IsNullOrWhiteSpace([string]$Row.DisplayName)) { continue }
+            if ([string]::IsNullOrWhiteSpace([string]$Row.UninstallString) -and [string]::IsNullOrWhiteSpace([string]$Row.QuietUninstallString)) { continue }
+            $Row
+          }
+        }
+      )
+      $WiseWritesArp = if ($MsiInfo -and $MsiInfo.WritesAppsAndFeaturesEntry -eq $true) {
+        $true
+      } elseif ($VisibleWiseOuter.Count -gt 0) {
+        $true
+      } elseif ($MsiInfo -and $MsiInfo.WritesAppsAndFeaturesEntry -eq $false) {
+        $false
+      } else {
+        $null
+      }
+      if ($MsiInfo -and $MsiInfo.PSObject.Properties['UnresolvedFields']) {
+        foreach ($Field in @($MsiInfo.UnresolvedFields)) {
+          if (-not [string]::IsNullOrWhiteSpace([string]$Field) -and -not $UnresolvedFields.Contains([string]$Field)) {
+            $UnresolvedFields.Add([string]$Field)
+          }
+        }
+      }
+      $WiseArpProfile = if ($MsiInfo -and $MsiInfo.PSObject.Properties['ArpProfile'] -and (Test-InstallerArpProfile -InputObject $MsiInfo.ArpProfile) -and $MsiInfo.ArpProfile.State -ceq 'Present') {
+        $MsiInfo.ArpProfile
+      } elseif ($VisibleWiseOuter.Count -eq 1) {
+        $OuterRow = $VisibleWiseOuter[0]
+        $OuterEntry = New-InstallerArpEntry -ProductCode $OuterRow.ProductCode -DisplayName $OuterRow.DisplayName -DisplayVersion $OuterRow.DisplayVersion -Publisher $OuterRow.Publisher -InstallerType 'exe' -Hive $OuterRow.RegistryHive -Scope $OuterRow.Scope
+        New-InstallerArpProfile -State 'Present' -IdentityMode 'Single' -OwnerKind 'Product' -Source 'Wise' -Entries @($OuterEntry) -UnresolvedFields ([string[]]@($UnresolvedFields | Sort-Object -Unique))
+      } elseif ($WiseWritesArp -eq $false) {
+        New-InstallerArpProfile -State 'Hidden' -IdentityMode 'Unknown' -OwnerKind 'Unknown' -Source 'Wise'
+      } else {
+        New-InstallerArpProfile -State 'Unknown' -IdentityMode 'Unknown' -OwnerKind 'Unknown' -Source 'Wise' -UnresolvedFields ([string[]]@($UnresolvedFields | Sort-Object -Unique))
+      }
+
       [pscustomobject][ordered]@{
         Path = $File.FullName; InstallerType = 'exe'; ProductCode = $ProductCode; UpgradeCode = $UpgradeCode
         DisplayName = $DisplayName; DisplayVersion = $DisplayVersion; Publisher = $Publisher; Scope = $Scope
-        DefaultInstallLocation = $DefaultInstallLocation; WritesAppsAndFeaturesEntry = $MsiInfo ? $true : $null
+        DefaultInstallLocation = $DefaultInstallLocation; WritesAppsAndFeaturesEntry = $WiseWritesArp
         AppsAndFeaturesProductCode = $AppsAndFeaturesProductCode; AppsAndFeaturesInstallerType = $AppsAndFeaturesInstallerType
         Diagnostics = @(Merge-InstallerDiagnostics -Diagnostic @($Diagnostics)); UnresolvedFields = [string[]]@($UnresolvedFields | Sort-Object -Unique)
+        ArpProfile = $WiseArpProfile
         Family = 'Wise'; WiseVariant = $Variant; FormatProfile = $FormatProfile; BuilderVersion = $BuilderVersion; ContainerRoute = $Context.Route
         StructuralRoutes        = @([pscustomobject]@{ RouteId = $Context.Route; Layer = 'Container'; SupportStatus = 'Supported'; Evidence = $Variant }; if ($MsiInfo) { [pscustomobject]@{ RouteId = 'WiseSection/Msi'; Layer = 'NestedPayload'; SupportStatus = 'Supported'; Evidence = $MsiEvidence.Range } })
         SupportedScopes = $Scope ? @($Scope) : @(); InstallModes = $InstallModes; InstallerSwitches = $InstallerSwitches; InstallerSuccessCodes = @()

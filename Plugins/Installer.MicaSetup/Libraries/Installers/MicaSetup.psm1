@@ -709,6 +709,13 @@ function Get-MicaSetupInfo {
         AppsAndFeaturesProductCode       = if ($VisibleArp) { $KeyName } else { $null }
         AppsAndFeaturesInstallerType     = if ($VisibleArp) { 'exe' } else { $null }
         AppsAndFeaturesEntries           = $AppsAndFeaturesEntries
+        ArpProfile                       = if ($VisibleArp -and $KeyName) {
+          New-InstallerArpProfile -State 'Present' -IdentityMode 'Single' -OwnerKind 'Product' -Source 'MicaSetup' -Entries @((New-InstallerArpEntry -ProductCode $KeyName -DisplayName $DisplayName -DisplayVersion $DisplayVersion -Publisher $Publisher -InstallerType 'exe' -RegistryView $RegistryView -Scope $Scope))
+        } elseif (-not $VisibleArp) {
+          New-InstallerArpProfile -State ($SystemComponent ? 'Hidden' : 'None') -IdentityMode 'Unknown' -OwnerKind 'Product' -Source 'MicaSetup'
+        } else {
+          New-InstallerArpProfile -State 'Unknown' -IdentityMode 'Unknown' -OwnerKind 'Unknown' -Source 'MicaSetup'
+        }
         RegistryWrites                   = @($RegistryWrites)
         AppName                          = $AppName
         KeyName                          = $KeyName

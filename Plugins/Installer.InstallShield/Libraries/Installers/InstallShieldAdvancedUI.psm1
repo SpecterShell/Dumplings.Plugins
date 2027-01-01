@@ -1444,6 +1444,13 @@ function Get-InstallShieldAdvancedUiInfo {
       AppsAndFeaturesInstallerType = $WritesArp ? 'exe' : $null
       Diagnostics                  = @(ConvertTo-InstallerDiagnostic -InputObject @([object[]]$Warnings) -Source 'InstallShieldAdvancedUI' -Kind Incomplete -Areas Metadata)
       UnresolvedFields             = [string[]]@()
+      ArpProfile                   = if ($WritesArp -and $SuiteId) {
+        New-InstallerArpProfile -State 'Present' -IdentityMode 'Single' -OwnerKind 'Product' -Source 'InstallShieldAdvancedUI' -Entries @((New-InstallerArpEntry -ProductCode $SuiteId -DisplayName (& $ReadArpValue 'DisplayName') -DisplayVersion (& $ReadArpValue 'Version') -Publisher (& $ReadArpValue 'Publisher') -InstallerType 'exe' -Scope $Scope))
+      } elseif (-not $WritesArp) {
+        New-InstallerArpProfile -State 'None' -IdentityMode 'Unknown' -OwnerKind 'Product' -Source 'InstallShieldAdvancedUI'
+      } else {
+        New-InstallerArpProfile -State 'Unknown' -IdentityMode 'Unknown' -OwnerKind 'Unknown' -Source 'InstallShieldAdvancedUI'
+      }
       Family                       = 'InstallShield Advanced UI'
       Variant                      = 'Advanced UI'
       SuiteId                      = $SuiteId

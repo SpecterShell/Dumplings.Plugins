@@ -1288,6 +1288,7 @@ function Get-AKInstallerMsiBootstrapperInfo {
     Configuration = [pscustomobject]$Config; LaunchConditions = $LaunchConditions; NestedInstallers = @($Nested); PrimaryNestedInstaller = $Primary; PrimaryNestedInstallerSelection = $PrimarySelection; PayloadFiles = @($PayloadCatalog); PrerequisitePayloads = $Prerequisites; ExecutedPayloads = @(@($PayloadCatalog) + @($ExternalPayloads))
     PayloadEncrypted = $true; PayloadDecryptionSucceeded = $true; CanExpand = $true
     Diagnostics = @(Merge-InstallerDiagnostics -Diagnostic @($Info.Diagnostics, $Diagnostics)); UnresolvedFields = [string[]]@($Info.Scope ? @() : @('Scope'))
+    ArpProfile = ($Info.PSObject.Properties['ArpProfile'] -and (Test-InstallerArpProfile -InputObject $Info.ArpProfile)) ? $Info.ArpProfile : (New-InstallerArpProfile -State 'Unknown' -IdentityMode 'Unknown' -OwnerKind 'Unknown' -Source 'AKInstallerMSI')
   }
 }
 
@@ -1322,6 +1323,7 @@ function ConvertTo-AKInstallerMsiInfoResult {
     NestedInstallers = @([pscustomobject][ordered]@{ Path = 'embedded.msi'; ArchiveOffset = $Context.ArchiveOffset; ArchiveLength = $Context.ArchiveLength; Info = $Info }); PrimaryNestedInstaller = $Info
     PayloadFiles = @([pscustomobject][ordered]@{ Path = 'embedded.msi'; ArchiveOffset = $Context.ArchiveOffset; Length = $Context.ArchiveLength; IsMsi = $true }); PayloadEncrypted = $false; PayloadDecryptionSucceeded = $true; CanExpand = $true
     Diagnostics = @(Merge-InstallerDiagnostics -Diagnostic $Diagnostics); UnresolvedFields = [string[]]@($Info.Scope ? @() : @('Scope'))
+    ArpProfile = ($Info.PSObject.Properties['ArpProfile'] -and (Test-InstallerArpProfile -InputObject $Info.ArpProfile)) ? $Info.ArpProfile : (New-InstallerArpProfile -State 'Unknown' -IdentityMode 'Unknown' -OwnerKind 'Unknown' -Source 'AKInstallerMSI')
   }
 }
 
@@ -1482,6 +1484,13 @@ function Get-AKInstallerNativeInfo {
     DocumentedReturnCodes = $DocumentedReturnCodes; ProjectTable = $Table; PayloadFiles = @($PayloadCatalog); TemporaryPayloads = @($Table.Files | Where-Object Class -CEQ 'Temporary')
     PayloadEncrypted = $Context.Route -cne 'AKInstaller/NativeClassicGZip'; PayloadDecryptionSucceeded = $true; CanExpand = @($PayloadCatalog).Count -gt 0
     Diagnostics = @(Merge-InstallerDiagnostics -Diagnostic $Diagnostics); UnresolvedFields = [string[]]@($UnresolvedFields | Sort-Object)
+    ArpProfile = if ($ArpInfo.VisibleEntries.Count -gt 0 -and $VisibleProductCode) {
+      New-InstallerArpProfile -State 'Present' -IdentityMode 'Single' -OwnerKind 'Product' -Source 'AKInstaller' -Entries @((New-InstallerArpEntry -ProductCode $VisibleProductCode -DisplayName (${ArpValues}?.DisplayName) -DisplayVersion (${ArpValues}?.DisplayVersion) -Publisher (${ArpValues}?.Publisher) -InstallerType 'exe' -Hive (${PrimaryArp}?.Root) -RegistryView (${PrimaryArp}?.View ?? $RegistryView) -Scope $Scope)) -UnresolvedFields ([string[]]@($UnresolvedFields | Sort-Object))
+    } elseif ($ArpInfo.Entries.Count -gt 0 -and $ArpInfo.VisibleEntries.Count -eq 0) {
+      New-InstallerArpProfile -State 'Hidden' -IdentityMode 'Unknown' -OwnerKind 'Unknown' -Source 'AKInstaller' -UnresolvedFields ([string[]]@($UnresolvedFields | Sort-Object))
+    } else {
+      New-InstallerArpProfile -State 'Unknown' -IdentityMode 'Unknown' -OwnerKind 'Unknown' -Source 'AKInstaller' -UnresolvedFields ([string[]]@($UnresolvedFields | Sort-Object))
+    }
   }
 }
 

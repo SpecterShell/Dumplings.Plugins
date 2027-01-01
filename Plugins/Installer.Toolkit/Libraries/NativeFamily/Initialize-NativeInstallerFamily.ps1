@@ -31,6 +31,17 @@ $script:imports = [string[]]@(foreach ($relative in $parser.Imports) {
     if ($item -isnot [IO.FileInfo]) { throw "Expected a module file for '$relative'." }
     $item.FullName
   })
+$script:requiredContractImports = [Collections.Generic.List[string]]::new()
+foreach ($existingImport in $script:imports) {
+  $script:requiredContractImports.Add($existingImport)
+}
+foreach ($contractRelative in @('Libraries/Infrastructure/InstallerEvidence.psm1', 'Libraries/Infrastructure/InstallerInspectionContract.psm1')) {
+  $contractPath = [IO.Path]::GetFullPath((Join-Path $toolkitRoot $contractRelative))
+  if ([IO.File]::Exists($contractPath) -and ($script:requiredContractImports -notcontains $contractPath)) {
+    $script:requiredContractImports.Add($contractPath)
+  }
+}
+$script:imports = [string[]]@($script:requiredContractImports.ToArray())
 
 function Invoke-NativeFamilyCommand {
   param ([string]$Operation, [string]$Path, [IO.Stream]$Stream, [Collections.IDictionary]$Options = @{})

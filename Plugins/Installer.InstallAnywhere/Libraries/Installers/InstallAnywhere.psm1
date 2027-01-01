@@ -663,24 +663,34 @@ function Get-InstallAnywhereInfo {
     $ProjectProductId = Get-InstallAnywhereUuid -Object $InstallerInfo -Name 'productID'
     $DefaultInstallLocation = if ($Installer) { Get-InstallAnywhereInstallDirectoryExpression -Installer $Installer -ProductName $DisplayName } else { $null }
     $NotUpdateGlobalRegistry = if ($Installer) { Get-InstallAnywhereObjectPropertyValue -Object $Installer -Name 'notUpdateGlobalRegistry' } else { $null }
+    $IaUpgradeCode = Get-InstallAnywhereUuid -Object $InstallerInfo -Name 'upgradeCode'
+    $IaDisplayVersion = Get-InstallAnywhereVersion -InstallerInfo $InstallerInfo
+    $IaPublisher = Get-InstallAnywhereObjectPropertyValue -Object $InstallerInfo -Name 'vendorName'
+    $IaUnresolved = [string[]]@(
+      if (-not $ProductCode) { 'ProductCode' }
+      if (-not $Scope) { 'Scope' }
+    )
+    $IaArpProfile = if ($WritesAppsAndFeaturesEntry -eq $true -and $ProductCode) {
+      New-InstallerArpProfile -State 'Present' -IdentityMode 'Single' -OwnerKind 'Product' -Source 'InstallAnywhere' -Entries @((New-InstallerArpEntry -ProductCode $ProductCode -DisplayName $DisplayName -DisplayVersion $IaDisplayVersion -Publisher $IaPublisher -InstallerType 'exe' -Scope $Scope)) -UnresolvedFields $IaUnresolved
+    } else {
+      New-InstallerArpProfile -State 'Unknown' -IdentityMode 'Unknown' -OwnerKind 'Unknown' -Source 'InstallAnywhere' -UnresolvedFields $IaUnresolved
+    }
     [pscustomobject][ordered]@{
       Path                           = $ArchiveData.SourcePath
       InstallerType                  = 'exe'
       ProductCode                    = $ProductCode
-      UpgradeCode                    = Get-InstallAnywhereUuid -Object $InstallerInfo -Name 'upgradeCode'
+      UpgradeCode                    = $IaUpgradeCode
       DisplayName                    = $DisplayName
-      DisplayVersion                 = Get-InstallAnywhereVersion -InstallerInfo $InstallerInfo
-      Publisher                      = Get-InstallAnywhereObjectPropertyValue -Object $InstallerInfo -Name 'vendorName'
+      DisplayVersion                 = $IaDisplayVersion
+      Publisher                      = $IaPublisher
       Scope                          = $Scope
       DefaultInstallLocation         = $DefaultInstallLocation
       WritesAppsAndFeaturesEntry     = $WritesAppsAndFeaturesEntry
       AppsAndFeaturesProductCode     = $WritesAppsAndFeaturesEntry -eq $true ? $ProductCode : $null
       AppsAndFeaturesInstallerType   = $WritesAppsAndFeaturesEntry -eq $true ? 'exe' : $null
       Diagnostics                    = @(ConvertTo-InstallerDiagnostic -InputObject @([object[]]$Warnings) -Source 'InstallAnywhere' -Kind Incomplete -Areas Metadata)
-      UnresolvedFields               = [string[]]@(
-        if (-not $ProductCode) { 'ProductCode' }
-        if (-not $Scope) { 'Scope' }
-      )
+      UnresolvedFields               = $IaUnresolved
+      ArpProfile                     = $IaArpProfile
       Family                         = 'InstallAnywhere'
       PublisherUrl                   = Get-InstallAnywhereObjectPropertyValue -Object $InstallerInfo -Name 'vendorURL'
       ProjectProductId               = $ProjectProductId

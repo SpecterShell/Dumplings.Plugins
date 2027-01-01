@@ -14,7 +14,7 @@ function Get-MsiSnapshotTableSpecification {
   $specification = [ordered]@{
     Property                    = @('Properties'; 'Property,Value'; 'Property,Value')
     Directory                   = @('DirectoryRows'; 'Directory,Directory_Parent,DefaultDir'; 'Directory,DirectoryParent,DefaultDir')
-    Component                   = @('ComponentRows'; 'Component,Directory_,KeyPath'; 'Component,Directory,KeyPath')
+    Component                   = @('ComponentRows'; 'Component,Directory_,KeyPath,Attributes'; 'Component,Directory,KeyPath,Attributes')
     Binary                      = @('BinaryNames'; 'Name'; 'Name')
     CustomAction                = @('CustomActionRows'; 'Action,Type,Source,Target'; 'Action,Type,Source,Target')
     InstallExecuteSequence      = @('SequenceRows'; 'Action,Condition,Sequence'; 'Action,Condition,Sequence')

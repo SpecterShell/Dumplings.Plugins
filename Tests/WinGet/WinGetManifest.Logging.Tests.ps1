@@ -19,14 +19,22 @@ Describe 'Installer-specific manifest update logging' -Tag Unit {
         [pscustomobject]@{
           ParserName            = 'Test'
           DetectedInstallerType = 'nullsoft'
-          InputObject           = @([pscustomobject]@{ ProductCode = 'Updated.Product'; WritesAppsAndFeaturesEntry = $true })
+          InputObject           = @([pscustomobject]@{
+              ProductCode                = 'Updated.Product'
+              WritesAppsAndFeaturesEntry = $true
+              ArpProfile                 = New-InstallerArpProfile -State Present -IdentityMode Single -Entries @((New-InstallerArpEntry -ProductCode 'Updated.Product' -InstallerType 'nullsoft'))
+            })
           Diagnostics           = @($Script:ParserDiagnostic, $Script:ParserDiagnostic)
         }
       }
       Mock Get-WinGetGenericInstallerManifestInfo {
         [pscustomobject]@{
           ParserName      = 'Test'
-          InputObject     = @([pscustomobject]@{ ProductCode = 'Updated.Product'; WritesAppsAndFeaturesEntry = $true })
+          InputObject     = @([pscustomobject]@{
+              ProductCode                = 'Updated.Product'
+              WritesAppsAndFeaturesEntry = $true
+              ArpProfile                 = New-InstallerArpProfile -State Present -IdentityMode Single -Entries @((New-InstallerArpEntry -ProductCode 'Updated.Product' -InstallerType 'exe'))
+            })
           Diagnostics     = @($Script:ParserDiagnostic, $Script:ParserDiagnostic)
           SelectedMsiPath = $null
         }

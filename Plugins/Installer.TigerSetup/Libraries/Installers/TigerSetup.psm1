@@ -442,9 +442,35 @@ function Get-TigerSetupInfo {
     if ($Scope) { $Switches.Custom = "--scope $Scope" }
     $IsInstaller = $M.role -eq 1
     $WritesArp = $IsInstaller -and $VisibleArp.Count -gt 0
+    $ScopedVisibleArp = if ($Scope) { @($VisibleArp | Where-Object { $_.Scope -ieq $Scope }) } else { $VisibleArp }
+    $EffectiveTigerCode = if ($IsInstaller -and $BuiltInVisible) {
+      $ProductCode
+    } elseif ($IsInstaller -and $ScopedVisibleArp.Count -eq 1) {
+      [string]$ScopedVisibleArp[0].ProductCode
+    } else {
+      $null
+    }
+    $TigerArpProfile = if ($WritesArp -and $EffectiveTigerCode) {
+      $SelectedTigerRow = @($ScopedVisibleArp | Where-Object { $_.ProductCode -ieq $EffectiveTigerCode } | Select-Object -First 1)
+      $RowValues = if ($SelectedTigerRow.Count -gt 0) { $SelectedTigerRow[0].Values } else { @{} }
+      $TigerEntry = New-InstallerArpEntry `
+        -ProductCode $EffectiveTigerCode `
+        -DisplayName ($RowValues['DisplayName'] ?? $DisplayName) `
+        -DisplayVersion ($RowValues['DisplayVersion'] ?? $DisplayVersion) `
+        -Publisher ($RowValues['Publisher'] ?? $Package.publisher) `
+        -InstallerType 'exe' `
+        -Scope $Scope
+      New-InstallerArpProfile -State 'Present' -IdentityMode 'Single' -OwnerKind 'Product' -Source 'TigerSetup' -Entries @($TigerEntry)
+    } elseif ($IsInstaller -and -not $WritesArp) {
+      New-InstallerArpProfile -State 'Hidden' -IdentityMode 'Unknown' -OwnerKind 'Unknown' -Source 'TigerSetup'
+    } elseif (-not $IsInstaller) {
+      New-InstallerArpProfile -State 'None' -IdentityMode 'Unknown' -OwnerKind 'Product' -Source 'TigerSetup'
+    } else {
+      New-InstallerArpProfile -State 'Unknown' -IdentityMode 'Unknown' -OwnerKind 'Unknown' -Source 'TigerSetup' -UnresolvedFields @('ProductCode', 'AppsAndFeaturesEntries')
+    }
     [pscustomobject][ordered]@{
       Path = $Context.Path; Family = 'TigerSetup'; InstallerType = 'exe'; FormatVersion = $Context.FormatVersion; FormatProfile = $Context.Profile.Id; MetadataSchema = $M.schema
-      ProductName = $Package.name; ProductVersion = $Package.version; ProductCode = ($IsInstaller -and $BuiltInVisible ? $ProductCode : $null); UpgradeCode = $null
+      ProductName = $Package.name; ProductVersion = $Package.version; ProductCode = $EffectiveTigerCode; UpgradeCode = $null
       DisplayName = $DisplayName; DisplayVersion = $DisplayVersion; Publisher = $Package.publisher
       Description = $Package.description; Copyright = $Package.copyright; License = $Package.license; LicenseText = $Package.license_text
       WebsiteUrl = $Package.website_url; SupportUrl = $Package.support_url; HelpUrl = $Package.help_url; FileVersion = $Package.file_version
@@ -453,7 +479,8 @@ function Get-TigerSetupInfo {
       DefaultInstallLocation = ($Scope ? $Locations[$Scope] : $null); InstallLocations = $Locations
       Architecture = 'x64'; PackageArchitecture = 'x64'; MinimumOSVersion = "10.0.$($M.install.minimum_build ? $M.install.minimum_build : 17763).0"
       ElevationRequirement    = ($Scope -ceq 'machine' ? 'elevatesSelf' : $null)
-      WritesAppsAndFeaturesEntry = $WritesArp; AppsAndFeaturesProductCode = ($IsInstaller -and $BuiltInVisible ? $ProductCode : $null); AppsAndFeaturesInstallerType = 'exe'
+      WritesAppsAndFeaturesEntry = $WritesArp; AppsAndFeaturesProductCode = $EffectiveTigerCode; AppsAndFeaturesInstallerType = $WritesArp ? 'exe' : $null
+      ArpProfile = $TigerArpProfile
       AppsAndFeaturesEntries  = [object[]]@($(if ($IsInstaller) {
             $ArpSeen = [Collections.Generic.HashSet[Tuple[string, string, string, string]]]::new()
             foreach ($Row in $VisibleArp) {

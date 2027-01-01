@@ -1534,6 +1534,13 @@ function Get-InstallShieldInstallScriptInfo {
       AppsAndFeaturesInstallerType       = $ArpInfo.AppsAndFeaturesInstallerType
       Diagnostics                        = [object[]]$Diagnostics
       UnresolvedFields                   = [string[]]$ArpInfo.UnresolvedFields
+      ArpProfile                         = if ($ArpInfo.WritesAppsAndFeaturesEntry -eq $true -and ($ArpInfo.AppsAndFeaturesProductCode -or $ArpInfo.ProductCode)) {
+        New-InstallerArpProfile -State 'Present' -IdentityMode 'Single' -OwnerKind 'Product' -Source 'InstallShieldInstallScript' -Entries @((New-InstallerArpEntry -ProductCode ($ArpInfo.AppsAndFeaturesProductCode ?? $ArpInfo.ProductCode) -DisplayName $ArpInfo.DisplayName -DisplayVersion $ArpInfo.DisplayVersion -Publisher $ArpInfo.Publisher -InstallerType ($ArpInfo.AppsAndFeaturesInstallerType ?? 'exe') -Scope $ArpInfo.Scope)) -UnresolvedFields ([string[]]$ArpInfo.UnresolvedFields)
+      } elseif ($ArpInfo.WritesAppsAndFeaturesEntry -eq $false) {
+        New-InstallerArpProfile -State 'None' -IdentityMode 'Unknown' -OwnerKind 'Product' -Source 'InstallShieldInstallScript' -UnresolvedFields ([string[]]$ArpInfo.UnresolvedFields)
+      } else {
+        New-InstallerArpProfile -State 'Unknown' -IdentityMode 'Unknown' -OwnerKind 'Unknown' -Source 'InstallShieldInstallScript' -UnresolvedFields ([string[]]$ArpInfo.UnresolvedFields)
+      }
       Family                             = 'InstallShield InstallScript'
 
       AppsAndFeaturesEntries             = [object[]]$ArpInfo.AppsAndFeaturesEntries

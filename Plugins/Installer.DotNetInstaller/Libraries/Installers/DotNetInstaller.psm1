@@ -1655,6 +1655,18 @@ function Get-DotNetInstallerInfo {
       }
       $VisiblePrimaryMsi = $PrimaryMsi -and $PrimaryMsi.WritesAppsAndFeaturesEntry -eq $true ? $PrimaryMsi : $null
 
+      $DniArpProfile = if ($VisiblePrimaryMsi -and $VisiblePrimaryMsi.PSObject.Properties['ArpProfile'] -and (Test-InstallerArpProfile -InputObject $VisiblePrimaryMsi.ArpProfile)) {
+        $VisiblePrimaryMsi.ArpProfile
+      } elseif ($VisiblePrimaryMsi) {
+        $DniArpType = $VisiblePrimaryMsi.AppsAndFeaturesInstallerType ?? 'msi'
+        $DniUpgradeCode = ($DniArpType -in @('msi', 'wix')) ? $VisiblePrimaryMsi.UpgradeCode : $null
+        New-InstallerArpProfile -State 'Present' -IdentityMode 'Single' -OwnerKind 'Product' -Source 'dotNetInstaller' -Entries @((New-InstallerArpEntry -ProductCode ($VisiblePrimaryMsi.AppsAndFeaturesProductCode ?? $VisiblePrimaryMsi.ProductCode) -NativeProductCode $VisiblePrimaryMsi.ProductCode -UpgradeCode $DniUpgradeCode -DisplayName $VisiblePrimaryMsi.DisplayName -DisplayVersion $VisiblePrimaryMsi.DisplayVersion -Publisher $VisiblePrimaryMsi.Publisher -InstallerType $DniArpType -Scope $VisiblePrimaryMsi.Scope)) -UnresolvedFields ([string[]]@($UnresolvedFields | Sort-Object))
+      } elseif ($ArpVisibility -eq $false) {
+        New-InstallerArpProfile -State 'Hidden' -IdentityMode 'Unknown' -OwnerKind 'Unknown' -Source 'dotNetInstaller' -UnresolvedFields ([string[]]@($UnresolvedFields | Sort-Object))
+      } else {
+        New-InstallerArpProfile -State 'Unknown' -IdentityMode 'Unknown' -OwnerKind 'Unknown' -Source 'dotNetInstaller' -UnresolvedFields ([string[]]@($UnresolvedFields | Sort-Object))
+      }
+
       return [pscustomobject][ordered]@{
         Path = $Context.Installer.FullName; InstallerType = 'exe'
         ProductCode = $VisiblePrimaryMsi ? $VisiblePrimaryMsi.ProductCode : $null; UpgradeCode = $VisiblePrimaryMsi ? $VisiblePrimaryMsi.UpgradeCode : $null
@@ -1664,6 +1676,7 @@ function Get-DotNetInstallerInfo {
         AppsAndFeaturesProductCode   = $VisiblePrimaryMsi ? $VisiblePrimaryMsi.AppsAndFeaturesProductCode : $null
         AppsAndFeaturesInstallerType = $VisiblePrimaryMsi ? $VisiblePrimaryMsi.AppsAndFeaturesInstallerType : $null
         Diagnostics = @(Merge-InstallerDiagnostics -Diagnostic $Diagnostics.ToArray()); UnresolvedFields = @($UnresolvedFields | Sort-Object)
+        ArpProfile = $DniArpProfile
         Family = 'dotNetInstaller'; Format = 'dotNetInstaller'; FormatGeneration = $Context.CabinetLayout.Generation
         XmlStorageRoute = $Config.XmlStorageRoute; RuntimeCapabilityProfile = $Context.RuntimeCapabilities.Profile
         RuntimeVersion = $Context.RuntimeCapabilities.RuntimeVersion; RuntimeVersionEvidence = $Context.RuntimeCapabilities.VersionEvidence
